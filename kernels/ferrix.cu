@@ -390,6 +390,284 @@ __global__ void deltanet(const bf16* qkv, const bf16* a, const bf16* bt, const f
     for (int i = 0; i < DK; i++) Sg[(size_t)i * DK + vc] = s[i];
 }
 
+// ---- Chunked gated delta rule for prefill (chunk = 64 tokens), same math as HF torch_chunk_gated_delta_rule ----
+// Three kernels; the recurrent `deltanet` above stays for decode (t == 1). State layout [H][k][v] is shared.
+// 1) dn_prep_qkv: l2norm q (scaled 1/sqrt(128)) and k, gates g (log decay) and beta; writes fp32 [H][T][128] / [H][T].
+// 2) dn_chunk (grid H x chunks, independent): Gram matrices, then the unit-lower-triangular solve (I+L) X = B for
+//    u = T^-1 (beta v) and w = T^-1 (beta k e^cum); also the intra-chunk attention Aq. Padded rows are zero.
+// 3) dn_scan (grid H x 4 value slices of 32 columns, sequential over chunks): S columns are independent, so each block
+//    owns a 128x32 state slice in smem and does v_new = u - wS, o = (q e^cum) S + Aq v_new, S = e^cum_last S + kdec^T v_new.
+__global__ void dn_prep_qkv(const bf16* qkv, const bf16* a, const bf16* bt, const float* A_log, const float* dt_bias,
+                            float* qn, float* kn, float* vf, float* g, float* beta, int T, int H) {
+    int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;  // 128 threads
+    __shared__ float sh[32];
+    const bf16* r = qkv + (size_t)t * 3 * H * DK;
+    float qv = f(r[h * DK + d]), kv = f(r[H * DK + h * DK + d]), vv = f(r[2 * H * DK + h * DK + d]);
+    float qq = block_sum(qv * qv, sh);
+    float kk = block_sum(kv * kv, sh);
+    size_t o = ((size_t)h * T + t) * DK + d;
+    float qi = (1.f / sqrtf(qq + 1e-6f)) * 0.08838834764831845f;
+    float ki = 1.f / sqrtf(kk + 1e-6f);
+    qn[o] = qv * qi;
+    kn[o] = kv * ki;
+    vf[o] = vv;
+    if (d == 0) {
+        float x = f(a[(size_t)t * H + h]) + dt_bias[h];
+        float sp = x > 20.f ? x : log1pf(expf(x));
+        g[(size_t)h * T + t] = -expf(A_log[h]) * sp;
+        beta[(size_t)h * T + t] = rb(1.f / (1.f + expf(-f(bt[(size_t)t * H + h]))));
+    }
+}
+
+__global__ void __launch_bounds__(128) dn_chunk(const float* qn, const float* kn, const float* vf, const float* g,
+                                                const float* beta, float* u, float* w, float* Aq, float* cumo,
+                                                float* clast, int T, int H) {
+    int h = blockIdx.x, ch = blockIdx.y, tid = threadIdx.x;
+    int nch = (T + 63) / 64, t0 = ch * 64, n = min(64, T - t0);
+    __shared__ float Kt[64][33], Qt[64][33], L[64][64];
+    __shared__ float gs[64], cum[64], ecum[64], bet[64];
+    if (tid < 64) {
+        gs[tid] = tid < n ? g[(size_t)h * T + t0 + tid] : 0.f;
+        bet[tid] = tid < n ? beta[(size_t)h * T + t0 + tid] : 0.f;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.f;
+        for (int i = 0; i < 64; i++) { s += gs[i]; cum[i] = s; ecum[i] = expf(s); }
+    }
+    __syncthreads();
+    int i = tid >> 1, half = tid & 1;
+    float akk[32], aqk[32];
+#pragma unroll
+    for (int j = 0; j < 32; j++) { akk[j] = 0.f; aqk[j] = 0.f; }
+    for (int dt = 0; dt < 4; dt++) {
+        for (int e = tid; e < 2048; e += 128) {
+            int r = e >> 5, c = e & 31;
+            size_t o = ((size_t)h * T + t0 + r) * DK + dt * 32 + c;
+            Kt[r][c] = r < n ? kn[o] : 0.f;
+            Qt[r][c] = r < n ? qn[o] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int dd = 0; dd < 32; dd++) {
+            float kd = Kt[i][dd], qd = Qt[i][dd];
+#pragma unroll
+            for (int jj = 0; jj < 32; jj++) {
+                float kj = Kt[half * 32 + jj][dd];
+                akk[jj] += kd * kj;
+                aqk[jj] += qd * kj;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int jj = 0; jj < 32; jj++) {
+        int j = half * 32 + jj;
+        float dec = j <= i ? expf(cum[i] - cum[j]) : 0.f;  // only j <= i is used; larger gaps would overflow
+        L[i][j] = j < i ? bet[i] * akk[jj] * dec : 0.f;
+        Aq[(((size_t)h * nch + ch) * 64 + i) * 64 + j] = j <= i ? aqk[jj] * dec : 0.f;
+    }
+    if (tid < n) cumo[(size_t)h * T + t0 + tid] = cum[tid];
+    if (tid == 0) clast[(size_t)h * nch + ch] = cum[63];  // padded g are 0, so this is the last real token's cum
+    __syncthreads();
+    // forward substitution, one column per thread: X = B - L X
+    float xu[64], xw[64];
+    int c = tid;
+#pragma unroll
+    for (int ii = 0; ii < 64; ii++) {
+        float au = 0.f, aw = 0.f;
+        size_t o = ((size_t)h * T + t0 + ii) * DK + c;
+        if (ii < n) { au = bet[ii] * vf[o]; aw = bet[ii] * kn[o] * ecum[ii]; }
+#pragma unroll
+        for (int jj = 0; jj < ii; jj++) {
+            float l = L[ii][jj];
+            au -= l * xu[jj];
+            aw -= l * xw[jj];
+        }
+        xu[ii] = au;
+        xw[ii] = aw;
+        if (ii < n) { u[o] = au; w[o] = aw; }
+    }
+}
+
+// 16-byte global->smem copy, async on sm_80+ (zero-filled when !pred), plain copy elsewhere.
+FD void cp16f(float* dst, const float* src, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src), "r"(pred ? 16 : 0));
+#else
+    *(float4*)dst = pred ? *(const float4*)src : make_float4(0.f, 0.f, 0.f, 0.f);
+#endif
+}
+FD void cpg_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+FD void cpg_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
+
+// o/acc [4 rows x 4 cols] += A tile (rows rg+16r, stride 36) * B (smem rows, 32 wide)
+#define SC_NT 14  // tiles per chunk: 4 (w) + 4 (q) + 2 (Aq) + 4 (k, 16 tokens each)
+__global__ void __launch_bounds__(128) dn_scan(const float* qn, const float* kn, const float* u, const float* w,
+                                               const float* Aq, const float* cumo, const float* clast, float* S,
+                                               bf16* out, int T, int H) {
+    int h = blockIdx.x, vs = blockIdx.y, tid = threadIdx.x;
+    int cg = tid & 7, rg = tid >> 3;  // column group (4 cols), row group (rows rg + 16 r)
+    int nch = (T + 63) / 64;
+    __shared__ __align__(16) float Ss[128][32];
+    __shared__ __align__(16) float Vn[64][32];
+    __shared__ __align__(16) float Tl[2][64 * 36];
+    __shared__ float ec[64], ekd[64];
+    float* Sg = S + (size_t)h * DK * DK;
+    for (int e = tid; e < 4096; e += 128) Ss[e >> 5][e & 31] = Sg[(size_t)(e >> 5) * DK + vs * 32 + (e & 31)];
+    int total = nch * SC_NT;
+    // A-operand tiles do not depend on the state, so they are prefetched one tile ahead.
+    auto issue = [&](int tg) {
+        int ch = tg / SC_NT, m = tg % SC_NT, t0 = ch * 64, n = min(64, T - t0);
+        float* dst = Tl[tg & 1];
+        if (m < 10) {
+            for (int e = tid; e < 512; e += 128) {
+                int r = e >> 3, c4 = e & 7;
+                const float* sp; bool ok;
+                if (m < 8) {
+                    const float* base = m < 4 ? w : qn;
+                    sp = base + ((size_t)h * T + t0 + r) * DK + (m & 3) * 32 + c4 * 4;
+                    ok = r < n;
+                    if (!ok) sp = base;
+                } else {
+                    sp = Aq + (((size_t)h * nch + ch) * 64 + r) * 64 + (m - 8) * 32 + c4 * 4;
+                    ok = true;
+                }
+                cp16f(dst + r * 36 + c4 * 4, sp, ok);
+            }
+        } else {
+            int it = m - 10;
+            for (int e = tid; e < 512; e += 128) {
+                int r = e >> 5, c4 = e & 31, tt = it * 16 + r;
+                bool ok = tt < n;
+                cp16f(dst + r * 128 + c4 * 4, ok ? kn + ((size_t)h * T + t0 + tt) * DK + c4 * 4 : kn, ok);
+            }
+        }
+    };
+    issue(0);
+    cpg_commit();
+    float acc[4][4], o[4][4], sa[8][4];
+    float ecl = 1.f;
+    for (int tg = 0; tg < total; tg++) {
+        int ch = tg / SC_NT, m = tg % SC_NT, t0 = ch * 64, n = min(64, T - t0);
+        if (tg + 1 < total) issue(tg + 1);
+        cpg_commit();
+        cpg_wait1();  // tile tg has landed (only the tile just issued may still be in flight)
+        if (m == 0) {
+            if (tid < 64) {
+                float cl = clast[(size_t)h * nch + ch];
+                float cs = tid < n ? cumo[(size_t)h * T + t0 + tid] : 0.f;
+                ec[tid] = tid < n ? expf(cs) : 0.f;
+                ekd[tid] = tid < n ? expf(cl - cs) : 0.f;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; r++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) { acc[r][c] = 0.f; o[r][c] = 0.f; }
+        }
+        __syncthreads();
+        const float* A = Tl[tg & 1];
+        if (m < 8) {  // P1 (w S -> acc) for m < 4, P2 (q S -> o) for 4 <= m < 8
+            int kb = (m & 3) * 32;
+            if (m < 4) {
+#pragma unroll 8
+                for (int kk = 0; kk < 32; kk++) {
+                    float4 bq = *(const float4*)&Ss[kb + kk][cg * 4];
+#pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        float a = A[(rg + 16 * r) * 36 + kk];
+                        acc[r][0] += a * bq.x; acc[r][1] += a * bq.y; acc[r][2] += a * bq.z; acc[r][3] += a * bq.w;
+                    }
+                }
+            } else {
+#pragma unroll 8
+                for (int kk = 0; kk < 32; kk++) {
+                    float4 bq = *(const float4*)&Ss[kb + kk][cg * 4];
+#pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        float a = A[(rg + 16 * r) * 36 + kk];
+                        o[r][0] += a * bq.x; o[r][1] += a * bq.y; o[r][2] += a * bq.z; o[r][3] += a * bq.w;
+                    }
+                }
+            }
+            if (m == 3) {  // v_new = u - w S
+#pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    int row = rg + 16 * r;
+                    float4 uu = make_float4(0.f, 0.f, 0.f, 0.f);
+                    if (row < n) uu = *(const float4*)&u[((size_t)h * T + t0 + row) * DK + vs * 32 + cg * 4];
+                    *(float4*)&Vn[row][cg * 4] = make_float4(uu.x - acc[r][0], uu.y - acc[r][1], uu.z - acc[r][2], uu.w - acc[r][3]);
+                }
+            }
+            if (m == 7) {  // rows of q carry e^cum: scale the product
+#pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    float sc = ec[rg + 16 * r];
+                    o[r][0] *= sc; o[r][1] *= sc; o[r][2] *= sc; o[r][3] *= sc;
+                }
+            }
+        } else if (m < 10) {  // P3: o += Aq v_new
+            int jb = (m - 8) * 32;
+#pragma unroll 8
+            for (int jj = 0; jj < 32; jj++) {
+                float4 bq = *(const float4*)&Vn[jb + jj][cg * 4];
+#pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    float a = A[(rg + 16 * r) * 36 + jj];
+                    o[r][0] += a * bq.x; o[r][1] += a * bq.y; o[r][2] += a * bq.z; o[r][3] += a * bq.w;
+                }
+            }
+            if (m == 9) {
+#pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    int row = rg + 16 * r;
+                    if (row < n) {
+                        bf16* dst = out + (size_t)(t0 + row) * H * DK + h * DK + vs * 32 + cg * 4;
+                        dst[0] = b(o[r][0]); dst[1] = b(o[r][1]); dst[2] = b(o[r][2]); dst[3] = b(o[r][3]);
+                    }
+                }
+            }
+        } else {  // P4: S = e^cum_last S + kdec^T v_new, thread tile 8 rows (k) x 4 cols, 16 tokens per tile
+            if (m == 10) {
+                ecl = expf(clast[(size_t)h * nch + ch]);
+#pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    float4 sv = *(const float4*)&Ss[rg * 8 + r][cg * 4];
+                    sa[r][0] = sv.x * ecl; sa[r][1] = sv.y * ecl; sa[r][2] = sv.z * ecl; sa[r][3] = sv.w * ecl;
+                }
+            }
+            int tb = (m - 10) * 16;
+#pragma unroll 4
+            for (int ii = 0; ii < 16; ii++) {
+                float sc = ekd[tb + ii];  // kdec rows carry e^(cum_last - cum): fold into v_new
+                float4 bq = *(const float4*)&Vn[tb + ii][cg * 4];
+                bq.x *= sc; bq.y *= sc; bq.z *= sc; bq.w *= sc;
+                float4 a0 = *(const float4*)&A[ii * 128 + rg * 8];
+                float4 a1 = *(const float4*)&A[ii * 128 + rg * 8 + 4];
+                float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+                for (int r = 0; r < 8; r++) {
+                    sa[r][0] += av[r] * bq.x; sa[r][1] += av[r] * bq.y; sa[r][2] += av[r] * bq.z; sa[r][3] += av[r] * bq.w;
+                }
+            }
+            if (m == SC_NT - 1) {
+#pragma unroll
+                for (int r = 0; r < 8; r++) *(float4*)&Ss[rg * 8 + r][cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int e = tid; e < 4096; e += 128) Sg[(size_t)(e >> 5) * DK + vs * 32 + (e & 31)] = Ss[e >> 5][e & 31];
+}
+
 // out = rmsnorm(x) * w * silu(z), rows of 128, one warp per row.
 __global__ void gated_rmsnorm(const bf16* x, const bf16* z, const float* w, bf16* out, long rows, float eps) {
     long r = blockIdx.x * (long)(blockDim.x >> 5) + (threadIdx.x >> 5);

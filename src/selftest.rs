@@ -90,3 +90,126 @@ pub fn gemm_test(label: &str) -> R {
     println!("{}", if all_pass { "PASS" } else { "FAIL" });
     if all_pass { Ok(()) } else { Err("gemm-test failed".into()) }
 }
+
+fn gauss(r: &mut Rng) -> f32 {
+    let (u1, u2) = ((r.f() as f64 * 0.5 + 0.5).max(1e-12), r.f() as f64 * 0.5 + 0.5);
+    ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+}
+
+/// Host f64 gated delta rule (same math as the recurrent kernel and HF torch_recurrent_gated_delta_rule).
+fn ref_deltanet(qkv: &[u16], a: &[u16], bt: &[u16], a_log: &[f32], dt: &[f32], t: usize, h: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut out = vec![0f64; t * h * 128];
+    let mut sall = vec![0f64; h * 128 * 128];
+    let rowlen = 3 * h * 128;
+    for hh in 0..h {
+        let s = &mut sall[hh * 128 * 128..(hh + 1) * 128 * 128];
+        for tt in 0..t {
+            let r = &qkv[tt * rowlen..(tt + 1) * rowlen];
+            let q: Vec<f64> = (0..128).map(|d| from_bf16(r[hh * 128 + d])).collect();
+            let k: Vec<f64> = (0..128).map(|d| from_bf16(r[h * 128 + hh * 128 + d])).collect();
+            let v: Vec<f64> = (0..128).map(|d| from_bf16(r[2 * h * 128 + hh * 128 + d])).collect();
+            let qs = 1.0 / (q.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt() / (128f64).sqrt();
+            let ks = 1.0 / (k.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
+            let x = from_bf16(a[tt * h + hh]) + dt[hh] as f64;
+            let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+            let decay = (-(a_log[hh] as f64).exp() * sp).exp();
+            let beta = from_bf16(to_bf16((1.0 / (1.0 + (-from_bf16(bt[tt * h + hh])).exp())) as f32));
+            for x in s.iter_mut() { *x *= decay; }
+            for c in 0..128 {
+                let kv: f64 = (0..128).map(|i| s[i * 128 + c] * k[i] * ks).sum();
+                let delta = (v[c] - kv) * beta;
+                for i in 0..128 { s[i * 128 + c] += k[i] * ks * delta; }
+                out[(tt * h + hh) * 128 + c] = (0..128).map(|i| s[i * 128 + c] * q[i] * qs).sum();
+            }
+        }
+    }
+    (out, sall)
+}
+
+/// deltanet-test: chunked prefill kernels vs the recurrent kernel vs an f64 host reference, random gates and inputs,
+/// including state carry across two calls (split) and partial chunks.
+pub fn deltanet_test(label: &str) -> R {
+    let g = Gpu::new(0)?;
+    let (rec, prep, chunk, scan) = (g.func("deltanet")?, g.func("dn_prep_qkv")?, g.func("dn_chunk")?, g.func("dn_scan")?);
+    let h = 16usize;
+    let mut rng = Rng(0xD1B54A32D192ED03);
+    // (tokens, split point or 0): split runs the same tokens as two calls, carrying the state
+    let cases: [(usize, usize); 7] = [(5, 0), (64, 0), (100, 0), (200, 130), (300, 128), (512, 0), (333, 77)];
+    let a_log: Vec<f32> = (0..h).map(|_| (0.01 + rng.f().abs() * 15.99).ln()).collect();
+    let dt: Vec<f32> = (0..h).map(|_| gauss(&mut rng) * 0.5).collect();
+    let (d_alog, d_dt) = (g.stream.clone_htod(&a_log)?, g.stream.clone_htod(&dt)?);
+    let mut rows = Vec::new();
+    let mut pass_all = true;
+    println!("{:<12} {:>12} {:>12} | {:>11} {:>11} | {:>9} {:>9} {:>7}", "T (split)", "out chunk", "out recur", "state chunk", "state recur", "chunk ms", "recur ms", "speedup");
+    for &(t, split) in &cases {
+        let qkv: Vec<u16> = (0..t * 3 * h * 128).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let a: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
+        let bt: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let (dqkv, da, db) = (g.stream.clone_htod(&qkv)?, g.stream.clone_htod(&a)?, g.stream.clone_htod(&bt)?);
+        let mk = |n: usize| g.stream.alloc_zeros::<f32>(n);
+        let (mut dq, mut dk, mut dv, mut du, mut dw) = (mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?);
+        let (mut dg, mut dbeta, mut dcum) = (mk(h * t)?, mk(h * t)?, mk(h * t)?);
+        let (mut daq, mut dcl) = (mk(h * t.div_ceil(64) * 64 * 64)?, mk(h * t.div_ceil(64))?);
+        let mut s_chunk = mk(h * 128 * 128)?;
+        let mut s_rec = mk(h * 128 * 128)?;
+        let mut o_chunk = g.stream.alloc_zeros::<u16>(t * h * 128)?;
+        let mut o_rec = g.stream.alloc_zeros::<u16>(t * h * 128)?;
+        let hi = h as i32;
+        let spans: Vec<(usize, usize)> = if split == 0 { vec![(0, t)] } else { vec![(0, split), (split, t)] };
+        for &(s0, s1) in &spans {
+            let n = s1 - s0;
+            let ni = n as i32;
+            let (qv, av, bv) = (dqkv.slice(s0 * 3 * h * 128..s1 * 3 * h * 128), da.slice(s0 * h..s1 * h), db.slice(s0 * h..s1 * h));
+            // chunked: scratch is sized for the whole test so any n fits
+            launch!(g, prep, (n, h), 128, 0; &qv, &av, &bv, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ni, &hi)?;
+            launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ni, &hi)?;
+            let mut ov = o_chunk.slice_mut(s0 * h * 128..s1 * h * 128);
+            launch!(g, scan, (h, 4), 128, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut ov, &ni, &hi)?;
+            let mut ov2 = o_rec.slice_mut(s0 * h * 128..s1 * h * 128);
+            launch!(g, rec, (h, 4), 32, 0; &qv, &av, &bv, &d_alog, &d_dt, &mut s_rec, &mut ov2, &ni, &hi)?;
+        }
+        g.stream.synchronize()?;
+        let (hc, hr) = (g.stream.clone_dtoh(&o_chunk)?, g.stream.clone_dtoh(&o_rec)?);
+        let (sc, sr) = (g.stream.clone_dtoh(&s_chunk)?, g.stream.clone_dtoh(&s_rec)?);
+        let (ro, rs) = ref_deltanet(&qkv, &a, &bt, &a_log, &dt, t, h);
+        let rel = |x: f64, y: f64, acc: &mut (f64, f64)| { acc.0 += (x - y).powi(2); acc.1 += y * y; };
+        let (mut oc, mut or_, mut s_c, mut s_r) = ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0));
+        for i in 0..ro.len() { rel(from_bf16(hc[i]), ro[i], &mut oc); rel(from_bf16(hr[i]), ro[i], &mut or_); }
+        for i in 0..rs.len() { rel(sc[i] as f64, rs[i], &mut s_c); rel(sr[i] as f64, rs[i], &mut s_r); }
+        let f = |a: (f64, f64)| (a.0 / a.1.max(1e-30)).sqrt();
+        let (e_oc, e_or, e_sc, e_sr) = (f(oc), f(or_), f(s_c), f(s_r));
+        // time one whole-sequence call of each (single call regardless of split)
+        let n = t;
+        let ni = n as i32;
+        let run_c = |dq: &mut cudarc::driver::CudaSlice<f32>, dk: &mut cudarc::driver::CudaSlice<f32>, dv: &mut cudarc::driver::CudaSlice<f32>, dg: &mut cudarc::driver::CudaSlice<f32>, dbeta: &mut cudarc::driver::CudaSlice<f32>,
+                     du: &mut cudarc::driver::CudaSlice<f32>, dw: &mut cudarc::driver::CudaSlice<f32>, daq: &mut cudarc::driver::CudaSlice<f32>, dcum: &mut cudarc::driver::CudaSlice<f32>, dcl: &mut cudarc::driver::CudaSlice<f32>,
+                     s: &mut cudarc::driver::CudaSlice<f32>, o: &mut cudarc::driver::CudaSlice<u16>| -> R {
+            launch!(g, prep, (n, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut *dq, &mut *dk, &mut *dv, &mut *dg, &mut *dbeta, &ni, &hi)?;
+            launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &*dq, &*dk, &*dv, &*dg, &*dbeta, &mut *du, &mut *dw, &mut *daq, &mut *dcum, &mut *dcl, &ni, &hi)?;
+            launch!(g, scan, (h, 4), 128, 0; &*dq, &*dk, &*du, &*dw, &*daq, &*dcum, &*dcl, &mut *s, &mut *o, &ni, &hi)
+        };
+        let time_ev = |f: &mut dyn FnMut() -> R| -> R<f64> {
+            for _ in 0..5 { f()?; }
+            let e0 = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+            for _ in 0..20 { f()?; }
+            let e1 = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+            e1.synchronize()?;
+            Ok(e0.elapsed_ms(&e1)? as f64 / 20.0)
+        };
+        let t_c = time_ev(&mut || run_c(&mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &mut s_chunk, &mut o_chunk))?;
+        let t_r = time_ev(&mut || launch!(g, rec, (h, 4), 32, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut s_rec, &mut o_rec, &ni, &hi))?;
+        // pass: chunked is as close to the f64 reference as the recurrent kernel (both are bf16-output limited), finite
+        let pass = e_oc.is_finite() && e_oc <= e_or * 1.5 + 1e-4 && e_sc <= e_sr * 3.0 + 1e-5;
+        pass_all &= pass;
+        let name = if split == 0 { format!("{t}") } else { format!("{t} ({split})") };
+        println!("{:<12} {:>12.5} {:>12.5} | {:>11.2e} {:>11.2e} | {:>9.4} {:>9.4} {:>6.1}x {}", name, e_oc, e_or, e_sc, e_sr, t_c, t_r, t_r / t_c, if pass { "" } else { "FAIL" });
+        rows.push(json!({"tokens": t, "split": split, "out_rel_l2": {"chunked": e_oc, "recurrent": e_or}, "state_rel_l2": {"chunked": e_sc, "recurrent": e_sr},
+            "ms": {"chunked": t_c, "recurrent": t_r}, "pass": pass}));
+    }
+    let mut row = metrics::header(label, "deltanet-test", &g.info, &g.module_kind);
+    row["shapes"] = Value::Array(rows);
+    row["pass"] = Value::Bool(pass_all);
+    metrics::append("results/kernels.jsonl", &row)?;
+    println!("{}", if pass_all { "PASS" } else { "FAIL" });
+    if pass_all { Ok(()) } else { Err("deltanet-test failed".into()) }
+}
