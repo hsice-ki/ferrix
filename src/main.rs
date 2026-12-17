@@ -257,6 +257,8 @@ fn tuning_json(e: &Engine) -> Value {
         "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "n": r.n, "k": r.k, "m_bucket": r.bucket,
             "chosen": r.chosen, "chosen_tflops": r.chosen_tflops, "fell_back_to_baseline": r.fell_back,
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+        "gemv_choices": e.core.gemv_detail.iter().map(|r| json!({"n": r.n, "k": r.k, "instances_rotated": r.instances.min(8), "chosen": r.chosen, "gb_s": r.gb_s,
+            "candidate_us": r.cands.iter().map(|(n, t)| json!({"kernel": n, "us": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "scan_choices": e.core.scan_detail.iter().map(|r| json!({"t_bucket": r.bucket, "chosen": r.chosen, "fell_back_to_baseline": r.fell_back,
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"kernel": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
 }
@@ -274,6 +276,12 @@ fn autotune_cmd(a: &[String]) -> R {
         println!("{:<14} {:>6} | {:<18} {:>8.1} | {}", format!("{}x{}", r.n, r.k), r.bucket, r.chosen.trim_start_matches("tc_"), r.chosen_tflops,
             c.iter().take(4).map(|(n, t)| format!("{} {:.3}", n.trim_start_matches("tc_"), t)).collect::<Vec<_>>().join(", "));
     }
+    println!("decode GEMV per matrix (rotating {} weights; us per call):", 8);
+    for r in &e.core.gemv_detail {
+        let mut c = r.cands.clone();
+        c.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+        println!("  {:>6}x{:<5} -> {:<14} {:>5.0} GB/s | {}", r.n, r.k, r.chosen, r.gb_s, c.iter().take(4).map(|(n, t)| format!("{n} {t:.1}")).collect::<Vec<_>>().join(", "));
+    }
     println!("dn_scan slicing per prompt-length bucket (kernel: ms): ");
     for r in &e.core.scan_detail {
         println!("  T<={:<4} -> {:<11} | {}", r.bucket, r.chosen, r.cands.iter().map(|(n, t)| format!("{n} {t:.3}")).collect::<Vec<_>>().join(", "));
@@ -283,6 +291,48 @@ fn autotune_cmd(a: &[String]) -> R {
     row["gemm_tuning"] = tuning_json(&e);
     metrics::append("results/autotune.jsonl", &row)?;
     println!("recorded in results/autotune.jsonl as '{label}'");
+    Ok(())
+}
+
+/// census <model> --phase prefill|decode [--tokens P] [--decode N]: run one measured phase inside the CUDA profiler region so that
+/// `ncu --profile-from-start off` captures exactly that phase (autotune, warm-up and the other phase run outside it).
+fn census(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let phase = opt(a, "--phase").unwrap_or("prefill");
+    let (p, nd) = (num(a, "--tokens", 512usize), num(a, "--decode", 16usize));
+    let tk = tok::Tok::load(&dir)?;
+    let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
+    let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
+    let mut e = Engine::load(&dir, (p + nd + 8).max(256))?;
+    run(&mut e, &prompt, 4, false, |_| {})?; // warm-up outside the profiled region
+    e.reset()?;
+    let prefill = |e: &mut Engine| -> R {
+        let (mut pos, n) = (0, prompt.len().div_ceil(TMAX));
+        for (i, ch) in prompt.chunks(TMAX).enumerate() { e.forward(ch, pos, i + 1 == n, None)?; pos += ch.len(); }
+        Ok(())
+    };
+    if phase == "prefill" {
+        e.core.gpu.stream.synchronize()?;
+        cudarc::driver::profiler_start()?;
+        let t = Instant::now();
+        prefill(&mut e)?;
+        let tok = e.read_token()?;
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        cudarc::driver::profiler_stop()?;
+        println!("census prefill: {p} tokens, {ms:.2} ms wall under the profiler, first token {tok}, {} launches", e.core.prof.launches.get());
+    } else {
+        prefill(&mut e)?;
+        let mut tok = e.read_token()?;
+        let mut pos = p;
+        cudarc::driver::profiler_start()?;
+        for _ in 0..nd {
+            e.forward(&[tok], pos, true, None)?;
+            pos += 1;
+            tok = e.read_token()?;
+        }
+        cudarc::driver::profiler_stop()?;
+        println!("census decode: {nd} tokens after a {p}-token prompt, last token {tok}");
+    }
     Ok(())
 }
 
@@ -317,6 +367,7 @@ fn main() -> R {
         }
         Some("verify") => verify(&a),
         Some("autotune") => autotune_cmd(&a),
+        Some("census") => census(&a),
         Some("generate") => generate(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),

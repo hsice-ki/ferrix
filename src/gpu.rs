@@ -75,6 +75,15 @@ pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_64x128x32_s3_k2", 64, 128, 32, 3, 2, 2, 2),
 ];
 
+/// Decode GEMV variants: kernel name, warps per block, rows per warp, K / 256 (the kernel needs K == kc * 256).
+/// The shared-memory `gemv` kernel (any K % 256 == 0) is variant 0 and the bit-exact reference for the others.
+pub const GEMV_VARIANTS: &[(&str, usize, usize, usize)] = &[
+    ("gemv", 8, 1, 0),
+    ("gv_w8_r1_k4", 8, 1, 4), ("gv_w8_r2_k4", 8, 2, 4), ("gv_w4_r1_k4", 4, 1, 4), ("gv_w16_r1_k4", 16, 1, 4),
+    ("gv_w8_r1_k8", 8, 1, 8), ("gv_w8_r2_k8", 8, 2, 8), ("gv_w4_r1_k8", 4, 1, 8),
+    ("gv_w8_r1_k14", 8, 1, 14), ("gv_w4_r1_k14", 4, 1, 14),
+];
+
 /// dn_scan variants: kernel name, column slices per head, threads per block (4 x widest slice).
 pub const SCAN_VARIANTS: &[(&str, usize, usize)] = &[("dn_scan", 4, 128), ("dn_scan_s5", 5, 112), ("dn_scan_s7", 7, 80), ("dn_scan_s8", 8, 64)];
 
