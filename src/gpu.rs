@@ -104,6 +104,11 @@ impl Gpu {
         Ok(Self { ctx, stream, module, info, module_kind })
     }
 
+    /// The mma kernel only exists in sm_80+ cubins; the compute_60 PTX (JIT) contains an empty stub.
+    pub fn tc_capable(&self) -> bool {
+        self.info.cc.0 >= 8 && self.module_kind.starts_with("cubin")
+    }
+
     pub fn func(&self, name: &str) -> R<CudaFunction> {
         Ok(self.module.load_function(name)?)
     }
