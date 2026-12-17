@@ -213,3 +213,73 @@ pub fn deltanet_test(label: &str) -> R {
     println!("{}", if pass_all { "PASS" } else { "FAIL" });
     if pass_all { Ok(()) } else { Err("deltanet-test failed".into()) }
 }
+
+/// attn-test: flash-style tensor-core attention vs the simple fp32 kernel vs an f64 host reference on sampled rows.
+pub fn attn_test(label: &str) -> R {
+    let g = Gpu::new(0)?;
+    if !g.tc_capable() { println!("tensor-core path not available on this GPU/module: nothing to test"); return Ok(()); }
+    let (simple, fa) = (g.func("attn")?, g.func("attn_fa")?);
+    fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
+    let (heads, kvh, maxlen) = (8usize, 2usize, 1024usize);
+    let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
+    let cases: [(usize, usize); 7] = [(16, 0), (100, 0), (512, 0), (37, 100), (128, 300), (64, 0), (200, 512)];
+    let scale = 1.0f32 / 16.0;
+    let mut rows = Vec::new();
+    let mut pass_all = true;
+    println!("{:<12} {:>11} {:>11} | {:>9} {:>9} {:>7} | {:>9} {:>9}", "T (pos0)", "relL2 fa", "relL2 simple", "fa ms", "simple ms", "speedup", "fa GF/s", "simple GF/s");
+    for &(t, pos0) in &cases {
+        let ctx = pos0 + t;
+        let q: Vec<u16> = (0..t * heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let kc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let vc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let (dq, dk, dv) = (g.stream.clone_htod(&q)?, g.stream.clone_htod(&kc)?, g.stream.clone_htod(&vc)?);
+        let mut o_fa = g.stream.alloc_zeros::<u16>(t * heads * 256)?;
+        let mut o_si = g.stream.alloc_zeros::<u16>(t * heads * 256)?;
+        let (p0, ml, ti, hi, ki) = (pos0 as i32, maxlen as i32, t as i32, heads as i32, kvh as i32);
+        let run_fa = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, fa, (t.div_ceil(64), heads), 128, crate::model::FA_SMEM; &dq, &dk, &dv, o, &p0, &ml, &ti, &hi, &ki, &scale) };
+        let run_si = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, simple, (t, heads), 256, ctx * 4; &dq, &dk, &dv, o, &p0, &ml, &hi, &ki, &scale) };
+        run_fa(&mut o_fa)?;
+        run_si(&mut o_si)?;
+        g.stream.synchronize()?;
+        let (h_fa, h_si) = (g.stream.clone_dtoh(&o_fa)?, g.stream.clone_dtoh(&o_si)?);
+        let mut pts: Vec<(usize, usize)> = vec![(0, 0), (t - 1, heads - 1), (t / 2, 3)];
+        for _ in 0..21 { pts.push((rng.below(t), rng.below(heads))); }
+        let (mut e1, mut e2, mut nr) = (0f64, 0f64, 0f64);
+        for &(tt, hh) in &pts {
+            let kvhh = hh / (heads / kvh);
+            let pos = pos0 + tt;
+            let qrow: Vec<f64> = (0..256).map(|d| from_bf16(q[(tt * heads + hh) * 256 + d])).collect();
+            let sc: Vec<f64> = (0..=pos).map(|j| (0..256).map(|d| qrow[d] * from_bf16(kc[(kvhh * maxlen + j) * 256 + d])).sum::<f64>() * scale as f64).collect();
+            let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+            let ex: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
+            let z: f64 = ex.iter().sum();
+            for d in 0..256 {
+                let r: f64 = (0..=pos).map(|j| ex[j] * from_bf16(vc[(kvhh * maxlen + j) * 256 + d])).sum::<f64>() / z;
+                e1 += (from_bf16(h_fa[(tt * heads + hh) * 256 + d]) - r).powi(2);
+                e2 += (from_bf16(h_si[(tt * heads + hh) * 256 + d]) - r).powi(2);
+                nr += r * r;
+            }
+        }
+        let (rel_fa, rel_si) = ((e1 / nr).sqrt(), (e2 / nr).sqrt());
+        let time = |f: &dyn Fn(&mut cudarc::driver::CudaSlice<u16>) -> R, o: &mut cudarc::driver::CudaSlice<u16>| -> R<f64> {
+            for _ in 0..10 { f(o)?; }
+            let a = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+            for _ in 0..20 { f(o)?; }
+            let b = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+            b.synchronize()?;
+            Ok(a.elapsed_ms(&b)? as f64 / 20.0)
+        };
+        let (t_fa, t_si) = (time(&run_fa, &mut o_fa)?, time(&run_si, &mut o_si)?);
+        let fl = (4 * heads * 256) as f64 * (t * ctx) as f64 - (4 * heads * 256) as f64 * (t * (t - 1) / 2) as f64; // causal pairs
+        let pass = rel_fa.is_finite() && rel_fa <= 0.01 && rel_fa <= rel_si * 4.0 + 1e-3;
+        pass_all &= pass;
+        println!("{:<12} {:>11.5} {:>11.5} | {:>9.4} {:>9.4} {:>6.1}x | {:>9.0} {:>9.0} {}", format!("{t} ({pos0})"), rel_fa, rel_si, t_fa, t_si, t_si / t_fa, fl / t_fa / 1e6, fl / t_si / 1e6, if pass { "" } else { "FAIL" });
+        rows.push(json!({"tokens": t, "pos0": pos0, "rel_l2": {"fa": rel_fa, "simple": rel_si}, "ms": {"fa": t_fa, "simple": t_si}, "sampled_rows": pts.len(), "pass": pass}));
+    }
+    let mut row = metrics::header(label, "attn-test", &g.info, &g.module_kind);
+    row["shapes"] = Value::Array(rows);
+    row["pass"] = Value::Bool(pass_all);
+    metrics::append("results/kernels.jsonl", &row)?;
+    println!("{}", if pass_all { "PASS" } else { "FAIL" });
+    if pass_all { Ok(()) } else { Err("attn-test failed".into()) }
+}
