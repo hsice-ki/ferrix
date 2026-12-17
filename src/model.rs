@@ -1,5 +1,5 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
-use crate::gpu::{Agg, Gpu, Prof, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
+use crate::gpu::{Agg, Gpu, Prof, GEMV_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
 use crate::weights::{Dtype, Safetensors};
 use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
 use serde_json::Value;
@@ -103,6 +103,8 @@ struct Kern {
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
     tcv: Vec<Option<CudaFunction>>,
     reduce: CudaFunction,
+    /// decode GEMV variants, index = position in GEMV_VARIANTS (0 = shared-memory reference kernel `gemv`)
+    gemv_v: Vec<CudaFunction>,
     dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
 }
 
@@ -141,6 +143,9 @@ pub struct Core {
     pub tune_log: Vec<(String, String)>,
     /// autotuned dn_scan slicing per prompt-length bucket (index into SCAN_VARIANTS; unlisted = 0)
     pub scan_pick: HashMap<usize, usize>,
+    /// autotuned decode GEMV kernel per (N, K) (index into GEMV_VARIANTS; unlisted = 0)
+    pub gemv_pick: HashMap<(usize, usize), usize>,
+    pub gemv_detail: Vec<GemvRec>,
     pub scan_detail: Vec<ScanRec>,
     pub tune_detail: Vec<TuneRec>,
     pub tune_ms: f64,
@@ -158,6 +163,17 @@ pub struct TuneRec {
     pub chosen: &'static str,
     pub chosen_tflops: f64,
     pub fell_back: bool,
+}
+
+/// One decode-GEMV autotune decision: matrix shape, microseconds per call of every candidate (weights rotated to defeat L2), winner.
+#[derive(Clone, Debug)]
+pub struct GemvRec {
+    pub n: usize,
+    pub k: usize,
+    pub instances: usize,
+    pub cands: Vec<(&'static str, f64)>,
+    pub chosen: &'static str,
+    pub gb_s: f64,
 }
 
 /// One dn_scan autotune decision (prompt-length bucket, every candidate's time, the winner).
@@ -269,7 +285,7 @@ impl Engine {
             embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
-            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, reduce: g.func("splitk_reduce")?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
+            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, reduce: g.func("splitk_reduce")?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
         };
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
@@ -303,11 +319,17 @@ impl Engine {
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes };
         let mut e = Self { core, b, st: sts };
         if e.core.use_tc && std::env::var("FERRIX_GEMM").map(|v| v == "tc" || v.is_empty()).unwrap_or(true) {
+            if let Ok(path) = std::env::var("FERRIX_TUNE_FILE") {
+                e.load_tuning(&path)?;
+                eprintln!("ferrix: GEMM/scan tuning replayed from {path} ({} tile choices, no timing)", e.core.tune.len());
+                return Ok(e);
+            }
             e.autotune()?;
             if e.core.use_chunked { e.autotune_scan()?; }
+            e.autotune_gemv()?;
             eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", e.core.tune.len(), e.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), e.core.tune_ms);
         }
         Ok(e)
@@ -333,6 +355,42 @@ impl Engine {
         let state = nlin * 2 * (c.lin_heads * LIN_DK * LIN_DK * 4) as u64;
         let kv = natt * 2 * (c.kv_heads * ctx * D_HEAD * 2) as u64;
         self.core.weight_bytes + state + kv
+    }
+
+    /// Replay a recorded tuning table (a `kind: autotune` row of results/autotune.jsonl for this GPU) instead of timing anything.
+    /// Used so profiling and A-B-A runs execute exactly the kernels a normal run chose (timing under a profiler picks differently).
+    fn load_tuning(&mut self, path: &str) -> R {
+        let text = std::fs::read_to_string(path)?;
+        let gpu = self.core.gpu.info.name.clone();
+        let row = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["kind"] == "autotune" && v["gpu"]["name"] == gpu.as_str()).last()
+            .ok_or_else(|| format!("{path}: no autotune row for {gpu}"))?;
+        let find = |name: &str| TC_VARIANTS.iter().position(|v| v.name == name);
+        let (mut tune, mut log, mut detail) = (HashMap::new(), Vec::new(), Vec::new());
+        for c in row["gemm_tuning"]["choices"].as_array().into_iter().flatten() {
+            let (n, k, b) = (c["n"].as_u64().unwrap_or(0) as usize, c["k"].as_u64().unwrap_or(0) as usize, c["m_bucket"].as_u64().unwrap_or(0) as usize);
+            let vi = find(c["chosen"].as_str().unwrap_or("")).ok_or("unknown tile in tuning file")?;
+            if self.core.k.tcv[vi].is_none() { return Err(format!("{}: tile {} does not fit this GPU", path, TC_VARIANTS[vi].name).into()); }
+            tune.insert((n, k, b), vi);
+            log.push((format!("{n}x{k}@M{b}"), format!("{} (replayed)", TC_VARIANTS[vi].name)));
+            detail.push(TuneRec { n, k, bucket: b, cands: Vec::new(), chosen: TC_VARIANTS[vi].name, chosen_tflops: c["chosen_tflops"].as_f64().unwrap_or(0.0), fell_back: false });
+        }
+        let mut scan = HashMap::new();
+        for c in row["gemm_tuning"]["scan_choices"].as_array().into_iter().flatten() {
+            let name = c["chosen"].as_str().unwrap_or("");
+            if let Some(vi) = SCAN_VARIANTS.iter().position(|v| v.0 == name) { scan.insert(c["t_bucket"].as_u64().unwrap_or(0) as usize, vi); }
+        }
+        let mut gp = HashMap::new();
+        for c in row["gemm_tuning"]["gemv_choices"].as_array().into_iter().flatten() {
+            let name = c["chosen"].as_str().unwrap_or("");
+            if let Some(vi) = GEMV_VARIANTS.iter().position(|v| v.0 == name) { gp.insert((c["n"].as_u64().unwrap_or(0) as usize, c["k"].as_u64().unwrap_or(0) as usize), vi); }
+        }
+        self.core.gemv_pick = gp;
+        self.core.tune = tune;
+        self.core.tune_log = log;
+        self.core.tune_detail = detail;
+        self.core.scan_pick = scan;
+        Ok(())
     }
 
     /// Time every tile variant on each distinct prefill GEMM shape (real weights, random activations) and keep the fastest.
@@ -470,6 +528,72 @@ impl Engine {
         Ok(())
     }
 
+    /// Pick the decode GEMV kernel per matrix shape: time every applicable variant over the model's real weights of that shape,
+    /// rotated so the L2 cache cannot serve them (decode reads each weight once per token), and require bit-identical output to
+    /// the reference kernel (same element-to-lane mapping, so every variant must agree exactly).
+    fn autotune_gemv(&mut self) -> R {
+        let t0 = Instant::now();
+        let c = &self.core;
+        let s = c.gpu.stream.clone();
+        let mut by_shape: Vec<((usize, usize), Vec<&W>)> = Vec::new();
+        let mut ws: Vec<&W> = vec![&c.embed];
+        for l in &c.layers {
+            ws.extend([&l.gate, &l.up, &l.down]);
+            match &l.mixer {
+                Mixer::Linear { qkv, z, b, a, out, .. } => ws.extend([qkv, z, b, a, out]),
+                Mixer::Attn { q, k, v, o, .. } => ws.extend([q, k, v, o]),
+            }
+        }
+        for w in ws {
+            match by_shape.iter_mut().find(|(sh, _)| *sh == (w.n, w.k)) {
+                Some((_, v)) => v.push(w),
+                None => by_shape.push(((w.n, w.k), vec![w])),
+            }
+        }
+        let mut seed = 0xD1B54A32D192ED03u64;
+        let maxk = by_shape.iter().map(|x| x.0 .1).max().unwrap_or(0);
+        let xs: Vec<u16> = (0..maxk).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
+        let x = s.clone_htod(&xs)?;
+        let maxn = by_shape.iter().map(|x| x.0 .0).max().unwrap_or(0);
+        let mut y = s.alloc_zeros::<u16>(maxn)?;
+        let (mut pick, mut detail) = (HashMap::new(), Vec::new());
+        for ((n, k), insts) in &by_shape {
+            let rot: Vec<&&W> = insts.iter().take(8).collect();
+            let (ni, ki) = (*n as i32, *k as i32);
+            let mut cands: Vec<(&'static str, f64)> = Vec::new();
+            let mut outs: Vec<Vec<u16>> = Vec::new();
+            let mut idx: Vec<usize> = Vec::new();
+            for (vi, &(name, warps, rpw, kc)) in GEMV_VARIANTS.iter().enumerate() {
+                if kc != 0 && kc * 256 != *k { continue; }
+                if kc == 0 && k % 256 != 0 { continue; }
+                let mut run = |w: &W, y: &mut CudaSlice<u16>| -> R { launch!(c.gpu, c.k.gemv_v[vi], (div_ceil(*n, warps * rpw), 1), 32 * warps, if vi == 0 { *k * 4 } else { 0 }; &x, &w.buf, y, &ni, &ki) };
+                run(rot[0], &mut y)?;
+                s.synchronize()?;
+                outs.push(s.clone_dtoh(&y)?[..*n].to_vec());
+                let mut tmin = f64::MAX;
+                for _ in 0..4 {
+                    let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    for w in &rot { run(w, &mut y)?; }
+                    let e = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    e.synchronize()?;
+                    tmin = tmin.min(a.elapsed_ms(&e)? as f64 * 1e3 / rot.len() as f64);
+                }
+                cands.push((name, tmin));
+                idx.push(vi);
+            }
+            let Some(bi) = (0..cands.len()).min_by(|&p, &q| cands[p].1.partial_cmp(&cands[q].1).unwrap()) else { continue };
+            let mut vi = idx[bi];
+            if outs[bi] != outs[0] { eprintln!("autotune: gemv {} differs from the reference kernel on {n}x{k}; using the reference", cands[bi].0); vi = 0; }
+            pick.insert((*n, *k), vi);
+            let t_us = cands.iter().find(|c| c.0 == GEMV_VARIANTS[vi].0).map(|c| c.1).unwrap_or(1.0);
+            detail.push(GemvRec { n: *n, k: *k, instances: insts.len(), chosen: GEMV_VARIANTS[vi].0, gb_s: (*n * *k * 2) as f64 / (t_us * 1e-6) / 1e9, cands });
+        }
+        self.core.gemv_pick = pick;
+        self.core.gemv_detail = detail;
+        self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
     pub fn read_token(&self) -> R<u32> {
         Ok(self.core.gpu.stream.clone_dtoh(&self.b.next)?[0] as u32)
     }
@@ -591,7 +715,9 @@ impl Core {
         let flops = (2 * t * w.n * w.k) as u64;
         self.prof.timed(&self.gpu, name, bytes, flops, || {
             if t == 1 {
-                launch!(self.gpu, self.k.gemv, (div_ceil(w.n, 8), 1), 256, w.k * 4; x, &w.buf, y, &n, &k)
+                let vi = self.gemv_pick.get(&(w.n, w.k)).copied().unwrap_or(0);
+                let (_, warps, rpw, _) = GEMV_VARIANTS[vi];
+                launch!(self.gpu, self.k.gemv_v[vi], (div_ceil(w.n, warps * rpw), 1), 32 * warps, if vi == 0 { w.k * 4 } else { 0 }; x, &w.buf, y, &n, &k)
             } else if self.use_tc && w.k % 32 == 0 && w.n % 2 == 0 {
                 let bucket = if t <= 128 { 128 } else if t <= 256 { 256 } else { 512 };
                 let vi = self.tune.get(&(w.n, w.k, bucket)).copied().unwrap_or(0);
