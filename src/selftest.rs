@@ -131,6 +131,7 @@ fn ref_deltanet(qkv: &[u16], a: &[u16], bt: &[u16], a_log: &[f32], dt: &[f32], t
 pub fn deltanet_test(label: &str) -> R {
     let g = Gpu::new(0)?;
     let (rec, prep, chunk, scan) = (g.func("deltanet")?, g.func("dn_prep_qkv")?, g.func("dn_chunk")?, g.func("dn_scan")?);
+    let (conv_k, conv_state_k, conv_prep) = (g.func("conv_silu")?, g.func("conv_state")?, g.func("dn_conv_prep")?);
     let h = 16usize;
     let mut rng = Rng(0xD1B54A32D192ED03);
     // (tokens, split point or 0): split runs the same tokens as two calls, carrying the state
@@ -197,14 +198,46 @@ pub fn deltanet_test(label: &str) -> R {
             Ok(e0.elapsed_ms(&e1)? as f64 / 20.0)
         };
         let t_c = time_ev(&mut || run_c(&mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &mut s_chunk, &mut o_chunk))?;
+        // per-kernel breakdown of the chunked path (same buffers, state values do not affect timing)
+        let t_prep = time_ev(&mut || launch!(g, prep, (n, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ni, &hi))?;
+        let t_chunk = time_ev(&mut || launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ni, &hi))?;
+        let t_scan = time_ev(&mut || launch!(g, scan, (h, 4), 128, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut o_chunk, &ni, &hi))?;
         let t_r = time_ev(&mut || launch!(g, rec, (h, 4), 32, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut s_rec, &mut o_rec, &ni, &hi))?;
         // pass: chunked is as close to the f64 reference as the recurrent kernel (both are bf16-output limited), finite
         let pass = e_oc.is_finite() && e_oc <= e_or * 1.5 + 1e-4 && e_sc <= e_sr * 3.0 + 1e-5;
         pass_all &= pass;
         let name = if split == 0 { format!("{t}") } else { format!("{t} ({split})") };
-        println!("{:<12} {:>12.5} {:>12.5} | {:>11.2e} {:>11.2e} | {:>9.4} {:>9.4} {:>6.1}x {}", name, e_oc, e_or, e_sc, e_sr, t_c, t_r, t_r / t_c, if pass { "" } else { "FAIL" });
+        println!("{:<12} {:>12.5} {:>12.5} | {:>11.2e} {:>11.2e} | {:>9.4} {:>9.4} {:>6.1}x | prep {:.3} chunk {:.3} scan {:.3} {}", name, e_oc, e_or, e_sc, e_sr, t_c, t_r, t_r / t_c, t_prep, t_chunk, t_scan, if pass { "" } else { "FAIL" });
         rows.push(json!({"tokens": t, "split": split, "out_rel_l2": {"chunked": e_oc, "recurrent": e_or}, "state_rel_l2": {"chunked": e_sc, "recurrent": e_sr},
-            "ms": {"chunked": t_c, "recurrent": t_r}, "pass": pass}));
+            "ms": {"chunked": t_c, "recurrent": t_r, "prep": t_prep, "chunk": t_chunk, "scan": t_scan}, "pass": pass}));
+    }
+    // fused conv+prep must be bit-identical to conv_silu followed by dn_prep_qkv, with a nonzero conv state
+    {
+        let (t, cdim) = (200usize, 3 * h * 128);
+        let raw: Vec<u16> = (0..t * cdim).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
+        let stv: Vec<u16> = (0..cdim * 3).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
+        let cw: Vec<f32> = (0..cdim * 4).map(|_| gauss(&mut rng) * 0.5).collect();
+        let a: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
+        let bt: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let (draw, dst, dcw, da, db) = (g.stream.clone_htod(&raw)?, g.stream.clone_htod(&stv)?, g.stream.clone_htod(&cw)?, g.stream.clone_htod(&a)?, g.stream.clone_htod(&bt)?);
+        let mk = |n: usize| g.stream.alloc_zeros::<f32>(n);
+        let mut conv_out = g.stream.alloc_zeros::<u16>(t * cdim)?;
+        let (mut q1, mut k1, mut v1, mut g1, mut b1) = (mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t)?, mk(h * t)?);
+        let (mut q2, mut k2, mut v2, mut g2, mut b2) = (mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t)?, mk(h * t)?);
+        let (ti, ci, hi) = (t as i32, cdim as i32, h as i32);
+        launch!(g, conv_k, (t * cdim / 256, 1), 256, 0; &draw, &dst, &dcw, &mut conv_out, &ti, &ci)?;
+        launch!(g, prep, (t, h), 128, 0; &conv_out, &da, &db, &d_alog, &d_dt, &mut q1, &mut k1, &mut v1, &mut g1, &mut b1, &ti, &hi)?;
+        launch!(g, conv_prep, (t, h), 128, 0; &draw, &dst, &dcw, &da, &db, &d_alog, &d_dt, &mut q2, &mut k2, &mut v2, &mut g2, &mut b2, &ti, &hi)?;
+        let _ = &conv_state_k;
+        g.stream.synchronize()?;
+        let mut maxd = 0f32;
+        for (x, y) in [(&q1, &q2), (&k1, &k2), (&v1, &v2), (&g1, &g2), (&b1, &b2)] {
+            let (hx, hy) = (g.stream.clone_dtoh(x)?, g.stream.clone_dtoh(y)?);
+            maxd = hx.iter().zip(&hy).map(|(p, q)| (p - q).abs()).fold(maxd, f32::max);
+        }
+        println!("fused conv+prep vs conv_silu + dn_prep_qkv: max |diff| = {maxd:e}");
+        if maxd != 0.0 { pass_all = false; println!("FAIL: fused conv+prep differs"); }
+        rows.push(json!({"fused_conv_prep_max_abs_diff": maxd}));
     }
     let mut row = metrics::header(label, "deltanet-test", &g.info, &g.module_kind);
     row["shapes"] = Value::Array(rows);
@@ -353,5 +386,34 @@ pub fn gemm_tune(label: &str) -> R {
     row["shapes"] = Value::Array(rows);
     metrics::append("results/kernels.jsonl", &row)?;
     println!("(GFLOP/s; accuracy per variant in results/kernels.jsonl)");
+    Ok(())
+}
+
+/// kernel-info: registers, local-memory spill, static shared memory and resident blocks per SM of every tuned kernel.
+pub fn kernel_info(label: &str) -> R {
+    let g = Gpu::new(0)?;
+    // (kernel, threads per block, dynamic smem bytes)
+    let mut list: Vec<(String, u32, u32)> = vec![
+        ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0),
+        ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 128, crate::model::FA_SMEM as u32),
+    ];
+    for v in crate::gpu::TC_VARIANTS { list.push((v.name.into(), v.threads() as u32, v.smem() as u32)); }
+    println!("{:<20} {:>5} {:>6} {:>7} {:>9} {:>8} | blocks/SM", "kernel", "regs", "spill", "smem(s)", "smem(dyn)", "threads");
+    let mut rows = Vec::new();
+    for (name, threads, dynsmem) in &list {
+        let f = g.func(name)?;
+        let optin = g.ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as u32;
+        if *dynsmem > 48 * 1024 {
+            if *dynsmem > optin { continue; }
+            f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, *dynsmem as i32)?;
+        }
+        let (regs, spill, ssm) = (f.num_regs()?, f.local_size_bytes()?, f.shared_size_bytes()?);
+        let blocks = f.occupancy_max_active_blocks_per_multiprocessor(*threads, *dynsmem as usize, None).map(|b| b as i32).unwrap_or(-1);
+        println!("{:<20} {:>5} {:>6} {:>7} {:>9} {:>8} | {}", name, regs, spill, ssm, dynsmem, threads, blocks);
+        rows.push(json!({"kernel": name, "regs": regs, "local_spill_bytes": spill, "static_smem": ssm, "dyn_smem": dynsmem, "threads": threads, "blocks_per_sm": blocks}));
+    }
+    let mut row = metrics::header(label, "kernel-info", &g.info, &g.module_kind);
+    row["kernels"] = Value::Array(rows);
+    metrics::append("results/kernels.jsonl", &row)?;
     Ok(())
 }

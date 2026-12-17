@@ -102,7 +102,7 @@ struct Kern {
     conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
     tcv: Vec<Option<CudaFunction>>,
-    dn_prep: CudaFunction, dn_chunk: CudaFunction, dn_scan: CudaFunction, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
+    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, dn_scan: CudaFunction, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
 }
 
 struct Bufs {
@@ -238,7 +238,7 @@ impl Engine {
             embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
-            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dn_prep: g.func("dn_prep_qkv")?, dn_chunk: g.func("dn_chunk")?, dn_scan: g.func("dn_scan")?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
+            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, dn_scan: g.func("dn_scan")?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
         };
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
@@ -333,7 +333,7 @@ impl Engine {
                     let Some(f) = &c.k.tcv[vi] else { continue };
                     if k % v.bk != 0 || n % 2 != 0 { continue; }
                     let (mi, ni, ki) = (bucket as i32, n as i32, k as i32);
-                    let mut run = |y: &mut CudaSlice<u16>| -> R { launch!(c.gpu, f, (div_ceil(n, v.bn), div_ceil(bucket, v.bm)), v.threads(), v.smem(); &x, &w.buf, y, &mi, &ni, &ki) };
+                    let run = |y: &mut CudaSlice<u16>| -> R { launch!(c.gpu, f, (div_ceil(n, v.bn), div_ceil(bucket, v.bm)), v.threads(), v.smem(); &x, &w.buf, y, &mi, &ni, &ki) };
                     run(&mut y)?; // warm-up
                     let mut tmin = f64::MAX;
                     for _ in 0..3 {
@@ -404,14 +404,19 @@ impl Engine {
                     c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
                     c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
                     let (ti, ci, hi) = (t as i32, cd as i32, lh as i32);
-                    let blocks = div_ceil(t * cd, 256).min(4096);
-                    c.prof.timed(&c.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.conv_silu, (blocks, 1), 256, 0; &b.qkv, &*conv, conv_w, &mut b.conv, &ti, &ci))?;
+                    let chunked = t > 1 && c.use_chunked;
+                    if chunked {
+                        // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
+                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 8 + t * lh * LIN_DK * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi))?;
+                    } else {
+                        let blocks = div_ceil(t * cd, 256).min(4096);
+                        c.prof.timed(&c.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.conv_silu, (blocks, 1), 256, 0; &b.qkv, &*conv, conv_w, &mut b.conv, &ti, &ci))?;
+                    }
                     c.prof.timed(&c.gpu, "lin.conv_state", (cd * 12) as u64, 0, || launch!(c.gpu, c.k.conv_state, (div_ceil(cd, 128), 1), 128, 0; &b.qkv, &mut *conv, &ti, &ci))?;
                     let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
-                    if t > 1 && c.use_chunked {
+                    if chunked {
                         let nch = div_ceil(t, 64);
                         let (tf, hf) = (t * lh * LIN_DK, lh);
-                        c.prof.timed(&c.gpu, "lin.dn_prep", (t * cd * 2 + tf * 12) as u64, 0, || launch!(c.gpu, c.k.dn_prep, (t, lh), 128, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi))?;
                         c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
                         c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.dn_scan, (lh, LIN_DK / 32), 128, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
                     } else {
