@@ -65,3 +65,32 @@ pub fn print_prof(table: &Value) {
         println!("{:<18} {:>6} {:>10.3} {:>6.1} {:>9.1} {:>8.1} {:>6.1} {:>9.1}", r["op"].as_str().unwrap(), r["calls"], r["gpu_ms"].as_f64().unwrap(), r["share_pct"].as_f64().unwrap(), r["avg_us"].as_f64().unwrap(), r["gb_s"].as_f64().unwrap(), r["bw_pct_peak"].as_f64().unwrap(), r["gflop_s"].as_f64().unwrap());
     }
 }
+
+/// Checks that catch impossible numbers (lessons from docs/FINDINGS.md). Returns human-readable warnings; empty = clean.
+pub fn sanity(row: &Value, gpu: &GpuInfo) -> Vec<String> {
+    let mut w = Vec::new();
+    let bw = row["decode"]["bw_pct_peak"].as_f64().unwrap_or(0.0);
+    if bw > 97.0 {
+        w.push(format!("decode bandwidth {bw:.1}% of peak is implausible for a whole token: bytes likely double-counted (see FINDINGS F1)"));
+    }
+    for phase in ["prefill", "decode"] {
+        for op in row["profile_run"][phase]["ops"].as_array().into_iter().flatten() {
+            let (pct, bytes) = (op["bw_pct_peak"].as_f64().unwrap_or(0.0), op["bytes"].as_u64().unwrap_or(0));
+            if pct > 105.0 && bytes > (1 << 20) {
+                w.push(format!("{phase} op {} claims {pct:.0}% of peak bandwidth: byte estimate wrong or the L2 cache is serving it", op["op"].as_str().unwrap_or("?")));
+            }
+            let fl = op["fp32_pct_peak"].as_f64().unwrap_or(0.0);
+            if fl > 100.0 && !row["config"]["gemm"].as_str().unwrap_or("").starts_with("mma") {
+                w.push(format!("{phase} op {} claims {fl:.0}% of fp32 peak without tensor cores", op["op"].as_str().unwrap_or("?")));
+            }
+        }
+    }
+    if row["dirty"].as_bool().unwrap_or(false) {
+        w.push("row was produced from a dirty tree: not comparable, rerun after committing".into());
+    }
+    if row["decode"]["ms_per_tok"]["n"].as_u64().unwrap_or(0) < 20 {
+        w.push("fewer than 20 decode samples".into());
+    }
+    let _ = gpu;
+    w
+}

@@ -96,7 +96,7 @@ enum LState {
 
 struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
-    sigmoid_gate: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemv: CudaFunction,
+    sigmoid_gate: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemm_tc: CudaFunction, gemv: CudaFunction,
     conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
 }
 
@@ -119,6 +119,8 @@ pub struct Core {
     inv_freq: CudaSlice<f32>,
     layers: Vec<Layer>,
     pub max_ctx: usize,
+    /// prefill GEMM variant: tensor-core mma (sm_80+ cubin only) or the fp32 CUDA-core fallback
+    pub use_tc: bool,
     /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
     pub weight_bytes: u64,
 }
@@ -141,6 +143,10 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
         Dtype::F32 => Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
         Dtype::F16 => Err(format!("{name}: f16 not supported").into()),
     }
+}
+
+impl Core {
+    pub fn gemm_name(&self) -> &'static str { if self.use_tc { "mma_bf16_64x64x32_s3" } else { "fp32_tiled_64x64x16" } }
 }
 
 pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
@@ -211,7 +217,7 @@ impl Engine {
         let k = Kern {
             embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn: g.func("attn")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
-            gemm: g.func("gemm")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
+            gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
             deltanet: g.func("deltanet")?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
         };
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
@@ -235,7 +241,9 @@ impl Engine {
             })
             .collect::<R<Vec<_>>>()?;
         s.synchronize()?;
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, weight_bytes };
+        // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
+        let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true);
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, weight_bytes };
         Ok(Self { core, b, st: sts })
     }
 
@@ -362,6 +370,8 @@ impl Core {
         self.prof.timed(&self.gpu, name, bytes, flops, || {
             if t == 1 {
                 launch!(self.gpu, self.k.gemv, (div_ceil(w.n, 8), 1), 256, w.k * 4; x, &w.buf, y, &n, &k)
+            } else if self.use_tc && w.k % 32 == 0 && w.n % 2 == 0 {
+                launch!(self.gpu, self.k.gemm_tc, (div_ceil(w.n, 64), div_ceil(t, 64)), 128, 0; x, &w.buf, y, &m, &n, &k)
             } else {
                 launch!(self.gpu, self.k.gemm, (div_ceil(w.n, 64), div_ceil(t, 64)), 256, 0; x, &w.buf, y, &m, &n, &k)
             }

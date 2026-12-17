@@ -2,6 +2,7 @@
 mod gpu;
 mod metrics;
 mod model;
+mod selftest;
 mod tok;
 mod weights;
 
@@ -16,10 +17,17 @@ fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
 fn has(a: &[String], k: &str) -> bool { a.iter().any(|x| x == k) }
 fn num<T: std::str::FromStr>(a: &[String], k: &str, d: T) -> T { opt(a, k).and_then(|s| s.parse().ok()).unwrap_or(d) }
 
+type ProfMap = std::collections::BTreeMap<&'static str, gpu::Agg>;
+
 struct Run {
     out: Vec<u32>,
     prefill_ms: f64,
+    /// host time to enqueue the prefill (launch cost) and time then blocked waiting for the GPU
+    prefill_enq_ms: f64,
     decode_ms: Vec<f64>,
+    decode_enq_ms: Vec<f64>,
+    prof_prefill: Option<ProfMap>,
+    prof_decode: Option<ProfMap>,
     prefill_launches: u64,
     decode_launches: u64,
 }
@@ -35,15 +43,18 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
         e.forward(ch, pos, i + 1 == nchunks, None)?;
         pos += ch.len();
     }
+    let prefill_enq_ms = t0.elapsed().as_secs_f64() * 1e3;
     let mut tok = e.read_token()?; // blocks until the GPU finishes: time to first token
     let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let prof_prefill = if e.core.prof.on.get() { Some(e.take_prof()?) } else { None };
     let l1 = e.core.prof.launches.get();
     let mut out = vec![tok];
     on_tok(tok);
-    let mut decode_ms = Vec::new();
+    let (mut decode_ms, mut decode_enq_ms) = (Vec::new(), Vec::new());
     while out.len() < n && !(stop_eos && tok == e.core.cfg.eos) {
         let t = Instant::now();
         e.forward(&[tok], pos, true, None)?;
+        decode_enq_ms.push(t.elapsed().as_secs_f64() * 1e3);
         pos += 1;
         tok = e.read_token()?;
         decode_ms.push(t.elapsed().as_secs_f64() * 1e3);
@@ -51,7 +62,8 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
         on_tok(tok);
     }
     let l2 = e.core.prof.launches.get();
-    Ok(Run { out, prefill_ms, decode_ms, prefill_launches: l1 - l0, decode_launches: l2 - l1 })
+    let prof_decode = if e.core.prof.on.get() { Some(e.take_prof()?) } else { None };
+    Ok(Run { out, prefill_ms, prefill_enq_ms, decode_ms, decode_enq_ms, prof_prefill, prof_decode, prefill_launches: l1 - l0, decode_launches: l2 - l1 })
 }
 
 fn read_f32(path: &str) -> R<Vec<f32>> {
@@ -175,38 +187,52 @@ fn bench(a: &[String]) -> R {
     let info = e.core.gpu.info.clone();
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
     run(&mut e, &prompt, 8, false, |_| {})?; // warm-up: JIT, caches, clocks
-    let (mut pre, mut dec, mut dl, mut pl) = (Vec::new(), Vec::new(), 0, 0);
+    let (mut pre, mut pre_enq, mut dec, mut dec_enq, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
         let r = run(&mut e, &prompt, n, false, |_| {})?;
         pre.push(r.prefill_ms);
+        pre_enq.push(r.prefill_enq_ms);
         dec.extend(r.decode_ms.iter().copied());
+        dec_enq.extend(r.decode_enq_ms.iter().copied());
         (pl, dl) = (r.prefill_launches, r.decode_launches / r.decode_ms.len().max(1) as u64);
     }
     let vram_peak = e.core.gpu.vram_used()? >> 20;
-    // separate profiled pass (event overhead would distort the timings above)
+    // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
     e.core.prof.on.set(true);
-    run(&mut e, &prompt, n, false, |_| {})?;
+    let pr = run(&mut e, &prompt, n, false, |_| {})?;
     e.core.prof.on.set(false);
-    let (tbl, gpu_ms_total) = metrics::prof_table(&e.take_prof()?, &info);
+    let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), &info);
+    let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), &info);
+    let gpu_dec_per_tok = gpu_dec / pr.decode_ms.len().max(1) as f64;
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     let dbytes = e.decode_bytes(p + n / 2);
     let dms = mean(&dec);
     let gbs = dbytes as f64 / (dms / 1e3) / 1e9;
     let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
-    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "precision": "bf16"});
-    row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl});
+    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "precision": "bf16", "gemm": e.core.gemm_name()});
+    row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
+        "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_kernel_ms_sum": gpu_pre,
+        "launch_gap_ms_est": mean(&pre) - gpu_pre});
     row["decode"] = json!({"ms_per_tok": metrics::dist(&dec), "tok_s": 1e3 / dms, "launches_per_tok": dl,
+        "host_enqueue_ms": metrics::dist(&dec_enq), "host_wait_ms_mean": dms - mean(&dec_enq),
+        "gpu_kernel_ms_per_tok": gpu_dec_per_tok, "launch_gap_ms_per_tok_est": dms - gpu_dec_per_tok,
         "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
         "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
     row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
-    row["profile_run"] = json!({"gpu_ms_sum": gpu_ms_total, "ops": tbl});
+    row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
+    let warns = metrics::sanity(&row, &info);
+    row["sanity_warnings"] = json!(warns);
     metrics::append("results/bench.jsonl", &row)?;
-    println!("[{label}] {} | {}", info.name, e.core.gpu.module_kind);
-    println!("prefill {p} tok: {:.2} ms mean (p50 {:.2}) = {:.0} tok/s | {pl} launches", mean(&pre), row["prefill"]["ms"]["p50"].as_f64().unwrap_or(0.0), p as f64 / mean(&pre) * 1e3);
-    println!("decode: {dms:.3} ms/tok (p50 {:.3}, p90 {:.3}) = {:.1} tok/s | {dl} launches/tok", row["decode"]["ms_per_tok"]["p50"].as_f64().unwrap_or(0.0), row["decode"]["ms_per_tok"]["p90"].as_f64().unwrap_or(0.0), 1e3 / dms);
+    println!("[{label}] {} | {} | gemm {}", info.name, e.core.gpu.module_kind, e.core.gemm_name());
+    println!("prefill {p} tok: {:.2} ms mean (p50 {:.2}) = {:.0} tok/s | {pl} launches | host enqueue {:.2} ms | gpu kernels {gpu_pre:.2} ms | gap {:.2} ms", mean(&pre), row["prefill"]["ms"]["p50"].as_f64().unwrap_or(0.0), p as f64 / mean(&pre) * 1e3, mean(&pre_enq), mean(&pre) - gpu_pre);
+    println!("decode: {dms:.3} ms/tok (p50 {:.3}, p90 {:.3}) = {:.1} tok/s | {dl} launches/tok | host enqueue {:.3} ms | gpu kernels {gpu_dec_per_tok:.3} ms | gap {:.3} ms", row["decode"]["ms_per_tok"]["p50"].as_f64().unwrap_or(0.0), row["decode"]["ms_per_tok"]["p90"].as_f64().unwrap_or(0.0), 1e3 / dms, mean(&dec_enq), dms - gpu_dec_per_tok);
     println!("decode bw: {gbs:.1} GB/s = {:.1}% of {:.0} GB/s peak | roofline {:.3} ms/tok", 100.0 * gbs / info.peak_bw_gbs, info.peak_bw_gbs, row["decode"]["roofline_ms_per_tok"].as_f64().unwrap());
-    println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s\n-- profiled pass (prefill+decode combined) --");
-    metrics::print_prof(&tbl);
+    println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s");
+    for w in &warns { println!("SANITY WARNING: {w}"); }
+    println!("-- profiled pass: prefill ops --");
+    metrics::print_prof(&tbl_pre);
+    println!("-- profiled pass: decode ops (whole generation) --");
+    metrics::print_prof(&tbl_dec);
     Ok(())
 }
 
@@ -242,6 +268,7 @@ fn main() -> R {
         Some("verify") => verify(&a),
         Some("generate") => generate(&a),
         Some("bench") => bench(&a),
+        Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),
         _ => probe(),
     }
 }

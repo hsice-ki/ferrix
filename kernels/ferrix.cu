@@ -190,6 +190,104 @@ __global__ void gemm(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K)
         }
 }
 
+// Tensor-core GEMM: Y[M,N] = X[M,K] * W[N,K]^T with mma.sync m16n8k16 (bf16 in, fp32 accumulate), sm_80+.
+// Block tile 64x64x32, 4 warps (2x2, 32x32 each), 3-stage cp.async pipeline, ldmatrix from padded smem.
+// Requires K % 32 == 0 and N even. Out-of-range rows are zero-filled and not stored.
+// On archs below sm_80 (and in the compute_60 PTX) the body is empty: the host must dispatch to `gemm` there.
+#define TBM 64
+#define TBN 64
+#define TBK 32
+#define TST 3
+#define TLD 40  // smem row stride in elements (80 B): conflict-free ldmatrix
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+FD uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+FD void cp_async16(uint32_t dst, const void* src, bool pred) {
+    int sz = pred ? 16 : 0;  // src-size 0 => zero fill
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(sz));
+}
+FD void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+FD void cp_wait_stages() { asm volatile("cp.async.wait_group 1;\n" ::); }  // TST-2 groups may stay in flight
+FD void ldmatrix_x4(uint32_t* r, uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+FD void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+#endif
+
+__global__ void __launch_bounds__(128) gemm_tc(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) bf16 As[TST][TBM * TLD];
+    __shared__ __align__(16) bf16 Bs[TST][TBN * TLD];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int wm = warp & 1, wn = warp >> 1;
+    int m0 = blockIdx.y * TBM, n0 = blockIdx.x * TBN;
+    float acc[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
+    int KT = K / TBK;
+    auto load = [&](int stage, int kt) {
+        int k0 = kt * TBK;
+        for (int c = tid; c < TBM * 4; c += 128) {
+            int r = c >> 2, ch = c & 3;
+            int gm = m0 + r, gn = n0 + r;
+            bool pa = gm < M, pb = gn < N;
+            cp_async16(smem_u32(&As[stage][r * TLD + ch * 8]), X + (size_t)(pa ? gm : 0) * K + k0 + ch * 8, pa);
+            cp_async16(smem_u32(&Bs[stage][r * TLD + ch * 8]), W + (size_t)(pb ? gn : 0) * K + k0 + ch * 8, pb);
+        }
+    };
+#pragma unroll
+    for (int s = 0; s < TST - 1; s++) { if (s < KT) load(s, s); cp_commit(); }
+    for (int kt = 0; kt < KT; kt++) {
+        cp_wait_stages();
+        __syncthreads();
+        if (kt + TST - 1 < KT) load((kt + TST - 1) % TST, kt + TST - 1);
+        cp_commit();
+        int st = kt % TST;
+#pragma unroll
+        for (int ks = 0; ks < TBK; ks += 16) {
+            uint32_t a[2][4], b[4][2];
+#pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+                int row = wm * 32 + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                int col = ks + (lane >> 4) * 8;
+                ldmatrix_x4(a[mi], smem_u32(&As[st][row * TLD + col]));
+            }
+#pragma unroll
+            for (int nj = 0; nj < 2; nj++) {
+                int n = wn * 32 + nj * 16 + ((lane >> 4) & 1) * 8 + (lane & 7);
+                int k = ks + ((lane >> 3) & 1) * 8;
+                uint32_t r[4];
+                ldmatrix_x4(r, smem_u32(&Bs[st][n * TLD + k]));
+                b[nj * 2][0] = r[0]; b[nj * 2][1] = r[1]; b[nj * 2 + 1][0] = r[2]; b[nj * 2 + 1][1] = r[3];
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+#pragma unroll
+                for (int nj = 0; nj < 4; nj++) mma16816(acc[mi][nj], a[mi], b[nj]);
+        }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; mi++)
+#pragma unroll
+        for (int nj = 0; nj < 4; nj++) {
+            int row = m0 + wm * 32 + mi * 16 + (lane >> 2);
+            int col = n0 + wn * 32 + nj * 8 + (lane & 3) * 2;
+            if (col < N) {
+                if (row < M) *(__nv_bfloat162*)(Y + (size_t)row * N + col) = __floats2bfloat162_rn(acc[mi][nj][0], acc[mi][nj][1]);
+                if (row + 8 < M) *(__nv_bfloat162*)(Y + (size_t)(row + 8) * N + col) = __floats2bfloat162_rn(acc[mi][nj][2], acc[mi][nj][3]);
+            }
+        }
+#endif
+}
+
 // y[N] = W[N,K] * x[K] for a single token (decode). One warp per output row, 16-byte loads. K % 8 == 0.
 // Dynamic smem: K floats.
 __global__ void gemv(const bf16* x, const bf16* W, bf16* y, int N, int K) {
