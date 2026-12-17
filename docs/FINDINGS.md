@@ -42,6 +42,12 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F14. One prompt moved from 0.99 to 1.69 and back to 1.13 across three correct kernel variants (p6, 735 tokens).** Another instance of F7: max-over-prompts is the noisiest statistic; compare means and medians over 9+ prompts and treat a single outlier as a reason to add prompts, not as a bug report.
 
+**F15. The best GEMM tile depends on the matrix shape, and bigger is not better.** Swept 12 tile shapes on the six prefill GEMMs at M = 128, 256, 512. The 128x64x32 tile (4 warps, 3 stages) won every large-N GEMM (`in_qkv` +62%, MLP gate/up +35%, `q_proj` +37% at M = 512). The 128x128 and 128x256 tiles with 8 warps were slower than 64x64 on the narrow GEMMs (N = 1024, e.g. MLP down at M = 128: 5.6 vs 14.2 TFLOP/s) because there are too few blocks to fill 28 SMs and the extra shared memory limits residency. The narrow GEMMs (MLP down, out_proj, in_z) gained only 0-9%. I expected the larger tiles to win everywhere; the data said otherwise.
+
+**F16. Tile choice does not change numerics.** All 12 variants gave bit-identical outputs (max difference 0.0) and the same error vs f64 (0.00155-0.00178), because each output element accumulates its K products in the same order. The 9-prompt accuracy run after switching to autotuned tiles was identical to the run before, number for number. The autotuner still cross-checks its pick against the baseline tile, since this equivalence holds for these kernels, not in general.
+
+**F17. A config label said one thing while the code did another.** The first tuned bench rows reported `gemm mma_bf16_64x64x32_s3` although the autotuned tiles were running (the label function did not know about the tuner). Caught by reading the row, fixed (`mma_bf16_autotuned`) and the runs were repeated. Any field that names a variant must be derived from what actually ran, and `gemm_tuning.choices` in the row lists the pick per shape.
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.
@@ -55,4 +61,6 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 **G5. A kernel self-test per new kernel (`deltanet-test`, `attn-test`).** Each compares the new kernel with the old one and an f64 host reference on random data with awkward shapes (partial chunks, state carried across two calls, nonzero pos0). Both caught nothing wrong on the first run, and made the model-level accuracy runs a confirmation instead of a search.
 
 **G6. cp.async prefetch of state-independent operands** (DeltaNet scan: 550 to 296 us per call) and **a tensor-core flash attention** (8.9x at T=512, 8.9 TFLOP/s, error 0.0013-0.0022 vs f64, bf16 P as in flash/sdpa).
+
+**G7. Load-time autotune of the GEMM tile (225 ms at load).** For each distinct (N, K) and M bucket (128, 256, 512) it times every tile variant that fits the GPU's shared memory on the real weights, takes the fastest of 3 runs, and verifies the winner against the baseline tile before using it. Nothing is hard-coded for the 3060: another GPU gets its own table. Prefill gain over the pinned 64x64x32 tile: 1.14x / 1.16x / 1.16x at 128 / 512 / 1024 tokens.
 
