@@ -128,3 +128,24 @@ Accuracy: unchanged. All tiles produce bit-identical outputs; model error over t
 Where p512 prefill time goes now (profiled, event-inflated, sum 43.1 ms, was 49.5): `dn_scan` 12.4%, `in_qkv` 12.1% (8.36 to 5.24 ms), MLP down 11.7%, MLP gate+up 19.0% (10.8 to 8.2 ms), `dn_chunk` 9.2%, `out_proj` 5.1%, `in_z` 4.8%, `lm_head` 3.5%, `lin.conv` 3.4%. The narrow GEMMs (MLP down, `out_proj`, `in_z`, N = 1024-2048) sit at 17.5-18.8 TFLOP/s and DeltaNet (21%) is now the largest group.
 
 Not measured: GPUs other than the RTX 3060 (the autotuner exists for them but has only run here), M below 128 (uses the M = 128 choice), K-split variants.
+
+## 2026-12-17 v5 DeltaNet kernel tuning (git 70b7ba2)
+
+Changes: `dn_chunk` rewritten (transposed shared tiles with 4x8 register blocking for the Gram matrices, blocked 8-row triangular solve, 3 blocks/SM), `dn_conv_prep` fuses the causal conv into the prep kernel (bit-identical to conv + prep), `dn_scan` cut from 43.5 KB to 33 KB of shared memory so all 64 blocks are resident (3 per SM) and its A tiles are read as float4. Final protocol (1 warm-up + 5 runs, 30 s pauses, A-B-A, warm, locked GPU, clean tree, 0 sanity warnings). A = the previous commit's binary (2b31ece, built in a separate worktree), B = this commit.
+
+| prefill, ms p50 | A1 | B tuned | A2 | gain | B tok/s | llama.cpp tok/s | B vs llama.cpp |
+|---|---|---|---|---|---|---|---|
+| 128 tok | 14.11 | 13.11 | 14.16 | 1.08x | 9754 | 8844 | 1.10x |
+| 512 tok | 42.26 | 38.49 | 42.26 | 1.10x | 13289 | 11154 | 1.19x |
+| 1024 tok | 84.27 | 76.92 | 84.27 | 1.10x | 13229 | 11381 | 1.16x |
+
+Decode unchanged (5.92 / 6.10 / 6.33 ms/tok; llama.cpp 6.60-6.61).
+
+Kernel level at 512 tokens (`deltanet-test`, one layer, event timing of the whole launch): `dn_chunk` 223 to 111 us, `dn_scan` 327 to 255 us, conv + prep (82 + 63 us) to `dn_conv_prep` 95 us (profiled). Whole chunked path 0.625 to about 0.45 ms. Profiled per layer (event-inflated, p512): conv + prep + chunk + scan 662 us to 451 us (-32%); DeltaNet share of prefill 27.6% to 20.6%.
+Accuracy: kernel errors vs f64 unchanged (output 0.00166, state 1e-7 to 2.5e-6); fused conv+prep max |diff| = 0; model error over the 9 prompts mean ratio 0.98 (median 0.97, max 1.18) vs 0.97 before, 8 of 9 prompts identical to the digit (the blocked solve sums in a different order).
+
+Where p512 prefill time goes now (profiled, event-inflated, sum 39.45 ms, was 43.1): `lin.in_qkv` 13.3%, MLP down 12.8%, `dn_scan` 10.8%, MLP gate+up 20.8%, `out_proj` 5.6%, `dn_chunk` 5.4%, `in_z` 5.2%, `dn_conv_prep` 4.3%, `lm_head` 3.8%. The GEMMs together are 70%.
+
+Cumulative prefill since v0 (tok/s): 128 tokens 1748 to 9754 (5.6x), 512 tokens 2235 to 13289 (5.9x).
+
+Not measured: stall reasons for the scan (Nsight Compute needs counter permission, FINDINGS F22), other GPUs, context above 1160 tokens.
