@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, path::Path};
 pub const TMAX: usize = 512;
 const D_HEAD: usize = 256;
 const LIN_DK: usize = 128;
+/// dynamic smem of attn_fa: (64 q rows + 32 k + 32 v) x 264 x 2 bytes
+pub const FA_SMEM: usize = (64 + 32 + 32) * 264 * 2;
 
 #[derive(Debug, Clone)]
 pub struct Cfg {
@@ -96,7 +98,7 @@ enum LState {
 
 struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
-    sigmoid_gate: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemm_tc: CudaFunction, gemv: CudaFunction,
+    sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemm_tc: CudaFunction, gemv: CudaFunction,
     conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction,
     dn_prep: CudaFunction, dn_chunk: CudaFunction, dn_scan: CudaFunction, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
 }
@@ -127,6 +129,8 @@ pub struct Core {
     pub use_tc: bool,
     /// prefill DeltaNet: chunked parallel kernels (t > 1) or the sequential recurrent kernel for every t
     pub use_chunked: bool,
+    /// prefill attention: tensor-core flash kernel (t >= 16, sm_80+) or the simple one-block-per-token kernel
+    pub use_fa: bool,
     /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
     pub weight_bytes: u64,
 }
@@ -153,6 +157,7 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
 
 impl Core {
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
+    pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_bf16_q64k32" } else { "simple_fp32" } }
     pub fn gemm_name(&self) -> &'static str { if self.use_tc { "mma_bf16_64x64x32_s3" } else { "fp32_tiled_64x64x16" } }
 }
 
@@ -223,10 +228,13 @@ impl Engine {
         let g = &gpu;
         let k = Kern {
             embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
-            attn: g.func("attn")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
+            attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
             deltanet: g.func("deltanet")?, dn_prep: g.func("dn_prep_qkv")?, dn_chunk: g.func("dn_chunk")?, dn_scan: g.func("dn_scan")?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
         };
+        if gpu.tc_capable() {
+            k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
+        }
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
         let b = Bufs {
@@ -255,7 +263,8 @@ impl Engine {
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true);
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, weight_bytes };
+        let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, weight_bytes };
         Ok(Self { core, b, st: sts })
     }
 
@@ -351,7 +360,12 @@ impl Engine {
                     let ctxlen = pos0 + t;
                     // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
                     let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
-                    c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &scale))?;
+                    if t >= 16 && c.use_tc && c.use_fa {
+                        let ti = t as i32;
+                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * t * nh * ctxlen * D_HEAD / 2) as u64, || launch!(c.gpu, c.k.attn_fa, (div_ceil(t, 64), nh), 128, FA_SMEM; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &ti, &nhi, &kvhi, &scale))?;
+                    } else {
+                        c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &scale))?;
+                    }
                     c.prof.timed(&c.gpu, "attn.gate", (t * nh * D_HEAD * 6) as u64, 0, || launch!(c.gpu, c.k.sigmoid_gate, (t, 1), 256, 0; &b.att, &b.qg, &mut b.att2, &nhi))?;
                     c.gemm("attn.o_proj", &b.att2, o, &mut b.tmp, t)?;
                 }
