@@ -12,6 +12,8 @@ When a model loads (once per process, 0.2-0.35 s on the RTX 3060) Ferrix finds e
 
 The tuner also picks the DeltaNet scan's column-slice count per prompt length (4, 5, 7 or 8 slices per head: 64 / 80 / 112 / 128 blocks, bit-identical results, winner cross-checked bit-for-bit). It picks 4 slices at every length on the RTX 3060 (FINDINGS F24); more SMs may prefer more slices.
 
+The decode GEMV is tuned the same way (10 variants: the shared-memory reference kernel and register-resident ones with 4-16 warps and 1-2 rows per warp, per matrix shape, over the model's real weights rotated so the L2 cache cannot serve them). Every variant must be bit-identical to the reference kernel on the real weights or the reference is used. See FINDINGS F28.
+
 Shapes the tuner does not cover (N < 256, e.g. the 16- and 512-wide projections) use the baseline tile; so do GPUs where no variant fits. The decode path (one token) uses a separate GEMV kernel and is not tuned.
 
 ## The candidates
@@ -29,7 +31,7 @@ Shapes the tuner does not cover (N < 256, e.g. the 16- and 512-wide projections)
 | `ferrix gemm-tune` | offline sweep of all variants on the model's shapes with accuracy vs an f64 reference (`results/kernels.jsonl`) |
 | `ferrix kernel-info` | registers, spills, shared memory and resident blocks per SM for every tuned kernel |
 
-Dev overrides for A-B-A runs (not user settings): `FERRIX_GEMM=tc64` pins the baseline tile and skips tuning, `FERRIX_GEMM=fp32` uses the CUDA-core kernel.
+Dev overrides for A-B-A and profiling runs (not user settings): `FERRIX_GEMM=tc64` pins the baseline tile and skips tuning, `FERRIX_GEMM=fp32` uses the CUDA-core kernel, `FERRIX_TUNE_FILE=results/autotune.jsonl` replays the last recorded table for this GPU instead of timing (use it under Nsight, which changes what the tuner would pick, FINDINGS F31).
 
 ## Choices on the RTX 3060 (M = 512; `results/autotune.jsonl` has the rest)
 

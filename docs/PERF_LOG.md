@@ -165,3 +165,18 @@ Decode unchanged. This is a negative result, kept because the machinery is what 
 - Costs: autotune grew from 0.34 s to 0.45 s; split-K results are not bit-identical to the plain tiles (accuracy over 9 prompts: mean ratio 1.00 vs 0.98 before, max 1.29 vs 1.18, inside the known spread, FINDINGS F7).
 
 Where p512 prefill time goes: unchanged from v5 (GEMMs 70%, DeltaNet 21%). The GEMMs are at 88% (wide) and 70% (narrow) of the 3060's bf16 tensor peak (about 25 TFLOP/s), so the remaining prefill headroom is small: roughly 5% on the narrow GEMMs and 1.3-1.5x on `dn_scan` (about 1.5 ms of 39).
+
+## 2026-12-17 v7 decode: register-resident GEMV (git 107cfd9)
+
+Change: decode (t = 1) GEMV variants that keep x in registers, issue all weight loads first and stream with `__ldcs`; autotuned per matrix shape on rotated real weights; bit-identical to the old kernel (FINDINGS F28). Final protocol (1 warm-up + 5 runs, 30 s pauses, A-B-A, warm, locked GPU, clean tree, 0 sanity warnings). A = previous commit's binary (0ea4da9), B = this commit.
+
+| decode, ms/token p50 | A1 | B | A2 | gain | B tok/s | llama.cpp tok/s | B vs llama.cpp |
+|---|---|---|---|---|---|---|---|
+| context 128 (p128 run) | 5.919 | 5.585 | 5.924 | 1.06x | 179.0 | 151.3 | 1.18x |
+| context 512 (p512 run) | 6.099 | 5.765 | 6.101 | 1.06x | 173.4 | 151.3 | 1.15x |
+
+Prefill unchanged (12.97 / 38.66 ms). Decode bandwidth 72.4% to 76.8% of peak at the 128-token context (estimated bytes / time); the GEMVs themselves run at an average 325 GB/s (90%). Accuracy: kernels are bit-identical, model error over the 9 prompts mean ratio 0.97 (median 0.97, max 1.29; the max is the split-K-affected 1060-token prompt from v6).
+
+Where a decode step goes now (nsys, 5.70 ms span): GEMV 4.74 ms (83%; `lm_head` 1.49 ms at 341 GB/s is already at 95% of peak), small kernels 0.66 ms, idle between kernels 0.30 ms. Roofline for the bytes moved is 4.29 ms, so the remaining recoverable time is about 0.5-0.7 ms (10%): kernel fusion about 0.3 ms, merged projections about 0.3 ms, CUDA graphs at most 0.15 ms.
+
+Census of a 512-token prefill (`docs/COMPUTE.md`): tensor pipe 25% busy, FP32 FMA 11%, ALU 15%; 519 GFLOP tensor (13.5 TFLOP/s averaged) and 31 GFLOP fp32 (0.8 TFLOP/s).
