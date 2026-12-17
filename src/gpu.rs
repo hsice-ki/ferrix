@@ -41,12 +41,17 @@ pub struct TcVariant {
     pub st: usize,
     pub wm: usize,
     pub wn: usize,
+    /// split-K factor (1 = plain kernel; > 1 launches `splitk_reduce` afterwards)
+    pub splits: usize,
 }
 impl TcVariant {
     pub fn threads(&self) -> usize { 32 * self.wm * self.wn }
     pub fn smem(&self) -> usize { self.st * (self.bm + self.bn) * (self.bk + 8) * 2 }
 }
-macro_rules! tcv { ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr, $wn:expr) => { TcVariant { name: $n, bm: $bm, bn: $bn, bk: $bk, st: $st, wm: $wm, wn: $wn } }; }
+macro_rules! tcv { ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr, $wn:expr) => { TcVariant { name: $n, bm: $bm, bn: $bn, bk: $bk, st: $st, wm: $wm, wn: $wn, splits: 1 } };
+    ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr, $wn:expr, $k:expr) => { TcVariant { name: $n, bm: $bm, bn: $bn, bk: $bk, st: $st, wm: $wm, wn: $wn, splits: $k } }; }
+/// Floats of split-K workspace: splits x M x N must fit (largest case: 4 splits x 512 x 2048).
+pub const SPLITK_WS_FLOATS: usize = 4 * 512 * 2048;
 pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_64x64x32_s3", 64, 64, 32, 3, 2, 2),
     tcv!("tc_64x64x32_s4", 64, 64, 32, 4, 2, 2),
@@ -60,7 +65,18 @@ pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_128x256x32_s3", 128, 256, 32, 3, 2, 4),
     tcv!("tc_256x128x32_s3", 256, 128, 32, 3, 4, 2),
     tcv!("tc_32x128x32_s4", 32, 128, 32, 4, 1, 4),
+    tcv!("tc_64x64x32_s3_k2", 64, 64, 32, 3, 2, 2, 2),
+    tcv!("tc_64x64x32_s3_k3", 64, 64, 32, 3, 2, 2, 3),
+    tcv!("tc_64x64x32_s3_k4", 64, 64, 32, 3, 2, 2, 4),
+    tcv!("tc_64x64x32_s4_k2", 64, 64, 32, 4, 2, 2, 2),
+    tcv!("tc_64x64x32_s4_k3", 64, 64, 32, 4, 2, 2, 3),
+    tcv!("tc_128x64x32_s3_k2", 128, 64, 32, 3, 2, 2, 2),
+    tcv!("tc_128x64x32_s3_k3", 128, 64, 32, 3, 2, 2, 3),
+    tcv!("tc_64x128x32_s3_k2", 64, 128, 32, 3, 2, 2, 2),
 ];
+
+/// dn_scan variants: kernel name, column slices per head, threads per block (4 x widest slice).
+pub const SCAN_VARIANTS: &[(&str, usize, usize)] = &[("dn_scan", 4, 128), ("dn_scan_s5", 5, 112), ("dn_scan_s7", 7, 80), ("dn_scan_s8", 8, 64)];
 
 #[derive(Clone, Debug)]
 pub struct GpuInfo {
@@ -152,6 +168,27 @@ impl Gpu {
                 Ok(Some(f))
             })
             .collect()
+    }
+
+    /// Launch tile variant `v` for Y[m,n] = X[m,k] W[n,k]^T; split-K variants add the fixed-order reduction. `ws` is the
+    /// split-K workspace (SPLITK_WS_FLOATS floats). Returns Ok(false) without launching if the variant cannot run this shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_tc(&self, f: &CudaFunction, reduce: &CudaFunction, v: &TcVariant, x: &cudarc::driver::CudaSlice<u16>, w: &cudarc::driver::CudaSlice<u8>,
+                     y: &mut cudarc::driver::CudaSlice<u16>, ws: &mut cudarc::driver::CudaSlice<f32>, m: usize, n: usize, k: usize) -> R<bool> {
+        use cudarc::driver::PushKernelArg;
+        if k % v.bk != 0 || n % 2 != 0 || (v.splits > 1 && (v.splits * m * n > SPLITK_WS_FLOATS || k / v.bk < v.splits)) { return Ok(false); }
+        let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (n.div_ceil(v.bn) as u32, m.div_ceil(v.bm) as u32, v.splits as u32), block_dim: (v.threads() as u32, 1, 1), shared_mem_bytes: v.smem() as u32 };
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(x).arg(w).arg(&mut *y).arg(&mut *ws).arg(&mi).arg(&ni).arg(&ki);
+        unsafe { lb.launch(cfg)?; }
+        if v.splits > 1 {
+            let (si, blocks) = (v.splits as i32, (m * n / 2).div_ceil(256).min(4096) as u32);
+            let mut rb = self.stream.launch_builder(reduce);
+            rb.arg(&*ws).arg(&mut *y).arg(&mi).arg(&ni).arg(&si);
+            unsafe { rb.launch(cudarc::driver::LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })?; }
+        }
+        Ok(true)
     }
 
     pub fn func(&self, name: &str) -> R<CudaFunction> {

@@ -718,174 +718,6 @@ __global__ void __launch_bounds__(128, 3) dn_chunk(const float* __restrict__ qn,
     }
 }
 
-// dn_scan v3. Shared memory is 33 KB (S slice 16 KB, v_new 8 KB, ONE 8 KB A-tile buffer, 256 B of cum) so 3 blocks
-// fit per SM and all 64 blocks (16 heads x 4 slices) are resident at once (v2 used 43 KB: 2 per SM, a second wave of 8).
-// The next A tile is prefetched into registers while the current one is consumed (no second smem buffer).
-// P1/P2/P3 tiles are 64 rows x 32 k stored with an XOR swizzle on the 16-byte chunk index (conflict-free float4 reads);
-// P4 tiles are 16 tokens x 128 k.
-#define SC_NT 14  // tiles per chunk: 4 (w) + 4 (q) + 2 (Aq) + 4 (k, 16 tokens each)
-__global__ void __launch_bounds__(128) dn_scan(const float* __restrict__ qn, const float* __restrict__ kn,
-                                               const float* __restrict__ u, const float* __restrict__ w,
-                                               const float* __restrict__ Aq, const float* __restrict__ cumo,
-                                               const float* __restrict__ clast, float* __restrict__ S,
-                                               bf16* __restrict__ out, int T, int H) {
-    int h = blockIdx.x, vs = blockIdx.y, tid = threadIdx.x;
-    int cg = tid & 7, rg = tid >> 3;  // column group (4 cols), row group (rows rg + 16 r)
-    int nch = (T + 63) / 64;
-    __shared__ __align__(16) float Ss[128][32];
-    __shared__ __align__(16) float Vn[64][32];
-    __shared__ __align__(16) float Tl[2048];
-    __shared__ float cs[64];
-    float* Sg = S + (size_t)h * DK * DK;
-    for (int e = tid; e < 4096; e += 128) Ss[e >> 5][e & 31] = Sg[(size_t)(e >> 5) * DK + vs * 32 + (e & 31)];
-    int total = nch * SC_NT;
-    float4 stage[4];
-    auto gload = [&](int tg) {
-        int ch = tg / SC_NT, m = tg % SC_NT, t0 = ch * 64, n = min(64, T - t0);
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int e = tid + j * 128;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (m < 8) {
-                int r = e >> 3, c4 = e & 7;
-                if (r < n) v = *(const float4*)&(m < 4 ? w : qn)[((size_t)h * T + t0 + r) * DK + (m & 3) * 32 + c4 * 4];
-            } else if (m < 10) {
-                int r = e >> 3, c4 = e & 7;
-                v = *(const float4*)&Aq[(((size_t)h * nch + ch) * 64 + r) * 64 + (m - 8) * 32 + c4 * 4];
-            } else {
-                int r = e >> 5, c4 = e & 31, tt = (m - 10) * 16 + r;
-                if (tt < n) v = *(const float4*)&kn[((size_t)h * T + t0 + tt) * DK + c4 * 4];
-            }
-            stage[j] = v;
-        }
-    };
-    auto gstore = [&](int tg) {
-        int m = tg % SC_NT;
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int e = tid + j * 128;
-            if (m < 10) {
-                int r = e >> 3, c4 = e & 7;
-                *(float4*)&Tl[r * 32 + ((c4 ^ (r & 7)) << 2)] = stage[j];
-            } else {
-                *(float4*)&Tl[e << 2] = stage[j];  // r = e >> 5, c4 = e & 31: row-major 16 x 128
-            }
-        }
-    };
-    gload(0);
-    gstore(0);
-    __syncthreads();
-    float acc[4][4], o[4][4], sa[8][4];
-    for (int tg = 0; tg < total; tg++) {
-        int ch = tg / SC_NT, m = tg % SC_NT, t0 = ch * 64, n = min(64, T - t0);
-        if (tg + 1 < total) gload(tg + 1);
-        if (m == 0) {
-            if (tid < 64) cs[tid] = tid < n ? cumo[(size_t)h * T + t0 + tid] : 0.f;
-#pragma unroll
-            for (int r = 0; r < 4; r++)
-#pragma unroll
-                for (int c = 0; c < 4; c++) { acc[r][c] = 0.f; o[r][c] = 0.f; }
-        }
-        if (m < 8) {  // P1 (w S -> acc) for m < 4, P2 (q S -> o) for 4 <= m < 8
-            int kb = (m & 3) * 32;
-            auto mm = [&](float (&cc)[4][4]) {
-#pragma unroll
-                for (int k4 = 0; k4 < 8; k4++) {
-                    float4 av[4];
-#pragma unroll
-                    for (int r = 0; r < 4; r++) av[r] = *(const float4*)&Tl[(rg + 16 * r) * 32 + ((k4 ^ (rg & 7)) << 2)];
-#pragma unroll
-                    for (int q = 0; q < 4; q++) {
-                        float4 bq = *(const float4*)&Ss[kb + k4 * 4 + q][cg * 4];
-#pragma unroll
-                        for (int r = 0; r < 4; r++) {
-                            float a = q == 0 ? av[r].x : q == 1 ? av[r].y : q == 2 ? av[r].z : av[r].w;
-                            cc[r][0] += a * bq.x; cc[r][1] += a * bq.y; cc[r][2] += a * bq.z; cc[r][3] += a * bq.w;
-                        }
-                    }
-                }
-            };
-            if (m < 4) mm(acc); else mm(o);
-            if (m == 3) {  // v_new = u - w S
-#pragma unroll
-                for (int r = 0; r < 4; r++) {
-                    int row = rg + 16 * r;
-                    float4 uu = make_float4(0.f, 0.f, 0.f, 0.f);
-                    if (row < n) uu = *(const float4*)&u[((size_t)h * T + t0 + row) * DK + vs * 32 + cg * 4];
-                    *(float4*)&Vn[row][cg * 4] = make_float4(uu.x - acc[r][0], uu.y - acc[r][1], uu.z - acc[r][2], uu.w - acc[r][3]);
-                }
-            }
-            if (m == 7) {  // rows of q carry e^cum: scale the product
-#pragma unroll
-                for (int r = 0; r < 4; r++) {
-                    int row = rg + 16 * r;
-                    float sc = row < n ? expf(cs[row]) : 0.f;
-                    o[r][0] *= sc; o[r][1] *= sc; o[r][2] *= sc; o[r][3] *= sc;
-                }
-            }
-        } else if (m < 10) {  // P3: o += Aq v_new
-            int jb = (m - 8) * 32;
-#pragma unroll
-            for (int k4 = 0; k4 < 8; k4++) {
-                float4 av[4];
-#pragma unroll
-                for (int r = 0; r < 4; r++) av[r] = *(const float4*)&Tl[(rg + 16 * r) * 32 + ((k4 ^ (rg & 7)) << 2)];
-#pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    float4 bq = *(const float4*)&Vn[jb + k4 * 4 + q][cg * 4];
-#pragma unroll
-                    for (int r = 0; r < 4; r++) {
-                        float a = q == 0 ? av[r].x : q == 1 ? av[r].y : q == 2 ? av[r].z : av[r].w;
-                        o[r][0] += a * bq.x; o[r][1] += a * bq.y; o[r][2] += a * bq.z; o[r][3] += a * bq.w;
-                    }
-                }
-            }
-            if (m == 9) {
-#pragma unroll
-                for (int r = 0; r < 4; r++) {
-                    int row = rg + 16 * r;
-                    if (row < n) {
-                        bf16* dst = out + (size_t)(t0 + row) * H * DK + h * DK + vs * 32 + cg * 4;
-                        dst[0] = b(o[r][0]); dst[1] = b(o[r][1]); dst[2] = b(o[r][2]); dst[3] = b(o[r][3]);
-                    }
-                }
-            }
-        } else {  // P4: S = e^cum_last S + kdec^T v_new, thread tile 8 rows (k) x 4 cols, 16 tokens per tile
-            float cl = clast[(size_t)h * nch + ch];
-            if (m == 10) {
-                float ecl = expf(cl);
-#pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    float4 sv = *(const float4*)&Ss[rg * 8 + r][cg * 4];
-                    sa[r][0] = sv.x * ecl; sa[r][1] = sv.y * ecl; sa[r][2] = sv.z * ecl; sa[r][3] = sv.w * ecl;
-                }
-            }
-            int tb = (m - 10) * 16;
-#pragma unroll 4
-            for (int ii = 0; ii < 16; ii++) {
-                float sc = expf(cl - cs[tb + ii]);  // kdec rows carry e^(cum_last - cum): fold into v_new (rows >= n have k = 0)
-                float4 bq = *(const float4*)&Vn[tb + ii][cg * 4];
-                bq.x *= sc; bq.y *= sc; bq.z *= sc; bq.w *= sc;
-                float4 a0 = *(const float4*)&Tl[ii * 128 + rg * 8];
-                float4 a1 = *(const float4*)&Tl[ii * 128 + rg * 8 + 4];
-                float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-#pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    sa[r][0] += av[r] * bq.x; sa[r][1] += av[r] * bq.y; sa[r][2] += av[r] * bq.z; sa[r][3] += av[r] * bq.w;
-                }
-            }
-            if (m == SC_NT - 1) {
-#pragma unroll
-                for (int r = 0; r < 8; r++) *(float4*)&Ss[rg * 8 + r][cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
-            }
-        }
-        __syncthreads();  // everyone is done with Tl
-        if (tg + 1 < total) gstore(tg + 1);
-        __syncthreads();  // next tile (and any Ss / Vn / cs writes above) visible
-    }
-    for (int e = tid; e < 4096; e += 128) Sg[(size_t)(e >> 5) * DK + vs * 32 + (e & 31)] = Ss[e >> 5][e & 31];
-}
-
 // out = rmsnorm(x) * w * silu(z), rows of 128, one warp per row.
 __global__ void gated_rmsnorm(const bf16* x, const bf16* z, const float* w, bf16* out, long rows, float eps) {
     long r = blockIdx.x * (long)(blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -931,9 +763,11 @@ __global__ void argmax_bf16(const bf16* x, int n, int* out) {
 // ---- Tensor-core GEMM tile family (tuning). Y[M,N] = X[M,K] * W[N,K]^T, bf16 in, fp32 accumulate, sm_80+ ----
 // Block tile TM x TN x TK, NST cp.async stages, WM x WN warps; each warp owns a (TM/WM) x (TN/WN) output tile.
 // Dynamic smem = NST * (TM + TN) * (TK + 8) * 2 bytes. Requires K % TK == 0, N even.
-// Chosen per (N, K, M bucket) by the host from measurements (see docs/FINDINGS.md); `gemm_tc` above is the 64x64x32 member.
-template <int TM, int TN, int TK, int NST, int WM, int WN>
-__device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) {
+// PART = split-K: gridDim.z splits the K tiles (tile i of z splits goes to split i*z/KT); each split writes its fp32
+// partial sums to ws[z][M][N] and `splitk_reduce` adds them in fixed z order (deterministic) and rounds to bf16.
+// All variants share one signature (X, W, Y, ws, M, N, K); non-split variants ignore ws.
+template <int TM, int TN, int TK, int NST, int WM, int WN, bool PART>
+__device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y, float* ws, int M, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN, LD = TK + 8, MI = TM / WM / 16, NJ = TN / WN / 8, CH = TK / 8;
     static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
@@ -950,9 +784,14 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
         for (int j = 0; j < NJ; j++)
 #pragma unroll
             for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
-    int KT = K / TK;
+    int KT = K / TK, kt0 = 0;
+    if (PART) {
+        int z = blockIdx.z, nz = gridDim.z;
+        kt0 = (int)((long long)KT * z / nz);
+        KT = (int)((long long)KT * (z + 1) / nz) - kt0;
+    }
     auto load = [&](int stage, int kt) {
-        int k0 = kt * TK;
+        int k0 = (kt0 + kt) * TK;
         bf16* a = As + stage * TM * LD;
         bf16* b = Bs + stage * TN * LD;
         for (int c = tid; c < TM * CH; c += NT) {
@@ -1004,27 +843,254 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
             int row = m0 + wm * (TM / WM) + mi * 16 + (lane >> 2);
             int col = n0 + wn * (TN / WN) + nj * 8 + (lane & 3) * 2;
             if (col < N) {
-                if (row < M) *(__nv_bfloat162*)(Y + (size_t)row * N + col) = __floats2bfloat162_rn(acc[mi][nj][0], acc[mi][nj][1]);
-                if (row + 8 < M) *(__nv_bfloat162*)(Y + (size_t)(row + 8) * N + col) = __floats2bfloat162_rn(acc[mi][nj][2], acc[mi][nj][3]);
+                if (PART) {
+                    float* wp = ws + (size_t)blockIdx.z * M * N;
+                    if (row < M) *(float2*)(wp + (size_t)row * N + col) = make_float2(acc[mi][nj][0], acc[mi][nj][1]);
+                    if (row + 8 < M) *(float2*)(wp + (size_t)(row + 8) * N + col) = make_float2(acc[mi][nj][2], acc[mi][nj][3]);
+                } else {
+                    if (row < M) *(__nv_bfloat162*)(Y + (size_t)row * N + col) = __floats2bfloat162_rn(acc[mi][nj][0], acc[mi][nj][1]);
+                    if (row + 8 < M) *(__nv_bfloat162*)(Y + (size_t)(row + 8) * N + col) = __floats2bfloat162_rn(acc[mi][nj][2], acc[mi][nj][3]);
+                }
             }
         }
 #endif
 }
 
-#define TC_VARIANT(NAME, TM, TN, TK, NST, WM, WN)                                                              \
-    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* W, bf16* Y,  \
-                                                                    int M, int N, int K) {                   \
-        gemm_tc_t<TM, TN, TK, NST, WM, WN>(X, W, Y, M, N, K);                                                 \
+#define TC_VARIANT(NAME, TM, TN, TK, NST, WM, WN, PART)                                                         \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* W, bf16* Y,      \
+                                                                    float* ws, int M, int N, int K) {            \
+        gemm_tc_t<TM, TN, TK, NST, WM, WN, PART>(X, W, Y, ws, M, N, K);                                          \
     }
-TC_VARIANT(tc_64x64x32_s3, 64, 64, 32, 3, 2, 2)
-TC_VARIANT(tc_64x64x32_s4, 64, 64, 32, 4, 2, 2)
-TC_VARIANT(tc_64x64x64_s3, 64, 64, 64, 3, 2, 2)
-TC_VARIANT(tc_128x64x32_s3, 128, 64, 32, 3, 2, 2)
-TC_VARIANT(tc_64x128x32_s3, 64, 128, 32, 3, 2, 2)
-TC_VARIANT(tc_128x64x64_s3, 128, 64, 64, 3, 2, 2)
-TC_VARIANT(tc_128x128x32_s3, 128, 128, 32, 3, 2, 4)
-TC_VARIANT(tc_128x128x32_s4, 128, 128, 32, 4, 2, 4)
-TC_VARIANT(tc_128x128x64_s2, 128, 128, 64, 2, 2, 4)
-TC_VARIANT(tc_128x256x32_s3, 128, 256, 32, 3, 2, 4)
-TC_VARIANT(tc_256x128x32_s3, 256, 128, 32, 3, 4, 2)
-TC_VARIANT(tc_32x128x32_s4, 32, 128, 32, 4, 1, 4)
+TC_VARIANT(tc_64x64x32_s3, 64, 64, 32, 3, 2, 2, false)
+TC_VARIANT(tc_64x64x32_s4, 64, 64, 32, 4, 2, 2, false)
+TC_VARIANT(tc_64x64x64_s3, 64, 64, 64, 3, 2, 2, false)
+TC_VARIANT(tc_128x64x32_s3, 128, 64, 32, 3, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s3, 64, 128, 32, 3, 2, 2, false)
+TC_VARIANT(tc_128x64x64_s3, 128, 64, 64, 3, 2, 2, false)
+TC_VARIANT(tc_128x128x32_s3, 128, 128, 32, 3, 2, 4, false)
+TC_VARIANT(tc_128x128x32_s4, 128, 128, 32, 4, 2, 4, false)
+TC_VARIANT(tc_128x128x64_s2, 128, 128, 64, 2, 2, 4, false)
+TC_VARIANT(tc_128x256x32_s3, 128, 256, 32, 3, 2, 4, false)
+TC_VARIANT(tc_256x128x32_s3, 256, 128, 32, 3, 4, 2, false)
+TC_VARIANT(tc_32x128x32_s4, 32, 128, 32, 4, 1, 4, false)
+// split-K members (grid z = number of splits; names end in _k<splits>; the host launches splitk_reduce afterwards)
+TC_VARIANT(tc_64x64x32_s3_k2, 64, 64, 32, 3, 2, 2, true)
+TC_VARIANT(tc_64x64x32_s3_k3, 64, 64, 32, 3, 2, 2, true)
+TC_VARIANT(tc_64x64x32_s3_k4, 64, 64, 32, 3, 2, 2, true)
+TC_VARIANT(tc_64x64x32_s4_k2, 64, 64, 32, 4, 2, 2, true)
+TC_VARIANT(tc_64x64x32_s4_k3, 64, 64, 32, 4, 2, 2, true)
+TC_VARIANT(tc_128x64x32_s3_k2, 128, 64, 32, 3, 2, 2, true)
+TC_VARIANT(tc_128x64x32_s3_k3, 128, 64, 32, 3, 2, 2, true)
+TC_VARIANT(tc_64x128x32_s3_k2, 64, 128, 32, 3, 2, 2, true)
+// Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
+// the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
+
+// y[i] = bf16(sum_z ws[z][i]) with the splits added in z order, two elements per thread (M*N is even).
+extern "C" __global__ void splitk_reduce(const float* __restrict__ ws, bf16* __restrict__ y, int M, int N, int splits) {
+    size_t n2 = (size_t)M * N / 2;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n2; i += (size_t)gridDim.x * blockDim.x) {
+        float2 acc = ((const float2*)ws)[i];
+        for (int z = 1; z < splits; z++) {
+            float2 v = ((const float2*)ws)[(size_t)z * n2 + i];
+            acc.x += v.x;
+            acc.y += v.y;
+        }
+        ((__nv_bfloat162*)y)[i] = __floats2bfloat162_rn(acc.x, acc.y);
+    }
+}
+
+// ---- dn_scan family: NS column slices per head (grid 16 x NS), widths chosen so the block count fits the SMs ----
+// v3 used 4 slices of 32 columns: 64 blocks, 3 resident per SM, so 8 SMs held 3 blocks and 20 held 2 and the busiest SM
+// ran 21% longer than the average (Nsight, docs/PROFILES.md). NS = 5 (28,28,24,24,24) gives 80 blocks, NS = 7
+// (20 x4, 16 x3) gives 112 = 4 per SM on a 28-SM GPU. Columns of S are independent, so every NS gives bit-identical output.
+// Threads = 16 row groups x (width/4) column groups, sized for the widest slice; narrower slices idle the extra threads.
+// Shared memory is Ss[128][MW] + Vn[64][MW] + 8 KB A tile + 256 B; the A tile is register-prefetched one step ahead.
+#define SC_NT 14  // tiles per chunk: 4 (w) + 4 (q) + 2 (Aq) + 4 (k, 16 tokens each)
+constexpr __host__ __device__ int scan_mw(int ns) { return ns == 4 ? 32 : ns == 5 ? 28 : ns == 7 ? 20 : 16; }
+constexpr __host__ __device__ int scan_w(int ns, int s) { return ns == 4 ? 32 : ns == 5 ? (s < 2 ? 28 : 24) : ns == 7 ? (s < 4 ? 20 : 16) : 16; }
+
+template <int NS>
+__device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const float* __restrict__ kn,
+                                             const float* __restrict__ u, const float* __restrict__ w,
+                                             const float* __restrict__ Aq, const float* __restrict__ cumo,
+                                             const float* __restrict__ clast, float* __restrict__ S,
+                                             bf16* __restrict__ out, int T, int H) {
+    constexpr int MW = scan_mw(NS), NT = 4 * MW, NJ = (512 + NT - 1) / NT;
+    int h = blockIdx.x, sl = blockIdx.y, tid = threadIdx.x;
+    int W = scan_w(NS, sl), col0 = 0;
+    for (int j = 0; j < sl; j++) col0 += scan_w(NS, j);
+    int NCG = W >> 2;
+    bool act = tid < 16 * NCG;
+    int cg = act ? tid % NCG : 0, rg = act ? tid / NCG : 0;  // column group (4 cols), row group (rows rg + 16 r)
+    int nch = (T + 63) / 64;
+    __shared__ __align__(16) float Ss[128][MW];
+    __shared__ __align__(16) float Vn[64][MW];
+    __shared__ __align__(16) float Tl[2048];
+    __shared__ float cs[64];
+    float* Sg = S + (size_t)h * DK * DK;
+    for (int e = tid; e < 128 * W; e += NT) Ss[e / W][e % W] = Sg[(size_t)(e / W) * DK + col0 + (e % W)];
+    int total = nch * SC_NT;
+    float4 stage[NJ];
+    auto gload = [&](int tg) {
+        int ch = tg / SC_NT, m = tg % SC_NT, t0 = ch * 64, n = min(64, T - t0);
+#pragma unroll
+        for (int j = 0; j < NJ; j++) {
+            int e = tid + j * NT;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (e < 512) {
+                if (m < 8) {
+                    int r = e >> 3, c4 = e & 7;
+                    if (r < n) v = *(const float4*)&(m < 4 ? w : qn)[((size_t)h * T + t0 + r) * DK + (m & 3) * 32 + c4 * 4];
+                } else if (m < 10) {
+                    int r = e >> 3, c4 = e & 7;
+                    v = *(const float4*)&Aq[(((size_t)h * nch + ch) * 64 + r) * 64 + (m - 8) * 32 + c4 * 4];
+                } else {
+                    int r = e >> 5, c4 = e & 31, tt = (m - 10) * 16 + r;
+                    if (tt < n) v = *(const float4*)&kn[((size_t)h * T + t0 + tt) * DK + c4 * 4];
+                }
+            }
+            stage[j] = v;
+        }
+    };
+    auto gstore = [&](int tg) {
+        int m = tg % SC_NT;
+#pragma unroll
+        for (int j = 0; j < NJ; j++) {
+            int e = tid + j * NT;
+            if (e < 512) {
+                if (m < 10) {
+                    int r = e >> 3, c4 = e & 7;
+                    *(float4*)&Tl[r * 32 + ((c4 ^ (r & 7)) << 2)] = stage[j];
+                } else {
+                    *(float4*)&Tl[e << 2] = stage[j];  // row-major 16 x 128
+                }
+            }
+        }
+    };
+    gload(0);
+    gstore(0);
+    __syncthreads();
+    float acc[4][4], o[4][4], sa[8][4];
+    for (int tg = 0; tg < total; tg++) {
+        int ch = tg / SC_NT, m = tg % SC_NT, t0 = ch * 64, n = min(64, T - t0);
+        if (tg + 1 < total) gload(tg + 1);
+        if (m == 0) {
+            if (tid < 64) cs[tid] = tid < n ? cumo[(size_t)h * T + t0 + tid] : 0.f;
+#pragma unroll
+            for (int r = 0; r < 4; r++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) { acc[r][c] = 0.f; o[r][c] = 0.f; }
+        }
+        if (act) {
+            if (m < 8) {  // P1 (w S -> acc) for m < 4, P2 (q S -> o) for 4 <= m < 8
+                int kb = (m & 3) * 32;
+                auto mm = [&](float (&cc)[4][4]) {
+#pragma unroll
+                    for (int k4 = 0; k4 < 8; k4++) {
+                        float4 av[4];
+#pragma unroll
+                        for (int r = 0; r < 4; r++) av[r] = *(const float4*)&Tl[(rg + 16 * r) * 32 + ((k4 ^ (rg & 7)) << 2)];
+#pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            float4 bq = *(const float4*)&Ss[kb + k4 * 4 + q][cg * 4];
+#pragma unroll
+                            for (int r = 0; r < 4; r++) {
+                                float a = q == 0 ? av[r].x : q == 1 ? av[r].y : q == 2 ? av[r].z : av[r].w;
+                                cc[r][0] += a * bq.x; cc[r][1] += a * bq.y; cc[r][2] += a * bq.z; cc[r][3] += a * bq.w;
+                            }
+                        }
+                    }
+                };
+                if (m < 4) mm(acc); else mm(o);
+                if (m == 3) {  // v_new = u - w S
+#pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        int row = rg + 16 * r;
+                        float4 uu = make_float4(0.f, 0.f, 0.f, 0.f);
+                        if (row < n) uu = *(const float4*)&u[((size_t)h * T + t0 + row) * DK + col0 + cg * 4];
+                        *(float4*)&Vn[row][cg * 4] = make_float4(uu.x - acc[r][0], uu.y - acc[r][1], uu.z - acc[r][2], uu.w - acc[r][3]);
+                    }
+                }
+                if (m == 7) {  // rows of q carry e^cum: scale the product
+#pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        int row = rg + 16 * r;
+                        float sc = row < n ? expf(cs[row]) : 0.f;
+                        o[r][0] *= sc; o[r][1] *= sc; o[r][2] *= sc; o[r][3] *= sc;
+                    }
+                }
+            } else if (m < 10) {  // P3: o += Aq v_new
+                int jb = (m - 8) * 32;
+#pragma unroll
+                for (int k4 = 0; k4 < 8; k4++) {
+                    float4 av[4];
+#pragma unroll
+                    for (int r = 0; r < 4; r++) av[r] = *(const float4*)&Tl[(rg + 16 * r) * 32 + ((k4 ^ (rg & 7)) << 2)];
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        float4 bq = *(const float4*)&Vn[jb + k4 * 4 + q][cg * 4];
+#pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            float a = q == 0 ? av[r].x : q == 1 ? av[r].y : q == 2 ? av[r].z : av[r].w;
+                            o[r][0] += a * bq.x; o[r][1] += a * bq.y; o[r][2] += a * bq.z; o[r][3] += a * bq.w;
+                        }
+                    }
+                }
+                if (m == 9) {
+#pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        int row = rg + 16 * r;
+                        if (row < n) {
+                            bf16* dst = out + (size_t)(t0 + row) * H * DK + h * DK + col0 + cg * 4;
+                            dst[0] = b(o[r][0]); dst[1] = b(o[r][1]); dst[2] = b(o[r][2]); dst[3] = b(o[r][3]);
+                        }
+                    }
+                }
+            } else {  // P4: S = e^cum_last S + kdec^T v_new, thread tile 8 rows (k) x 4 cols, 16 tokens per tile
+                float cl = clast[(size_t)h * nch + ch];
+                if (m == 10) {
+                    float ecl = expf(cl);
+#pragma unroll
+                    for (int r = 0; r < 8; r++) {
+                        float4 sv = *(const float4*)&Ss[rg * 8 + r][cg * 4];
+                        sa[r][0] = sv.x * ecl; sa[r][1] = sv.y * ecl; sa[r][2] = sv.z * ecl; sa[r][3] = sv.w * ecl;
+                    }
+                }
+                int tb = (m - 10) * 16;
+#pragma unroll 4
+                for (int ii = 0; ii < 16; ii++) {
+                    float sc = expf(cl - cs[tb + ii]);  // kdec rows carry e^(cum_last - cum): fold into v_new (rows >= n have k = 0)
+                    float4 bq = *(const float4*)&Vn[tb + ii][cg * 4];
+                    bq.x *= sc; bq.y *= sc; bq.z *= sc; bq.w *= sc;
+                    float4 a0 = *(const float4*)&Tl[ii * 128 + rg * 8];
+                    float4 a1 = *(const float4*)&Tl[ii * 128 + rg * 8 + 4];
+                    float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+                    for (int r = 0; r < 8; r++) {
+                        sa[r][0] += av[r] * bq.x; sa[r][1] += av[r] * bq.y; sa[r][2] += av[r] * bq.z; sa[r][3] += av[r] * bq.w;
+                    }
+                }
+                if (m == SC_NT - 1) {
+#pragma unroll
+                    for (int r = 0; r < 8; r++) *(float4*)&Ss[rg * 8 + r][cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
+                }
+            }
+        }
+        __syncthreads();  // everyone is done with Tl
+        if (tg + 1 < total) gstore(tg + 1);
+        __syncthreads();  // next tile (and any Ss / Vn / cs writes above) visible
+    }
+    for (int e = tid; e < 128 * W; e += NT) Sg[(size_t)(e / W) * DK + col0 + (e % W)] = Ss[e / W][e % W];
+}
+
+#define SCAN_VARIANT(NAME, NS)                                                                                       \
+    extern "C" __global__ void __launch_bounds__(4 * scan_mw(NS)) NAME(                                               \
+        const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ u,                    \
+        const float* __restrict__ w, const float* __restrict__ Aq, const float* __restrict__ cumo,                  \
+        const float* __restrict__ clast, float* __restrict__ S, bf16* __restrict__ out, int T, int H) {            \
+        dn_scan_body<NS>(qn, kn, u, w, Aq, cumo, clast, S, out, T, H);                                               \
+    }
+SCAN_VARIANT(dn_scan, 4)
+SCAN_VARIANT(dn_scan_s5, 5)
+SCAN_VARIANT(dn_scan_s7, 7)
+SCAN_VARIANT(dn_scan_s8, 8)
