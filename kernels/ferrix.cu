@@ -1154,3 +1154,21 @@ GEMV_VARIANT(gv_w8_r2_k8, 8, 2, 8)
 GEMV_VARIANT(gv_w4_r1_k8, 4, 1, 8)
 GEMV_VARIANT(gv_w8_r1_k14, 8, 1, 14)
 GEMV_VARIANT(gv_w4_r1_k14, 4, 1, 14)
+
+// Fused residual add + RMSNorm (#41): h = bf16(h + x), then y = rmsnorm(h) with the same rounding and summation order as
+// `add` followed by `rmsnorm` (one block per row, 256 threads), so the result is bit-identical to the two-kernel path.
+extern "C" __global__ void __launch_bounds__(256) add_rmsnorm(bf16* h, const bf16* x, bf16* y, const float* w, int D, float eps) {
+    __shared__ float sh[32];
+    size_t base = (size_t)blockIdx.x * D;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        bf16 v = b(f(h[base + i]) + f(x[base + i]));
+        h[base + i] = v;
+        float vf = f(v);
+        s += vf * vf;
+    }
+    s = block_sum(s, sh);
+    float inv = 1.f / sqrtf(s / (float)D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = b(f(h[base + i]) * inv * (1.f + w[i]));
+}
+
