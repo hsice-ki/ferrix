@@ -382,7 +382,14 @@ impl Engine {
                     if vi == 0 { run(&mut yref)?; }
                     if best.map(|b| tmin < b.1).unwrap_or(true) { best = Some((vi, tmin)); }
                 }
-                let Some((mut vi, t)) = best else { continue };
+                let Some((mut vi, mut t)) = best else { continue };
+                // Split-K sums its partials in a different order than the plain kernels (all plain tiles are bit-identical to each
+                // other, FINDINGS F16). Only take it when it is clearly faster (>= 5%), so a near-tie never flips between runs.
+                if TC_VARIANTS[vi].splits > 1 {
+                    if let Some((bi, bt)) = cands.iter().enumerate().filter_map(|(ci, (name, t))| TC_VARIANTS.iter().position(|v| v.name == *name).filter(|&p| TC_VARIANTS[p].splits == 1).map(|p| (p, *t)).filter(|_| ci < cands.len())).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()) {
+                        if t > 0.95 * bt { vi = bi; t = bt; }
+                    }
+                }
                 let mut fell_back = false;
                 if vi != 0 {
                     // cross-check the winner against variant 0 on the full output
