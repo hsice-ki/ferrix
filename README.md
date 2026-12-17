@@ -11,5 +11,5 @@ On GPU_HOST (Rust and CUDA PATH are set by the script for that call only):
 scripts/run.sh generate ~/Desktop/models/Qwen3.5-0.8B-HF --prompt "The capital of France is" -n 32
 ```
 
-Other commands (bench, verify, profile) and every measured field are described in `docs/MEASUREMENTS.md`.
+Other commands (bench, verify, profile) and every measured field are described in `docs/MEASUREMENTS.md`. Ferrix tunes its GEMM tiles to the GPU at load: see `docs/AUTOTUNE.md`; mistakes and lessons are in `docs/FINDINGS.md`; speed history in `docs/PERF_LOG.md`.
 Test and reference harness (Python, not part of the engine) lives in `eval/`.

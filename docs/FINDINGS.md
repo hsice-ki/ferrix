@@ -48,6 +48,16 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F17. A config label said one thing while the code did another.** The first tuned bench rows reported `gemm mma_bf16_64x64x32_s3` although the autotuned tiles were running (the label function did not know about the tuner). Caught by reading the row, fixed (`mma_bf16_autotuned`) and the runs were repeated. Any field that names a variant must be derived from what actually ran, and `gemm_tuning.choices` in the row lists the pick per shape.
 
+**F18. Block residency decided the DeltaNet scan's speed.** `dn_scan` launches 64 blocks (16 heads x 4 slices) and used 43.5 KB of shared memory, so only 2 blocks fit per SM (56 slots on 28 SMs). The last 8 blocks ran alone in a second wave. Timing the same kernel with 16 / 32 / 48 / 64 blocks gave 130 / 185 / 185 / 311 us: 311 is 185 + 130, a full block-latency added for 8 blocks. Cutting shared memory to 33 KB (one register-prefetched A tile instead of a cp.async double buffer, cum values instead of scale arrays) gave 3 blocks per SM, all 64 resident, and 311 to 255 us. `dn_chunk` had the same limit (189 registers, 34.8 KB: 2 blocks, 128 blocks, 3 waves); 16-wide Gram tiles and `__launch_bounds__(128, 3)` gave 3 per SM. `ferrix kernel-info` now reports registers, spills and resident blocks per SM; run it before tuning any kernel with a small grid, and compare grid size with `SMs x blocks/SM`.
+
+**F19. The triangular solve was limited by dependent chains and code size, not by FMA count.** Splitting `dn_chunk` by ablation (skip the solve: 137 us; skip the Gram phase: 136 us; both: 223 us) showed the solve ran at about 18 cycles per FMA: each thread did 64 steps, each a serial chain of up to 63 dependent FMAs with 2 chains in flight. Blocking the solve into 8-row groups (16 independent chains per thread, `__restrict__` so global loads hoist) and giving the Gram phase transposed shared tiles with 4x8 register blocking took `dn_chunk` from 223 to 118 us with identical outputs.
+
+**F20. Vectorizing the scan's shared-memory reads helped only 5%.** Reading the A tile as float4 over 4 k-steps cut shared loads from 0.31 to 0.125 per FMA but moved the scan from 327 to 311 us. The real limit was residency (F18). Test the cheapest hypothesis for the dominant cost (here: a block-count sweep) before polishing the inner loop.
+
+**F21. A second byte-estimate error caught by the sanity check.** `dn_conv_prep` claimed 110% of peak bandwidth because I counted the 4-tap window re-reads (served from L2) as DRAM traffic, the same mistake as F9. The estimate now counts unique bytes (read x once, write q/k/v once). Rule for any new kernel: write its byte estimate as unique bytes, then read the sanity warnings on the first bench.
+
+**F22. Nsight Compute cannot read GPU counters on this host** (`ERR_NVGPUCTRPERM`: needs `NVreg_RestrictProfilingToAdminUsers=0` or root, a system change not made without approval). Substitutes that worked: `kernel-info`, block-count sweeps, phase ablation, per-kernel timing in the self-tests. Stall-reason data (and the GPU idle-gap measurement of issue #25) stays unavailable until the permission is granted.
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.
@@ -63,4 +73,8 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 **G6. cp.async prefetch of state-independent operands** (DeltaNet scan: 550 to 296 us per call) and **a tensor-core flash attention** (8.9x at T=512, 8.9 TFLOP/s, error 0.0013-0.0022 vs f64, bf16 P as in flash/sdpa).
 
 **G7. Load-time autotune of the GEMM tile (225 ms at load).** For each distinct (N, K) and M bucket (128, 256, 512) it times every tile variant that fits the GPU's shared memory on the real weights, takes the fastest of 3 runs, and verifies the winner against the baseline tile before using it. Nothing is hard-coded for the 3060: another GPU gets its own table. Prefill gain over the pinned 64x64x32 tile: 1.14x / 1.16x / 1.16x at 128 / 512 / 1024 tokens.
+
+**G8. Ablation timing** (return early or skip a phase, time the rest, ignore the wrong output): the cheapest way to split a kernel's time without a profiler.
+
+**G9. Fusing the causal conv into the DeltaNet prep kernel** (`dn_conv_prep`): bit-identical output (checked by `deltanet-test`), 82 + 63 us down to 95 us per layer at 512 tokens, and one fewer round trip through memory.
 

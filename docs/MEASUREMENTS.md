@@ -6,7 +6,8 @@ Files (committed, see `docs/PERF_LOG.md` for the readable history):
 
 - `results/bench.jsonl` speed rows (`kind: bench`) and llama.cpp reference rows (`kind: reference`)
 - `results/accuracy.jsonl` accuracy rows (`kind: verify`)
-- `results/kernels.jsonl` kernel self-test rows (`kind: gemm-test`)
+- `results/kernels.jsonl` kernel self-test rows (`gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `kernel-info`)
+- `results/autotune.jsonl` load-time GEMM autotune tables (`kind: autotune`), see `AUTOTUNE.md`
 
 Read `FINDINGS.md` first: it lists the checks every number must pass and the mistakes already made.
 
@@ -16,6 +17,8 @@ Read `FINDINGS.md` first: it lists the checks every number must pass and the mis
 bench    <model_dir> --label L [--prompt-tokens P] [-n N] [--reps R]
 gemm-test | deltanet-test | attn-test [--label L]   kernel accuracy (vs f64 host) + timing, random data
 gemm-tune [--label L]                      all GEMM tile variants on the prefill shapes: GFLOP/s and accuracy
+kernel-info [--label L]                    registers, spills, smem, resident blocks per SM for every tuned kernel
+autotune <model_dir> [--label L]           run the load-time GEMM tuner, print and record the table
 # dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32 (CUDA-core kernel) or =tc64 (pin the 64x64x32 tile, no autotune), FERRIX_DELTANET=seq, FERRIX_ATTN=simple
 verify   <model_dir> <ref_dir> [--label L]
 generate <model_dir> --prompt "..." [-n N] [--ctx N] [--profile]
@@ -44,7 +47,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 | `decode.est_bytes_per_tok` | bytes that must move per token: all weight matrices once, the tied lm_head once, recurrent state read+write, KV read at mid context. An estimate from shapes, not a hardware counter |
 | `decode.achieved_gb_s`, `bw_pct_peak` | est_bytes / ms_per_tok, and as a share of the card's peak memory bandwidth |
 | `decode.roofline_ms_per_tok` | est_bytes / peak bandwidth: the fastest a purely bandwidth-bound decode could go |
-| `gemm_tuning` | autotune time in ms and the chosen tile for every (N x K @ M bucket). Compare these between rows: different picks explain different speeds |
+| `gemm_tuning` | autotune time in ms and, for every (N x K @ M bucket), the chosen tile and every candidate's time in ms. Compare these between rows: different picks explain different speeds |
 | `memory` | VRAM used after load and after the run (whole GPU, MiB), model load seconds |
 | `profile_run.{prefill,decode}.ops[]` | per op, from CUDA events in a separate profiled pass, prefill and decode kept apart: `calls`, `gpu_ms`, `share_pct`, `avg_us`, `bytes`, `gb_s`, `bw_pct_peak`, `gflop_s`, `fp32_pct_peak` |
 | `gpu` | name, sm, SM count, clocks, bus width, smem, L2, VRAM, `peak_bw_gbs` (2 x mem clock x bus bytes), `peak_fp32_tflops` (SMs x cores/SM x 2 x clock; cuda cores only, tensor cores not counted) |
