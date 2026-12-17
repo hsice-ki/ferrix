@@ -180,3 +180,17 @@ Prefill unchanged (12.97 / 38.66 ms). Decode bandwidth 72.4% to 76.8% of peak at
 Where a decode step goes now (nsys, 5.70 ms span): GEMV 4.74 ms (83%; `lm_head` 1.49 ms at 341 GB/s is already at 95% of peak), small kernels 0.66 ms, idle between kernels 0.30 ms. Roofline for the bytes moved is 4.29 ms, so the remaining recoverable time is about 0.5-0.7 ms (10%): kernel fusion about 0.3 ms, merged projections about 0.3 ms, CUDA graphs at most 0.15 ms.
 
 Census of a 512-token prefill (`docs/COMPUTE.md`): tensor pipe 25% busy, FP32 FMA 11%, ALU 15%; 519 GFLOP tensor (13.5 TFLOP/s averaged) and 31 GFLOP fp32 (0.8 TFLOP/s).
+
+## 2026-12-18 loop iter 1: residual add fused into the next RMSNorm (git 8711939)
+
+Change: `add_rmsnorm` kernel (h += x, then rmsnorm(h), same rounding and summation order as the two kernels). Removes about 48 launches per token. Bit-identical: with the same tuning table, the pre-fusion and fused binaries give the same logits on p2 (0.0164588) and identical greedy output. A-B-A (A = 705de3d, B = 8711939, clean tree, 5 runs, 30 s pauses, sanity 0 warn):
+
+| | A1 | B | A2 | gain |
+|---|---|---|---|---|
+| decode p128 (ms/tok p50) | 5.579 | 5.522 | 5.583 | 1.0% |
+| decode p512 | 5.766 | 5.714 | 5.779 | 1.0% |
+| prefill p128 (ms) | 12.98 | 12.86 | 13.00 | 0.9% |
+| prefill p512 (ms) | 38.69 | 38.56 | 38.68 | 0.3% |
+
+Small gain, kept. Not a prefill win.
+Note: the v7 vs v8 9-prompt comparison differs on 5 prompts, but that is from live autotune choosing different tiles per load; with the table replayed the two binaries agree (FINDINGS F31, F32).

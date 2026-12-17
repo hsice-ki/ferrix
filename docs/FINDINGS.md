@@ -76,6 +76,8 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F31. The load-time autotune picks different kernels under Nsight, so profiles must replay the table.** The first census showed tiles the model never picks in a normal run (for example 128x128x64_s2 for the MLP gate/up) because injection changes the timings the tuner sees. `FERRIX_TUNE_FILE=results/autotune.jsonl` loads the recorded table (no timing) and the census then matches a normal run (same tiles, 38.4 ms). It is also the first step of persisting the table (#36).
 
+**F32. Live autotune makes accuracy comparisons between commits unreliable.** Two binaries that differ only in a kernel fusion gave different logits on 5 of 9 prompts when each ran its own autotune (the picks change between loads), but matched exactly when the same tuning table was replayed. A/B accuracy must use `FERRIX_TUNE_FILE` with one fixed table. Also one unexplained reading: the pre-fusion binary gave 0.01626 on p2 once, then 0.0164588 on 8 later runs with the same table. Not reproduced; open as #45 (determinism).
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.
