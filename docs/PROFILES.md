@@ -69,3 +69,19 @@ Reproduce: `ncu -k regex:"^tc_64x64x32_s4$" -s 1050 -c 1 --set full ... ferrix g
 | top stalls (warps per issue) | math pipe throttle 2.92, wait 2.47, short scoreboard 1.16, long scoreboard 0.88, barrier 0.79 | |
 
 Reading: with 64x64 tiles every output tile re-reads its X and W slabs from L2 (0.031 bytes per FLOP; 128x64 needs 0.023), so L2 bandwidth, not the tensor pipe or DRAM, caps the kernel. Tiles that cut L2 traffic need enough blocks to fill the SMs, which at N = 1024 means split-K, and that did not win (FINDINGS F26).
+
+## Decode timeline (nsys), 19 steps after a 256-token prompt
+
+Capture: `nsys profile -t cuda --capture-range=cudaProfilerApi --capture-range-end=stop -f true ferrix census <model> --phase decode --tokens 256 --decode 20`, then `nsys stats -r cuda_gpu_trace -f csv` and `eval/timeline.py` (rows in `results/timeline.jsonl`).
+
+| | before the GEMV change (v6) | after (107cfd9) |
+|---|---|---|
+| kernels per step | 424 | 424 |
+| GPU span per step | 6061 us | 5697 us |
+| sum of kernel durations | 5779 us | 5401 us |
+| idle between kernels | 282 us (4.7%) | 296 us (5.2%) |
+| gap between consecutive kernels, median / p99 | 0.64 / 1.0 us | 0.64 / 1.3 us |
+| step-to-step idle (host sync + enqueue) | 20 us | 24 us |
+| GEMV share of the span | 83.3% (5.05 ms) | 83.2% (4.74 ms) |
+
+After the change the non-GEMV kernels sum to about 0.66 ms (RMSNorm 160 us, simple attention 135 us, DeltaNet decode 124 us, residual add 51 us, gated norm 46 us, conv 54 us, swiglu 29 us, gates 21 us), the idle gaps to 0.3 ms.

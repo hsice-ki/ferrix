@@ -7,7 +7,9 @@ Files (committed, see `docs/PERF_LOG.md` for the readable history):
 - `results/bench.jsonl` speed rows (`kind: bench`) and llama.cpp reference rows (`kind: reference`)
 - `results/accuracy.jsonl` accuracy rows (`kind: verify`)
 - `results/kernels.jsonl` kernel self-test rows (`gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `kernel-info`)
-- `results/autotune.jsonl` load-time GEMM autotune tables (`kind: autotune`), see `AUTOTUNE.md`
+- `results/census.jsonl` hardware pipe utilization per phase (`kind: census`, see `COMPUTE.md`)
+- `results/timeline.jsonl` nsys decode timelines: GPU idle between kernels, gap distribution (`kind: timeline`)
+- `results/autotune.jsonl` load-time autotune tables (GEMM tiles, DeltaNet scan slicing, decode GEMV) (`kind: autotune`), see `AUTOTUNE.md`
 
 Read `FINDINGS.md` first: it lists the checks every number must pass and the mistakes already made.
 
@@ -18,7 +20,8 @@ bench    <model_dir> --label L [--prompt-tokens P] [-n N] [--reps R]
 gemm-test | deltanet-test | attn-test [--label L]   kernel accuracy (vs f64 host) + timing, random data
 gemm-tune [--label L]                      all GEMM tile variants on the prefill shapes: GFLOP/s and accuracy
 kernel-info [--label L]                    registers, spills, smem, resident blocks per SM for every tuned kernel
-autotune <model_dir> [--label L]           run the load-time GEMM tuner, print and record the table
+autotune <model_dir> [--label L]           run the load-time tuner, print and record the table
+census <model_dir> --phase prefill|decode  run one phase inside the profiler region (for ncu / nsys capture; see COMPUTE.md)
 # dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32 (CUDA-core kernel) or =tc64 (pin the 64x64x32 tile, no autotune), FERRIX_DELTANET=seq, FERRIX_ATTN=simple
 verify   <model_dir> <ref_dir> [--label L]
 generate <model_dir> --prompt "..." [-n N] [--ctx N] [--profile]
