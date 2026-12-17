@@ -56,7 +56,9 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F21. A second byte-estimate error caught by the sanity check.** `dn_conv_prep` claimed 110% of peak bandwidth because I counted the 4-tap window re-reads (served from L2) as DRAM traffic, the same mistake as F9. The estimate now counts unique bytes (read x once, write q/k/v once). Rule for any new kernel: write its byte estimate as unique bytes, then read the sanity warnings on the first bench.
 
-**F22. Nsight Compute cannot read GPU counters on this host** (`ERR_NVGPUCTRPERM`: needs `NVreg_RestrictProfilingToAdminUsers=0` or root, a system change not made without approval). Substitutes that worked: `kernel-info`, block-count sweeps, phase ablation, per-kernel timing in the self-tests. Stall-reason data (and the GPU idle-gap measurement of issue #25) stays unavailable until the permission is granted.
+**F22. Nsight Compute was blocked by GPU counter permissions and is now enabled.** On GPU_HOST `ncu` first failed with `ERR_NVGPUCTRPERM`; the owner set `NVreg_RestrictProfilingToAdminUsers=0` and rebooted, and profiles now work (`docs/PROFILES.md`). Before that, `kernel-info`, block-count sweeps, phase ablation and per-kernel timing were the substitutes and gave the right diagnosis for F18. ncu pins the SM clock near 1.3 GHz, so profiled durations are about 35% longer than normal runs; use its ratios, not its microseconds.
+
+**F23. The profile of `dn_scan` showed a cause the block-count sweep could not: 17-20% load imbalance.** After all 64 blocks became resident (3 per SM) the busiest SM was still active 21% longer than the average (448K vs 370K cycles), because 64 blocks do not divide over 28 SMs (8 SMs hold 3 blocks, 20 hold 2). Together with shared-memory load latency (24% of issue cycles) and barriers (8%), the FMA pipe sits at 40%. Memory is not the limit (DRAM 36%, L2 30%) and there are no bank conflicts. Full table in `PROFILES.md`.
 
 ## What worked
 
