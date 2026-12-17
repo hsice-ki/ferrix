@@ -164,7 +164,9 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
 impl Core {
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
     pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_bf16_q64k32" } else { "simple_fp32" } }
-    pub fn gemm_name(&self) -> &'static str { if self.use_tc { "mma_bf16_64x64x32_s3" } else { "fp32_tiled_64x64x16" } }
+    pub fn gemm_name(&self) -> &'static str {
+        if !self.use_tc { "fp32_tiled_64x64x16" } else if self.tune.is_empty() { "mma_bf16_64x64x32_s3" } else { "mma_bf16_autotuned" }
+    }
 }
 
 pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
