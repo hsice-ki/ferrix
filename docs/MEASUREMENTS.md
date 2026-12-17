@@ -14,8 +14,8 @@ Read `FINDINGS.md` first: it lists the checks every number must pass and the mis
 
 ```
 bench    <model_dir> --label L [--prompt-tokens P] [-n N] [--reps R]
-gemm-test [--label L]                      kernel accuracy (vs f64 host) + timing, random data
-# dev override for A-B-A: FERRIX_GEMM=fp32 forces the CUDA-core GEMM
+gemm-test | deltanet-test | attn-test [--label L]   kernel accuracy (vs f64 host) + timing, random data
+# dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32, FERRIX_DELTANET=seq, FERRIX_ATTN=simple
 verify   <model_dir> <ref_dir> [--label L]
 generate <model_dir> --prompt "..." [-n N] [--ctx N] [--profile]
 ```
@@ -28,7 +28,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 
 | field | meaning |
 |---|---|
-| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (prefill chunk), precision, `gemm` (prefill GEMM variant: `mma_bf16_64x64x32_s3` or `fp32_tiled_64x64x16`) |
+| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (prefill chunk), precision, `gemm` (`mma_bf16_64x64x32_s3` or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_bf16_q64k32` or `simple_fp32`) |
 | `prefill.ms`, `prefill.tok_s` | wall time from first token in to first generated token out, over R runs (n, mean, min, p50, p90, p99, max). Includes the first argmax and its host sync, i.e. time to first token |
 | `prefill.launches` | kernel launches for the whole prefill |
 | `prefill.host_enqueue_ms`, `decode.host_enqueue_ms` | host time to enqueue the forward pass (launch/scheduling cost on the CPU side), before blocking on the result |
@@ -64,9 +64,9 @@ For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf1
 
 Layer capture runs only when the prompt fits one chunk (512 tokens). Longer prompts (the 1060-token `long` set) check chunk boundaries through logits and greedy only.
 
-## Kernel row (`gemm-test`)
+## Kernel rows (`gemm-test`, `deltanet-test`, `attn-test`)
 
-Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 host reference on sampled outputs, the max difference between the two kernels in units of output RMS, time in ms, GFLOP/s, and `pass` (tensor-core error <= 1.5 x fp32 error + 1e-4). Errors near 0.0016 are the bf16 output rounding limit; anything near it is as good as the format allows.
+Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 host reference on sampled outputs, the max difference between the two kernels in units of output RMS, time in ms, GFLOP/s, and `pass` (tensor-core error <= 1.5 x fp32 error + 1e-4). Errors near 0.0016 are the bf16 output rounding limit; anything near it is as good as the format allows. `deltanet-test` compares the chunked kernels with the recurrent kernel and the f64 reference on outputs and on the final state, including a state carried across two calls; `attn-test` compares the flash kernel with the simple kernel and the f64 reference on sampled rows, including nonzero `pos0`.
 
 ## Reading a change
 

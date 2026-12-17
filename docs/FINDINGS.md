@@ -34,6 +34,14 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F10. Free-running greedy token equality is not an accuracy metric.** Even HF bf16 and HF fp32 diverge after about 5 tokens on near-ties. Use logit error ratios over many prompts; teacher-forced per-position agreement is a planned addition.
 
+**F11. My FLOP-count estimate for the chunked DeltaNet scan was 7x too optimistic.** I estimated about 9 us per chunk from FMA throughput; the first version took 69 us per chunk and was no faster than the sequential kernel overall (0.89 vs 0.97 ms at T=512). The kernel was latency bound: 12 tiles per chunk, each global load, sync, 512 FMAs, sync in series, with only about 9 warps per SM. Prefetching the state-independent operand tiles with cp.async (double buffer) and moving row scalings onto the accumulators halved it (550 to 296 us per call). Lesson: a throughput bound is not a prediction; profile the first version before claiming a target, and look for work that does not depend on the sequential state (here: every A operand).
+
+**F12. Speedup from a prefill kernel depends strongly on prompt length.** Flash attention changed prefill by -1.8% at 128 tokens, -9.7% at 512 and -18.9% at 1024 (A-B-A), because the old kernel is O(T^2) at 2 TFLOP/s. Chunked DeltaNet gave -6.2% at 128 and -9.6% at 512 (2 chunks vs 8 give very different parallelism). Always benchmark at least 128, 512 and 1024 before ranking an optimisation.
+
+**F13. Prefilling with the same chunked algorithm as the reference lowered the error.** HF runs prefill through its chunked gated delta rule. Our chunked kernels gave a mean error ratio of 1.01 (median 0.90) over 9 prompts against 1.11 for the recurrent kernel on the same prompts, with unchanged per-kernel accuracy vs f64. The recurrent kernel remains the decode path (t = 1), as in HF.
+
+**F14. One prompt moved from 0.99 to 1.69 and back to 1.13 across three correct kernel variants (p6, 735 tokens).** Another instance of F7: max-over-prompts is the noisiest statistic; compare means and medians over 9+ prompts and treat a single outlier as a reason to add prompts, not as a bug report.
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.
@@ -43,3 +51,8 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 **G3. Per-layer error against both fp32 and bf16 HF references** locates the first layer that deviates, and the bf16-vs-fp32 column gives the noise floor to judge against.
 
 **G4. Row upsert keyed by (label, kind)** keeps `results/*.jsonl` free of duplicates and stale dirty rows.
+
+**G5. A kernel self-test per new kernel (`deltanet-test`, `attn-test`).** Each compares the new kernel with the old one and an f64 host reference on random data with awkward shapes (partial chunks, state carried across two calls, nonzero pos0). Both caught nothing wrong on the first run, and made the model-level accuracy runs a confirmation instead of a search.
+
+**G6. cp.async prefetch of state-independent operands** (DeltaNet scan: 550 to 296 us per call) and **a tensor-core flash attention** (8.9x at T=512, 8.9 TFLOP/s, error 0.0013-0.0022 vs f64, bf16 P as in flash/sdpa).
+
