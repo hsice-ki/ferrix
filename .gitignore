@@ -1,11 +1,4 @@
 target/
-*.cubin
-*.ptx
+eval/ref/
 __pycache__/
 .venv/
-results/raw/
-
-
-# Added by cargo
-
-/target
