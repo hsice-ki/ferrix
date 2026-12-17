@@ -1,0 +1,381 @@
+//! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
+use crate::gpu::{Agg, Gpu, Prof, R};
+use crate::weights::{Dtype, Safetensors};
+use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
+use serde_json::Value;
+use std::{collections::BTreeMap, path::Path};
+
+/// Max tokens per forward call (prefill is chunked to this).
+pub const TMAX: usize = 512;
+const D_HEAD: usize = 256;
+const LIN_DK: usize = 128;
+
+#[derive(Debug, Clone)]
+pub struct Cfg {
+    pub hidden: usize,
+    pub inter: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub rope_theta: f64,
+    pub rot_dim: usize,
+    pub lin_heads: usize,
+    pub conv_k: usize,
+    pub eos: u32,
+    pub linear: Vec<bool>,
+}
+
+impl Cfg {
+    fn load(dir: &Path) -> R<Self> {
+        let v: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+        let t = &v["text_config"];
+        let u = |k: &str| t[k].as_u64().ok_or_else(|| format!("config.json: missing {k}"));
+        let rp = &t["rope_parameters"];
+        let head_dim = u("head_dim")? as usize;
+        let c = Cfg {
+            hidden: u("hidden_size")? as usize,
+            inter: u("intermediate_size")? as usize,
+            layers: u("num_hidden_layers")? as usize,
+            heads: u("num_attention_heads")? as usize,
+            kv_heads: u("num_key_value_heads")? as usize,
+            vocab: u("vocab_size")? as usize,
+            eps: t["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
+            rope_theta: rp["rope_theta"].as_f64().ok_or("rope_theta")?,
+            rot_dim: (head_dim as f64 * rp["partial_rotary_factor"].as_f64().unwrap_or(1.0)) as usize,
+            lin_heads: u("linear_num_value_heads")? as usize,
+            conv_k: u("linear_conv_kernel_dim")? as usize,
+            eos: u("eos_token_id")? as u32,
+            linear: t["layer_types"].as_array().ok_or("layer_types")?.iter().map(|x| x == "linear_attention").collect(),
+        };
+        // The kernels are written for this shape family (Qwen3.5 0.8B). Others need generalizing, see issues.
+        let ok = head_dim == D_HEAD
+            && c.heads * 4 / 4 == c.heads
+            && c.heads == 4 * c.kv_heads
+            && u("linear_key_head_dim")? as usize == LIN_DK
+            && u("linear_value_head_dim")? as usize == LIN_DK
+            && u("linear_num_key_heads")? as usize == c.lin_heads
+            && c.conv_k == 4
+            && c.hidden % 256 == 0
+            && c.inter % 256 == 0
+            && c.layers == c.linear.len();
+        if !ok {
+            return Err(format!("unsupported model shape for the current kernels: {c:?}").into());
+        }
+        Ok(c)
+    }
+    fn conv_dim(&self) -> usize { 3 * self.lin_heads * LIN_DK }
+}
+
+/// bf16 weight matrix [n, k] row-major, raw bits on device.
+pub struct W {
+    pub buf: CudaSlice<u8>,
+    pub n: usize,
+    pub k: usize,
+}
+
+enum Mixer {
+    Linear { qkv: W, z: W, b: W, a: W, conv_w: CudaSlice<f32>, a_log: CudaSlice<f32>, dt_bias: CudaSlice<f32>, norm_w: CudaSlice<f32>, out: W },
+    Attn { q: W, k: W, v: W, o: W, q_norm: CudaSlice<f32>, k_norm: CudaSlice<f32> },
+}
+
+struct Layer {
+    in_norm: CudaSlice<f32>,
+    post_norm: CudaSlice<f32>,
+    gate: W,
+    up: W,
+    down: W,
+    mixer: Mixer,
+}
+
+enum LState {
+    Lin { conv: CudaSlice<u16>, s: CudaSlice<f32> },
+    Attn { k: CudaSlice<u16>, v: CudaSlice<u16> },
+}
+
+struct Kern {
+    embed: CudaFunction, rmsnorm: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
+    sigmoid_gate: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemv: CudaFunction,
+    conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
+}
+
+struct Bufs {
+    tok: CudaSlice<i32>, h: CudaSlice<u16>, xn: CudaSlice<u16>, tmp: CudaSlice<u16>,
+    qkv: CudaSlice<u16>, conv: CudaSlice<u16>, z: CudaSlice<u16>, a: CudaSlice<u16>, bb: CudaSlice<u16>,
+    dn: CudaSlice<u16>, gn: CudaSlice<u16>,
+    qg: CudaSlice<u16>, q: CudaSlice<u16>, kp: CudaSlice<u16>, vp: CudaSlice<u16>, att: CudaSlice<u16>, att2: CudaSlice<u16>,
+    mg: CudaSlice<u16>, mu: CudaSlice<u16>, ma: CudaSlice<u16>,
+    last: CudaSlice<u16>, last_n: CudaSlice<u16>, logits: CudaSlice<u16>, next: CudaSlice<i32>,
+}
+
+pub struct Core {
+    pub gpu: Gpu,
+    k: Kern,
+    pub prof: Prof,
+    pub cfg: Cfg,
+    embed: W,
+    final_norm: CudaSlice<f32>,
+    inv_freq: CudaSlice<f32>,
+    layers: Vec<Layer>,
+    pub max_ctx: usize,
+    /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
+    pub weight_bytes: u64,
+}
+
+pub struct Engine {
+    pub core: Core,
+    b: Bufs,
+    st: Vec<LState>,
+}
+
+fn bf16_to_f32(bits: &[u8]) -> Vec<f32> {
+    bits.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect()
+}
+
+fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
+    let t = st.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+    let b = st.bytes(name).unwrap();
+    match t.dtype {
+        Dtype::Bf16 => Ok(bf16_to_f32(b)),
+        Dtype::F32 => Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
+        Dtype::F16 => Err(format!("{name}: f16 not supported").into()),
+    }
+}
+
+pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
+
+impl Engine {
+    pub fn load(dir: &Path, max_ctx: usize) -> R<Self> {
+        let cfg = Cfg::load(dir)?;
+        let gpu = Gpu::new(0)?;
+        let st = Safetensors::open(&dir.join("model.safetensors"))?;
+        let s = gpu.stream.clone();
+        let p = "model.language_model.";
+        let mut weight_bytes = 0u64;
+        let mut w = |name: &str, n: usize, k: usize| -> R<W> {
+            let t = st.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+            if t.dtype != Dtype::Bf16 || t.shape != [n, k] {
+                return Err(format!("{name}: expected bf16 [{n},{k}], got {:?} {:?}", t.dtype, t.shape).into());
+            }
+            weight_bytes += (n * k * 2) as u64;
+            Ok(W { buf: s.clone_htod(st.bytes(name).unwrap())?, n, k })
+        };
+        let f = |name: &str| -> R<CudaSlice<f32>> { Ok(s.clone_htod(&f32s(&st, name)?)?) };
+        let (hd, it, lh) = (cfg.hidden, cfg.inter, cfg.lin_heads);
+        let embed = w(&format!("{p}embed_tokens.weight"), cfg.vocab, hd)?;
+        let mut layers = Vec::new();
+        for i in 0..cfg.layers {
+            let l = format!("{p}layers.{i}.");
+            let mixer = if cfg.linear[i] {
+                let cd = cfg.conv_dim();
+                let vd = lh * LIN_DK;
+                Mixer::Linear {
+                    qkv: w(&format!("{l}linear_attn.in_proj_qkv.weight"), cd, hd)?,
+                    z: w(&format!("{l}linear_attn.in_proj_z.weight"), vd, hd)?,
+                    b: w(&format!("{l}linear_attn.in_proj_b.weight"), lh, hd)?,
+                    a: w(&format!("{l}linear_attn.in_proj_a.weight"), lh, hd)?,
+                    conv_w: f(&format!("{l}linear_attn.conv1d.weight"))?,
+                    a_log: f(&format!("{l}linear_attn.A_log"))?,
+                    dt_bias: f(&format!("{l}linear_attn.dt_bias"))?,
+                    norm_w: f(&format!("{l}linear_attn.norm.weight"))?,
+                    out: w(&format!("{l}linear_attn.out_proj.weight"), hd, vd)?,
+                }
+            } else {
+                Mixer::Attn {
+                    q: w(&format!("{l}self_attn.q_proj.weight"), cfg.heads * D_HEAD * 2, hd)?,
+                    k: w(&format!("{l}self_attn.k_proj.weight"), cfg.kv_heads * D_HEAD, hd)?,
+                    v: w(&format!("{l}self_attn.v_proj.weight"), cfg.kv_heads * D_HEAD, hd)?,
+                    o: w(&format!("{l}self_attn.o_proj.weight"), hd, cfg.heads * D_HEAD)?,
+                    q_norm: f(&format!("{l}self_attn.q_norm.weight"))?,
+                    k_norm: f(&format!("{l}self_attn.k_norm.weight"))?,
+                }
+            };
+            layers.push(Layer {
+                in_norm: f(&format!("{l}input_layernorm.weight"))?,
+                post_norm: f(&format!("{l}post_attention_layernorm.weight"))?,
+                gate: w(&format!("{l}mlp.gate_proj.weight"), it, hd)?,
+                up: w(&format!("{l}mlp.up_proj.weight"), it, hd)?,
+                down: w(&format!("{l}mlp.down_proj.weight"), hd, it)?,
+                mixer,
+            });
+        }
+        let final_norm = f(&format!("{p}norm.weight"))?;
+        // lm_head is the tied embedding: already counted once in weight_bytes by `w`, and it is read once per token
+        // inv_freq = 1 / theta^(2i/rot), computed in f32 like torch
+        let half = cfg.rot_dim / 2;
+        let inv: Vec<f32> = (0..half).map(|i| 1.0f32 / (cfg.rope_theta as f32).powf((2 * i) as f32 / cfg.rot_dim as f32)).collect();
+        let inv_freq = s.clone_htod(&inv)?;
+
+        let g = &gpu;
+        let k = Kern {
+            embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
+            attn: g.func("attn")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
+            gemm: g.func("gemm")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
+            deltanet: g.func("deltanet")?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
+        };
+        let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
+        let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
+        let b = Bufs {
+            tok: s.alloc_zeros::<i32>(TMAX)?, h: z(TMAX * hd)?, xn: z(TMAX * hd)?, tmp: z(TMAX * hd)?,
+            qkv: z(TMAX * cd)?, conv: z(TMAX * cd)?, z: z(TMAX * lh * LIN_DK)?, a: z(TMAX * lh)?, bb: z(TMAX * lh)?,
+            dn: z(TMAX * lh * LIN_DK)?, gn: z(TMAX * lh * LIN_DK)?,
+            qg: z(TMAX * hv * 2)?, q: z(TMAX * hv)?, kp: z(TMAX * cfg.kv_heads * D_HEAD)?, vp: z(TMAX * cfg.kv_heads * D_HEAD)?,
+            att: z(TMAX * hv)?, att2: z(TMAX * hv)?,
+            mg: z(TMAX * it)?, mu: z(TMAX * it)?, ma: z(TMAX * it)?,
+            last: z(hd)?, last_n: z(hd)?, logits: z(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
+        };
+        let sts = (0..cfg.layers)
+            .map(|i| -> R<LState> {
+                Ok(if cfg.linear[i] {
+                    LState::Lin { conv: z(cd * 3)?, s: s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)? }
+                } else {
+                    LState::Attn { k: z(cfg.kv_heads * max_ctx * D_HEAD)?, v: z(cfg.kv_heads * max_ctx * D_HEAD)? }
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        s.synchronize()?;
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, weight_bytes };
+        Ok(Self { core, b, st: sts })
+    }
+
+    /// Zero all recurrent / conv / KV state for a new sequence.
+    pub fn reset(&mut self) -> R {
+        let s = self.core.gpu.stream.clone();
+        for l in self.st.iter_mut() {
+            match l {
+                LState::Lin { conv, s: st } => { s.memset_zeros(conv)?; s.memset_zeros(st)?; }
+                LState::Attn { k, v } => { s.memset_zeros(k)?; s.memset_zeros(v)?; }
+            }
+        }
+        Ok(())
+    }
+
+    /// Estimated bytes moved per decoded token at context length `ctx` (weights + recurrent state + KV read).
+    pub fn decode_bytes(&self, ctx: usize) -> u64 {
+        let c = &self.core.cfg;
+        let nlin = c.linear.iter().filter(|x| **x).count() as u64;
+        let natt = c.layers as u64 - nlin;
+        let state = nlin * 2 * (c.lin_heads * LIN_DK * LIN_DK * 4) as u64;
+        let kv = natt * 2 * (c.kv_heads * ctx * D_HEAD * 2) as u64;
+        self.core.weight_bytes + state + kv
+    }
+
+    pub fn read_token(&self) -> R<u32> {
+        Ok(self.core.gpu.stream.clone_dtoh(&self.b.next)?[0] as u32)
+    }
+
+    pub fn read_logits(&self) -> R<Vec<f32>> {
+        Ok(self.core.gpu.stream.clone_dtoh(&self.b.logits)?.into_iter().map(|u| f32::from_bits((u as u32) << 16)).collect())
+    }
+
+    pub fn take_prof(&self) -> R<BTreeMap<&'static str, Agg>> { self.core.prof.drain() }
+
+    /// Run `toks` at positions pos0.. through the model. With `logits`, computes last-token logits + greedy argmax.
+    /// `cap` receives the hidden state (bf16 bits) after every layer, for verification.
+    pub fn forward(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>) -> R {
+        let t = toks.len();
+        let Engine { core: c, b, st } = self;
+        if t == 0 || t > TMAX || pos0 + t > c.max_ctx {
+            return Err(format!("forward: t={t} pos0={pos0} out of range (TMAX {TMAX}, max_ctx {})", c.max_ctx).into());
+        }
+        let hd = c.cfg.hidden;
+        let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
+        c.gpu.stream.memcpy_htod(&ids, &mut b.tok.slice_mut(..t))?;
+        {
+            let (d, ) = (hd as i32, );
+            c.prof.timed(&c.gpu, "embed", (t * hd * 4) as u64, 0, || launch!(c.gpu, c.k.embed, (t, 1), 256, 0; &c.embed.buf, &b.tok, &mut b.h, &d))?;
+        }
+        for (li, (l, ls)) in c.layers.iter().zip(st.iter_mut()).enumerate() {
+            c.rmsnorm("norm.input", &b.h, hd, &mut b.xn, hd, &l.in_norm, t, hd)?;
+            match (&l.mixer, ls) {
+                (Mixer::Linear { qkv, z, b: wb, a: wa, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
+                    let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
+                    c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
+                    c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
+                    c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
+                    c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
+                    let (ti, ci, hi) = (t as i32, cd as i32, lh as i32);
+                    let blocks = div_ceil(t * cd, 256).min(4096);
+                    c.prof.timed(&c.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.conv_silu, (blocks, 1), 256, 0; &b.qkv, &*conv, conv_w, &mut b.conv, &ti, &ci))?;
+                    c.prof.timed(&c.gpu, "lin.conv_state", (cd * 12) as u64, 0, || launch!(c.gpu, c.k.conv_state, (div_ceil(cd, 128), 1), 128, 0; &b.qkv, &mut *conv, &ti, &ci))?;
+                    let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
+                    c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi))?;
+                    let rows = (t * lh) as i64;
+                    let eps = c.cfg.eps;
+                    c.prof.timed(&c.gpu, "lin.gated_norm", (t * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(rows as usize, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
+                    c.gemm("lin.out_proj", &b.gn, out, &mut b.tmp, t)?;
+                }
+                (Mixer::Attn { q, k, v, o, q_norm, k_norm }, LState::Attn { k: kc, v: vc }) => {
+                    let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
+                    c.gemm("attn.q_proj", &b.xn, q, &mut b.qg, t)?;
+                    c.gemm("attn.k_proj", &b.xn, k, &mut b.kp, t)?;
+                    c.gemm("attn.v_proj", &b.xn, v, &mut b.vp, t)?;
+                    c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, t * nh, D_HEAD)?;
+                    // k_norm in place: input and output are the same buffer, so go through qg-free scratch `att2`
+                    c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, t * kvh, D_HEAD)?;
+                    let (p0, rot, mc) = (pos0 as i32, c.cfg.rot_dim as i32, c.max_ctx as i32);
+                    let (nhi, kvhi) = (nh as i32, kvh as i32);
+                    c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut b.q, &nhi, &p0, &c.inv_freq, &rot))?;
+                    c.prof.timed(&c.gpu, "attn.rope_k", (t * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * kvh, 1), 32, 0; &mut b.att2, &kvhi, &p0, &c.inv_freq, &rot))?;
+                    c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &b.att2, &b.vp, &mut *kc, &mut *vc, &p0, &mc, &kvhi))?;
+                    let scale = 1.0f32 / (D_HEAD as f32).sqrt();
+                    let ctxlen = pos0 + t;
+                    let kv_bytes = (t * kvh * ctxlen * D_HEAD * 4 / 1) as u64; // upper-ish estimate: K and V rows once per kv head
+                    c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &scale))?;
+                    c.prof.timed(&c.gpu, "attn.gate", (t * nh * D_HEAD * 6) as u64, 0, || launch!(c.gpu, c.k.sigmoid_gate, (t, 1), 256, 0; &b.att, &b.qg, &mut b.att2, &nhi))?;
+                    c.gemm("attn.o_proj", &b.att2, o, &mut b.tmp, t)?;
+                }
+                _ => return Err("layer kind / state mismatch".into()),
+            }
+            c.add("add.mixer", &mut b.h, &b.tmp, t * hd)?;
+            c.rmsnorm("norm.post", &b.h, hd, &mut b.xn, hd, &l.post_norm, t, hd)?;
+            c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
+            c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
+            let n = (t * c.cfg.inter) as i64;
+            c.prof.timed(&c.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(c.gpu, c.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))?;
+            c.gemm("mlp.down", &b.ma, &l.down, &mut b.tmp, t)?;
+            c.add("add.mlp", &mut b.h, &b.tmp, t * hd)?;
+            if let Some(cap) = cap.as_deref_mut() {
+                c.gpu.stream.synchronize()?;
+                let all = c.gpu.stream.clone_dtoh(&b.h)?;
+                cap.push(all[..t * hd].to_vec());
+                let _ = li;
+            }
+        }
+        if logits {
+            c.gpu.stream.memcpy_dtod(&b.h.slice((t - 1) * hd..t * hd), &mut b.last)?;
+            c.rmsnorm("norm.final", &b.last, hd, &mut b.last_n, hd, &c.final_norm, 1, hd)?;
+            c.gemm("lm_head", &b.last_n, &c.embed, &mut b.logits, 1)?;
+            let nv = c.cfg.vocab as i32;
+            c.prof.timed(&c.gpu, "argmax", (c.cfg.vocab * 2) as u64, 0, || launch!(c.gpu, c.k.argmax, (1, 1), 1024, 0; &b.logits, &nv, &mut b.next))?;
+        }
+        Ok(())
+    }
+}
+
+impl Core {
+    fn gemm(&self, name: &'static str, x: &CudaSlice<u16>, w: &W, y: &mut CudaSlice<u16>, t: usize) -> R {
+        let (m, n, k) = (t as i32, w.n as i32, w.k as i32);
+        let bytes = (w.n * w.k * 2 + t * w.k * 2 + t * w.n * 2) as u64;
+        let flops = (2 * t * w.n * w.k) as u64;
+        self.prof.timed(&self.gpu, name, bytes, flops, || {
+            if t == 1 {
+                launch!(self.gpu, self.k.gemv, (div_ceil(w.n, 8), 1), 256, w.k * 4; x, &w.buf, y, &n, &k)
+            } else {
+                launch!(self.gpu, self.k.gemm, (div_ceil(w.n, 64), div_ceil(t, 64)), 256, 0; x, &w.buf, y, &m, &n, &k)
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm(&self, name: &'static str, x: &CudaSlice<u16>, xs: usize, y: &mut CudaSlice<u16>, ys: usize, w: &CudaSlice<f32>, rows: usize, d: usize) -> R {
+        let (xs, ys, di, eps) = (xs as i64, ys as i64, d as i32, self.cfg.eps);
+        self.prof.timed(&self.gpu, name, (rows * d * 4) as u64, 0, || launch!(self.gpu, self.k.rmsnorm, (rows, 1), 256, 0; x, &xs, y, &ys, w, &di, &eps))
+    }
+
+    fn add(&self, name: &'static str, h: &mut CudaSlice<u16>, x: &CudaSlice<u16>, n: usize) -> R {
+        let n = n as i64;
+        self.prof.timed(&self.gpu, name, (n * 6) as u64, 0, || launch!(self.gpu, self.k.add, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; h, x, &n))
+    }
+}

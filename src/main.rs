@@ -1,21 +1,219 @@
+#[macro_use]
+mod gpu;
+mod metrics;
+mod model;
 mod tok;
 mod weights;
 
-use cudarc::driver::{result, sys::CUdevice_attribute as A, CudaContext};
-use std::path::PathBuf;
+use gpu::R;
+use model::{Engine, TMAX};
+use serde_json::{json, Value};
+use std::{io::Write, path::PathBuf, time::Instant};
 
-type R = Result<(), Box<dyn std::error::Error>>;
+fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
+    a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).map(String::as_str)
+}
+fn has(a: &[String], k: &str) -> bool { a.iter().any(|x| x == k) }
+fn num<T: std::str::FromStr>(a: &[String], k: &str, d: T) -> T { opt(a, k).and_then(|s| s.parse().ok()).unwrap_or(d) }
+
+struct Run {
+    out: Vec<u32>,
+    prefill_ms: f64,
+    decode_ms: Vec<f64>,
+    prefill_launches: u64,
+    decode_launches: u64,
+}
+
+/// Greedy generation: prefill the prompt (chunked), then decode one token at a time. Wall-clock timed per phase.
+fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: impl FnMut(u32)) -> R<Run> {
+    e.reset()?;
+    let l0 = e.core.prof.launches.get();
+    let t0 = Instant::now();
+    let mut pos = 0;
+    let nchunks = prompt.len().div_ceil(TMAX);
+    for (i, ch) in prompt.chunks(TMAX).enumerate() {
+        e.forward(ch, pos, i + 1 == nchunks, None)?;
+        pos += ch.len();
+    }
+    let mut tok = e.read_token()?; // blocks until the GPU finishes: time to first token
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let l1 = e.core.prof.launches.get();
+    let mut out = vec![tok];
+    on_tok(tok);
+    let mut decode_ms = Vec::new();
+    while out.len() < n && !(stop_eos && tok == e.core.cfg.eos) {
+        let t = Instant::now();
+        e.forward(&[tok], pos, true, None)?;
+        pos += 1;
+        tok = e.read_token()?;
+        decode_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        out.push(tok);
+        on_tok(tok);
+    }
+    let l2 = e.core.prof.launches.get();
+    Ok(Run { out, prefill_ms, decode_ms, prefill_launches: l1 - l0, decode_launches: l2 - l1 })
+}
+
+fn read_f32(path: &str) -> R<Vec<f32>> {
+    Ok(std::fs::read(path)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
+    let (mut d, mut n) = (0f64, 0f64);
+    for (x, y) in a.iter().zip(b) { d += ((x - y) as f64).powi(2); n += (*y as f64).powi(2); }
+    (d / n.max(1e-30)).sqrt()
+}
+fn max_abs(a: &[f32], b: &[f32]) -> f64 { a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64).fold(0.0, f64::max) }
+fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
+    let (mut d, mut na, mut nb) = (0f64, 0f64, 0f64);
+    for (x, y) in a.iter().zip(b) { d += (*x as f64) * (*y as f64); na += (*x as f64).powi(2); nb += (*y as f64).powi(2); }
+    d / (na.sqrt() * nb.sqrt()).max(1e-30)
+}
+fn top1(a: &[f32]) -> usize { a.iter().enumerate().fold((0, f32::MIN), |m, (i, &v)| if v > m.1 { (i, v) } else { m }).0 }
+fn topk(a: &[f32], k: usize) -> Vec<usize> {
+    let mut i: Vec<usize> = (0..a.len()).collect();
+    i.sort_by(|&x, &y| a[y].partial_cmp(&a[x]).unwrap().then(x.cmp(&y)));
+    i.truncate(k);
+    i
+}
+
+/// verify <model> <ref_dir>: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), plus greedy tokens.
+fn verify(a: &[String]) -> R {
+    let (dir, refd) = (PathBuf::from(&a[1]), a[2].clone());
+    let label = opt(a, "--label").unwrap_or("verify");
+    let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(format!("{refd}/ids.json"))?)?;
+    let t = ids.len();
+    let mut e = Engine::load(&dir, (t + 64).max(256))?;
+    let hd = e.core.cfg.hidden;
+    e.reset()?;
+    let mut cap = Vec::new();
+    if t <= TMAX {
+        e.forward(&ids, 0, true, Some(&mut cap))?;
+    } else {
+        // longer than one chunk: exercises chunk boundaries; no per-layer capture
+        let n = t.div_ceil(TMAX);
+        for (i, ch) in ids.chunks(TMAX).enumerate() { e.forward(ch, i * TMAX, i + 1 == n, None)?; }
+    }
+    let mut layers = Vec::new();
+    println!("{:<6} {:>14} {:>14} {:>14}", "layer", "ours_vs_fp32", "hfbf16_vs_fp32", "ours_vs_hfbf16");
+    // reference hidden_i (i>=1) is the output of layer i-1; the last one (24) is post final norm, so skip it here
+    for l in 0..cap.len().saturating_sub(1) {
+        let ours: Vec<f32> = cap[l].iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+        let r32 = read_f32(&format!("{refd}/fp32/hidden_{}.bin", l + 1))?;
+        let rbf = read_f32(&format!("{refd}/bf16/hidden_{}.bin", l + 1))?;
+        assert_eq!(ours.len(), t * hd);
+        let (o32, b32, ob) = (rel_l2(&ours, &r32), rel_l2(&rbf, &r32), rel_l2(&ours, &rbf));
+        println!("{l:<6} {o32:>14.5} {b32:>14.5} {ob:>14.5}");
+        layers.push(json!({"layer": l, "ours_vs_fp32_rel_l2": o32, "hfbf16_vs_fp32_rel_l2": b32, "ours_vs_hfbf16_rel_l2": ob,
+                           "ours_vs_fp32_max_abs": max_abs(&ours, &r32), "hfbf16_vs_fp32_max_abs": max_abs(&rbf, &r32)}));
+    }
+    let lg = e.read_logits()?;
+    let (l32, lbf) = (read_f32(&format!("{refd}/fp32/logits_last.bin"))?, read_f32(&format!("{refd}/bf16/logits_last.bin"))?);
+    let lj = json!({
+        "ours_vs_fp32": {"rel_l2": rel_l2(&lg, &l32), "max_abs": max_abs(&lg, &l32), "cos": cos_sim(&lg, &l32), "top1_match": top1(&lg) == top1(&l32), "top5_ours": topk(&lg, 5), "top5_ref": topk(&l32, 5)},
+        "ours_vs_hfbf16": {"rel_l2": rel_l2(&lg, &lbf), "max_abs": max_abs(&lg, &lbf), "cos": cos_sim(&lg, &lbf), "top1_match": top1(&lg) == top1(&lbf)},
+        "hfbf16_vs_fp32": {"rel_l2": rel_l2(&lbf, &l32), "max_abs": max_abs(&lbf, &l32), "cos": cos_sim(&lbf, &l32), "top1_match": top1(&lbf) == top1(&l32)},
+    });
+    println!("logits: {lj}");
+    let g = run(&mut e, &ids, 32, true, |_| {})?;
+    let gref = |n: &str| -> R<Vec<u32>> { Ok(serde_json::from_slice(&std::fs::read(format!("{refd}/{n}/greedy.json"))?)?) };
+    let (g32, gbf) = (gref("fp32")?, gref("bf16")?);
+    let common = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
+    println!("greedy ours   : {:?}\ngreedy hf fp32: {g32:?}\ngreedy hf bf16: {gbf:?}", g.out);
+    let mut row = metrics::header(label, "verify", &e.core.gpu.info, &e.core.gpu.module_kind);
+    row["prompt_ids"] = json!(ids);
+    row["layers"] = Value::Array(layers);
+    row["logits"] = lj;
+    row["greedy"] = json!({"ours": g.out, "hf_fp32": g32, "hf_bf16": gbf,
+        "match_prefix_vs_fp32": common(&g.out, &g32), "match_prefix_vs_bf16": common(&g.out, &gbf), "compared": g.out.len().min(g32.len())});
+    metrics::append("results/accuracy.jsonl", &row)?;
+    Ok(())
+}
+
+fn generate(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let tk = tok::Tok::load(&dir)?;
+    let ids = tk.encode(opt(a, "--prompt").ok_or("--prompt required")?)?;
+    let n = num(a, "-n", 64usize);
+    let ctx = num(a, "--ctx", 4096usize);
+    let mut e = Engine::load(&dir, ctx)?;
+    if has(a, "--profile") { e.core.prof.on.set(true); }
+    let mut all = ids.clone();
+    let mut printed = String::new();
+    let tk2 = &tk;
+    let r = run(&mut e, &ids, n, true, |t| {
+        all.push(t);
+        if let Ok(s) = tk2.decode(&all[ids.len()..]) {
+            if !s.ends_with('\u{FFFD}') && s.len() >= printed.len() {
+                print!("{}", &s[printed.len()..]);
+                let _ = std::io::stdout().flush();
+                printed = s;
+            }
+        }
+    })?;
+    println!("\n---\nprompt {} tok | prefill {:.1} ms ({:.0} tok/s) | decode {} tok, {:.2} ms/tok ({:.1} tok/s)", ids.len(), r.prefill_ms, ids.len() as f64 / r.prefill_ms * 1e3, r.decode_ms.len(), r.decode_ms.iter().sum::<f64>() / r.decode_ms.len().max(1) as f64, 1e3 * r.decode_ms.len() as f64 / r.decode_ms.iter().sum::<f64>().max(1e-9));
+    if has(a, "--profile") {
+        let (tbl, total) = metrics::prof_table(&e.take_prof()?, &e.core.gpu.info);
+        metrics::print_prof(&tbl);
+        println!("sum of kernel gpu time: {total:.2} ms (profiling adds host overhead; wall numbers above are inflated)");
+    }
+    Ok(())
+}
+
+/// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row.
+fn bench(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let label = opt(a, "--label").ok_or("--label required (rows are keyed by label)")?;
+    let (p, n, reps) = (num(a, "--prompt-tokens", 128usize), num(a, "-n", 128usize), num(a, "--reps", 5usize));
+    let ctx = (p + n + 8).max(256);
+    let tk = tok::Tok::load(&dir)?;
+    let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
+    let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
+    let t_load = Instant::now();
+    let mut e = Engine::load(&dir, ctx)?;
+    let load_s = t_load.elapsed().as_secs_f64();
+    let info = e.core.gpu.info.clone();
+    let vram_after_load = e.core.gpu.vram_used()? >> 20;
+    run(&mut e, &prompt, 8, false, |_| {})?; // warm-up: JIT, caches, clocks
+    let (mut pre, mut dec, mut dl, mut pl) = (Vec::new(), Vec::new(), 0, 0);
+    for _ in 0..reps {
+        let r = run(&mut e, &prompt, n, false, |_| {})?;
+        pre.push(r.prefill_ms);
+        dec.extend(r.decode_ms.iter().copied());
+        (pl, dl) = (r.prefill_launches, r.decode_launches / r.decode_ms.len().max(1) as u64);
+    }
+    let vram_peak = e.core.gpu.vram_used()? >> 20;
+    // separate profiled pass (event overhead would distort the timings above)
+    e.core.prof.on.set(true);
+    run(&mut e, &prompt, n, false, |_| {})?;
+    e.core.prof.on.set(false);
+    let (tbl, gpu_ms_total) = metrics::prof_table(&e.take_prof()?, &info);
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    let dbytes = e.decode_bytes(p + n / 2);
+    let dms = mean(&dec);
+    let gbs = dbytes as f64 / (dms / 1e3) / 1e9;
+    let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
+    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "precision": "bf16"});
+    row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl});
+    row["decode"] = json!({"ms_per_tok": metrics::dist(&dec), "tok_s": 1e3 / dms, "launches_per_tok": dl,
+        "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
+        "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
+    row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
+    row["profile_run"] = json!({"gpu_ms_sum": gpu_ms_total, "ops": tbl});
+    metrics::append("results/bench.jsonl", &row)?;
+    println!("[{label}] {} | {}", info.name, e.core.gpu.module_kind);
+    println!("prefill {p} tok: {:.2} ms mean (p50 {:.2}) = {:.0} tok/s | {pl} launches", mean(&pre), row["prefill"]["ms"]["p50"].as_f64().unwrap_or(0.0), p as f64 / mean(&pre) * 1e3);
+    println!("decode: {dms:.3} ms/tok (p50 {:.3}, p90 {:.3}) = {:.1} tok/s | {dl} launches/tok", row["decode"]["ms_per_tok"]["p50"].as_f64().unwrap_or(0.0), row["decode"]["ms_per_tok"]["p90"].as_f64().unwrap_or(0.0), 1e3 / dms);
+    println!("decode bw: {gbs:.1} GB/s = {:.1}% of {:.0} GB/s peak | roofline {:.3} ms/tok", 100.0 * gbs / info.peak_bw_gbs, info.peak_bw_gbs, row["decode"]["roofline_ms_per_tok"].as_f64().unwrap());
+    println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s\n-- profiled pass (prefill+decode combined) --");
+    metrics::print_prof(&tbl);
+    Ok(())
+}
 
 fn probe() -> R {
-    let ctx = CudaContext::new(0)?;
-    let attr = |a| ctx.attribute(a);
-    let (major, minor) = (attr(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?, attr(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?);
-    let (free, total) = result::mem_get_info()?;
-    println!("gpu: {}", ctx.name()?);
-    println!("sm_{major}{minor}, {} SMs", attr(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?);
-    println!("smem/block {} B, smem/SM {} B", attr(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?, attr(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)?);
-    println!("mem clock {} kHz, bus {} bit", attr(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?, attr(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?);
-    println!("vram free/total {} / {} MiB", free >> 20, total >> 20);
+    let g = gpu::Gpu::new(0)?;
+    println!("{}", serde_json::to_string_pretty(&g.info.json())?);
+    println!("kernel module: {}", g.module_kind);
     Ok(())
 }
 
@@ -41,6 +239,9 @@ fn main() -> R {
             print!("{}\n", t.decode(&ids)?);
             Ok(())
         }
+        Some("verify") => verify(&a),
+        Some("generate") => generate(&a),
+        Some("bench") => bench(&a),
         _ => probe(),
     }
 }
