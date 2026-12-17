@@ -329,7 +329,8 @@ impl Engine {
                     c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &b.att2, &b.vp, &mut *kc, &mut *vc, &p0, &mc, &kvhi))?;
                     let scale = 1.0f32 / (D_HEAD as f32).sqrt();
                     let ctxlen = pos0 + t;
-                    let kv_bytes = (t * kvh * ctxlen * D_HEAD * 4 / 1) as u64; // upper-ish estimate: K and V rows once per kv head
+                    // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
+                    let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
                     c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &scale))?;
                     c.prof.timed(&c.gpu, "attn.gate", (t * nh * D_HEAD * 6) as u64, 0, || launch!(c.gpu, c.k.sigmoid_gate, (t, 1), 256, 0; &b.att, &b.qg, &mut b.att2, &nhi))?;
                     c.gemm("attn.o_proj", &b.att2, o, &mut b.tmp, t)?;
