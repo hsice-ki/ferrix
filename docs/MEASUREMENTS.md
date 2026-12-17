@@ -6,11 +6,16 @@ Files (committed, see `docs/PERF_LOG.md` for the readable history):
 
 - `results/bench.jsonl` speed rows (`kind: bench`) and llama.cpp reference rows (`kind: reference`)
 - `results/accuracy.jsonl` accuracy rows (`kind: verify`)
+- `results/kernels.jsonl` kernel self-test rows (`kind: gemm-test`)
+
+Read `FINDINGS.md` first: it lists the checks every number must pass and the mistakes already made.
 
 ## Commands (on gpu-server, via `scripts/run.sh`)
 
 ```
 bench    <model_dir> --label L [--prompt-tokens P] [-n N] [--reps R]
+gemm-test [--label L]                      kernel accuracy (vs f64 host) + timing, random data
+# dev override for A-B-A: FERRIX_GEMM=fp32 forces the CUDA-core GEMM
 verify   <model_dir> <ref_dir> [--label L]
 generate <model_dir> --prompt "..." [-n N] [--ctx N] [--profile]
 ```
@@ -23,9 +28,15 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 
 | field | meaning |
 |---|---|
-| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (prefill chunk), precision |
+| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (prefill chunk), precision, `gemm` (prefill GEMM variant: `mma_bf16_64x64x32_s3` or `fp32_tiled_64x64x16`) |
 | `prefill.ms`, `prefill.tok_s` | wall time from first token in to first generated token out, over R runs (n, mean, min, p50, p90, p99, max). Includes the first argmax and its host sync, i.e. time to first token |
 | `prefill.launches` | kernel launches for the whole prefill |
+| `prefill.host_enqueue_ms`, `decode.host_enqueue_ms` | host time to enqueue the forward pass (launch/scheduling cost on the CPU side), before blocking on the result |
+| `prefill.gpu_span_ms`, `decode.gpu_span_ms` | GPU time from the first to the last kernel of a forward, from one event pair (no per-kernel events, so not inflated) |
+| `*.wall_minus_gpu_span_ms` | wall time not covered by the GPU span: host sync, readback, work waiting to start |
+| `decode.host_wait_ms_mean` | mean time blocked on the GPU after enqueue |
+| `*.kernel_ms_sum_event_inflated` | sum of per-kernel event times from the profiled pass. Inflated by about 2 us per kernel (FINDINGS F6): use for ranking ops, never for gaps |
+| `sanity_warnings` | automatic checks (impossible bandwidth, dirty tree, too few samples). Must be empty before a row is quoted |
 | `decode.ms_per_tok` | wall time per decoded token (one forward plus argmax plus host read), distribution over all decoded tokens in all runs |
 | `decode.tok_s` | 1000 / mean ms_per_tok |
 | `decode.launches_per_tok` | kernel launches per decoded token (launch overhead indicator) |
@@ -33,8 +44,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 | `decode.achieved_gb_s`, `bw_pct_peak` | est_bytes / ms_per_tok, and as a share of the card's peak memory bandwidth |
 | `decode.roofline_ms_per_tok` | est_bytes / peak bandwidth: the fastest a purely bandwidth-bound decode could go |
 | `memory` | VRAM used after load and after the run (whole GPU, MiB), model load seconds |
-| `profile_run.ops[]` | per op, from CUDA events in a separate profiled pass (prefill and decode combined): `calls`, `gpu_ms`, `share_pct`, `avg_us`, `bytes`, `gb_s`, `bw_pct_peak`, `gflop_s`, `fp32_pct_peak` |
-| `profile_run.gpu_ms_sum` | sum of kernel GPU time. Wall time minus this is launch gaps and host sync |
+| `profile_run.{prefill,decode}.ops[]` | per op, from CUDA events in a separate profiled pass, prefill and decode kept apart: `calls`, `gpu_ms`, `share_pct`, `avg_us`, `bytes`, `gb_s`, `bw_pct_peak`, `gflop_s`, `fp32_pct_peak` |
 | `gpu` | name, sm, SM count, clocks, bus width, smem, L2, VRAM, `peak_bw_gbs` (2 x mem clock x bus bytes), `peak_fp32_tflops` (SMs x cores/SM x 2 x clock; cuda cores only, tensor cores not counted) |
 
 Per-op `bytes` and `flops` are estimates from tensor shapes. Treat `bw_pct_peak` on tiny ops as meaningless (they are launch-latency bound). The 3060's real sustained bandwidth is below the spec peak, so 100% is not reachable.
@@ -54,8 +64,13 @@ For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf1
 
 Layer capture runs only when the prompt fits one chunk (512 tokens). Longer prompts (the 1060-token `long` set) check chunk boundaries through logits and greedy only.
 
+## Kernel row (`gemm-test`)
+
+Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 host reference on sampled outputs, the max difference between the two kernels in units of output RMS, time in ms, GFLOP/s, and `pass` (tensor-core error <= 1.5 x fp32 error + 1e-4). Errors near 0.0016 are the bf16 output rounding limit; anything near it is as good as the format allows.
+
 ## Reading a change
 
 1. Same label family, run `bench` before and after on the same commit base. Compare `decode.ms_per_tok.p50`, `prefill.ms.p50`, and the per-op rows in `profile_run`.
 2. If decode got slower, `profile_run.ops` shows which op's `avg_us` or `bw_pct_peak` moved. If the ops did not move but wall did, look at `launches_per_tok` and `gpu_ms_sum` vs wall (launch gaps).
-3. Run `verify` after any kernel change. A layer whose `ours_vs_fp32` rises above `hfbf16_vs_fp32` points at the first broken kernel.
+3. Run `gemm-test` for the kernel, then `verify` on at least the 9 reference prompts (`eval/compare.py agg`) after any kernel change; one prompt is not enough (FINDINGS F7).
+4. Run `verify` after any kernel change. A layer whose `ours_vs_fp32` rises above `hfbf16_vs_fp32` points at the first broken kernel.

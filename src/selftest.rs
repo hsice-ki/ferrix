@@ -65,7 +65,7 @@ pub fn gemm_test(label: &str) -> R {
         let scale = (nr / pts.len() as f64).sqrt();
         // time: warm-up then 20 launches between one event pair
         let time = |f: &dyn Fn(&mut cudarc::driver::CudaSlice<u16>) -> R, y: &mut cudarc::driver::CudaSlice<u16>| -> R<f64> {
-            for _ in 0..50 { f(y)?; } // long warm-up: GPU clocks ramp from idle (FINDINGS F5)
+            for _ in 0..50 { f(y)?; } // long warm-up; tiny shapes are one-block latency bound regardless (FINDINGS F5)
             let a = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
             for _ in 0..20 { f(y)?; }
             let b = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
