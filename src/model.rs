@@ -1,9 +1,9 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
-use crate::gpu::{Agg, Gpu, Prof, R, TC_VARIANTS};
+use crate::gpu::{Agg, Gpu, Prof, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
 use crate::weights::{Dtype, Safetensors};
 use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
 use serde_json::Value;
-use std::{collections::{BTreeMap, HashMap}, path::Path, time::Instant};
+use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
 
 /// Max tokens per forward call (prefill is chunked to this).
 pub const TMAX: usize = 512;
@@ -102,7 +102,8 @@ struct Kern {
     conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
     tcv: Vec<Option<CudaFunction>>,
-    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, dn_scan: CudaFunction, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
+    reduce: CudaFunction,
+    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
 }
 
 struct Bufs {
@@ -133,9 +134,14 @@ pub struct Core {
     pub use_chunked: bool,
     /// prefill attention: tensor-core flash kernel (t >= 16, sm_80+) or the simple one-block-per-token kernel
     pub use_fa: bool,
+    /// split-K partial-sum workspace shared by every tuned GEMM (SPLITK_WS_FLOATS floats)
+    ws: RefCell<CudaSlice<f32>>,
     /// autotuned tile choice per (N, K, M bucket) -> index into TC_VARIANTS; unlisted shapes use variant 0
     pub tune: HashMap<(usize, usize, usize), usize>,
     pub tune_log: Vec<(String, String)>,
+    /// autotuned dn_scan slicing per prompt-length bucket (index into SCAN_VARIANTS; unlisted = 0)
+    pub scan_pick: HashMap<usize, usize>,
+    pub scan_detail: Vec<ScanRec>,
     pub tune_detail: Vec<TuneRec>,
     pub tune_ms: f64,
     /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
@@ -151,6 +157,15 @@ pub struct TuneRec {
     pub cands: Vec<(&'static str, f64)>,
     pub chosen: &'static str,
     pub chosen_tflops: f64,
+    pub fell_back: bool,
+}
+
+/// One dn_scan autotune decision (prompt-length bucket, every candidate's time, the winner).
+#[derive(Clone, Debug)]
+pub struct ScanRec {
+    pub bucket: usize,
+    pub cands: Vec<(&'static str, f64)>,
+    pub chosen: &'static str,
     pub fell_back: bool,
 }
 
@@ -181,6 +196,9 @@ impl Core {
         if !self.use_tc { "fp32_tiled_64x64x16" } else if self.tune.is_empty() { "mma_bf16_64x64x32_s3" } else { "mma_bf16_autotuned" }
     }
 }
+
+/// Prompt-length bucket for the dn_scan choice.
+pub fn scan_bucket(t: usize) -> usize { if t <= 64 { 64 } else if t <= 128 { 128 } else if t <= 256 { 256 } else { 512 } }
 
 pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 
@@ -251,7 +269,7 @@ impl Engine {
             embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
-            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, dn_scan: g.func("dn_scan")?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
+            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, reduce: g.func("splitk_reduce")?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
         };
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
@@ -285,10 +303,11 @@ impl Engine {
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, tune: HashMap::new(), tune_log: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes };
         let mut e = Self { core, b, st: sts };
         if e.core.use_tc && std::env::var("FERRIX_GEMM").map(|v| v == "tc" || v.is_empty()).unwrap_or(true) {
             e.autotune()?;
+            if e.core.use_chunked { e.autotune_scan()?; }
             eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", e.core.tune.len(), e.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), e.core.tune_ms);
         }
         Ok(e)
@@ -349,10 +368,8 @@ impl Engine {
                 let mut cands: Vec<(&'static str, f64)> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
                     let Some(f) = &c.k.tcv[vi] else { continue };
-                    if k % v.bk != 0 || n % 2 != 0 { continue; }
-                    let (mi, ni, ki) = (bucket as i32, n as i32, k as i32);
-                    let run = |y: &mut CudaSlice<u16>| -> R { launch!(c.gpu, f, (div_ceil(n, v.bn), div_ceil(bucket, v.bm)), v.threads(), v.smem(); &x, &w.buf, y, &mi, &ni, &ki) };
-                    run(&mut y)?; // warm-up
+                    let run = |y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(f, &c.k.reduce, v, &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
+                    if !run(&mut y)? { continue; } // warm-up; also skips variants that cannot run this shape
                     let mut tmin = f64::MAX;
                     for _ in 0..3 {
                         let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -371,8 +388,7 @@ impl Engine {
                     // cross-check the winner against variant 0 on the full output
                     let v = &TC_VARIANTS[vi];
                     let f = c.k.tcv[vi].as_ref().unwrap();
-                    let (mi, ni, ki) = (bucket as i32, n as i32, k as i32);
-                    launch!(c.gpu, f, (div_ceil(n, v.bn), div_ceil(bucket, v.bm)), v.threads(), v.smem(); &x, &w.buf, &mut y, &mi, &ni, &ki)?;
+                    c.gpu.launch_tc(f, &c.k.reduce, v, &x, &w.buf, &mut y, &mut c.ws.borrow_mut(), bucket, n, k)?;
                     s.synchronize()?;
                     let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
                     let (mut d, mut nrm) = (0f64, 0f64);
@@ -388,6 +404,62 @@ impl Engine {
         self.core.tune_log = log;
         self.core.tune_detail = detail;
         self.core.tune_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Pick the dn_scan column-slice count per prompt-length bucket by timing every variant on synthetic data, and require the
+    /// winner's output to be bit-identical to variant 0 (columns are independent, so every slicing must agree exactly).
+    fn autotune_scan(&mut self) -> R {
+        let t0 = Instant::now();
+        let c = &self.core;
+        let b = &mut self.b;
+        let s = c.gpu.stream.clone();
+        let (lh, hi) = (c.cfg.lin_heads, c.cfg.lin_heads as i32);
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (((seed >> 40) as f32 / 16777216.0) - 0.5) * 2.0 * scale }).collect() };
+        let nbig = lh * TMAX * LIN_DK;
+        s.memcpy_htod(&rnd(nbig, 0.1), &mut b.dq)?;
+        s.memcpy_htod(&rnd(nbig, 0.1), &mut b.dk)?;
+        s.memcpy_htod(&rnd(nbig, 1.0), &mut b.du)?;
+        s.memcpy_htod(&rnd(nbig, 0.3), &mut b.dw)?;
+        s.memcpy_htod(&rnd(lh * TMAX * 64, 0.05), &mut b.daq)?;
+        // cumulative log-decay inside a chunk: decreasing, small
+        let cum: Vec<f32> = (0..lh * TMAX).map(|i| -0.01 * ((i % 64) + 1) as f32).collect();
+        s.memcpy_htod(&cum, &mut b.dcum)?;
+        s.memcpy_htod(&vec![-0.64f32; lh * (TMAX / 64)], &mut b.dcl)?;
+        let mut st = s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)?;
+        let mut pick = HashMap::new();
+        let mut detail = Vec::new();
+        for bucket in [64usize, 128, 256, 512] {
+            let ti = bucket as i32;
+            let mut cands: Vec<(&'static str, f64)> = Vec::new();
+            let mut outs: Vec<Vec<u16>> = Vec::new();
+            for (vi, &(name, ns, thr)) in SCAN_VARIANTS.iter().enumerate() {
+                let mut run = |st: &mut CudaSlice<f32>, dn: &mut CudaSlice<u16>| -> R { launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, st, dn, &ti, &hi) };
+                s.memset_zeros(&mut st)?;
+                run(&mut st, &mut b.dn)?; // warm-up, from zero state: this output is the one compared
+                s.synchronize()?;
+                outs.push(s.clone_dtoh(&b.dn)?[..bucket * lh * LIN_DK].to_vec());
+                let mut tmin = f64::MAX;
+                for _ in 0..3 {
+                    let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    run(&mut st, &mut b.dn)?;
+                    let e = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    e.synchronize()?;
+                    tmin = tmin.min(a.elapsed_ms(&e)? as f64);
+                }
+                cands.push((name, tmin));
+            }
+            let mut vi = (0..cands.len()).min_by(|&x, &y| cands[x].1.partial_cmp(&cands[y].1).unwrap()).unwrap();
+            let mut fell_back = false;
+            if outs[vi] != outs[0] { eprintln!("autotune: {} output differs from the baseline slicing at T={bucket}; using the baseline", cands[vi].0); vi = 0; fell_back = true; }
+            pick.insert(bucket, vi);
+            detail.push(ScanRec { bucket, cands, chosen: SCAN_VARIANTS[vi].0, fell_back });
+        }
+        s.synchronize()?;
+        self.core.scan_pick = pick;
+        self.core.scan_detail = detail;
+        self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
 
@@ -440,7 +512,9 @@ impl Engine {
                         let nch = div_ceil(t, 64);
                         let (tf, hf) = (t * lh * LIN_DK, lh);
                         c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
-                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.dn_scan, (lh, LIN_DK / 32), 128, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
+                        let vi = c.scan_pick.get(&scan_bucket(t)).copied().unwrap_or(0);
+                        let (_, ns, thr) = SCAN_VARIANTS[vi];
+                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
                     } else {
                         c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi))?;
                     }
@@ -515,7 +589,9 @@ impl Core {
                 let bucket = if t <= 128 { 128 } else if t <= 256 { 256 } else { 512 };
                 let vi = self.tune.get(&(w.n, w.k, bucket)).copied().unwrap_or(0);
                 let (v, f) = (&TC_VARIANTS[vi], self.k.tcv[vi].as_ref().unwrap());
-                launch!(self.gpu, f, (div_ceil(w.n, v.bn), div_ceil(t, v.bm)), v.threads(), v.smem(); x, &w.buf, y, &m, &n, &k)
+                let ok = self.gpu.launch_tc(f, &self.k.reduce, v, x, &w.buf, y, &mut self.ws.borrow_mut(), t, w.n, w.k)?;
+                if !ok { return Err(format!("tuned tile {} cannot run {}x{} at M={t}", v.name, w.n, w.k).into()); }
+                Ok(())
             } else {
                 launch!(self.gpu, self.k.gemm, (div_ceil(w.n, 64), div_ceil(t, 64)), 256, 0; x, &w.buf, y, &m, &n, &k)
             }

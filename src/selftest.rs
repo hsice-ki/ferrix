@@ -211,6 +211,43 @@ pub fn deltanet_test(label: &str) -> R {
         rows.push(json!({"tokens": t, "split": split, "out_rel_l2": {"chunked": e_oc, "recurrent": e_or}, "state_rel_l2": {"chunked": e_sc, "recurrent": e_sr},
             "ms": {"chunked": t_c, "recurrent": t_r, "prep": t_prep, "chunk": t_chunk, "scan": t_scan}, "pass": pass}));
     }
+    // every dn_scan slicing must give bit-identical output and state to the 4-slice kernel (columns are independent)
+    {
+        let t = 333usize;
+        let qkv: Vec<u16> = (0..t * 3 * h * 128).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let a: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
+        let bt: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let (dqkv, da, db) = (g.stream.clone_htod(&qkv)?, g.stream.clone_htod(&a)?, g.stream.clone_htod(&bt)?);
+        let mk = |n: usize| g.stream.alloc_zeros::<f32>(n);
+        let (mut dq, mut dk, mut dv, mut du, mut dw) = (mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?);
+        let (mut dg, mut dbeta, mut dcum) = (mk(h * t)?, mk(h * t)?, mk(h * t)?);
+        let (mut daq, mut dcl) = (mk(h * t.div_ceil(64) * 64 * 64)?, mk(h * t.div_ceil(64))?);
+        let (ti, hi) = (t as i32, h as i32);
+        launch!(g, prep, (t, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ti, &hi)?;
+        launch!(g, chunk, (h, t.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ti, &hi)?;
+        let mut base: Option<(Vec<u16>, Vec<f32>)> = None;
+        for &(name, ns, thr) in crate::gpu::SCAN_VARIANTS {
+            let f = g.func(name)?;
+            let mut st = mk(h * 128 * 128)?;
+            let mut o = g.stream.alloc_zeros::<u16>(t * h * 128)?;
+            launch!(g, f, (h, ns), thr, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut st, &mut o, &ti, &hi)?;
+            g.stream.synchronize()?;
+            let (ho, hs) = (g.stream.clone_dtoh(&o)?, g.stream.clone_dtoh(&st)?);
+            let same = match &base { None => true, Some((bo, bs)) => *bo == ho && *bs == hs };
+            if base.is_none() { base = Some((ho, hs)); }
+            let ms = {
+                for _ in 0..5 { launch!(g, f, (h, ns), thr, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut st, &mut o, &ti, &hi)?; }
+                let e0 = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                for _ in 0..20 { launch!(g, f, (h, ns), thr, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut st, &mut o, &ti, &hi)?; }
+                let e1 = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                e1.synchronize()?;
+                e0.elapsed_ms(&e1)? as f64 / 20.0
+            };
+            println!("dn_scan variant {name:<11} ({} blocks): {ms:.4} ms, bit-identical to dn_scan: {same}", h * ns);
+            if !same { pass_all = false; }
+            rows.push(json!({"scan_variant": name, "blocks": h * ns, "t": t, "ms": ms, "bit_identical_to_s4": same}));
+        }
+    }
     // fused conv+prep must be bit-identical to conv_silu followed by dn_prep_qkv, with a nonzero conv state
     {
         let (t, cdim) = (200usize, 3 * h * 128);
@@ -335,8 +372,7 @@ pub fn gemm_tune(label: &str) -> R {
         for &m in &ms {
             let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
             let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
-            let (dx, dw) = (g.stream.clone_htod(&x)?, g.stream.clone_htod(&w)?);
-            let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+            let dx = g.stream.clone_htod(&x)?;
             let mut pts: Vec<(usize, usize)> = Vec::new();
             for r in [0, m - 1, m / 2] { for c in 0..96.min(n) { pts.push((r, c)); } }
             for _ in 0..256 { pts.push((rng.below(m), rng.below(n))); }
@@ -344,18 +380,15 @@ pub fn gemm_tune(label: &str) -> R {
             let nr: f64 = refv.iter().map(|v| v * v).sum();
             let mut base_out: Option<Vec<u16>> = None;
             let mut res = Vec::new();
+            let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
+            let reduce = g.func("splitk_reduce")?;
+            let wbytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let dwb = g.stream.clone_htod(&wbytes)?;
             for (vi, v) in TC_VARIANTS.iter().enumerate() {
                 let Some(f) = &fns[vi] else { res.push(None); continue; };
-                if k % v.bk != 0 { res.push(None); continue; }
                 let mut y = g.stream.alloc_zeros::<u16>(m * n)?;
-                let cfg = cudarc::driver::LaunchConfig { grid_dim: (n.div_ceil(v.bn) as u32, m.div_ceil(v.bm) as u32, 1), block_dim: (v.threads() as u32, 1, 1), shared_mem_bytes: v.smem() as u32 };
-                let run = |y: &mut cudarc::driver::CudaSlice<u16>| -> R {
-                    let mut lb = g.stream.launch_builder(f);
-                    lb.arg(&dx).arg(&dw).arg(y).arg(&mi).arg(&ni).arg(&ki);
-                    unsafe { lb.launch(cfg)?; }
-                    Ok(())
-                };
-                run(&mut y)?;
+                let mut run = |y: &mut cudarc::driver::CudaSlice<u16>| -> R<bool> { g.launch_tc(f, &reduce, v, &dx, &dwb, y, &mut ws, m, n, k) };
+                if !run(&mut y)? { res.push(None); continue; }
                 g.stream.synchronize()?;
                 let h = g.stream.clone_dtoh(&y)?;
                 let e: f64 = pts.iter().zip(&refv).map(|(&(r, c), rv)| (from_bf16(h[r * n + c]) - rv).powi(2)).sum();
@@ -394,7 +427,7 @@ pub fn kernel_info(label: &str) -> R {
     let g = Gpu::new(0)?;
     // (kernel, threads per block, dynamic smem bytes)
     let mut list: Vec<(String, u32, u32)> = vec![
-        ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0),
+        ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0), ("dn_scan_s5".into(), 112, 0), ("dn_scan_s7".into(), 80, 0), ("dn_scan_s8".into(), 64, 0),
         ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 128, crate::model::FA_SMEM as u32),
     ];
     for v in crate::gpu::TC_VARIANTS { list.push((v.name.into(), v.threads() as u32, v.smem() as u32)); }

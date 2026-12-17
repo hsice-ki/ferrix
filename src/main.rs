@@ -256,7 +256,9 @@ fn tuning_json(e: &Engine) -> Value {
     json!({"autotune_ms": e.core.tune_ms,
         "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "n": r.n, "k": r.k, "m_bucket": r.bucket,
             "chosen": r.chosen, "chosen_tflops": r.chosen_tflops, "fell_back_to_baseline": r.fell_back,
-            "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
+            "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+        "scan_choices": e.core.scan_detail.iter().map(|r| json!({"t_bucket": r.bucket, "chosen": r.chosen, "fell_back_to_baseline": r.fell_back,
+            "candidate_ms": r.cands.iter().map(|(n, t)| json!({"kernel": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
 }
 
 /// autotune <model>: run the load-time GEMM tuner, print the whole table, and record it in results/autotune.jsonl.
@@ -271,6 +273,10 @@ fn autotune_cmd(a: &[String]) -> R {
         c.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
         println!("{:<14} {:>6} | {:<18} {:>8.1} | {}", format!("{}x{}", r.n, r.k), r.bucket, r.chosen.trim_start_matches("tc_"), r.chosen_tflops,
             c.iter().take(4).map(|(n, t)| format!("{} {:.3}", n.trim_start_matches("tc_"), t)).collect::<Vec<_>>().join(", "));
+    }
+    println!("dn_scan slicing per prompt-length bucket (kernel: ms): ");
+    for r in &e.core.scan_detail {
+        println!("  T<={:<4} -> {:<11} | {}", r.bucket, r.chosen, r.cands.iter().map(|(n, t)| format!("{n} {t:.3}")).collect::<Vec<_>>().join(", "));
     }
     let mut row = metrics::header(&label, "autotune", &e.core.gpu.info, &e.core.gpu.module_kind);
     row["model"] = json!(dir.file_name().and_then(|s| s.to_str()));
