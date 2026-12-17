@@ -15,7 +15,8 @@ Read `FINDINGS.md` first: it lists the checks every number must pass and the mis
 ```
 bench    <model_dir> --label L [--prompt-tokens P] [-n N] [--reps R]
 gemm-test | deltanet-test | attn-test [--label L]   kernel accuracy (vs f64 host) + timing, random data
-# dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32, FERRIX_DELTANET=seq, FERRIX_ATTN=simple
+gemm-tune [--label L]                      all GEMM tile variants on the prefill shapes: GFLOP/s and accuracy
+# dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32 (CUDA-core kernel) or =tc64 (pin the 64x64x32 tile, no autotune), FERRIX_DELTANET=seq, FERRIX_ATTN=simple
 verify   <model_dir> <ref_dir> [--label L]
 generate <model_dir> --prompt "..." [-n N] [--ctx N] [--profile]
 ```
@@ -28,7 +29,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 
 | field | meaning |
 |---|---|
-| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (prefill chunk), precision, `gemm` (`mma_bf16_64x64x32_s3` or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_bf16_q64k32` or `simple_fp32`) |
+| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (prefill chunk), precision, `gemm` (`mma_bf16_autotuned`, `mma_bf16_64x64x32_s3` when pinned, or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_bf16_q64k32` or `simple_fp32`) |
 | `prefill.ms`, `prefill.tok_s` | wall time from first token in to first generated token out, over R runs (n, mean, min, p50, p90, p99, max). Includes the first argmax and its host sync, i.e. time to first token |
 | `prefill.launches` | kernel launches for the whole prefill |
 | `prefill.host_enqueue_ms`, `decode.host_enqueue_ms` | host time to enqueue the forward pass (launch/scheduling cost on the CPU side), before blocking on the result |
@@ -43,6 +44,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 | `decode.est_bytes_per_tok` | bytes that must move per token: all weight matrices once, the tied lm_head once, recurrent state read+write, KV read at mid context. An estimate from shapes, not a hardware counter |
 | `decode.achieved_gb_s`, `bw_pct_peak` | est_bytes / ms_per_tok, and as a share of the card's peak memory bandwidth |
 | `decode.roofline_ms_per_tok` | est_bytes / peak bandwidth: the fastest a purely bandwidth-bound decode could go |
+| `gemm_tuning` | autotune time in ms and the chosen tile for every (N x K @ M bucket). Compare these between rows: different picks explain different speeds |
 | `memory` | VRAM used after load and after the run (whole GPU, MiB), model load seconds |
 | `profile_run.{prefill,decode}.ops[]` | per op, from CUDA events in a separate profiled pass, prefill and decode kept apart: `calls`, `gpu_ms`, `share_pct`, `avg_us`, `bytes`, `gb_s`, `bw_pct_peak`, `gflop_s`, `fp32_pct_peak` |
 | `gpu` | name, sm, SM count, clocks, bus width, smem, L2, VRAM, `peak_bw_gbs` (2 x mem clock x bus bytes), `peak_fp32_tflops` (SMs x cores/SM x 2 x clock; cuda cores only, tensor cores not counted) |

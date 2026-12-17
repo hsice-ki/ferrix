@@ -99,3 +99,32 @@ Where p512 prefill time goes now (profiled, event-inflated, sum 49.5 ms): GEMMs 
 Why attention was chosen over the larger `in_qkv` GEMM: it had the most recoverable time (988 us/call at 2.2 TFLOP/s against an achievable ~100 us) and grows as O(T^2), so it dominates longer prompts. The GEMMs are at 55-75% of the tensor-core peak and need a tile/arch tuning study (issue #27).
 
 Not measured: context beyond 1160 tokens, decode at long context against llama.cpp, batch above 1, other GPUs.
+
+## 2026-12-17 v4 GEMM tile tuning (git 767e9f0)
+
+Change: the tensor-core GEMM is now a family of 12 tile shapes; at load Ferrix times each on the real prefill shapes and picks the fastest per (N, K, M bucket), cross-checked against the 64x64x32 tile. Final protocol (1 warm-up + 5 runs, 30 s pauses, A-B-A, warm, locked GPU, clean tree, 0 sanity warnings). A = `FERRIX_GEMM=tc64` (pinned 64x64x32_s3), B = autotuned.
+
+| prefill, ms p50 | A1 | B tuned | A2 | gain | B tok/s | llama.cpp tok/s | B vs llama.cpp |
+|---|---|---|---|---|---|---|---|
+| 128 tok | 16.17 | 14.15 | 16.16 | 1.14x | 9043 | 8844 | 1.02x |
+| 512 tok | 49.10 | 42.31 | 49.07 | 1.16x | 12109 | 11154 | 1.09x |
+| 1024 tok | 97.62 | 84.23 | 97.71 | 1.16x | 12141 | 11381 | 1.07x |
+
+Decode unchanged (5.92 / 6.09 / 6.32 ms/tok; llama.cpp 6.60-6.61). Autotune costs 225 ms at load (model load was 0.5 s).
+
+Kernel level (`gemm-tune`, GFLOP/s at M = 512, baseline 64x64x32_s3 to best tile):
+
+| GEMM (N x K) | baseline | best | best tile |
+|---|---|---|---|
+| `in_qkv` 6144x1024 | 13853 | 22439 (+62%) | 128x64x32_s3 |
+| MLP gate/up 3584x1024 | 16594 | 22330 (+35%) | 128x64x32_s3 |
+| `q_proj` 4096x1024 | 15503 | 21173 (+37%) | 128x64x32_s3 |
+| MLP down 1024x3584 | 16889 | 18345 (+9%) | 64x64x32_s4 |
+| `out_proj` 1024x2048 | 16746 | 18129 (+8%) | 64x64x32_s4 |
+| `in_z` 2048x1024 | 19532 | 19532 (0%) | 64x64x32_s3 |
+
+Accuracy: unchanged. All tiles produce bit-identical outputs; model error over the 9 prompts identical to v3 (mean ratio 0.97, median 0.97, max 1.18).
+
+Where p512 prefill time goes now (profiled, event-inflated, sum 43.1 ms, was 49.5): `dn_scan` 12.4%, `in_qkv` 12.1% (8.36 to 5.24 ms), MLP down 11.7%, MLP gate+up 19.0% (10.8 to 8.2 ms), `dn_chunk` 9.2%, `out_proj` 5.1%, `in_z` 4.8%, `lm_head` 3.5%, `lin.conv` 3.4%. The narrow GEMMs (MLP down, `out_proj`, `in_z`, N = 1024-2048) sit at 17.5-18.8 TFLOP/s and DeltaNet (21%) is now the largest group.
+
+Not measured: GPUs other than the RTX 3060 (the autotuner exists for them but has only run here), M below 128 (uses the M = 128 choice), K-split variants.
