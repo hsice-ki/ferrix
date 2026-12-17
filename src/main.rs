@@ -231,7 +231,7 @@ fn bench(a: &[String]) -> R {
         "kernel_ms_sum_per_tok_event_inflated": gpu_dec_per_tok,
         "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
         "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
-    row["gemm_tuning"] = json!({"autotune_ms": e.core.tune_ms, "choices": e.core.tune_log.iter().map(|(k, v)| json!({"shape": k, "tile": v})).collect::<Vec<_>>()});
+    row["gemm_tuning"] = tuning_json(&e);
     row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
     row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
     let warns = metrics::sanity(&row, &info);
@@ -248,6 +248,35 @@ fn bench(a: &[String]) -> R {
     metrics::print_prof(&tbl_pre);
     println!("-- profiled pass: decode ops (whole generation) --");
     metrics::print_prof(&tbl_dec);
+    Ok(())
+}
+
+/// The autotune table as JSON: per (N, K, M bucket) every candidate's time in ms and the pick.
+fn tuning_json(e: &Engine) -> Value {
+    json!({"autotune_ms": e.core.tune_ms,
+        "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "n": r.n, "k": r.k, "m_bucket": r.bucket,
+            "chosen": r.chosen, "chosen_tflops": r.chosen_tflops, "fell_back_to_baseline": r.fell_back,
+            "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
+}
+
+/// autotune <model>: run the load-time GEMM tuner, print the whole table, and record it in results/autotune.jsonl.
+fn autotune_cmd(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let e = Engine::load(&dir, 1024)?;
+    let label = opt(a, "--label").map(String::from).unwrap_or_else(|| format!("{}-{}", e.core.gpu.info.name.replace(' ', "_"), dir.file_name().and_then(|s| s.to_str()).unwrap_or("model")));
+    println!("{} | {} | autotune {:.0} ms", e.core.gpu.info.name, e.core.gpu.module_kind, e.core.tune_ms);
+    println!("{:<14} {:>6} | {:<18} {:>8} | other candidates (ms)", "shape N x K", "M", "chosen", "TFLOP/s");
+    for r in &e.core.tune_detail {
+        let mut c = r.cands.clone();
+        c.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+        println!("{:<14} {:>6} | {:<18} {:>8.1} | {}", format!("{}x{}", r.n, r.k), r.bucket, r.chosen.trim_start_matches("tc_"), r.chosen_tflops,
+            c.iter().take(4).map(|(n, t)| format!("{} {:.3}", n.trim_start_matches("tc_"), t)).collect::<Vec<_>>().join(", "));
+    }
+    let mut row = metrics::header(&label, "autotune", &e.core.gpu.info, &e.core.gpu.module_kind);
+    row["model"] = json!(dir.file_name().and_then(|s| s.to_str()));
+    row["gemm_tuning"] = tuning_json(&e);
+    metrics::append("results/autotune.jsonl", &row)?;
+    println!("recorded in results/autotune.jsonl as '{label}'");
     Ok(())
 }
 
@@ -281,6 +310,7 @@ fn main() -> R {
             Ok(())
         }
         Some("verify") => verify(&a),
+        Some("autotune") => autotune_cmd(&a),
         Some("generate") => generate(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),

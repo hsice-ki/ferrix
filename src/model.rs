@@ -136,9 +136,22 @@ pub struct Core {
     /// autotuned tile choice per (N, K, M bucket) -> index into TC_VARIANTS; unlisted shapes use variant 0
     pub tune: HashMap<(usize, usize, usize), usize>,
     pub tune_log: Vec<(String, String)>,
+    pub tune_detail: Vec<TuneRec>,
     pub tune_ms: f64,
     /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
     pub weight_bytes: u64,
+}
+
+/// One autotune decision: the shape, every candidate's time, and the winner (also written to results/autotune.jsonl).
+#[derive(Clone, Debug)]
+pub struct TuneRec {
+    pub n: usize,
+    pub k: usize,
+    pub bucket: usize,
+    pub cands: Vec<(&'static str, f64)>,
+    pub chosen: &'static str,
+    pub chosen_tflops: f64,
+    pub fell_back: bool,
 }
 
 pub struct Engine {
@@ -272,9 +285,12 @@ impl Engine {
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, tune: HashMap::new(), tune_log: Vec::new(), tune_ms: 0.0, weight_bytes };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, tune: HashMap::new(), tune_log: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes };
         let mut e = Self { core, b, st: sts };
-        if e.core.use_tc && std::env::var("FERRIX_GEMM").map(|v| v == "tc" || v.is_empty()).unwrap_or(true) { e.autotune()?; }
+        if e.core.use_tc && std::env::var("FERRIX_GEMM").map(|v| v == "tc" || v.is_empty()).unwrap_or(true) {
+            e.autotune()?;
+            eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", e.core.tune.len(), e.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), e.core.tune_ms);
+        }
         Ok(e)
     }
 
@@ -325,10 +341,12 @@ impl Engine {
         let mut yref = s.alloc_zeros::<u16>(512 * maxn)?;
         let mut tune = HashMap::new();
         let mut log = Vec::new();
+        let mut detail: Vec<TuneRec> = Vec::new();
         for &(n, k) in &shapes {
             let w = ws.iter().find(|w| w.n == n && w.k == k).unwrap();
             for bucket in [128usize, 256, 512] {
                 let mut best: Option<(usize, f64)> = None;
+                let mut cands: Vec<(&'static str, f64)> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
                     let Some(f) = &c.k.tcv[vi] else { continue };
                     if k % v.bk != 0 || n % 2 != 0 { continue; }
@@ -343,10 +361,12 @@ impl Engine {
                         b.synchronize()?;
                         tmin = tmin.min(a.elapsed_ms(&b)? as f64);
                     }
+                    cands.push((v.name, tmin));
                     if vi == 0 { run(&mut yref)?; }
                     if best.map(|b| tmin < b.1).unwrap_or(true) { best = Some((vi, tmin)); }
                 }
                 let Some((mut vi, t)) = best else { continue };
+                let mut fell_back = false;
                 if vi != 0 {
                     // cross-check the winner against variant 0 on the full output
                     let v = &TC_VARIANTS[vi];
@@ -357,14 +377,16 @@ impl Engine {
                     let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
                     let (mut d, mut nrm) = (0f64, 0f64);
                     for i in 0..bucket * n { let (p, q) = (f32::from_bits((a[i] as u32) << 16) as f64, f32::from_bits((r[i] as u32) << 16) as f64); d += (p - q) * (p - q); nrm += q * q; }
-                    if (d / nrm.max(1e-30)).sqrt() > 3e-3 { eprintln!("autotune: {} disagrees with the baseline tile on {n}x{k}@{bucket}; using the baseline", v.name); vi = 0; }
+                    if (d / nrm.max(1e-30)).sqrt() > 3e-3 { eprintln!("autotune: {} disagrees with the baseline tile on {n}x{k}@{bucket}; using the baseline", v.name); vi = 0; fell_back = true; }
                 }
                 tune.insert((n, k, bucket), vi);
+                detail.push(TuneRec { n, k, bucket, cands, chosen: TC_VARIANTS[vi].name, chosen_tflops: 2.0 * (bucket * n * k) as f64 / (t / 1e3) / 1e12, fell_back });
                 log.push((format!("{n}x{k}@M{bucket}"), format!("{} ({:.1} TFLOP/s)", TC_VARIANTS[vi].name, 2.0 * (bucket * n * k) as f64 / (t / 1e3) / 1e12)));
             }
         }
         self.core.tune = tune;
         self.core.tune_log = log;
+        self.core.tune_detail = detail;
         self.core.tune_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
@@ -407,7 +429,7 @@ impl Engine {
                     let chunked = t > 1 && c.use_chunked;
                     if chunked {
                         // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
-                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 8 + t * lh * LIN_DK * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi))?;
+                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi))?;
                     } else {
                         let blocks = div_ceil(t * cd, 256).min(4096);
                         c.prof.timed(&c.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.conv_silu, (blocks, 1), 256, 0; &b.qkv, &*conv, conv_w, &mut b.conv, &ti, &ci))?;
