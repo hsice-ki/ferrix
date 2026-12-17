@@ -12,6 +12,7 @@ Ferrix is an LLM inference engine written entirely in Rust and CUDA, with zero P
 - Run target: gpu-server (Linux, ssh `gpu-server`), 1x RTX 3060 12 GB, sm_86. Seen 2026-12-17: CUDA 12.9 at `/usr/local/cuda/bin/nvcc` (not on PATH), driver 580, rustup present at `~/.cargo/bin` but no default toolchain set (`rustup default stable` needed).
 - Dev machine: Windows 11. Edit locally, sync with git, build and run on gpu-server.
 - GPUs: NVIDIA only. AMD and Metal are out and will not be added.
+- CUDA: 12.x only (currently 12.9). Never CUDA 13: it drops Pascal (P100, sm_60). Minimum target arch: sm_60. `cudarc` feature stays `cuda-12090`.
 - Interface v1: CLI.
 
 ## Python rule
