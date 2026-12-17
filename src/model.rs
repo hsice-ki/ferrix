@@ -97,7 +97,7 @@ enum LState {
 }
 
 struct Kern {
-    embed: CudaFunction, rmsnorm: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
+    embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
     sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemm_tc: CudaFunction, gemv: CudaFunction,
     conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
@@ -282,7 +282,7 @@ impl Engine {
 
         let g = &gpu;
         let k = Kern {
-            embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
+            embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, add_rms: g.func("add_rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
             deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, reduce: g.func("splitk_reduce")?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
@@ -620,7 +620,8 @@ impl Engine {
             c.prof.timed(&c.gpu, "embed", (t * hd * 4) as u64, 0, || launch!(c.gpu, c.k.embed, (t, 1), 256, 0; &c.embed.buf, &b.tok, &mut b.h, &d))?;
         }
         for (li, (l, ls)) in c.layers.iter().zip(st.iter_mut()).enumerate() {
-            c.rmsnorm("norm.input", &b.h, hd, &mut b.xn, hd, &l.in_norm, t, hd)?;
+            // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
+            if li == 0 { c.rmsnorm("norm.input", &b.h, hd, &mut b.xn, hd, &l.in_norm, t, hd)?; }
             match (&l.mixer, ls) {
                 (Mixer::Linear { qkv, z, b: wb, a: wa, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
                     let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
@@ -682,14 +683,17 @@ impl Engine {
                 }
                 _ => return Err("layer kind / state mismatch".into()),
             }
-            c.add("add.mixer", &mut b.h, &b.tmp, t * hd)?;
-            c.rmsnorm("norm.post", &b.h, hd, &mut b.xn, hd, &l.post_norm, t, hd)?;
+            c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, t, hd)?;
             c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
             c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
             let n = (t * c.cfg.inter) as i64;
             c.prof.timed(&c.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(c.gpu, c.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))?;
             c.gemm("mlp.down", &b.ma, &l.down, &mut b.tmp, t)?;
-            c.add("add.mlp", &mut b.h, &b.tmp, t * hd)?;
+            if li + 1 < c.cfg.layers {
+                c.add_rms("add.mlp+norm.input", &mut b.h, &b.tmp, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;
+            } else {
+                c.add("add.mlp", &mut b.h, &b.tmp, t * hd)?;
+            }
             if let Some(cap) = cap.as_deref_mut() {
                 c.gpu.stream.synchronize()?;
                 let all = c.gpu.stream.clone_dtoh(&b.h)?;
@@ -735,6 +739,13 @@ impl Core {
     fn rmsnorm(&self, name: &'static str, x: &CudaSlice<u16>, xs: usize, y: &mut CudaSlice<u16>, ys: usize, w: &CudaSlice<f32>, rows: usize, d: usize) -> R {
         let (xs, ys, di, eps) = (xs as i64, ys as i64, d as i32, self.cfg.eps);
         self.prof.timed(&self.gpu, name, (rows * d * 4) as u64, 0, || launch!(self.gpu, self.k.rmsnorm, (rows, 1), 256, 0; x, &xs, y, &ys, w, &di, &eps))
+    }
+
+    /// h += x, then xn = rmsnorm(h) in one kernel (bit-identical to `add` followed by `rmsnorm`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_rms(&self, name: &'static str, h: &mut CudaSlice<u16>, x: &CudaSlice<u16>, xn: &mut CudaSlice<u16>, w: &CudaSlice<f32>, rows: usize, d: usize) -> R {
+        let (di, eps) = (d as i32, self.cfg.eps);
+        self.prof.timed(&self.gpu, name, (rows * d * 8) as u64, 0, || launch!(self.gpu, self.k.add_rms, (rows, 1), 256, 0; h, x, xn, w, &di, &eps))
     }
 
     fn add(&self, name: &'static str, h: &mut CudaSlice<u16>, x: &CudaSlice<u16>, n: usize) -> R {
