@@ -149,3 +149,19 @@ Where p512 prefill time goes now (profiled, event-inflated, sum 39.45 ms, was 43
 Cumulative prefill since v0 (tok/s): 128 tokens 1748 to 9754 (5.6x), 512 tokens 2235 to 13289 (5.9x).
 
 Not measured: stall reasons for the scan (Nsight Compute needs counter permission, FINDINGS F22), other GPUs, context above 1160 tokens.
+
+## 2026-12-17 v6 dn_scan slicing variants and split-K GEMM (git 695462b): no end-to-end gain
+
+Tried to fix the two costs the Nsight profile found in `dn_scan` (load imbalance, barriers) and the narrow-GEMM issue #35. Final protocol, A = previous commit's binary (791cdf1), B = 695462b, clean tree, 0 sanity warnings.
+
+| prefill, ms p50 | A1 | B | A2 | gain |
+|---|---|---|---|---|
+| 128 tok | 13.12 | 12.98 | 13.16 | 1.01x |
+| 512 tok | 38.60 | 38.60 | 38.65 | 1.00x |
+
+Decode unchanged. This is a negative result, kept because the machinery is what lets the engine adapt to other GPUs:
+- `dn_scan` with 4 / 5 / 7 / 8 column slices per head (64 / 80 / 112 / 128 blocks) fixes the load imbalance but is slower on the RTX 3060 (T=333: 0.194 / 0.205 / 0.229 / 0.291 ms); the autotuner picks 4 slices everywhere (FINDINGS F24). Barriers were not reduced: the shared-memory budget (3 blocks per SM) does not allow a bigger or double-buffered A tile.
+- 8 split-K GEMM variants (2-4 splits, fixed-order reduction). Narrow GEMMs are L2-bandwidth bound (Nsight: L2 81%); bigger tiles with split-K reach 15.7 TFLOP/s against 17.9 for the plain 64x64 tile and were removed (FINDINGS F25, F26). Split-K wins only at M = 128 (+9% on 1024x3584).
+- Costs: autotune grew from 0.34 s to 0.45 s; split-K results are not bit-identical to the plain tiles (accuracy over 9 prompts: mean ratio 1.00 vs 0.98 before, max 1.29 vs 1.18, inside the known spread, FINDINGS F7).
+
+Where p512 prefill time goes: unchanged from v5 (GEMMs 70%, DeltaNet 21%). The GEMMs are at 88% (wide) and 70% (narrow) of the 3060's bf16 tensor peak (about 25 TFLOP/s), so the remaining prefill headroom is small: roughly 5% on the narrow GEMMs and 1.3-1.5x on `dn_scan` (about 1.5 ms of 39).
