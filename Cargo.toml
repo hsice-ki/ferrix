@@ -1,0 +1,7 @@
+[package]
+name = "ferrix"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cudarc = { version = "0.19.10", features = ["driver", "cuda-12090", "dynamic-linking"] }
