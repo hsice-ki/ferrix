@@ -66,3 +66,36 @@ No accuracy regression. Individual prompts moved by up to 2x in either direction
 Where prefill time goes now (p512, profiled pass, event-inflated, use for ranking): `lin.deltanet` 27%, `lin.in_qkv` 14%, `attn.core` 10%, MLP GEMMs 27% together. GEMMs run 14-19 TFLOP/s. Next target is the sequential DeltaNet kernel (issue #19), then the naive attention kernel.
 
 Not measured: sm_60/70/75 (no such GPU on this host), context above 1100 tokens, batch above 1, the tile-shape space (one tile config only).
+
+## 2026-12-17 v2 chunked DeltaNet prefill (git 6edfdba) and v3 flash attention (git 4a280d6)
+
+Both entries: final protocol (1 warm-up + 5 runs, 30 s pauses, A-B-A, warm, GPU locked, clean tree, 0 sanity warnings). A = old kernel via dev override, B = new kernel.
+
+**v2 chunked DeltaNet** (`dn_prep_qkv`, `dn_chunk`, `dn_scan`; recurrent kernel kept for decode). A = `FERRIX_DELTANET=seq`.
+
+| prefill, ms p50 | A1 | B chunked | A2 | gain |
+|---|---|---|---|---|
+| 128 tok | 17.29 | 16.21 | 17.27 | 1.07x |
+| 512 tok | 59.58 | 53.88 | 59.61 | 1.11x |
+
+The first version (before the cp.async rewrite of the scan) was no faster than the recurrent kernel: 0.89 vs 0.97 ms per layer at T=512 (FINDINGS F11). Now 0.625 ms per layer: `dn_prep` 63 us, `dn_chunk` 219 us, `dn_scan` 297 us per call (profiled, event-inflated).
+Kernel accuracy (`deltanet-test`): output error vs f64 identical to the recurrent kernel (0.00166), state error 1e-7 to 2.5e-6. Model accuracy over 9 prompts: mean error ratio 1.01 (median 0.90, max 1.69) vs 1.11 (1.08, 1.45) for the recurrent kernel.
+
+**v3 flash attention** (`attn_fa`: mma.sync bf16, 64 query rows per block, 32-key tiles, online softmax in fp32, P rounded to bf16 for PV; used for t >= 16 on sm_80+). A = `FERRIX_ATTN=simple`.
+
+| prefill, ms p50 | A1 | B flash | A2 | gain | tok/s (B) | llama.cpp tok/s | B vs llama.cpp |
+|---|---|---|---|---|---|---|---|
+| 128 tok | 16.22 | 15.93 | 16.25 | 1.02x | 8034 | 8844 | 0.91x |
+| 512 tok | 53.87 | 48.66 | 53.97 | 1.11x | 10526 | 11154 | 0.94x |
+| 1024 tok | 119.26 | 96.81 | 119.35 | 1.23x | 10585 | 11381 | 0.93x |
+
+Decode unchanged in all A-B-A rows (5.92 / 6.09 / 6.33 ms/tok at p128 / p512 / p1024; llama.cpp 6.60-6.61). Decode ms/tok grows with context (68% of peak bandwidth at p1024) because the simple attention kernel still serves t = 1.
+Kernel accuracy (`attn-test`, vs f64 on sampled rows): flash 0.0013-0.0022, simple kernel 0.0011-0.0017; flash at T=512 takes 0.121 ms vs 1.08 ms (8.9x, 8.9 TFLOP/s). Model accuracy over 9 prompts: mean ratio 0.97 (median 0.97, max 1.18) vs 1.01 (0.90, 1.69) for the simple kernel.
+
+**Cumulative prefill since v0** (tok/s): 128 tokens 1748 to 8034 (4.6x), 512 tokens 2235 to 10526 (4.7x).
+
+Where p512 prefill time goes now (profiled, event-inflated, sum 49.5 ms): GEMMs 68% (`lin.in_qkv` 17%, MLP gate/up/down 32%, `lin.out_proj` 5%, `lin.in_z` 4%, `attn.q_proj` 3%) at 14-19 TFLOP/s; DeltaNet 21% (`dn_scan` 11%, `dn_chunk` 8%, `dn_prep` 2%); `lin.conv` 3%; `lm_head` 3%; attention 1.3%. The largest single op is the `lin.in_qkv` GEMM (13.9 TFLOP/s, below the 17-19 of the MLP GEMMs).
+
+Why attention was chosen over the larger `in_qkv` GEMM: it had the most recoverable time (988 us/call at 2.2 TFLOP/s against an achievable ~100 us) and grows as O(T^2), so it dominates longer prompts. The GEMMs are at 55-75% of the tensor-core peak and need a tile/arch tuning study (issue #27).
+
+Not measured: context beyond 1160 tokens, decode at long context against llama.cpp, batch above 1, other GPUs.
