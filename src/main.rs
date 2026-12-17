@@ -231,6 +231,7 @@ fn bench(a: &[String]) -> R {
         "kernel_ms_sum_per_tok_event_inflated": gpu_dec_per_tok,
         "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
         "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
+    row["gemm_tuning"] = json!({"autotune_ms": e.core.tune_ms, "choices": e.core.tune_log.iter().map(|(k, v)| json!({"shape": k, "tile": v})).collect::<Vec<_>>()});
     row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
     row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
     let warns = metrics::sanity(&row, &info);
@@ -240,6 +241,7 @@ fn bench(a: &[String]) -> R {
     println!("prefill {p} tok: {:.2} ms mean (p50 {:.2}) = {:.0} tok/s | {pl} launches | host enqueue {:.2} ms | gpu span {:.2} ms | wall-span {:.2} ms", mean(&pre), row["prefill"]["ms"]["p50"].as_f64().unwrap_or(0.0), p as f64 / mean(&pre) * 1e3, mean(&pre_enq), mean(&pre_span), mean(&pre) - mean(&pre_span));
     println!("decode: {dms:.3} ms/tok (p50 {:.3}, p90 {:.3}) = {:.1} tok/s | {dl} launches/tok | host enqueue {:.3} ms | gpu span {:.3} ms | wall-span {:.3} ms", row["decode"]["ms_per_tok"]["p50"].as_f64().unwrap_or(0.0), row["decode"]["ms_per_tok"]["p90"].as_f64().unwrap_or(0.0), 1e3 / dms, mean(&dec_enq), mean(&dec_span), dms - mean(&dec_span));
     println!("decode bw: {gbs:.1} GB/s = {:.1}% of {:.0} GB/s peak | roofline {:.3} ms/tok", 100.0 * gbs / info.peak_bw_gbs, info.peak_bw_gbs, row["decode"]["roofline_ms_per_tok"].as_f64().unwrap());
+    println!("autotune {:.0} ms: {}", e.core.tune_ms, e.core.tune_log.iter().filter(|(k, _)| k.ends_with("M512")).map(|(k, v)| format!("{k} -> {}", v.split(' ').next().unwrap_or(""))).collect::<Vec<_>>().join(", "));
     println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s");
     for w in &warns { println!("SANITY WARNING: {w}"); }
     println!("-- profiled pass: prefill ops --");
@@ -283,6 +285,7 @@ fn main() -> R {
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
+        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune")),
         Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),
         _ => probe(),
     }

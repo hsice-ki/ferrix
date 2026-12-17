@@ -283,3 +283,75 @@ pub fn attn_test(label: &str) -> R {
     println!("{}", if pass_all { "PASS" } else { "FAIL" });
     if pass_all { Ok(()) } else { Err("attn-test failed".into()) }
 }
+
+/// gemm-tune: every tensor-core tile variant on the model's prefill GEMM shapes: accuracy vs f64 and time.
+pub fn gemm_tune(label: &str) -> R {
+    use crate::gpu::TC_VARIANTS;
+    let g = Gpu::new(0)?;
+    if !g.tc_capable() { println!("no tensor-core path on this GPU"); return Ok(()); }
+    let fns = g.load_tc_variants()?;
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    // (op name, N, K): the prefill GEMMs of Qwen3.5-0.8B
+    let ops: [(&str, usize, usize); 6] = [("in_qkv", 6144, 1024), ("mlp gate/up", 3584, 1024), ("mlp down", 1024, 3584), ("in_z", 2048, 1024), ("out_proj", 1024, 2048), ("q_proj", 4096, 1024)];
+    let ms = [128usize, 256, 512];
+    let mut rows = Vec::new();
+    print!("{:<12} {:>4} |", "op", "M");
+    for v in TC_VARIANTS { print!(" {:>9}", v.name.trim_start_matches("tc_")); }
+    println!(" | best");
+    for &(op, n, k) in &ops {
+        for &m in &ms {
+            let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
+            let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
+            let (dx, dw) = (g.stream.clone_htod(&x)?, g.stream.clone_htod(&w)?);
+            let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+            let mut pts: Vec<(usize, usize)> = Vec::new();
+            for r in [0, m - 1, m / 2] { for c in 0..96.min(n) { pts.push((r, c)); } }
+            for _ in 0..256 { pts.push((rng.below(m), rng.below(n))); }
+            let refv: Vec<f64> = pts.iter().map(|&(r, c)| (0..k).map(|i| from_bf16(x[r * k + i]) * from_bf16(w[c * k + i])).sum()).collect();
+            let nr: f64 = refv.iter().map(|v| v * v).sum();
+            let mut base_out: Option<Vec<u16>> = None;
+            let mut res = Vec::new();
+            for (vi, v) in TC_VARIANTS.iter().enumerate() {
+                let Some(f) = &fns[vi] else { res.push(None); continue; };
+                if k % v.bk != 0 { res.push(None); continue; }
+                let mut y = g.stream.alloc_zeros::<u16>(m * n)?;
+                let cfg = cudarc::driver::LaunchConfig { grid_dim: (n.div_ceil(v.bn) as u32, m.div_ceil(v.bm) as u32, 1), block_dim: (v.threads() as u32, 1, 1), shared_mem_bytes: v.smem() as u32 };
+                let run = |y: &mut cudarc::driver::CudaSlice<u16>| -> R {
+                    let mut lb = g.stream.launch_builder(f);
+                    lb.arg(&dx).arg(&dw).arg(y).arg(&mi).arg(&ni).arg(&ki);
+                    unsafe { lb.launch(cfg)?; }
+                    Ok(())
+                };
+                run(&mut y)?;
+                g.stream.synchronize()?;
+                let h = g.stream.clone_dtoh(&y)?;
+                let e: f64 = pts.iter().zip(&refv).map(|(&(r, c), rv)| (from_bf16(h[r * n + c]) - rv).powi(2)).sum();
+                let rel = (e / nr).sqrt();
+                let diff = match &base_out { None => 0.0, Some(b) => b.iter().zip(&h).map(|(a, c)| (from_bf16(*a) - from_bf16(*c)).abs()).fold(0.0, f64::max) };
+                if base_out.is_none() { base_out = Some(h); }
+                for _ in 0..30 { run(&mut y)?; }
+                let a = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                for _ in 0..100 { run(&mut y)?; }
+                let b = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                b.synchronize()?;
+                let ms_ = a.elapsed_ms(&b)? as f64 / 100.0;
+                res.push(Some((ms_, rel, diff)));
+            }
+            let fl = 2.0 * (m * n * k) as f64;
+            let best = res.iter().enumerate().filter_map(|(i, r)| r.map(|r| (i, r.0))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            print!("{:<12} {:>4} |", op, m);
+            for r in &res { match r { Some((t, _, _)) => print!(" {:>9.0}", fl / t / 1e6), None => print!(" {:>9}", "-") } }
+            println!(" | {}", best.map(|(i, _)| TC_VARIANTS[i].name).unwrap_or("-"));
+            let maxrel = res.iter().flatten().map(|r| r.1).fold(0.0, f64::max);
+            let minrel = res.iter().flatten().map(|r| r.1).fold(f64::MAX, f64::min);
+            rows.push(json!({"op": op, "m": m, "n": n, "k": k,
+                "variants": TC_VARIANTS.iter().zip(&res).map(|(v, r)| match r { Some((t, rel, d)) => json!({"name": v.name, "ms": t, "gflop_s": fl / t / 1e6, "rel_l2": rel, "max_abs_vs_first": d}), None => json!({"name": v.name, "skipped": true}) }).collect::<Vec<_>>(),
+                "best": best.map(|(i, _)| TC_VARIANTS[i].name), "rel_l2_min": minrel, "rel_l2_max": maxrel}));
+        }
+    }
+    let mut row = metrics::header(label, "gemm-tune", &g.info, &g.module_kind);
+    row["shapes"] = Value::Array(rows);
+    metrics::append("results/kernels.jsonl", &row)?;
+    println!("(GFLOP/s; accuracy per variant in results/kernels.jsonl)");
+    Ok(())
+}
