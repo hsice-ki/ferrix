@@ -31,6 +31,37 @@ macro_rules! launch {
     }};
 }
 
+/// One member of the tensor-core GEMM tile family (kernel `tc_<bm>x<bn>x<bk>_s<st>` in ferrix.cu).
+#[derive(Clone, Copy, Debug)]
+pub struct TcVariant {
+    pub name: &'static str,
+    pub bm: usize,
+    pub bn: usize,
+    pub bk: usize,
+    pub st: usize,
+    pub wm: usize,
+    pub wn: usize,
+}
+impl TcVariant {
+    pub fn threads(&self) -> usize { 32 * self.wm * self.wn }
+    pub fn smem(&self) -> usize { self.st * (self.bm + self.bn) * (self.bk + 8) * 2 }
+}
+macro_rules! tcv { ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr, $wn:expr) => { TcVariant { name: $n, bm: $bm, bn: $bn, bk: $bk, st: $st, wm: $wm, wn: $wn } }; }
+pub const TC_VARIANTS: &[TcVariant] = &[
+    tcv!("tc_64x64x32_s3", 64, 64, 32, 3, 2, 2),
+    tcv!("tc_64x64x32_s4", 64, 64, 32, 4, 2, 2),
+    tcv!("tc_64x64x64_s3", 64, 64, 64, 3, 2, 2),
+    tcv!("tc_128x64x32_s3", 128, 64, 32, 3, 2, 2),
+    tcv!("tc_64x128x32_s3", 64, 128, 32, 3, 2, 2),
+    tcv!("tc_128x64x64_s3", 128, 64, 64, 3, 2, 2),
+    tcv!("tc_128x128x32_s3", 128, 128, 32, 3, 2, 4),
+    tcv!("tc_128x128x32_s4", 128, 128, 32, 4, 2, 4),
+    tcv!("tc_128x128x64_s2", 128, 128, 64, 2, 2, 4),
+    tcv!("tc_128x256x32_s3", 128, 256, 32, 3, 2, 4),
+    tcv!("tc_256x128x32_s3", 256, 128, 32, 3, 4, 2),
+    tcv!("tc_32x128x32_s4", 32, 128, 32, 4, 1, 4),
+];
+
 #[derive(Clone, Debug)]
 pub struct GpuInfo {
     pub name: String,
@@ -107,6 +138,20 @@ impl Gpu {
     /// The mma kernel only exists in sm_80+ cubins; the compute_60 PTX (JIT) contains an empty stub.
     pub fn tc_capable(&self) -> bool {
         self.info.cc.0 >= 8 && self.module_kind.starts_with("cubin")
+    }
+
+    /// Load every tile variant that fits this GPU's shared memory (opt-in limit), raising each kernel's dynamic smem cap.
+    pub fn load_tc_variants(&self) -> R<Vec<Option<CudaFunction>>> {
+        let optin = self.ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
+        TC_VARIANTS
+            .iter()
+            .map(|v| -> R<Option<CudaFunction>> {
+                if !self.tc_capable() || v.smem() > optin { return Ok(None); }
+                let f = self.func(v.name)?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v.smem() as i32)?;
+                Ok(Some(f))
+            })
+            .collect()
     }
 
     pub fn func(&self, name: &str) -> R<CudaFunction> {
