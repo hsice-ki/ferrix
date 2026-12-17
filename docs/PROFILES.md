@@ -51,3 +51,21 @@ Stall breakdown, warps stalled per issued instruction (sum 3.98 cycles per issue
 4. **Not the limit:** DRAM, L2, shared-memory bank conflicts, global-load latency (7%), divergence (31.98 of 32 active threads).
 
 A balanced kernel with the FMA pipe at 70-80% would run in roughly 40% of the current time; a realistic target with the changes above is 1.3-1.5x on `dn_scan`, about 1.5 ms of the 39 ms p512 prefill.
+
+## tc_64x64x32_s4 on MLP down (N = 1024, K = 3584, M = 512), commit 57c76bd (RTX 3060, sm_86)
+
+Reproduce: `ncu -k regex:"^tc_64x64x32_s4$" -s 1050 -c 1 --set full ... ferrix gemm-tune` (the skip count lands on the MLP-down, M = 512 case; it depends on `gemm-tune`'s launch order).
+
+| metric | value | reading |
+|---|---|---|
+| duration | 305 us at 1.31 GHz | |
+| grid / resident | 128 blocks, 96 registers, 2 blocks per SM (56 slots) | 2.29 waves |
+| L2 cache throughput | 81.2% of peak | **the limit** |
+| DRAM throughput / L2 hit rate | 40.5% / 76.5% | |
+| L1/TEX throughput | 55.5% | |
+| tensor pipe active / hmma instructions | 37.0% / 18.5% of peak | |
+| issue slots busy | 19.6% (no eligible warp 80%) | few warps, long instruction latencies |
+| SM active cycles: avg / min / max | 354K / 275K / 398K | 12% imbalance at the end |
+| top stalls (warps per issue) | math pipe throttle 2.92, wait 2.47, short scoreboard 1.16, long scoreboard 0.88, barrier 0.79 | |
+
+Reading: with 64x64 tiles every output tile re-reads its X and W slabs from L2 (0.031 bytes per FLOP; 128x64 needs 0.023), so L2 bandwidth, not the tensor pipe or DRAM, caps the kernel. Tiles that cut L2 traffic need enough blocks to fill the SMs, which at N = 1024 means split-K, and that did not win (FINDINGS F26).
