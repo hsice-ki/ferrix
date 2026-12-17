@@ -1,0 +1,53 @@
+# Nsight Compute profiles
+
+Hardware-counter profiles of individual kernels. Numbers here come from the GPU, not from our own byte or FLOP estimates, and they supersede those estimates where they disagree. One section per profiled kernel and commit.
+
+How to reproduce (on gpu-server, GPU idle, bounded, under the lock; `-s` skips launches so the capture lands on the T = 512 case of `deltanet-test`):
+
+```
+export CUDA_VISIBLE_DEVICES=<uuid> PATH=/usr/local/cuda/bin:$PATH
+timeout 500 flock -w 120 /tmp/gpu-<uuid>.lock ncu --target-processes all -k regex:dn_scan -s 262 -c 1 \
+  --set full --import-source no -o /tmp/dn_scan_512 -f target/release/ferrix deltanet-test --label ncu
+ncu -i /tmp/dn_scan_512.ncu-rep --page details      # sections
+ncu -i /tmp/dn_scan_512.ncu-rep --page raw | grep smsp__average_warps_issue_stalled   # stall reasons
+```
+
+Notes: ncu locks the SM clock to about 1.3 GHz, so profiled durations are longer than normal runs (343 us here against 255 us unprofiled, same ratio as the clocks). Compare ratios and percentages, not absolute microseconds. The skip count `-s 262` depends on the test's launch order; change it if the test changes.
+
+## dn_scan at T = 512, commit 70b7ba2 (RTX 3060, sm_86)
+
+Launch: grid 64 blocks (16 heads x 4 slices) x 128 threads, 145 registers, 33 KB shared memory, 3 blocks per SM possible (limited equally by registers and shared memory), theoretical occupancy 25%, achieved 19%.
+
+| metric | value | reading |
+|---|---|---|
+| duration / elapsed cycles | 343.7 us / 452K cycles at 1.31 GHz | |
+| SM active cycles: avg / min / max | 370K / 337K / 448K | the busiest SM is active 21% longer than the average: load imbalance (below) |
+| FMA pipe, % of peak when active | 40.2% (33.3% over elapsed time) | the kernel is not FMA-bound |
+| issue slots busy / issued IPC (active) | 57% / 2.29 of 4 | |
+| cycles with no eligible warp | 43% | 2.28 active warps per scheduler, only 0.92 eligible |
+| instructions executed | 23.75M warp instructions, about 62% FFMA and 22% shared-memory loads | |
+| shared-memory load wavefronts / bank conflicts | 5.15M / 8.4K (0.16%) | the swizzle works: no conflicts |
+| DRAM / L2 / L1 throughput | 35.5% / 30.3% / 63.8% of peak | memory is not the limit |
+
+Stall breakdown, warps stalled per issued instruction (sum 3.98 cycles per issue):
+
+| reason | cycles | share | meaning |
+|---|---|---|---|
+| selected (issuing) | 1.00 | 25% | useful |
+| short scoreboard | 0.72 | 18% | waiting on shared-memory loads (LDS) |
+| not selected | 0.60 | 15% | eligible, another warp issued: scheduler contention, harmless |
+| wait | 0.42 | 11% | fixed-latency dependency (FMA to FMA) |
+| barrier | 0.31 | 8% | `__syncthreads` (28 per chunk) |
+| long scoreboard | 0.26 | 7% | global loads (register-staged A tile) |
+| mio throttle | 0.23 | 6% | shared-memory/special-function queue full |
+| dispatch stall | 0.23 | 6% | |
+| math pipe throttle, branch, no instruction, imc miss | 0.08 / 0.04 / 0.08 / 0.02 | 6% | |
+
+### What the profile says
+
+1. **Load imbalance costs about 17-20%.** 64 equal blocks on 28 SMs with 3 resident per SM: 8 SMs hold 3 blocks, 20 hold 2. The busiest SM is active 448K cycles, the average 370K. Perfect balance alone would give about 1.2x.
+2. **Shared-memory latency is the biggest stall** (short scoreboard + mio throttle = 24% of issue cycles), with no bank conflicts. The inner loops load operands and then immediately use them; there is no software pipelining of the loads. Register double-buffering would need roughly 32 more registers (now 145; 3 blocks per SM allows at most 170), so it competes with residency.
+3. **Barriers cost 8%** (2 `__syncthreads` per tile step, 14 steps per chunk). Merging the w and q products into one pass over S would cut the steps from 14 to about 10.
+4. **Not the limit:** DRAM, L2, shared-memory bank conflicts, global-load latency (7%), divergence (31.98 of 32 active threads).
+
+A balanced kernel with the FMA pipe at 70-80% would run in roughly 40% of the current time; a realistic target with the changes above is 1.3-1.5x on `dn_scan`, about 1.5 ms of the 39 ms p512 prefill.
