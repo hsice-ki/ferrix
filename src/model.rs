@@ -97,7 +97,8 @@ enum LState {
 struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
     sigmoid_gate: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemm_tc: CudaFunction, gemv: CudaFunction,
-    conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
+    conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction,
+    dn_prep: CudaFunction, dn_chunk: CudaFunction, dn_scan: CudaFunction, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
 }
 
 struct Bufs {
@@ -106,6 +107,9 @@ struct Bufs {
     dn: CudaSlice<u16>, gn: CudaSlice<u16>,
     qg: CudaSlice<u16>, q: CudaSlice<u16>, kp: CudaSlice<u16>, vp: CudaSlice<u16>, att: CudaSlice<u16>, att2: CudaSlice<u16>,
     mg: CudaSlice<u16>, mu: CudaSlice<u16>, ma: CudaSlice<u16>,
+    // chunked DeltaNet scratch (fp32): q, k, v, u, w [H][TMAX][128]; g, beta, cum [H][TMAX]; Aq [H][chunks][64][64]; clast [H][chunks]
+    dq: CudaSlice<f32>, dk: CudaSlice<f32>, dv: CudaSlice<f32>, du: CudaSlice<f32>, dw: CudaSlice<f32>,
+    dg: CudaSlice<f32>, dbeta: CudaSlice<f32>, dcum: CudaSlice<f32>, daq: CudaSlice<f32>, dcl: CudaSlice<f32>,
     last: CudaSlice<u16>, last_n: CudaSlice<u16>, logits: CudaSlice<u16>, next: CudaSlice<i32>,
 }
 
@@ -121,6 +125,8 @@ pub struct Core {
     pub max_ctx: usize,
     /// prefill GEMM variant: tensor-core mma (sm_80+ cubin only) or the fp32 CUDA-core fallback
     pub use_tc: bool,
+    /// prefill DeltaNet: chunked parallel kernels (t > 1) or the sequential recurrent kernel for every t
+    pub use_chunked: bool,
     /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
     pub weight_bytes: u64,
 }
@@ -146,6 +152,7 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
 }
 
 impl Core {
+    pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
     pub fn gemm_name(&self) -> &'static str { if self.use_tc { "mma_bf16_64x64x32_s3" } else { "fp32_tiled_64x64x16" } }
 }
 
@@ -218,7 +225,7 @@ impl Engine {
             embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn: g.func("attn")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
-            deltanet: g.func("deltanet")?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
+            deltanet: g.func("deltanet")?, dn_prep: g.func("dn_prep_qkv")?, dn_chunk: g.func("dn_chunk")?, dn_scan: g.func("dn_scan")?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
         };
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
@@ -229,6 +236,10 @@ impl Engine {
             qg: z(TMAX * hv * 2)?, q: z(TMAX * hv)?, kp: z(TMAX * cfg.kv_heads * D_HEAD)?, vp: z(TMAX * cfg.kv_heads * D_HEAD)?,
             att: z(TMAX * hv)?, att2: z(TMAX * hv)?,
             mg: z(TMAX * it)?, mu: z(TMAX * it)?, ma: z(TMAX * it)?,
+            dq: s.alloc_zeros::<f32>(lh * TMAX * LIN_DK)?, dk: s.alloc_zeros::<f32>(lh * TMAX * LIN_DK)?, dv: s.alloc_zeros::<f32>(lh * TMAX * LIN_DK)?,
+            du: s.alloc_zeros::<f32>(lh * TMAX * LIN_DK)?, dw: s.alloc_zeros::<f32>(lh * TMAX * LIN_DK)?,
+            dg: s.alloc_zeros::<f32>(lh * TMAX)?, dbeta: s.alloc_zeros::<f32>(lh * TMAX)?, dcum: s.alloc_zeros::<f32>(lh * TMAX)?,
+            daq: s.alloc_zeros::<f32>(lh * TMAX * 64)?, dcl: s.alloc_zeros::<f32>(lh * (TMAX / 64))?,
             last: z(hd)?, last_n: z(hd)?, logits: z(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
         };
         let sts = (0..cfg.layers)
@@ -243,7 +254,8 @@ impl Engine {
         s.synchronize()?;
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true);
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, weight_bytes };
+        let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, weight_bytes };
         Ok(Self { core, b, st: sts })
     }
 
@@ -308,7 +320,15 @@ impl Engine {
                     c.prof.timed(&c.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.conv_silu, (blocks, 1), 256, 0; &b.qkv, &*conv, conv_w, &mut b.conv, &ti, &ci))?;
                     c.prof.timed(&c.gpu, "lin.conv_state", (cd * 12) as u64, 0, || launch!(c.gpu, c.k.conv_state, (div_ceil(cd, 128), 1), 128, 0; &b.qkv, &mut *conv, &ti, &ci))?;
                     let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
-                    c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi))?;
+                    if t > 1 && c.use_chunked {
+                        let nch = div_ceil(t, 64);
+                        let (tf, hf) = (t * lh * LIN_DK, lh);
+                        c.prof.timed(&c.gpu, "lin.dn_prep", (t * cd * 2 + tf * 12) as u64, 0, || launch!(c.gpu, c.k.dn_prep, (t, lh), 128, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi))?;
+                        c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
+                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.dn_scan, (lh, LIN_DK / 32), 128, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
+                    } else {
+                        c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi))?;
+                    }
                     let rows = (t * lh) as i64;
                     let eps = c.cfg.eps;
                     c.prof.timed(&c.gpu, "lin.gated_norm", (t * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(rows as usize, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
