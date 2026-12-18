@@ -513,7 +513,12 @@ pub fn elem_det_test(reps: usize) -> R {
     let dinv = g.stream.clone_htod(&inv)?;
     let rows = (t * heads) as i64;
     let embed_table: Vec<u16> = rnd(&mut rng, 4096 * d);
-    let names = ["rmsnorm", "swiglu", "add", "sigmoid_gate", "rope", "gated_rmsnorm", "add_rmsnorm", "kv_store", "embed", "argmax"];
+    let fq: Vec<f32> = (0..heads * t * 128).map(|_| rng.f()).collect();
+    let fk: Vec<f32> = (0..heads * t * 128).map(|_| rng.f()).collect();
+    let fv: Vec<f32> = (0..heads * t * 128).map(|_| rng.f()).collect();
+    let fg: Vec<f32> = (0..heads * t).map(|_| -0.1 * (rng.f() + 1.0)).collect();
+    let fb: Vec<f32> = (0..heads * t).map(|_| 0.5 * (rng.f() + 1.0)).collect();
+    let names = ["rmsnorm", "swiglu", "add", "sigmoid_gate", "rope", "gated_rmsnorm", "add_rmsnorm", "kv_store", "embed", "argmax", "dn_chunk"];
     let mut bad = 0;
     for name in names {
         let f = g.func(if name == "argmax" { "argmax_bf16" } else { name })?;
@@ -585,6 +590,23 @@ pub fn elem_det_test(reps: usize) -> R {
                     launch!(g, f, (1, 1), 1024, 0; &dx, &nn, &mut o)?;
                     let v = g.stream.clone_dtoh(&o)?;
                     hist(&v.iter().map(|&x| x as u16).collect::<Vec<u16>>())
+                }
+                "dn_chunk" => {
+                    let nch = t.div_ceil(64);
+                    let (dq, dk, dv) = (g.stream.clone_htod(&fq)?, g.stream.clone_htod(&fk)?, g.stream.clone_htod(&fv)?);
+                    let (dg, db) = (g.stream.clone_htod(&fg)?, g.stream.clone_htod(&fb)?);
+                    let mut du = g.stream.alloc_zeros::<f32>(heads * t * 128)?;
+                    let mut dw = g.stream.alloc_zeros::<f32>(heads * t * 128)?;
+                    let mut daq = g.stream.alloc_zeros::<f32>(heads * nch * 64 * 64)?;
+                    let mut dcum = g.stream.alloc_zeros::<f32>(heads * t)?;
+                    let mut dcl = g.stream.alloc_zeros::<f32>(heads * nch)?;
+                    let (ti2, hi2) = (t as i32, heads as i32);
+                    launch!(g, f, (heads, nch), 128, 0; &dq, &dk, &dv, &dg, &db, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ti2, &hi2)?;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    for buf in [g.stream.clone_dtoh(&du)?, g.stream.clone_dtoh(&dw)?, g.stream.clone_dtoh(&daq)?, g.stream.clone_dtoh(&dcum)?, g.stream.clone_dtoh(&dcl)?] {
+                        for x in buf { h.write_u32(x.to_bits()); }
+                    }
+                    h.finish()
                 }
                 _ => {
                     let dx = g.stream.clone_htod(&x0)?;
