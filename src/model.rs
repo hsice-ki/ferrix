@@ -85,6 +85,12 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo) -> Option<std::path::PathBuf> {
     Some(base.join("tune").join(format!("{name}-{}sm-cc{}{}-{:016x}.json", info.sms, info.cc.0, info.cc.1, h.finish())))
 }
 
+/// Fingerprint stored in a tuning cache file's first row (issue #36 guard), if present.
+fn cache_fingerprint(p: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(p).ok()?;
+    serde_json::from_str::<Value>(text.lines().next()?).ok()?["fingerprint"].as_str().map(String::from)
+}
+
 /// bf16 weight matrix [n, k] row-major, raw bits on device.
 pub struct W {
     pub buf: CudaSlice<u8>,
@@ -344,10 +350,18 @@ impl Engine {
             }
             // Per-GPU cache (issue #36): a card + kernel build seen before replays its table, no timing.
             let cache = tune_cache_path(&e.core.gpu.info);
+            // Guard: a cached table is replayed only if a fixed forward reproduces the fingerprint stored with it.
+            // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
             if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
+                let stored = cache_fingerprint(p);
                 e.load_tuning(&p.to_string_lossy())?;
-                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing; delete it to re-tune)", p.display());
-                return Ok(e);
+                let now = format!("{:016x}", e.fingerprint()?);
+                if stored.as_deref() == Some(now.as_str()) {
+                    eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} matches; delete it to re-tune)", p.display());
+                    return Ok(e);
+                }
+                eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}); re-tuning", p.display());
+                e.clear_tuning();
             }
             e.autotune()?;
             if e.core.use_chunked { e.autotune_scan()?; }
@@ -355,6 +369,7 @@ impl Engine {
             if let Some(p) = cache {
                 let mut row = crate::metrics::header("cache", "autotune", &e.core.gpu.info, &e.core.gpu.module_kind);
                 row["gemm_tuning"] = crate::tuning_json(&e);
+                row["fingerprint"] = Value::from(format!("{:016x}", e.fingerprint()?));
                 if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
                 std::fs::write(&p, format!("{row}\n"))?;
             }
@@ -383,6 +398,25 @@ impl Engine {
         let state = nlin * 2 * (c.lin_heads * LIN_DK * LIN_DK * 4) as u64;
         let kv = natt * 2 * (c.kv_heads * ctx * D_HEAD * 2) as u64;
         self.core.weight_bytes + state + kv
+    }
+
+    /// Hash of the logits of a fixed 16-token forward under the current kernel picks (issue #36 cache guard).
+    pub fn fingerprint(&mut self) -> R<u64> {
+        use std::hash::Hasher;
+        let toks: Vec<u32> = (0..16u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        self.reset()?;
+        self.forward(&toks, 0, true, None)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for x in self.read_logits()? { h.write_u32(x.to_bits()); }
+        self.reset()?;
+        Ok(h.finish())
+    }
+
+    /// Drop every tuning pick so a fresh autotune starts clean.
+    fn clear_tuning(&mut self) {
+        let c = &mut self.core;
+        c.tune.clear(); c.tune_log.clear(); c.tune_detail.clear(); c.scan_pick.clear(); c.scan_detail.clear();
+        c.gemv_pick.clear(); c.gemv_detail.clear(); c.tune_ms = 0.0;
     }
 
     /// Replay a recorded tuning table (a `kind: autotune` row of results/autotune.jsonl for this GPU) instead of timing anything.
