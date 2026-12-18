@@ -714,7 +714,17 @@ impl Engine {
             c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
             let n = (t * c.cfg.inter) as i64;
             c.prof.timed(&c.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(c.gpu, c.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))?;
+            if li == 0 && std::env::var_os("FERRIX_DBG").is_some() {  // debug (issue #51)
+                c.gpu.stream.synchronize()?;
+                let st = c.gpu.stream.clone();
+                eprintln!("DBGM pre-down ma={:016x} mg={:016x} mu={:016x}", dbg_hash(&st, &b.ma)?, dbg_hash(&st, &b.mg)?, dbg_hash(&st, &b.mu)?);
+            }
             c.gemm("mlp.down", &b.ma, &l.down, &mut b.tmp, t)?;
+            if li == 0 && std::env::var_os("FERRIX_DBG").is_some() {
+                c.gpu.stream.synchronize()?;
+                let st = c.gpu.stream.clone();
+                eprintln!("DBGM post-down tmp={:016x}", dbg_hash(&st, &b.tmp)?);
+            }
             if li + 1 < c.cfg.layers {
                 c.add_rms("add.mlp+norm.input", &mut b.h, &b.tmp, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;
             } else {
