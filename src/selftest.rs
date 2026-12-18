@@ -382,6 +382,7 @@ pub fn gemm_tune(label: &str) -> R {
             let mut res = Vec::new();
             let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
             let reduce = g.func("splitk_reduce")?;
+    let tcf = g.load_tc_variants()?;
             let wbytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
             let dwb = g.stream.clone_htod(&wbytes)?;
             for (vi, v) in TC_VARIANTS.iter().enumerate() {
@@ -448,5 +449,42 @@ pub fn kernel_info(label: &str) -> R {
     let mut row = metrics::header(label, "kernel-info", &g.info, &g.module_kind);
     row["kernels"] = Value::Array(rows);
     metrics::append("results/kernels.jsonl", &row)?;
+    Ok(())
+}
+
+/// det-test (issue #51): run each tensor-core GEMM variant on fixed inputs many times and count distinct output hashes.
+/// Any count above 1 means a kernel is nondeterministic on its own.
+pub fn det_test(reps: usize) -> R {
+    use std::hash::Hasher;
+    let g = Gpu::select()?;
+    if !g.tc_capable() { println!("tensor-core path not available: nothing to test"); return Ok(()); }
+    let reduce = g.func("splitk_reduce")?;
+    let tcf = g.load_tc_variants()?;
+    let mut rng = Rng(0x51D1_0000_0001);
+    let shapes: [(usize, usize, usize); 3] = [(5, 1024, 2048), (5, 6144, 1024), (5, 1024, 3584)];
+    for &(m, n, k) in &shapes {
+        let x: Vec<u16> = (0..m * k).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let w: Vec<u16> = (0..n * k).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let wb: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dx = g.stream.clone_htod(&x)?;
+        let dw = g.stream.clone_htod(&wb)?;
+        for (vi, v) in TC_VARIANTS.iter().enumerate() {
+            let Some(f) = tcf[vi].as_ref() else { continue };
+            let mut ws = g.stream.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?;
+            let mut hashes = std::collections::BTreeMap::<u64, usize>::new();
+            for _ in 0..reps {
+                let mut y = g.stream.alloc_zeros::<u16>(m * n)?;
+                if !g.launch_tc(f, &reduce, v, &dx, &dw, &mut y, &mut ws, m, n, k)? { break; }
+                g.stream.synchronize()?;
+                let host = g.stream.clone_dtoh(&y)?;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for e in &host { h.write_u16(*e); }
+                *hashes.entry(h.finish()).or_default() += 1;
+            }
+            if hashes.is_empty() { continue; }
+            println!("M={m:<3} N={n:<5} K={k:<5} {:<22} {} distinct output(s) over {reps} runs {}", v.name, hashes.len(),
+                     if hashes.len() > 1 { "<-- NONDETERMINISTIC" } else { "" });
+        }
+    }
     Ok(())
 }
