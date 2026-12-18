@@ -82,3 +82,6 @@ Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 
 2. If decode got slower, `profile_run.ops` shows which op's `avg_us` or `bw_pct_peak` moved. If the ops did not move but wall did, look at `launches_per_tok` and `gpu_ms_sum` vs wall (launch gaps).
 3. Run `gemm-test` for the kernel, then `verify` on at least the 9 reference prompts (`eval/compare.py agg`) after any kernel change; one prompt is not enough (FINDINGS F7).
 4. Run `verify` after any kernel change. A layer whose `ours_vs_fp32` rises above `hfbf16_vs_fp32` points at the first broken kernel.
+
+## Regression gate (`eval/regress.py`, issue #29)
+`python eval/regress.py <candidate_label> <baseline_label> [--tol 0.03]` compares prefill p50 ms and decode ms/token p50 of two bench rows. It exits 1 if the candidate is more than `tol` slower, and refuses rows from a dirty tree or with sanity warnings. Tests: same row vs itself passes; `--tol -0.5` fails (exit 1); unknown label fails; dirty row refused (`v8-B-new-p128`).
