@@ -84,4 +84,5 @@ Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 
 4. Run `verify` after any kernel change. A layer whose `ours_vs_fp32` rises above `hfbf16_vs_fp32` points at the first broken kernel.
 
 ## Regression gate (`eval/regress.py`, issue #29)
-`python eval/regress.py <candidate_label> <baseline_label> [--tol 0.03]` compares prefill p50 ms and decode ms/token p50 of two bench rows. It exits 1 if the candidate is more than `tol` slower, and refuses rows from a dirty tree or with sanity warnings. Tests: same row vs itself passes; `--tol -0.5` fails (exit 1); unknown label fails; dirty row refused (`v8-B-new-p128`).
+`python eval/regress.py <candidate_label> <baseline_label> [--tol 0.03]` compares prefill p50 ms and decode ms/token p50 of two bench rows. It exits 1 if the candidate is more than `tol` slower, and refuses rows from a dirty tree or with sanity warnings. Accuracy mode: `python eval/regress.py --acc <tag> <base_tag> [--acc-tol 0.10]` checks the 9 prompt rows; WORSE if rel L2 grows past tol or greedy prefix shrinks; CHANGED if the greedy prefix moves either way (review, #50). Tested on real rows: scan-b build 2839989 vs a81c411 flags p6 CHANGED (32 vs 6).
+Tests: same row vs itself passes; `--tol -0.5` fails (exit 1); unknown label fails; dirty row refused (`v8-B-new-p128`).
