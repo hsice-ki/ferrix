@@ -257,6 +257,11 @@ pub struct Prof {
 impl Prof {
     pub fn timed<T>(&self, gpu: &Gpu, name: &'static str, bytes: u64, flops: u64, f: impl FnOnce() -> R<T>) -> R<T> {
         self.launches.set(self.launches.get() + 1);
+        if std::env::var_os("FERRIX_SYNC_EACH").is_some() {  // debug (issue #51): wait after every op
+            let r = f()?;
+            gpu.stream.synchronize()?;
+            return Ok(r);
+        }
         if !self.on.get() {
             return f();
         }
