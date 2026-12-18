@@ -1084,7 +1084,7 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
 }
 
 #define SCAN_VARIANT(NAME, NS)                                                                                       \
-    extern "C" __global__ void __launch_bounds__(8 * scan_mw(NS)) NAME(                                               \
+    extern "C" __global__ void __launch_bounds__(8 * scan_mw(NS), 3) NAME(                                               \
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ u,                    \
         const float* __restrict__ w, const float* __restrict__ Aq, const float* __restrict__ cumo,                  \
         const float* __restrict__ clast, float* __restrict__ S, bf16* __restrict__ out, int T, int H) {            \
