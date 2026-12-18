@@ -671,7 +671,7 @@ pub fn elem_det_test(reps: usize) -> R {
 
 /// repeat-forward <model> <ref_dir> --n N: load once, run the same prompt N times in this process (reset + full prefill),
 /// hash the logits bits. Separates in-process nondeterminism (buffer reuse across runs) from per-process effects (issue #51).
-pub fn repeat_forward(model: &std::path::Path, refd: &str, n: usize) -> R {
+pub fn repeat_forward(model: &std::path::Path, refd: &str, n: usize, cap: bool) -> R {
     use std::hash::Hasher;
     let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(format!("{refd}/ids.json"))?)?;
     let t = ids.len();
@@ -679,7 +679,8 @@ pub fn repeat_forward(model: &std::path::Path, refd: &str, n: usize) -> R {
     let mut hs = std::collections::BTreeMap::new();
     for _ in 0..n {
         e.reset()?;
-        e.forward(&ids, 0, true, None)?;
+        let mut c = Vec::new();
+        e.forward(&ids, 0, true, if cap { Some(&mut c) } else { None })?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for x in e.read_logits()? { h.write_u32(x.to_bits()); }
         *hs.entry(h.finish()).or_insert(0usize) += 1;
