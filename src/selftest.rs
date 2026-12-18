@@ -676,6 +676,7 @@ pub fn repeat_forward(model: &std::path::Path, refd: &str, n: usize, cap: bool) 
     let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(format!("{refd}/ids.json"))?)?;
     let t = ids.len();
     let mut e = crate::model::Engine::load(model, (t + 64).max(256))?;
+    if std::env::var_os("FERRIX_WARM").is_some() { e.reset()?; e.forward(&ids[..8.min(t)], 0, false, None)?; e.reset()?; }  // debug: warm-up forward before measuring (issue #51)
     let mut hs = std::collections::BTreeMap::new();
     for _ in 0..n {
         e.reset()?;
