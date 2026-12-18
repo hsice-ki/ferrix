@@ -84,8 +84,8 @@ pub const GEMV_VARIANTS: &[(&str, usize, usize, usize)] = &[
     ("gv_w8_r1_k14", 8, 1, 14), ("gv_w4_r1_k14", 4, 1, 14),
 ];
 
-/// dn_scan variants: kernel name, column slices per head, threads per block (4 x widest slice).
-pub const SCAN_VARIANTS: &[(&str, usize, usize)] = &[("dn_scan", 4, 128), ("dn_scan_s5", 5, 112), ("dn_scan_s7", 7, 80), ("dn_scan_s8", 8, 64)];
+/// dn_scan variants: kernel name, column slices per head, threads per block (8 x widest slice).
+pub const SCAN_VARIANTS: &[(&str, usize, usize)] = &[("dn_scan", 4, 256), ("dn_scan_s5", 5, 224), ("dn_scan_s7", 7, 160), ("dn_scan_s8", 8, 128)];
 
 #[derive(Clone, Debug)]
 pub struct GpuInfo {
