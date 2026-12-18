@@ -594,11 +594,14 @@ impl Engine {
         Ok(())
     }
 
+    // The host copy must wait for the GPU: forward() only enqueues work (issue #51).
     pub fn read_token(&self) -> R<u32> {
+        self.core.gpu.stream.synchronize()?;
         Ok(self.core.gpu.stream.clone_dtoh(&self.b.next)?[0] as u32)
     }
 
     pub fn read_logits(&self) -> R<Vec<f32>> {
+        self.core.gpu.stream.synchronize()?;
         Ok(self.core.gpu.stream.clone_dtoh(&self.b.logits)?.into_iter().map(|u| f32::from_bits((u as u32) << 16)).collect())
     }
 
