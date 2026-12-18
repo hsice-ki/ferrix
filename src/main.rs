@@ -373,7 +373,7 @@ fn main() -> R {
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("det-test") => selftest::det_test(opt(&a, "--reps").and_then(|v| v.parse().ok()).unwrap_or(30)),
         Some("elem-det") => selftest::elem_det_test(opt(&a, "--reps").and_then(|v| v.parse().ok()).unwrap_or(30)),
-        Some("repeat-forward") => selftest::repeat_forward(&PathBuf::from(&a[1]), &a[2], opt(&a, "--n").and_then(|v| v.parse().ok()).unwrap_or(10)),
+        Some("repeat-forward") => selftest::repeat_forward(&PathBuf::from(&a[1]), &a[2], opt(&a, "--n").and_then(|v| v.parse().ok()).unwrap_or(10), a.iter().any(|x| x == "--cap")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
         Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune")),
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),
