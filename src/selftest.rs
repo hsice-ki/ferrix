@@ -488,3 +488,81 @@ pub fn det_test(reps: usize) -> R {
     }
     Ok(())
 }
+
+/// elem-det: run each elementwise / norm / rope / argmax kernel `reps` times on the same inputs (fresh outputs,
+/// no syncs between reps beyond the readback) and count distinct output hashes. Any kernel with >1 hash is nondeterministic.
+pub fn elem_det_test(reps: usize) -> R {
+    use std::hash::Hasher;
+    let g = Gpu::select()?;
+    let mut rng = Rng(0x2545F4914F6CDD1D);
+    let (t, heads, d) = (64usize, 8usize, 256usize);
+    let n = t * heads * d;
+    let hist = |v: &[u16]| { let mut h = std::collections::hash_map::DefaultHasher::new(); for x in v { h.write_u16(*x); } h.finish() };
+    let rnd = |rng: &mut Rng, len: usize| -> Vec<u16> { (0..len).map(|_| to_bf16(rng.f())).collect() };
+    let x0 = rnd(&mut rng, n);
+    let z0 = rnd(&mut rng, n);
+    let g0 = rnd(&mut rng, n);
+    let u0 = rnd(&mut rng, n);
+    let qg0 = rnd(&mut rng, t * heads * 512);
+    let w: Vec<f32> = (0..d).map(|_| rng.f() * 0.1).collect();
+    let inv: Vec<f32> = (0..d / 2).map(|i| 1.0 / 1e6f32.powf(i as f32 / 128.0)).collect();
+    let (di, ni) = (d as i32, n as i64);
+    let (hi, th, rot) = (heads as i32, 0i32, 64i32);
+    let eps = 1e-6f32;
+    let dw = g.stream.clone_htod(&w)?;
+    let dinv = g.stream.clone_htod(&inv)?;
+    let rows = (t * heads) as i64;
+    let names = ["rmsnorm", "swiglu", "add", "sigmoid_gate", "rope", "gated_rmsnorm"];
+    let mut bad = 0;
+    for name in names {
+        let f = g.func(name)?;
+        let mut hs = std::collections::BTreeMap::new();
+        for _ in 0..reps {
+            let out_hash = match name {
+                "rmsnorm" => {
+                    let dx = g.stream.clone_htod(&x0)?;
+                    let mut y = g.stream.alloc_zeros::<u16>(n)?;
+                    let (xs, ys) = (d as i64, d as i64);
+                    launch!(g, f, (t * heads, 1), 256, 0; &dx, &xs, &mut y, &ys, &dw, &di, &eps)?;
+                    hist(&g.stream.clone_dtoh(&y)?)
+                }
+                "swiglu" => {
+                    let (dg, du) = (g.stream.clone_htod(&g0)?, g.stream.clone_htod(&u0)?);
+                    let mut o = g.stream.alloc_zeros::<u16>(n)?;
+                    launch!(g, f, (n.div_ceil(256).min(4096), 1), 256, 0; &dg, &du, &mut o, &ni)?;
+                    hist(&g.stream.clone_dtoh(&o)?)
+                }
+                "add" => {
+                    let mut dh = g.stream.clone_htod(&x0)?;
+                    let dx = g.stream.clone_htod(&u0)?;
+                    launch!(g, f, (n.div_ceil(256).min(4096), 1), 256, 0; &mut dh, &dx, &ni)?;
+                    hist(&g.stream.clone_dtoh(&dh)?)
+                }
+                "sigmoid_gate" => {
+                    let (da, dq) = (g.stream.clone_htod(&x0)?, g.stream.clone_htod(&qg0)?);
+                    let mut o = g.stream.alloc_zeros::<u16>(n)?;
+                    launch!(g, f, (t, 1), 256, 0; &da, &dq, &mut o, &hi)?;
+                    hist(&g.stream.clone_dtoh(&o)?)
+                }
+                "rope" => {
+                    let mut dx = g.stream.clone_htod(&x0)?;
+                    launch!(g, f, (t * heads, 1), 32, 0; &mut dx, &hi, &th, &dinv, &rot)?;
+                    hist(&g.stream.clone_dtoh(&dx)?)
+                }
+                _ => {
+                    let dx = g.stream.clone_htod(&x0)?;
+                    let dz = g.stream.clone_htod(&z0)?;
+                    let mut o = g.stream.alloc_zeros::<u16>(n)?;
+                    launch!(g, f, ((rows as usize).div_ceil(8), 1), 256, 0; &dx, &dz, &dw, &mut o, &rows, &eps)?;
+                    hist(&g.stream.clone_dtoh(&o)?)
+                }
+            };
+            *hs.entry(out_hash).or_insert(0usize) += 1;
+        }
+        println!("{name:<16} distinct={} counts={:?}", hs.len(), hs.values().collect::<Vec<_>>());
+        if hs.len() > 1 { bad += 1; }
+    }
+    println!("elem-det: {} of {} kernels nondeterministic over {reps} reps", bad, names.len());
+    Ok(())
+}
+
