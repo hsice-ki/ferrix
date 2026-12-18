@@ -512,7 +512,7 @@ pub fn elem_det_test(reps: usize) -> R {
     let dw = g.stream.clone_htod(&w)?;
     let dinv = g.stream.clone_htod(&inv)?;
     let rows = (t * heads) as i64;
-    let names = ["rmsnorm", "swiglu", "add", "sigmoid_gate", "rope", "gated_rmsnorm"];
+    let names = ["rmsnorm", "swiglu", "add", "sigmoid_gate", "rope", "gated_rmsnorm", "add_rmsnorm", "kv_store", "embed", "argmax"];
     let mut bad = 0;
     for name in names {
         let f = g.func(name)?;
@@ -548,6 +548,42 @@ pub fn elem_det_test(reps: usize) -> R {
                     let mut dx = g.stream.clone_htod(&x0)?;
                     launch!(g, f, (t * heads, 1), 32, 0; &mut dx, &hi, &th, &dinv, &rot)?;
                     hist(&g.stream.clone_dtoh(&dx)?)
+                }
+                "add_rmsnorm" => {
+                    let mut dh = g.stream.clone_htod(&x0)?;
+                    let dx = g.stream.clone_htod(&u0)?;
+                    let mut y = g.stream.alloc_zeros::<u16>(n)?;
+                    launch!(g, f, (t * heads, 1), 256, 0; &mut dh, &dx, &mut y, &dw, &di, &eps)?;
+                    hist(&g.stream.clone_dtoh(&y)?)
+                }
+                "kv_store" => {
+                    let (dk, dv) = (g.stream.clone_htod(&x0)?, g.stream.clone_htod(&u0)?);
+                    let mut kc = g.stream.alloc_zeros::<u16>(heads * t * d)?;
+                    let mut vc = g.stream.alloc_zeros::<u16>(heads * t * d)?;
+                    let (p0, ml) = (0i32, t as i32);
+                    launch!(g, f, (t, heads), 256, 0; &dk, &dv, &mut kc, &mut vc, &p0, &ml, &hi)?;
+                    let mut h = hist(&g.stream.clone_dtoh(&kc)?);
+                    h ^= hist(&g.stream.clone_dtoh(&vc)?);
+                    h
+                }
+                "embed" => {
+                    let vocab = 4096usize;
+                    let table: Vec<u16> = rnd(&mut rng, vocab * d);
+                    let dt = g.stream.clone_htod(&table)?;
+                    let toks: Vec<i32> = (0..t).map(|i| ((i * 37) % vocab) as i32).collect();
+                    let dtok = g.stream.clone_htod(&toks)?;
+                    let mut o = g.stream.alloc_zeros::<u16>(t * d)?;
+                    let di2 = d as i32;
+                    launch!(g, f, (t, 1), 256, 0; &dt, &dtok, &mut o, &di2)?;
+                    hist(&g.stream.clone_dtoh(&o)?)
+                }
+                "argmax" => {
+                    let dx = g.stream.clone_htod(&x0)?;
+                    let mut o = g.stream.alloc_zeros::<i32>(1)?;
+                    let nn = n as i32;
+                    launch!(g, f, (1, 1), 1024, 0; &dx, &nn, &mut o)?;
+                    let v = g.stream.clone_dtoh(&o)?;
+                    hist(&v.iter().map(|&x| x as u16).collect::<Vec<u16>>())
                 }
                 _ => {
                     let dx = g.stream.clone_htod(&x0)?;
