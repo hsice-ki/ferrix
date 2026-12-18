@@ -70,6 +70,17 @@ impl Cfg {
     fn conv_dim(&self) -> usize { 3 * self.lin_heads * LIN_DK }
 }
 
+/// debug hash of a device buffer (issue #51)
+fn dbg_hash<T: cudarc::driver::DeviceRepr>(st: &std::sync::Arc<cudarc::driver::CudaStream>, v: &CudaSlice<T>) -> R<u64> {
+    use std::hash::Hasher;
+    let host = st.clone_dtoh(v)?;
+    let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, host.len() * std::mem::size_of::<T>()) };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(bytes);
+    Ok(h.finish())
+}
+fn dbg_hash_u8(st: &std::sync::Arc<cudarc::driver::CudaStream>, v: &CudaSlice<u8>) -> R<u64> { dbg_hash(st, v) }
+
 /// bf16 weight matrix [n, k] row-major, raw bits on device.
 pub struct W {
     pub buf: CudaSlice<u8>,
