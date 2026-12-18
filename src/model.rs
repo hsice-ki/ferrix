@@ -637,6 +637,11 @@ impl Engine {
                 (Mixer::Linear { qkv, z, b: wb, a: wa, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
                     let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
                     c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
+                    if std::env::var_os("FERRIX_DBG").is_some() {  // debug (issue #51)
+                        c.gpu.stream.synchronize()?;
+                        let st = c.gpu.stream.clone();
+                        eprintln!("DBGQ L{li} xn={:016x} qkv={:016x} wqkv={:016x}", dbg_hash(&st, &b.xn)?, dbg_hash(&st, &b.qkv)?, dbg_hash_u8(&st, &qkv.buf)?);
+                    }
                     c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
                     c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
                     c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
