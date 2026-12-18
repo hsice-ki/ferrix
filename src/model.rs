@@ -9,8 +9,8 @@ use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Ins
 pub const TMAX: usize = 512;
 const D_HEAD: usize = 256;
 const LIN_DK: usize = 128;
-/// dynamic smem of attn_fa: (64 q rows + 32 k + 32 v) x 264 x 2 bytes
-pub const FA_SMEM: usize = (64 + 32 + 32) * 264 * 2;
+/// dynamic smem of attn_fa: 32 k + 32 v rows x 264 x 2 bytes (Q lives in registers)
+pub const FA_SMEM: usize = (32 + 32) * 264 * 2;
 
 #[derive(Debug, Clone)]
 pub struct Cfg {
@@ -207,7 +207,7 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
 
 impl Core {
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
-    pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_bf16_q64k32" } else { "simple_fp32" } }
+    pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_bf16_gqa_q32k32" } else { "simple_fp32" } }
     pub fn gemm_name(&self) -> &'static str {
         if !self.use_tc { "fp32_tiled_64x64x16" } else if self.tune.is_empty() { "mma_bf16_64x64x32_s3" } else { "mma_bf16_autotuned" }
     }
@@ -672,9 +672,9 @@ impl Engine {
                     let ctxlen = pos0 + t;
                     // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
                     let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
-                    if t >= 16 && c.use_tc && c.use_fa {
+                    if t >= 16 && c.use_tc && c.use_fa && nh == 4 * kvh {
                         let ti = t as i32;
-                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * t * nh * ctxlen * D_HEAD / 2) as u64, || launch!(c.gpu, c.k.attn_fa, (div_ceil(t, 64), nh), 128, FA_SMEM; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &ti, &nhi, &kvhi, &scale))?;
+                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * t * nh * ctxlen * D_HEAD / 2) as u64, || launch!(c.gpu, c.k.attn_fa, (div_ceil(t, 32), kvh), 256, FA_SMEM; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &ti, &nhi, &kvhi, &scale))?;
                     } else {
                         c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &scale))?;
                     }
