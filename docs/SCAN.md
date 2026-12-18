@@ -40,7 +40,7 @@ Branch `scan-b-256`. Each thread owns 2 rows x 4 cols; k order per element uncha
 | | base (128 thr, 4x4) | B, default bounds | B, minBlocks 3 |
 |---|---|---|---|
 | dn_scan per call, T=512 (single run) | 237 us | 322 us | 304 us |
-| registers / spill | 80 / 0 (approx.) | 85 / 0 | 80 / 16 B |
+| registers / spill | not measured | 85 / 0 | 80 / 16 B |
 | blocks per SM | 3 | 2 | 3 |
 | `deltanet-test` | PASS | PASS | PASS |
 
