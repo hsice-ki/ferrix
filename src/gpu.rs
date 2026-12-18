@@ -123,6 +123,25 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// Open the device named by FERRIX_GPU: unset = 0, digits = index, "GPU-<uuid>" = UUID (as nvidia-smi prints it).
+    pub fn select() -> R<Self> {
+        use cudarc::driver::{result::device, CudaContext};
+        let sel = std::env::var("FERRIX_GPU").unwrap_or_else(|_| "0".into());
+        let n = CudaContext::device_count()? as usize;
+        if let Ok(i) = sel.parse::<usize>() {
+            if i < n { return Self::new(i); }
+            return Err(format!("FERRIX_GPU={sel}: only {n} CUDA device(s) present").into());
+        }
+        let want: String = sel.trim_start_matches("GPU-").replace('-', "").to_ascii_lowercase();
+        let mut seen = Vec::new();
+        for i in 0..n {
+            let u = device::get_uuid(device::get(i as i32)?)?;
+            let hex: String = u.bytes.iter().map(|b| format!("{:02x}", *b as u8)).collect();
+            if hex == want { return Self::new(i); }
+            seen.push(format!("{i}=GPU-{}", hex.get(0..8).unwrap_or("")));
+        }
+        Err(format!("FERRIX_GPU={sel}: no device with that UUID (present: {})", seen.join(", ")).into())
+    }
     pub fn new(ordinal: usize) -> R<Self> {
         let ctx = CudaContext::new(ordinal)?;
         // single stream, so cudarc's cross-stream event tracking is pure overhead

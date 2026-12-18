@@ -337,7 +337,7 @@ fn census(a: &[String]) -> R {
 }
 
 fn probe() -> R {
-    let g = gpu::Gpu::new(0)?;
+    let g = gpu::Gpu::select()?;
     println!("{}", serde_json::to_string_pretty(&g.info.json())?);
     println!("kernel module: {}", g.module_kind);
     Ok(())

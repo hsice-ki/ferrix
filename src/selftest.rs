@@ -24,7 +24,7 @@ fn to_bf16(x: f32) -> u16 {
 fn from_bf16(u: u16) -> f64 { f32::from_bits((u as u32) << 16) as f64 }
 
 pub fn gemm_test(label: &str) -> R {
-    let g = Gpu::new(0)?;
+    let g = Gpu::select()?;
     let (f32k, tck) = (g.func("gemm")?, g.func("gemm_tc")?);
     let tc = g.tc_capable();
     println!("gpu {} | module {} | tensor-core path {}", g.info.name, g.module_kind, if tc { "ON" } else { "OFF (arch/module)" });
@@ -129,7 +129,7 @@ fn ref_deltanet(qkv: &[u16], a: &[u16], bt: &[u16], a_log: &[f32], dt: &[f32], t
 /// deltanet-test: chunked prefill kernels vs the recurrent kernel vs an f64 host reference, random gates and inputs,
 /// including state carry across two calls (split) and partial chunks.
 pub fn deltanet_test(label: &str) -> R {
-    let g = Gpu::new(0)?;
+    let g = Gpu::select()?;
     let (rec, prep, chunk, scan) = (g.func("deltanet")?, g.func("dn_prep_qkv")?, g.func("dn_chunk")?, g.func("dn_scan")?);
     let (conv_k, conv_state_k, conv_prep) = (g.func("conv_silu")?, g.func("conv_state")?, g.func("dn_conv_prep")?);
     let h = 16usize;
@@ -286,7 +286,7 @@ pub fn deltanet_test(label: &str) -> R {
 
 /// attn-test: flash-style tensor-core attention vs the simple fp32 kernel vs an f64 host reference on sampled rows.
 pub fn attn_test(label: &str) -> R {
-    let g = Gpu::new(0)?;
+    let g = Gpu::select()?;
     if !g.tc_capable() { println!("tensor-core path not available on this GPU/module: nothing to test"); return Ok(()); }
     let (simple, fa) = (g.func("attn")?, g.func("attn_fa")?);
     fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
@@ -357,7 +357,7 @@ pub fn attn_test(label: &str) -> R {
 /// gemm-tune: every tensor-core tile variant on the model's prefill GEMM shapes: accuracy vs f64 and time.
 pub fn gemm_tune(label: &str) -> R {
     use crate::gpu::TC_VARIANTS;
-    let g = Gpu::new(0)?;
+    let g = Gpu::select()?;
     if !g.tc_capable() { println!("no tensor-core path on this GPU"); return Ok(()); }
     let fns = g.load_tc_variants()?;
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
@@ -424,7 +424,7 @@ pub fn gemm_tune(label: &str) -> R {
 
 /// kernel-info: registers, local-memory spill, static shared memory and resident blocks per SM of every tuned kernel.
 pub fn kernel_info(label: &str) -> R {
-    let g = Gpu::new(0)?;
+    let g = Gpu::select()?;
     // (kernel, threads per block, dynamic smem bytes)
     let mut list: Vec<(String, u32, u32)> = vec![
         ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0), ("dn_scan_s5".into(), 112, 0), ("dn_scan_s7".into(), 80, 0), ("dn_scan_s8".into(), 64, 0),
