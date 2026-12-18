@@ -165,7 +165,7 @@ pub fn deltanet_test(label: &str) -> R {
             launch!(g, prep, (n, h), 128, 0; &qv, &av, &bv, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ni, &hi)?;
             launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ni, &hi)?;
             let mut ov = o_chunk.slice_mut(s0 * h * 128..s1 * h * 128);
-            launch!(g, scan, (h, 4), 128, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut ov, &ni, &hi)?;
+            launch!(g, scan, (h, 4), 256, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut ov, &ni, &hi)?;
             let mut ov2 = o_rec.slice_mut(s0 * h * 128..s1 * h * 128);
             launch!(g, rec, (h, 4), 32, 0; &qv, &av, &bv, &d_alog, &d_dt, &mut s_rec, &mut ov2, &ni, &hi)?;
         }
@@ -187,7 +187,7 @@ pub fn deltanet_test(label: &str) -> R {
                      s: &mut cudarc::driver::CudaSlice<f32>, o: &mut cudarc::driver::CudaSlice<u16>| -> R {
             launch!(g, prep, (n, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut *dq, &mut *dk, &mut *dv, &mut *dg, &mut *dbeta, &ni, &hi)?;
             launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &*dq, &*dk, &*dv, &*dg, &*dbeta, &mut *du, &mut *dw, &mut *daq, &mut *dcum, &mut *dcl, &ni, &hi)?;
-            launch!(g, scan, (h, 4), 128, 0; &*dq, &*dk, &*du, &*dw, &*daq, &*dcum, &*dcl, &mut *s, &mut *o, &ni, &hi)
+            launch!(g, scan, (h, 4), 256, 0; &*dq, &*dk, &*du, &*dw, &*daq, &*dcum, &*dcl, &mut *s, &mut *o, &ni, &hi)
         };
         let time_ev = |f: &mut dyn FnMut() -> R| -> R<f64> {
             for _ in 0..5 { f()?; }
@@ -201,7 +201,7 @@ pub fn deltanet_test(label: &str) -> R {
         // per-kernel breakdown of the chunked path (same buffers, state values do not affect timing)
         let t_prep = time_ev(&mut || launch!(g, prep, (n, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ni, &hi))?;
         let t_chunk = time_ev(&mut || launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ni, &hi))?;
-        let t_scan = time_ev(&mut || launch!(g, scan, (h, 4), 128, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut o_chunk, &ni, &hi))?;
+        let t_scan = time_ev(&mut || launch!(g, scan, (h, 4), 256, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut o_chunk, &ni, &hi))?;
         let t_r = time_ev(&mut || launch!(g, rec, (h, 4), 32, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut s_rec, &mut o_rec, &ni, &hi))?;
         // pass: chunked is as close to the f64 reference as the recurrent kernel (both are bf16-output limited), finite
         let pass = e_oc.is_finite() && e_oc <= e_or * 1.5 + 1e-4 && e_sc <= e_sr * 3.0 + 1e-5;
@@ -427,7 +427,7 @@ pub fn kernel_info(label: &str) -> R {
     let g = Gpu::new(0)?;
     // (kernel, threads per block, dynamic smem bytes)
     let mut list: Vec<(String, u32, u32)> = vec![
-        ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0), ("dn_scan_s5".into(), 112, 0), ("dn_scan_s7".into(), 80, 0), ("dn_scan_s8".into(), 64, 0),
+        ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 256, 0), ("dn_scan_s5".into(), 224, 0), ("dn_scan_s7".into(), 160, 0), ("dn_scan_s8".into(), 128, 0),
         ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 128, crate::model::FA_SMEM as u32),
     ];
     for v in crate::gpu::TC_VARIANTS { list.push((v.name.into(), v.threads() as u32, v.smem() as u32)); }
