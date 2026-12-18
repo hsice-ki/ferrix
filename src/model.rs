@@ -654,6 +654,11 @@ impl Engine {
                     let eps = c.cfg.eps;
                     c.prof.timed(&c.gpu, "lin.gated_norm", (t * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(rows as usize, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
                     c.gemm("lin.out_proj", &b.gn, out, &mut b.tmp, t)?;
+                    if li == 0 && std::env::var_os("FERRIX_DBG").is_some() {  // debug (issue #51)
+                        c.gpu.stream.synchronize()?;
+                        let st = c.gpu.stream.clone();
+                        eprintln!("DBGOP out_proj tmp={:016x} gn={:016x} out_w={:016x}", dbg_hash(&st, &b.tmp)?, dbg_hash(&st, &b.gn)?, dbg_hash_u8(&st, &out.buf)?);
+                    }
                 }
                 (Mixer::Attn { q, k, v, o, q_norm, k_norm }, LState::Attn { k: kc, v: vc }) => {
                     let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
@@ -684,6 +689,11 @@ impl Engine {
                 _ => return Err("layer kind / state mismatch".into()),
             }
             c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, t, hd)?;
+            if li == 0 && std::env::var_os("FERRIX_DBG").is_some() {
+                c.gpu.stream.synchronize()?;
+                let st = c.gpu.stream.clone();
+                eprintln!("DBGOP add_rms h={:016x} xn={:016x}", dbg_hash(&st, &b.h)?, dbg_hash(&st, &b.xn)?);
+            }
             c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
             c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
             let n = (t * c.cfg.inter) as i64;
