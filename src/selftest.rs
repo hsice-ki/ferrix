@@ -450,3 +450,43 @@ pub fn kernel_info(label: &str) -> R {
     metrics::append("results/kernels.jsonl", &row)?;
     Ok(())
 }
+
+/// gemv-var: check every decode GEMV variant against the reference `gemv`, bit for bit, on shapes whose K matches the
+/// variant's KC (K = KC * 256). Each variant runs `reps` times. Any bit difference from `gemv`, or more than one output
+/// hash across reps, is reported (issue #52).
+pub fn gemv_var_test(reps: usize) -> R {
+    use std::hash::Hasher;
+    let g = Gpu::select()?;
+    let shapes = [(4096usize, 1024usize), (1024, 2048), (1024, 3584), (2048, 1024), (248320, 1024)];
+    let mut bad = 0usize;
+    for &(n, k) in &shapes {
+        let mut rng = Rng(0x52_0001 ^ ((n as u64) << 20) ^ k as u64);
+        let x: Vec<u16> = (0..k).map(|_| to_bf16(rng.f())).collect();
+        let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f() * 0.05)).collect();
+        let dx = g.stream.clone_htod(&x)?;
+        let dw = g.stream.clone_htod(&w)?;
+        let (ni, ki) = (n as i32, k as i32);
+        let refv = g.func("gemv")?;
+        let mut y0 = g.stream.alloc_zeros::<u16>(n)?;
+        launch!(g, refv, (n.div_ceil(8), 1), 256, k * 4; &dx, &dw, &mut y0, &ni, &ki)?;
+        let reference = g.stream.clone_dtoh(&y0)?;
+        for &(name, warps, rpw, kc) in crate::gpu::GEMV_VARIANTS {
+            if kc * 256 != k { continue; }
+            let f = g.func(name)?;
+            let (mut diff, mut hs) = (0usize, std::collections::BTreeSet::new());
+            for _ in 0..reps {
+                let mut y = g.stream.alloc_zeros::<u16>(n)?;
+                launch!(g, f, (n.div_ceil(warps * rpw), 1), 32 * warps, 0; &dx, &dw, &mut y, &ni, &ki)?;
+                let out = g.stream.clone_dtoh(&y)?;
+                diff += out.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for v in &out { h.write_u16(*v); }
+                hs.insert(h.finish());
+            }
+            let flag = if diff > 0 || hs.len() > 1 { bad += 1; "<-- MISMATCH" } else { "" };
+            println!("N={n:<5} K={k:<5} {name:<14} elems differing from gemv: {diff} over {reps} runs, distinct outputs: {} {flag}", hs.len());
+        }
+    }
+    println!("gemv-var: {bad} variant(s) with mismatch");
+    Ok(())
+}
