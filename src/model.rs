@@ -221,7 +221,7 @@ pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 impl Engine {
     pub fn load(dir: &Path, max_ctx: usize) -> R<Self> {
         let cfg = Cfg::load(dir)?;
-        let gpu = Gpu::new(0)?;
+        let gpu = Gpu::select()?;
         let st = Safetensors::open(&dir.join("model.safetensors"))?;
         let s = gpu.stream.clone();
         let p = "model.language_model.";
