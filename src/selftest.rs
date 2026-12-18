@@ -512,10 +512,11 @@ pub fn elem_det_test(reps: usize) -> R {
     let dw = g.stream.clone_htod(&w)?;
     let dinv = g.stream.clone_htod(&inv)?;
     let rows = (t * heads) as i64;
+    let embed_table: Vec<u16> = rnd(&mut rng, 4096 * d);
     let names = ["rmsnorm", "swiglu", "add", "sigmoid_gate", "rope", "gated_rmsnorm", "add_rmsnorm", "kv_store", "embed", "argmax"];
     let mut bad = 0;
     for name in names {
-        let f = g.func(name)?;
+        let f = g.func(if name == "argmax" { "argmax_bf16" } else { name })?;
         let mut hs = std::collections::BTreeMap::new();
         for _ in 0..reps {
             let out_hash = match name {
@@ -568,7 +569,7 @@ pub fn elem_det_test(reps: usize) -> R {
                 }
                 "embed" => {
                     let vocab = 4096usize;
-                    let table: Vec<u16> = rnd(&mut rng, vocab * d);
+                    let table: Vec<u16> = embed_table.clone();
                     let dt = g.stream.clone_htod(&table)?;
                     let toks: Vec<i32> = (0..t).map(|i| ((i * 37) % vocab) as i32).collect();
                     let dtok = g.stream.clone_htod(&toks)?;
