@@ -685,6 +685,6 @@ pub fn repeat_forward(model: &std::path::Path, refd: &str, n: usize, cap: bool) 
         for x in e.read_logits()? { h.write_u32(x.to_bits()); }
         *hs.entry(h.finish()).or_insert(0usize) += 1;
     }
-    println!("repeat-forward: t={t}, {n} in-process runs, distinct logits hashes={} counts={:?}", hs.len(), hs.values().collect::<Vec<_>>());
+    println!("repeat-forward: t={t}, {n} in-process runs, distinct logits hashes={} counts={:?} first={:x}", hs.len(), hs.values().collect::<Vec<_>>(), hs.keys().next().copied().unwrap_or(0));
     Ok(())
 }
