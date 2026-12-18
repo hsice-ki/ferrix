@@ -925,7 +925,7 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
     int nch = (T + 63) / 64;
     __shared__ __align__(16) float Ss[128][MW];
     __shared__ __align__(16) float Vn[64][MW];
-    __shared__ __align__(16) float Tl[2048];
+    __shared__ __align__(16) float Tl2[2][2048];  // ping-pong: one barrier per tile
     __shared__ float cs[64];
     float* Sg = S + (size_t)h * DK * DK;
     for (int e = tid; e < 128 * W; e += NT) Ss[e / W][e % W] = Sg[(size_t)(e / W) * DK + col0 + (e % W)];
@@ -952,7 +952,7 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
             stage[j] = v;
         }
     };
-    auto gstore = [&](int tg) {
+    auto gstore = [&](int tg, float* Tl) {
         int m = tg % SC_NT;
 #pragma unroll
         for (int j = 0; j < NJ; j++) {
@@ -968,11 +968,12 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
         }
     };
     gload(0);
-    gstore(0);
+    gstore(0, Tl2[0]);
     __syncthreads();
     float acc[4][4], o[4][4], sa[8][4];
     for (int tg = 0; tg < total; tg++) {
         int ch = tg / SC_NT, m = tg % SC_NT, t0 = ch * 64, n = min(64, T - t0);
+        float* Tl = Tl2[tg & 1];
         if (tg + 1 < total) gload(tg + 1);
         if (m == 0) {
             if (tid < 64) cs[tid] = tid < n ? cumo[(size_t)h * T + t0 + tid] : 0.f;
@@ -1076,8 +1077,8 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                 }
             }
         }
-        __syncthreads();  // everyone is done with Tl
-        if (tg + 1 < total) gstore(tg + 1);
+        // Tl2[(tg+1)&1] was last read in tile tg-1, which ended with the barrier below: no barrier needed before the store
+        if (tg + 1 < total) gstore(tg + 1, Tl2[(tg + 1) & 1]);
         __syncthreads();  // next tile (and any Ss / Vn / cs writes above) visible
     }
     for (int e = tid; e < 128 * W; e += NT) Sg[(size_t)(e / W) * DK + col0 + (e % W)] = Ss[e / W][e % W];
