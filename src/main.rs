@@ -252,7 +252,7 @@ fn bench(a: &[String]) -> R {
 }
 
 /// The autotune table as JSON: per (N, K, M bucket) every candidate's time in ms and the pick.
-fn tuning_json(e: &Engine) -> Value {
+pub fn tuning_json(e: &Engine) -> Value {
     json!({"autotune_ms": e.core.tune_ms,
         "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "n": r.n, "k": r.k, "m_bucket": r.bucket,
             "chosen": r.chosen, "chosen_tflops": r.chosen_tflops, "fell_back_to_baseline": r.fell_back,

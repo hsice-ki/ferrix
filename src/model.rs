@@ -70,6 +70,21 @@ impl Cfg {
     fn conv_dim(&self) -> usize { 3 * self.lin_heads * LIN_DK }
 }
 
+/// Tuning cache file for this GPU model and this kernel build (issue #36). FERRIX_CACHE_DIR overrides the folder.
+/// The key is GPU name, SM count, compute capability and a hash of all embedded cubins, so a new card or a
+/// kernel change re-tunes automatically.
+fn tune_cache_path(info: &crate::gpu::GpuInfo) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let base = std::env::var_os("FERRIX_CACHE_DIR").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ferrix")))
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ferrix")))
+        .or_else(|| std::env::var_os("HOME").map(|d| std::path::PathBuf::from(d).join(".cache").join("ferrix")))?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); bytes.hash(&mut h); }
+    let name: String = info.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    Some(base.join("tune").join(format!("{name}-{}sm-cc{}{}-{:016x}.json", info.sms, info.cc.0, info.cc.1, h.finish())))
+}
+
 /// bf16 weight matrix [n, k] row-major, raw bits on device.
 pub struct W {
     pub buf: CudaSlice<u8>,
@@ -327,9 +342,22 @@ impl Engine {
                 eprintln!("ferrix: GEMM/scan tuning replayed from {path} ({} tile choices, no timing)", e.core.tune.len());
                 return Ok(e);
             }
+            // Per-GPU cache (issue #36): a card + kernel build seen before replays its table, no timing.
+            let cache = tune_cache_path(&e.core.gpu.info);
+            if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
+                e.load_tuning(&p.to_string_lossy())?;
+                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing; delete it to re-tune)", p.display());
+                return Ok(e);
+            }
             e.autotune()?;
             if e.core.use_chunked { e.autotune_scan()?; }
             e.autotune_gemv()?;
+            if let Some(p) = cache {
+                let mut row = crate::metrics::header("cache", "autotune", &e.core.gpu.info, &e.core.gpu.module_kind);
+                row["gemm_tuning"] = crate::tuning_json(&e);
+                if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
+                std::fs::write(&p, format!("{row}\n"))?;
+            }
             eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", e.core.tune.len(), e.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), e.core.tune_ms);
         }
         Ok(e)
