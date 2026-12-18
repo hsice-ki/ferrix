@@ -80,6 +80,8 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F33. Halving the barriers in dn_scan by double-buffering its staging tile is a net loss.** The scan's per-tile staging buffer `Tl` was read and written in turn, so each of the 112 tiles per block paid two `__syncthreads`. Ping-pong buffers (`Tl2[2][2048]`) need one barrier per tile, but the extra 8 KB of shared memory takes a block from 33 KB to 41 KB, and an SM then holds 2 blocks instead of 3. The scan launches 64 blocks, so 8 of them run in a second wave. Result on the RTX 3060, T=512: dn_scan 237 us to 371 us per call, prefill 512 38.9 ms to 41.3 ms. Output is unchanged (`deltanet-test` PASS, variants bit-identical), so the loss is pure occupancy. Not merged. The branch `scan-overhead` keeps the attempt. See `docs/SCAN.md`.
 
+**F34. A 256-thread dn_scan with 2-row thread tiles is slower: the smaller register tile reads shared memory twice as often per FMA.** Same k order per output element, so output is bit-identical (`deltanet-test` PASS, same errors as base). Prefill-512 dn_scan: 237 us (base, 128 threads, 4x4 tiles) to 322 us (256 threads, 85 registers, 2 blocks per SM). Forcing 3 blocks per SM (`__launch_bounds__(256, 3)`, 80 registers, 16 B spill) gives 304 us. Single profile runs, no A-B-A. Not merged. Branch `scan-b-256`. See `docs/SCAN.md`.
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.

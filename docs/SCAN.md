@@ -31,12 +31,26 @@ Why it lost: the device gives 100 KB of shared memory per SM. At 33 KB per block
 
 Lesson: on this kernel shared-memory size sets occupancy, which matters more than barrier count. Any change must keep shared memory at or below 33 KB per block, or give up 3 blocks per SM on purpose.
 
+## Experiment 2 (option A): drop the Vn buffer so ping-pong fits
+Not built. The byte budget rules it out. Three blocks per SM need at most 33.1 KB per block (100 KB per SM, 1 KB reserved per block). `Ss` (16 KB) + `Tl` (8 KB) + `cs` already use 24.3 KB, so ping-pong `Tl` (16 KB) fits only if `Vn` (8 KB) goes. `Vn` holds v_new from tile 3 and is read in tiles 8 to 13, while `Tl` is written and read in every tile. There is no free slot. Removing `Vn` needs a different tile schedule or lower precision (rejected: accuracy). Recorded here so the option is not retried blind.
+
+## Experiment 3 (option B): 256 threads, 2-row thread tiles
+Branch `scan-b-256`. Each thread owns 2 rows x 4 cols; k order per element unchanged, so output is bit-identical. Launch configs in `src/gpu.rs` (`SCAN_VARIANTS`) and `src/selftest.rs` changed to 8 threads per column.
+
+| | base (128 thr, 4x4) | B, default bounds | B, minBlocks 3 |
+|---|---|---|---|
+| dn_scan per call, T=512 (single run) | 237 us | 322 us | 304 us |
+| registers / spill | 80 / 0 (approx.) | 85 / 0 | 80 / 16 B |
+| blocks per SM | 3 | 2 | 3 |
+| `deltanet-test` | PASS | PASS | PASS |
+
+Why it lost: occupancy went up as intended, but the 2x4 tile loads the `Ss` row for every 8 FMAs instead of every 16. Shared-memory reads per FMA doubled, and the scan is already shared-memory bound (24% stall in Nsight). Recorded as F34. Not merged.
+
 ## Next options (not tried)
-- **A. Smaller footprint, same math.** Drop the separate `Vn` buffer (8 KB) by reusing `Tl` space, then try ping-pong again. Target: 33 KB or less per block with one barrier per tile.
-- **B. More warps per block, same math.** Halve the per-thread tile (2 rows x 4 cols instead of 4 x 4) and use 256 threads. Same k order per output element, so bit-identical. Doubles warps per SM with no extra shared memory. Bigger edit: P1 to P4 index maths change.
+- **D. Keep 4x4 tiles, raise warps another way.** Split the k loop of P1 and P2 across two half-blocks with a shared-memory reduction. Adds a reduction, so order changes unless the split is by output element. Untested.
 - **C. Parallel chunk scan (changes rounding).** Only with the 9-prompt accuracy check passing. Not started.
 
-Order: A, then B. Each needs `deltanet-test` bit-identity, the 9-prompt accuracy check, and an A-B-A run (1 warm-up + 5 runs) before it can be called a gain.
+Result of A and B: neither is a gain. Base dn_scan stays the best of the three. Any future change needs `deltanet-test` bit-identity, the 9-prompt accuracy check, and an A-B-A run (1 warm-up + 5 runs) before it can be called a gain.
 
 ## How to reproduce
 ```
