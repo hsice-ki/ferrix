@@ -518,7 +518,7 @@ pub fn elem_det_test(reps: usize) -> R {
     let fv: Vec<f32> = (0..heads * t * 128).map(|_| rng.f()).collect();
     let fg: Vec<f32> = (0..heads * t).map(|_| -0.1 * (rng.f() + 1.0)).collect();
     let fb: Vec<f32> = (0..heads * t).map(|_| 0.5 * (rng.f() + 1.0)).collect();
-    let names = ["rmsnorm", "swiglu", "add", "sigmoid_gate", "rope", "gated_rmsnorm", "add_rmsnorm", "kv_store", "embed", "argmax", "dn_chunk"];
+    let names = ["rmsnorm", "swiglu", "add", "sigmoid_gate", "rope", "gated_rmsnorm", "add_rmsnorm", "kv_store", "embed", "argmax", "dn_chunk", "conv_silu", "conv_state", "gemv", "splitk_reduce"];
     let mut bad = 0;
     for name in names {
         let f = g.func(if name == "argmax" { "argmax_bf16" } else { name })?;
@@ -607,6 +607,45 @@ pub fn elem_det_test(reps: usize) -> R {
                         for x in buf { h.write_u32(x.to_bits()); }
                     }
                     h.finish()
+                }
+                "conv_silu" => {
+                    let c = 256usize;
+                    let cw: Vec<f32> = (0..c * 4).map(|_| rng.f() * 0.5).collect();
+                    let stv: Vec<u16> = (0..c * 3).map(|_| to_bf16(rng.f())).collect();
+                    let dx = g.stream.clone_htod(&x0[..t * c])?;
+                    let dst = g.stream.clone_htod(&stv)?;
+                    let dw2 = g.stream.clone_htod(&cw)?;
+                    let mut o = g.stream.alloc_zeros::<u16>(t * c)?;
+                    let (ti3, ci3) = (t as i32, c as i32);
+                    launch!(g, f, ((t * c).div_ceil(256).min(4096), 1), 256, 0; &dx, &dst, &dw2, &mut o, &ti3, &ci3)?;
+                    hist(&g.stream.clone_dtoh(&o)?)
+                }
+                "conv_state" => {
+                    let c = 256usize;
+                    let stv: Vec<u16> = (0..c * 3).map(|_| to_bf16(rng.f())).collect();
+                    let dx = g.stream.clone_htod(&x0[..t * c])?;
+                    let mut dst = g.stream.clone_htod(&stv)?;
+                    let (ti3, ci3) = (t as i32, c as i32);
+                    launch!(g, f, (c.div_ceil(128), 1), 128, 0; &dx, &mut dst, &ti3, &ci3)?;
+                    hist(&g.stream.clone_dtoh(&dst)?)
+                }
+                "gemv" => {
+                    let (nn2, kk2) = (1024usize, 1024usize);
+                    let dx = g.stream.clone_htod(&x0[..kk2])?;
+                    let dw3 = g.stream.clone_htod(&rnd(&mut rng, nn2 * kk2))?;
+                    let mut y = g.stream.alloc_zeros::<u16>(nn2)?;
+                    let (n3, k3) = (nn2 as i32, kk2 as i32);
+                    launch!(g, f, (nn2.div_ceil(8), 1), 256, kk2 * 4; &dx, &dw3, &mut y, &n3, &k3)?;
+                    hist(&g.stream.clone_dtoh(&y)?)
+                }
+                "splitk_reduce" => {
+                    let (m4, n4, s4) = (5usize, 1024usize, 3usize);
+                    let ws: Vec<f32> = (0..s4 * m4 * n4).map(|_| rng.f()).collect();
+                    let dws = g.stream.clone_htod(&ws)?;
+                    let mut y = g.stream.alloc_zeros::<u16>(m4 * n4)?;
+                    let (m5, n5, s5) = (m4 as i32, n4 as i32, s4 as i32);
+                    launch!(g, f, ((m4 * n4 / 2).div_ceil(256), 1), 256, 0; &dws, &mut y, &m5, &n5, &s5)?;
+                    hist(&g.stream.clone_dtoh(&y)?)
                 }
                 _ => {
                     let dx = g.stream.clone_htod(&x0)?;
