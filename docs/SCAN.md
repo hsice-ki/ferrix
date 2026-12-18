@@ -58,3 +58,5 @@ scripts/run.sh deltanet-test
 bash /tmp/dnprof2.sh        # per-op prefill profile, label scratch-dn (GPU_HOST)
 ```
 The dnprof2 script deletes its scratch rows, so the numbers above are not kept in `results/`.
+
+Correction (issue #50): the bit-identity claim above was checked only at T=512. On p6 (735 tokens, two chunks) the branch changes the logits in the 4th digit and flips greedy token 6. Do not merge the branch until #50 is closed.
