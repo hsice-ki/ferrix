@@ -609,6 +609,7 @@ pub fn elem_det_test(reps: usize) -> R {
                     h.finish()
                 }
                 "conv_silu" => {
+                    let mut rng = Rng(0x5EED0001);
                     let c = 256usize;
                     let cw: Vec<f32> = (0..c * 4).map(|_| rng.f() * 0.5).collect();
                     let stv: Vec<u16> = (0..c * 3).map(|_| to_bf16(rng.f())).collect();
@@ -621,6 +622,7 @@ pub fn elem_det_test(reps: usize) -> R {
                     hist(&g.stream.clone_dtoh(&o)?)
                 }
                 "conv_state" => {
+                    let mut rng = Rng(0x5EED0001);
                     let c = 256usize;
                     let stv: Vec<u16> = (0..c * 3).map(|_| to_bf16(rng.f())).collect();
                     let dx = g.stream.clone_htod(&x0[..t * c])?;
@@ -630,6 +632,7 @@ pub fn elem_det_test(reps: usize) -> R {
                     hist(&g.stream.clone_dtoh(&dst)?)
                 }
                 "gemv" => {
+                    let mut rng = Rng(0x5EED0001);
                     let (nn2, kk2) = (1024usize, 1024usize);
                     let dx = g.stream.clone_htod(&x0[..kk2])?;
                     let dw3 = g.stream.clone_htod(&rnd(&mut rng, nn2 * kk2))?;
@@ -639,6 +642,7 @@ pub fn elem_det_test(reps: usize) -> R {
                     hist(&g.stream.clone_dtoh(&y)?)
                 }
                 "splitk_reduce" => {
+                    let mut rng = Rng(0x5EED0001);
                     let (m4, n4, s4) = (5usize, 1024usize, 3usize);
                     let ws: Vec<f32> = (0..s4 * m4 * n4).map(|_| rng.f()).collect();
                     let dws = g.stream.clone_htod(&ws)?;
