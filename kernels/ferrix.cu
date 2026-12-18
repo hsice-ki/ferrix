@@ -339,6 +339,7 @@ __global__ void __launch_bounds__(128) attn_fa(const bf16* q, const bf16* kc, co
     int nkt = last_pos / FA_BK + 1;
     int prow[2] = {pos0 + q0 + qr0 + g, pos0 + q0 + qr0 + g + 8};
     for (int jt = 0; jt < nkt; jt++) {
+        cp_wait0(); __syncthreads();  // EXPERIMENT: serialize
         load_kv(Vs, Vg, jt * FA_BK);
         cp_commit();
         float s[4][4];
