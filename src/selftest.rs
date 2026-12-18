@@ -385,7 +385,7 @@ pub fn gemm_tune(label: &str) -> R {
     let tcf = g.load_tc_variants()?;
             let wbytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
             let dwb = g.stream.clone_htod(&wbytes)?;
-            for (vi, v) in TC_VARIANTS.iter().enumerate() {
+            for (vi, v) in crate::gpu::TC_VARIANTS.iter().enumerate() {
                 let Some(f) = &fns[vi] else { res.push(None); continue; };
                 let mut y = g.stream.alloc_zeros::<u16>(m * n)?;
                 let mut run = |y: &mut cudarc::driver::CudaSlice<u16>| -> R<bool> { g.launch_tc(f, &reduce, v, &dx, &dwb, y, &mut ws, m, n, k) };
@@ -468,9 +468,9 @@ pub fn det_test(reps: usize) -> R {
         let wb: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
         let dx = g.stream.clone_htod(&x)?;
         let dw = g.stream.clone_htod(&wb)?;
-        for (vi, v) in TC_VARIANTS.iter().enumerate() {
+        for (vi, v) in crate::gpu::TC_VARIANTS.iter().enumerate() {
             let Some(f) = tcf[vi].as_ref() else { continue };
-            let mut ws = g.stream.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?;
+            let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
             let mut hashes = std::collections::BTreeMap::<u64, usize>::new();
             for _ in 0..reps {
                 let mut y = g.stream.alloc_zeros::<u16>(m * n)?;
