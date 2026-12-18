@@ -700,6 +700,22 @@ impl Engine {
                 cap.push(all[..t * hd].to_vec());
                 let _ = li;
             }
+            if std::env::var_os("FERRIX_DBG").is_some() {  // debug (issue #51): hash every work buffer after each layer
+                c.gpu.stream.synchronize()?;
+                let st = c.gpu.stream.clone();
+                fn hs<T: cudarc::driver::DeviceRepr>(st: &std::sync::Arc<cudarc::driver::CudaStream>, v: &CudaSlice<T>) -> R<u64> {
+                    use std::hash::Hasher;
+                    let host = st.clone_dtoh(v)?;
+                    let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, host.len() * std::mem::size_of::<T>()) };
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    h.write(bytes);
+                    Ok(h.finish())
+                }
+                let mut line = format!("DBG L{li}");
+                macro_rules! hb { ($($f:ident),*) => { $( line.push_str(&format!(" {}={:016x}", stringify!($f), hs(&st, &b.$f)?)); )* } }
+                hb!(h, xn, tmp, qkv, conv, z, a, bb, dn, gn, qg, q, kp, vp, att, att2, mg, mu, ma, dq, dk, dv, du, dw, dg, dbeta, dcum, daq, dcl);
+                eprintln!("{line}");
+            }
         }
         if logits {
             c.gpu.stream.memcpy_dtod(&b.h.slice((t - 1) * hd..t * hd), &mut b.last)?;
