@@ -724,7 +724,7 @@ impl Engine {
         }
         let hd = c.cfg.hidden;
         let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
-        c.gpu.stream.memcpy_htod(&ids, &mut b.tok.slice_mut(..t))?;
+        c.gpu.ids_upload_verified(&ids, &mut b.tok)?;
         {
             let (d, ) = (hd as i32, );
             c.prof.timed(&c.gpu, "embed", (t * hd * 4) as u64, 0, || launch!(c.gpu, c.k.embed, (t, 1), 256, 0; &c.embed.buf, &b.tok, &mut b.h, &d))?;
@@ -819,7 +819,7 @@ impl Engine {
             }
         }
         if logits {
-            c.gpu.stream.memcpy_dtod(&b.h.slice((t - 1) * hd..t * hd), &mut b.last)?;
+            c.gpu.copy_row_verified(&b.h, (t - 1) * hd, hd, &mut b.last)?;
             c.rmsnorm("norm.final", &b.last, hd, &mut b.last_n, hd, &c.final_norm, 1, hd)?;
             c.gemm("lm_head", &b.last_n, &c.embed, &mut b.logits, 1)?;
             let nv = c.cfg.vocab as i32;
