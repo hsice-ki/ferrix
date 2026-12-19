@@ -554,7 +554,7 @@ pub fn gemm_var_test() -> R {
     let fs = g.load_tc_variants()?;
     let reduce = g.func("splitk_reduce")?;
     let shapes = [(6144usize, 1024usize), (2048, 1024), (1024, 2048), (3584, 1024), (1024, 3584), (4096, 1024), (512, 1024)];
-    let (mut bad, mut checks) = (0usize, 0usize);
+    let (mut bad, mut checks, mut faults) = (0usize, 0usize, 0usize);
     let mut rng = Rng(0x55_0002);
     for &(n, k) in &shapes {
         let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| to_bf16(rng.f())).collect();
@@ -568,13 +568,13 @@ pub fn gemm_var_test() -> R {
                 let r = crate::model::tc_ref_index(kp);
                 let mut yref = g.stream.alloc_zeros::<u16>(bucket * n)?;
                 if !g.launch_tc(fs[r].as_ref().unwrap(), &reduce, &crate::gpu::TC_VARIANTS[r], &dx, &dw, &mut yref, &mut ws, bucket, n, k)? { continue; }
-                let reference = g.stream.clone_dtoh(&yref)?;
+                let reference = read_verified(&g, &yref, &mut faults)?;
                 for (vi, v) in crate::gpu::TC_VARIANTS.iter().enumerate() {
                     if vi == r || v.splits != kp || (kp > 1 && v.bk != 32) { continue; }
                     let Some(f) = fs[vi].as_ref() else { continue };
                     let mut y = g.stream.alloc_zeros::<u16>(bucket * n)?;
                     if !g.launch_tc(f, &reduce, v, &dx, &dw, &mut y, &mut ws, bucket, n, k)? { continue; }
-                    let out = g.stream.clone_dtoh(&y)?;
+                    let out = read_verified(&g, &y, &mut faults)?;
                     checks += 1;
                     let diff = out.iter().zip(&reference).filter(|(a, b)| a != b).count();
                     if diff > 0 {
@@ -585,8 +585,20 @@ pub fn gemm_var_test() -> R {
             }
         }
     }
-    println!("gemm-var: {bad} variant(s) with mismatch over {checks} checks");
+    println!("gemm-var: {bad} variant(s) with mismatch over {checks} checks ({faults} readback faults corrected)");
     println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
     if bad > 0 { return Err("gemm-var: a tile changes the K order".into()); }
     Ok(())
+}
+
+/// Read a device buffer to the host twice. A copy fault (issue #64) corrupts one transfer, not the device data, so the two
+/// reads disagree and a third read decides. Reads that still disagree are an error.
+fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize) -> R<Vec<u16>> {
+    let a = g.stream.clone_dtoh(y)?;
+    let b = g.stream.clone_dtoh(y)?;
+    if a == b { return Ok(a); }
+    *faults += 1;
+    let c = g.stream.clone_dtoh(y)?;
+    if c == a || c == b { return Ok(c); }
+    Err("readback: three reads of one device buffer all differ".into())
 }
