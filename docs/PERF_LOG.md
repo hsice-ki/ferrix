@@ -207,7 +207,7 @@ Note: the v7 vs v8 9-prompt comparison differs on 5 prompts, but that is from li
 
 **Not run.** The device-to-device copy of the last hidden state (2 KB per prefill) and the token-id upload are not read back.
 
-## 2026-12-18 split-KV decode attention (#31; working tree on small-m-gemm, not committed)
+## 2026-12-18 split-KV decode attention (#31)
 
 Decode attention ran one block per query head (8 blocks, 28 SMs) with one fp32 score per key in dynamic smem. The serial loops made each token cost about 0.44 ms more per 1000 keys (6 full-attention layers).
 
@@ -244,3 +244,39 @@ Prefill (same sweep, mean ms): 64 10.8 to 10.9, 1024 74.4 to 74.5, 4096 312 to 3
 
 **Not run:** prefill attention (`attn_fa`) per-1000-key slope, unchanged and unmeasured here; more than six repeats per build; 2B and 4B models; concurrency; an A-E-A sanity-clean run (needs a commit).
 Rows: server `results/bench.jsonl`, labels `decE-A3-p*`, `decS-B2-p*`, `decE-A4-p*` (about 230 KB per row, mostly the embedded tune table, so not copied into this repo). Verify logs: server scratch `dbg/same-S1..6` and `dbg/same-E1..6`.
+
+### Gate results (2026-12-19)
+
+Branch `decode-split-kv` against `upload-readback` (its parent). Same tune table on both (main's), so only the decode kernels differ. Speed: `eval/regress.py`, one check per context size, tolerance 3%, two rounds of bench with 5 reps of 128 tokens. Accuracy: `eval/regress.py --acc`, 9 prompts, each row the modal output of 5 fresh processes.
+
+| context | 64 | 128 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 |
+|---|---|---|---|---|---|---|---|---|
+| decode ms/tok, upload-readback | 5.51 | 5.54 | 5.72 | 5.96 | 6.42 | 7.34 | 9.16 | no base (fails) |
+| decode ms/tok, this branch | 5.51 | 5.55 | 5.57 | 5.59 | 5.61 | 5.69 | 5.90 | 6.22 |
+| decode ratio, mean of 2 rounds | 1.00 | 1.00 | 0.97 | 0.94 | 0.87 | 0.78 | 0.65 | n/a |
+
+- Prefill: ratio 0.998 to 1.003 at all 12 sizes, so no change.
+- Decode: 16384 has no base: upload-readback fails there with `CUDA_ERROR_INVALID_VALUE` (the simple kernel's shared memory cap, issue #31).
+- Accuracy: 9 of 9 prompts identical to upload-readback in logits, greedy tokens and error.
+- Tests: attn-test (including the decode section), deltanet-test, gemm-test and gemv-var: PASS.
+- compute-sanitizer: memcheck and synccheck on attn-test, 0 errors. racecheck on the decode section, from a scratch build that skips the prefill cases (racecheck aborts the full attn-test at prefill case 7): 0 hazards.
+- Reference, llama.cpp scratch build (not stock, commit unknown; `LD_LIBRARY_PATH` needed): tg128 at depth 128 / 1024 / 4096 / 8192 / 16384 = 6.59 / 6.65 / 6.75 / 6.91 / 7.24 ms/tok.
+- Not run: CI (the repo has none).
+
+### Gate results (2026-12-19)
+
+Branch `decode-split-kv` against `upload-readback` (its parent). Same tune table on both (main's), so only the decode kernels differ. Speed: `eval/regress.py`, one check per context size, tolerance 3%, two rounds of bench with 5 reps of 128 tokens. Accuracy: `eval/regress.py --acc`, 9 prompts, each row the modal output of 5 fresh processes.
+
+| context | 64 | 128 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 |
+|---|---|---|---|---|---|---|---|---|
+| decode ms/tok, upload-readback | 5.51 | 5.54 | 5.72 | 5.96 | 6.42 | 7.34 | 9.16 | no base (fails) |
+| decode ms/tok, this branch | 5.51 | 5.55 | 5.57 | 5.59 | 5.61 | 5.69 | 5.90 | 6.22 |
+| decode ratio, mean of 2 rounds | 1.00 | 1.00 | 0.97 | 0.94 | 0.87 | 0.78 | 0.65 | n/a |
+
+- Prefill: ratio 0.998 to 1.003 at all 12 sizes, so no change.
+- Decode: 16384 has no base: upload-readback fails there with `CUDA_ERROR_INVALID_VALUE` (the simple kernel's shared memory cap, issue #31).
+- Accuracy: 9 of 9 prompts identical to upload-readback in logits, greedy tokens and error.
+- Tests: attn-test (including the decode section), deltanet-test, gemm-test and gemv-var: PASS.
+- compute-sanitizer: memcheck and synccheck on attn-test, 0 errors. racecheck on the decode section, from a scratch build that skips the prefill cases (racecheck aborts the full attn-test at prefill case 7): 0 hazards.
+- Reference, llama.cpp scratch build (not stock, commit unknown; `LD_LIBRARY_PATH` needed): tg128 at depth 128 / 1024 / 4096 / 8192 / 16384 = 6.59 / 6.65 / 6.75 / 6.91 / 7.24 ms/tok.
+- Not run: CI (the repo has none).
