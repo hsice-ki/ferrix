@@ -1,17 +1,19 @@
 """Dump HF reference activations for a prompt (test harness, python allowed here only).
 
-usage: dump_reference.py <model_dir> <out_dir> "<prompt>" [--ids 1,2,3]
+usage: dump_reference.py <model_dir> <out_dir> ("<prompt>" | --ids-file <ids.json>)
 Writes, for dtype in {fp32, bf16}: hidden_<L>.bin (f32, [T,hidden], L=0 embeddings .. L=n_layers final-normed),
 logits_last.bin (f32, [vocab]) and greedy.json (next 32 greedy tokens). ids.json holds the prompt ids.
+--ids-file takes the token ids directly (long references, #87). Logits are computed for the last position only
+(logits_to_keep=1): the full logits of an 8192-token prompt do not fit next to the fp32 model on a 12 GB card.
 """
 import json, os, sys
 import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-model_dir, out_dir, prompt = sys.argv[1:4]
+model_dir, out_dir, src = sys.argv[1:4]
 tok = AutoTokenizer.from_pretrained(model_dir)
-ids = tok(prompt, add_special_tokens=False)["input_ids"]
+ids = json.load(open(sys.argv[4])) if src == "--ids-file" else tok(src, add_special_tokens=False)["input_ids"]
 os.makedirs(out_dir, exist_ok=True)
 json.dump(ids, open(f"{out_dir}/ids.json", "w"))
 x = torch.tensor([ids]).cuda()
@@ -20,7 +22,7 @@ for name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
     m = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dt).cuda().eval()
     d = f"{out_dir}/{name}"; os.makedirs(d, exist_ok=True)
     with torch.no_grad():
-        o = m(x, output_hidden_states=True)
+        o = m(x, output_hidden_states=True, logits_to_keep=1)
         for i, h in enumerate(o.hidden_states):
             h[0].float().cpu().numpy().astype("<f4").tofile(f"{d}/hidden_{i}.bin")
         o.logits[0, -1].float().cpu().numpy().astype("<f4").tofile(f"{d}/logits_last.bin")

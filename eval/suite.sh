@@ -7,8 +7,9 @@
 # --tree           git checkout to test (default: the repo this script lives in)
 # --base           revision to compare with (default origin/main). It is built from git archive; the tree is not touched.
 # --table          tune table used by both builds in the output comparison: base (default; the base's table, so only code
-#                  differences show) or own (each build tunes its own; the table picks are printed, and differences in split-K
-#                  partitions explain output changes). Tune tables are timing-based, see issue #61.
+#                  differences show) or own (each build tunes its own; the table picks are printed). Tune tables are timing-based
+#                  (issue #61). The prefill chunk is part of the table, and the base's table has none (chunk 512): use --table own
+#                  to run the candidate's chunk end to end. chunk-test checks every chunk candidate on its own.
 # --out            folder for logs and summary.txt (default target/suite-out in this repo)
 # --runs           fresh processes per prompt for the candidate (default 3; the base uses 5)
 # --speed          add the speed check: bench at 64, 1024 and 4096 tokens, base-candidate-base, tolerance 3%
@@ -80,6 +81,11 @@ for t in $TESTS; do
   gpu 1500 "$CAND" $t > "$OUT/test-$t.log" 2>&1; rc=$?
   if [ $rc = 0 ] && ! grep -q 'FAIL\|MISMATCH' "$OUT/test-$t.log"; then verdict PASS "self-test $t"; else verdict FAIL "self-test $t (exit $rc, see test-$t.log)"; fi
 done
+# prefill chunk invariance (issue #81): every chunk candidate must reproduce the reference chunk's bits
+if grep -q '"chunk-test"' "$TREE/src/main.rs"; then
+  gpu 1500 "$CAND" chunk-test "$MODEL" > "$OUT/test-chunk.log" 2>&1; rc=$?
+  if [ $rc = 0 ] && ! grep -q 'FAIL' "$OUT/test-chunk.log"; then verdict PASS "self-test chunk-test (prefill chunk bits)"; else verdict FAIL "self-test chunk-test (exit $rc, see test-chunk.log)"; fi
+fi
 
 if [ $QUICK = 0 ]; then
   say "== base build ($BASE_REV)"
