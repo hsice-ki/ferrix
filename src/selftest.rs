@@ -28,9 +28,10 @@ pub fn gemm_test(label: &str) -> R {
     let (f32k, tck) = (g.func("gemm")?, g.func("gemm_tc")?);
     let tc = g.tc_capable();
     println!("gpu {} | module {} | tensor-core path {}", g.info.name, g.module_kind, if tc { "ON" } else { "OFF (arch/module)" });
-    let shapes: [(usize, usize, usize); 9] = [
+    let shapes: [(usize, usize, usize); 11] = [
         (5, 16, 1024), (70, 200, 256), (65, 4096, 1024), (128, 6144, 1024), (512, 6144, 1024),
         (512, 3584, 1024), (512, 1024, 3584), (300, 1024, 2048), (512, 2048, 1024),
+        (1024, 3584, 1024), (1000, 1024, 3584), // full TMAX chunk and a tail above 512
     ];
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let mut rows = Vec::new();
@@ -135,7 +136,7 @@ pub fn deltanet_test(label: &str) -> R {
     let h = 16usize;
     let mut rng = Rng(0xD1B54A32D192ED03);
     // (tokens, split point or 0): split runs the same tokens as two calls, carrying the state
-    let cases: [(usize, usize); 7] = [(5, 0), (64, 0), (100, 0), (200, 130), (300, 128), (512, 0), (333, 77)];
+    let cases: [(usize, usize); 9] = [(5, 0), (64, 0), (100, 0), (200, 130), (300, 128), (512, 0), (333, 77), (1024, 0), (1000, 500)];
     let a_log: Vec<f32> = (0..h).map(|_| (0.01 + rng.f().abs() * 15.99).ln()).collect();
     let dt: Vec<f32> = (0..h).map(|_| gauss(&mut rng) * 0.5).collect();
     let (d_alog, d_dt) = (g.stream.clone_htod(&a_log)?, g.stream.clone_htod(&dt)?);
@@ -292,7 +293,7 @@ pub fn attn_test(label: &str) -> R {
     fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
     let (heads, kvh, maxlen) = (8usize, 2usize, 1024usize);
     let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
-    let cases: [(usize, usize); 7] = [(16, 0), (100, 0), (512, 0), (37, 100), (128, 300), (64, 0), (200, 512)];
+    let cases: [(usize, usize); 9] = [(16, 0), (100, 0), (512, 0), (37, 100), (128, 300), (64, 0), (200, 512), (1024, 0), (700, 300)];
     let scale = 1.0f32 / 16.0;
     let mut rows = Vec::new();
     let mut pass_all = true;
@@ -407,7 +408,7 @@ pub fn attn_test(label: &str) -> R {
 }
 
 /// gemm-tune: every tensor-core tile variant on the model's prefill GEMM shapes: accuracy vs f64 and time.
-pub fn gemm_tune(label: &str) -> R {
+pub fn gemm_tune(label: &str, ms: &[usize]) -> R {
     use crate::gpu::TC_VARIANTS;
     let g = Gpu::select()?;
     if !g.tc_capable() { println!("no tensor-core path on this GPU"); return Ok(()); }
@@ -415,13 +416,13 @@ pub fn gemm_tune(label: &str) -> R {
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     // (op name, N, K): the prefill GEMMs of Qwen3.5-0.8B
     let ops: [(&str, usize, usize); 6] = [("in_qkv", 6144, 1024), ("mlp gate/up", 3584, 1024), ("mlp down", 1024, 3584), ("in_z", 2048, 1024), ("out_proj", 1024, 2048), ("q_proj", 4096, 1024)];
-    let ms = [128usize, 256, 512];
+
     let mut rows = Vec::new();
     print!("{:<12} {:>4} |", "op", "M");
     for v in TC_VARIANTS { print!(" {:>9}", v.name.trim_start_matches("tc_")); }
     println!(" | best");
     for &(op, n, k) in &ops {
-        for &m in &ms {
+        for &m in ms {
             let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
             let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
             let dx = g.stream.clone_htod(&x)?;
@@ -459,7 +460,9 @@ pub fn gemm_tune(label: &str) -> R {
             let best = res.iter().enumerate().filter_map(|(i, r)| r.map(|r| (i, r.0))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             print!("{:<12} {:>4} |", op, m);
             for r in &res { match r { Some((t, _, _)) => print!(" {:>9.0}", fl / t / 1e6), None => print!(" {:>9}", "-") } }
-            println!(" | {}", best.map(|(i, _)| TC_VARIANTS[i].name).unwrap_or("-"));
+            let bytes = ((n * k + m * k + m * n) * 2) as f64;
+            let bw = best.map(|(_, t)| bytes / t / 1e6).unwrap_or(0.0);
+            println!(" | {} {:.0} GB/s = {:.0}% of 360", best.map(|(i, _)| TC_VARIANTS[i].name).unwrap_or("-"), bw, bw / 3.6);
             let maxrel = res.iter().flatten().map(|r| r.1).fold(0.0, f64::max);
             let minrel = res.iter().flatten().map(|r| r.1).fold(f64::MAX, f64::min);
             rows.push(json!({"op": op, "m": m, "n": n, "k": k,

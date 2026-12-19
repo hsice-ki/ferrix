@@ -28,3 +28,43 @@ Tensor pipe 0%, FMA 4.5%, ALU 10.3%, LSU 16.3%; DRAM 1.67 GB per token against 1
 - **TF32 / 3xTF32 for the fp32 DeltaNet math does not pay**: TF32 runs at half the bf16 tensor rate and 3xTF32 needs three products for fp32 accuracy, which is about the same throughput as plain FMA at the efficiency we already reach.
 - **INT8 tensor math** is 2x the bf16 rate on this GPU but needs quantized weights and activations (v2: quantization issue).
 - **Non-tensor time is about 32% of prefill** (DeltaNet 21%, elementwise and norms about 8%, `lm_head` 3%): fusion and overlap are the remaining prefill levers, not the tensor cores.
+
+## Measured peaks and the prefill roofline (2026-12-18, RTX 3060, sm_86)
+
+Probes: `peak.cu` (peaks, DRAM, numerics) and `flush.cu` (fp16 accumulation error). Both are scratch tools in `~/Desktop/peak-bench` on gpu-server, not in the repo. Run under the GPU lock.
+
+| quantity | measured | note |
+|---|---|---|
+| fp32 FMA, CUDA cores | 12.88 TFLOP/s | spec 12.74 at 1777 MHz |
+| mma.sync m16n8k16, bf16 in, f32 acc | 28.27 TFLOP/s | the production GEMM path |
+| mma.sync m16n8k16, fp16 in, f32 acc | 28.27 TFLOP/s | same rate as bf16 |
+| mma.sync m16n8k16, fp16 in, fp16 acc | 56.35 TFLOP/s | 2x (issue #39) |
+| DRAM read, 1 GiB stream | 342 GB/s | spec 360 (95%) |
+| DRAM copy, 1 GiB read + write | 332 GB/s | |
+
+Ridge point for bf16 weights: memory time equals compute time at M = 28.27e12 / 342e9, about 83 tokens. Below about 83 tokens a prefill GEMM is memory bound; from about 83 up it is compute bound at 28.3 TFLOP/s (f32 accumulate). Roofline = max(flops / 28.27e12, bytes / 342e9), bytes = (N K + M K + M N) x 2.
+
+Achieved against roof (B build, profiled pass, per call):
+
+| GEMM (N x K) | M | roof us (bound) | achieved us | % of roof |
+|---|---|---|---|---|
+| mlp.gate / up (3584 x 1024) | 32 | 22.3 (memory) | 35.6 to 36.1 | 62 to 63% |
+| mlp.down (1024 x 3584) | 32 | 22.3 (memory) | 46.5 | 48% |
+| lin.in_qkv (6144 x 1024) | 32 | 38.1 (memory) | 57.4 | 66% |
+| mlp.gate / up | 512 | 132.9 (compute) | 171 | 78% |
+| mlp.down | 512 | 132.9 (compute) | 211 | 63% |
+| lin.in_qkv | 512 | 227.9 (compute) | 293 | 78% |
+
+So the large-M GEMMs still have 20 to 37% headroom below the f32-accumulate roof, and the small-M GEMMs sit under the memory roof at 48 to 66%. The cause of that gap is not isolated yet (PERF_LOG, 2026-12-18). Doubling the tensor rate with fp16 accumulation helps none of the M < 83 cases.
+
+**fp16 accumulation (issue #39), accuracy only.** 16 tokens x 512 weight rows x K, synthetic activations N(0, 1), weights N(0, 0.02). Operands are bf16 values, as in the model, so the fp16 conversion is exact. Error is relative L2 against a double-precision reference on the same operands.
+
+| accumulation path | K = 1024 | K = 3584 |
+|---|---|---|
+| bf16 in, f32 acc (production) | 1.1e-6 | 4.5e-6 |
+| fp16 in, f32 acc, fp16 partial per k16 step | 2.6e-4 | 2.6e-4 |
+| fp16 acc, flushed to f32 every 4 k16 steps | 4.4e-4 | 4.4e-4 |
+| fp16 acc, flushed every 16 steps | 8.6e-4 | 8.4e-4 |
+| fp16 acc, never flushed | 1.6e-3 | 3.1e-3 |
+
+Verdict: fp16 accumulation is not enabled. Pure fp16 accumulation is about 700x the production error at K = 3584, and the flushed variant is about 100x. It also needs a new kernel and is not bit-identical to the current tiles. The 2x tensor rate only pays off on compute-bound GEMMs (M above about 83), where the kernels are at 63 to 78% of the f32 roof today. Kernel efficiency comes first.

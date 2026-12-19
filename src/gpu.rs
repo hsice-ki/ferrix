@@ -50,8 +50,8 @@ impl TcVariant {
 }
 macro_rules! tcv { ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr, $wn:expr) => { TcVariant { name: $n, bm: $bm, bn: $bn, bk: $bk, st: $st, wm: $wm, wn: $wn, splits: 1 } };
     ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr, $wn:expr, $k:expr) => { TcVariant { name: $n, bm: $bm, bn: $bn, bk: $bk, st: $st, wm: $wm, wn: $wn, splits: $k } }; }
-/// Floats of split-K workspace: splits x M x N must fit (largest case: 4 splits x 512 x 2048).
-pub const SPLITK_WS_FLOATS: usize = 4 * 512 * 2048;
+/// Floats of split-K workspace: splits x M x N must fit (largest case: 4 splits x TMAX x 2048).
+pub const SPLITK_WS_FLOATS: usize = 4 * crate::model::TMAX * 2048;
 
 /// Upload attempts before a weight is reported as corrupt (Gpu::upload_verified).
 const UPLOAD_TRIES: usize = 3;
@@ -82,6 +82,14 @@ pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_128x64x32_s3_k2", 128, 64, 32, 3, 2, 2, 2),
     tcv!("tc_128x64x32_s3_k3", 128, 64, 32, 3, 2, 2, 3),
     tcv!("tc_64x128x32_s3_k2", 64, 128, 32, 3, 2, 2, 2),
+    tcv!("tc_16x64x64_s4", 16, 64, 64, 4, 1, 2),
+    tcv!("tc_32x32x32_s6", 32, 32, 32, 6, 1, 1),
+    tcv!("tc_32x32x64_s4", 32, 32, 64, 4, 1, 1),
+    tcv!("tc_32x64x64_s4", 32, 64, 64, 4, 1, 2),
+    tcv!("tc_16x64x64_s6", 16, 64, 64, 6, 1, 2),
+    tcv!("tc_16x64x32_s8", 16, 64, 32, 8, 1, 2),
+    tcv!("tc_16x32x64_s8", 16, 32, 64, 8, 1, 1),
+    tcv!("tc_16x128x64_s4", 16, 128, 64, 4, 1, 4),
 ];
 
 /// Decode GEMV variants: kernel name, warps per block, rows per warp, K / 256 (the kernel needs K == kc * 256).

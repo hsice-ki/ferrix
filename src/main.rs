@@ -182,72 +182,78 @@ fn generate(a: &[String]) -> R {
     Ok(())
 }
 
-/// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row.
+/// bench <model>: synthetic prompt of P tokens, N decoded tokens, R repetitions. One results/bench.jsonl row per prompt size.
+/// --prompt-tokens takes one size or a comma list (e.g. 512,2048,8192): one model load, rows labelled <label>-p<P>.
 fn bench(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
-    let label = opt(a, "--label").ok_or("--label required (rows are keyed by label)")?;
-    let (p, n, reps) = (num(a, "--prompt-tokens", 128usize), num(a, "-n", 128usize), num(a, "--reps", 5usize));
-    let ctx = (p + n + 8).max(256);
+    let label0 = opt(a, "--label").ok_or("--label required (rows are keyed by label)")?;
+    let sizes: Vec<usize> = opt(a, "--prompt-tokens").unwrap_or("128").split(',').map(|s| s.trim().parse::<usize>()).collect::<Result<_, _>>().map_err(|e| format!("--prompt-tokens: {e}"))?;
+    let (n, reps) = (num(a, "-n", 128usize), num(a, "--reps", 5usize));
+    let ctx = (sizes.iter().copied().max().unwrap_or(128) + n + 8).max(256);
     let tk = tok::Tok::load(&dir)?;
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
-    let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
     let t_load = Instant::now();
     let mut e = Engine::load(&dir, ctx)?;
     let load_s = t_load.elapsed().as_secs_f64();
     let info = e.core.gpu.info.clone();
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
-    run(&mut e, &prompt, 8, false, |_| {})?; // warm-up: JIT, caches, clocks
-    let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
-    for _ in 0..reps {
-        let r = run(&mut e, &prompt, n, false, |_| {})?;
-        pre.push(r.prefill_ms);
-        pre_enq.push(r.prefill_enq_ms);
-        pre_span.push(r.prefill_span_ms);
-        dec_span.extend(r.decode_span_ms.iter().copied());
-        dec.extend(r.decode_ms.iter().copied());
-        dec_enq.extend(r.decode_enq_ms.iter().copied());
-        (pl, dl) = (r.prefill_launches, r.decode_launches / r.decode_ms.len().max(1) as u64);
+    for &p in &sizes {
+        let label_p = if sizes.len() > 1 { format!("{label0}-p{p}") } else { label0.to_string() };
+        let label = label_p.as_str();
+        let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
+        run(&mut e, &prompt, 8, false, |_| {})?; // warm-up: JIT, caches, clocks
+        let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
+        for _ in 0..reps {
+            let r = run(&mut e, &prompt, n, false, |_| {})?;
+            pre.push(r.prefill_ms);
+            pre_enq.push(r.prefill_enq_ms);
+            pre_span.push(r.prefill_span_ms);
+            dec_span.extend(r.decode_span_ms.iter().copied());
+            dec.extend(r.decode_ms.iter().copied());
+            dec_enq.extend(r.decode_enq_ms.iter().copied());
+            (pl, dl) = (r.prefill_launches, r.decode_launches / r.decode_ms.len().max(1) as u64);
+        }
+        let vram_peak = e.core.gpu.vram_used()? >> 20;
+        // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
+        e.core.prof.on.set(true);
+        let pr = run(&mut e, &prompt, n, false, |_| {})?;
+        e.core.prof.on.set(false);
+        let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), &info);
+        let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), &info);
+        let gpu_dec_per_tok = gpu_dec / pr.decode_ms.len().max(1) as f64; // event-inflated, see FINDINGS F6
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let dbytes = e.decode_bytes(p + n / 2);
+        let dms = mean(&dec);
+        let gbs = dbytes as f64 / (dms / 1e3) / 1e9;
+        let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
+        row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
+        row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
+            "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
+            "wall_minus_gpu_span_ms": mean(&pre) - mean(&pre_span), "kernel_ms_sum_event_inflated": gpu_pre});
+        row["decode"] = json!({"ms_per_tok": metrics::dist(&dec), "tok_s": 1e3 / dms, "launches_per_tok": dl,
+            "host_enqueue_ms": metrics::dist(&dec_enq), "host_wait_ms_mean": dms - mean(&dec_enq),
+            "gpu_span_ms": metrics::dist(&dec_span), "wall_minus_gpu_span_ms": dms - mean(&dec_span),
+            "kernel_ms_sum_per_tok_event_inflated": gpu_dec_per_tok,
+            "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
+            "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
+        row["gemm_tuning"] = tuning_json(&e);
+        row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
+        row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
+        let warns = metrics::sanity(&row, &info);
+        row["sanity_warnings"] = json!(warns);
+        metrics::append("results/bench.jsonl", &row)?;
+        println!("[{label}] {} | {} | gemm {} | deltanet {} | attn {}", info.name, e.core.gpu.module_kind, e.core.gemm_name(), e.core.deltanet_name(), e.core.attn_name());
+        println!("prefill {p} tok: {:.2} ms mean (p50 {:.2}) = {:.0} tok/s | {pl} launches | host enqueue {:.2} ms | gpu span {:.2} ms | wall-span {:.2} ms", mean(&pre), row["prefill"]["ms"]["p50"].as_f64().unwrap_or(0.0), p as f64 / mean(&pre) * 1e3, mean(&pre_enq), mean(&pre_span), mean(&pre) - mean(&pre_span));
+        println!("decode: {dms:.3} ms/tok (p50 {:.3}, p90 {:.3}) = {:.1} tok/s | {dl} launches/tok | host enqueue {:.3} ms | gpu span {:.3} ms | wall-span {:.3} ms", row["decode"]["ms_per_tok"]["p50"].as_f64().unwrap_or(0.0), row["decode"]["ms_per_tok"]["p90"].as_f64().unwrap_or(0.0), 1e3 / dms, mean(&dec_enq), mean(&dec_span), dms - mean(&dec_span));
+        println!("decode bw: {gbs:.1} GB/s = {:.1}% of {:.0} GB/s peak | roofline {:.3} ms/tok", 100.0 * gbs / info.peak_bw_gbs, info.peak_bw_gbs, row["decode"]["roofline_ms_per_tok"].as_f64().unwrap());
+        println!("autotune {:.0} ms: {}", e.core.tune_ms, e.core.tune_log.iter().filter(|(k, _)| k.ends_with("M512")).map(|(k, v)| format!("{k} -> {}", v.split(' ').next().unwrap_or(""))).collect::<Vec<_>>().join(", "));
+        println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s");
+        for w in &warns { println!("SANITY WARNING: {w}"); }
+        println!("-- profiled pass: prefill ops --");
+        metrics::print_prof(&tbl_pre);
+        println!("-- profiled pass: decode ops (whole generation) --");
+        metrics::print_prof(&tbl_dec);
     }
-    let vram_peak = e.core.gpu.vram_used()? >> 20;
-    // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
-    e.core.prof.on.set(true);
-    let pr = run(&mut e, &prompt, n, false, |_| {})?;
-    e.core.prof.on.set(false);
-    let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), &info);
-    let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), &info);
-    let gpu_dec_per_tok = gpu_dec / pr.decode_ms.len().max(1) as f64; // event-inflated, see FINDINGS F6
-    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
-    let dbytes = e.decode_bytes(p + n / 2);
-    let dms = mean(&dec);
-    let gbs = dbytes as f64 / (dms / 1e3) / 1e9;
-    let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
-    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
-    row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
-        "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
-        "wall_minus_gpu_span_ms": mean(&pre) - mean(&pre_span), "kernel_ms_sum_event_inflated": gpu_pre});
-    row["decode"] = json!({"ms_per_tok": metrics::dist(&dec), "tok_s": 1e3 / dms, "launches_per_tok": dl,
-        "host_enqueue_ms": metrics::dist(&dec_enq), "host_wait_ms_mean": dms - mean(&dec_enq),
-        "gpu_span_ms": metrics::dist(&dec_span), "wall_minus_gpu_span_ms": dms - mean(&dec_span),
-        "kernel_ms_sum_per_tok_event_inflated": gpu_dec_per_tok,
-        "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
-        "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
-    row["gemm_tuning"] = tuning_json(&e);
-    row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
-    row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
-    let warns = metrics::sanity(&row, &info);
-    row["sanity_warnings"] = json!(warns);
-    metrics::append("results/bench.jsonl", &row)?;
-    println!("[{label}] {} | {} | gemm {} | deltanet {} | attn {}", info.name, e.core.gpu.module_kind, e.core.gemm_name(), e.core.deltanet_name(), e.core.attn_name());
-    println!("prefill {p} tok: {:.2} ms mean (p50 {:.2}) = {:.0} tok/s | {pl} launches | host enqueue {:.2} ms | gpu span {:.2} ms | wall-span {:.2} ms", mean(&pre), row["prefill"]["ms"]["p50"].as_f64().unwrap_or(0.0), p as f64 / mean(&pre) * 1e3, mean(&pre_enq), mean(&pre_span), mean(&pre) - mean(&pre_span));
-    println!("decode: {dms:.3} ms/tok (p50 {:.3}, p90 {:.3}) = {:.1} tok/s | {dl} launches/tok | host enqueue {:.3} ms | gpu span {:.3} ms | wall-span {:.3} ms", row["decode"]["ms_per_tok"]["p50"].as_f64().unwrap_or(0.0), row["decode"]["ms_per_tok"]["p90"].as_f64().unwrap_or(0.0), 1e3 / dms, mean(&dec_enq), mean(&dec_span), dms - mean(&dec_span));
-    println!("decode bw: {gbs:.1} GB/s = {:.1}% of {:.0} GB/s peak | roofline {:.3} ms/tok", 100.0 * gbs / info.peak_bw_gbs, info.peak_bw_gbs, row["decode"]["roofline_ms_per_tok"].as_f64().unwrap());
-    println!("autotune {:.0} ms: {}", e.core.tune_ms, e.core.tune_log.iter().filter(|(k, _)| k.ends_with("M512")).map(|(k, v)| format!("{k} -> {}", v.split(' ').next().unwrap_or(""))).collect::<Vec<_>>().join(", "));
-    println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s");
-    for w in &warns { println!("SANITY WARNING: {w}"); }
-    println!("-- profiled pass: prefill ops --");
-    metrics::print_prof(&tbl_pre);
-    println!("-- profiled pass: decode ops (whole generation) --");
-    metrics::print_prof(&tbl_dec);
     Ok(())
 }
 
@@ -372,7 +378,7 @@ fn main() -> R {
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
-        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune")),
+        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &opt(&a, "--m").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or(vec![128, 256, 512])),
         Some("gemv-var") => selftest::gemv_var_test(opt(&a, "--reps").and_then(|v| v.parse().ok()).unwrap_or(20)),
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),
         Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),

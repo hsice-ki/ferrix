@@ -6,7 +6,15 @@ use serde_json::Value;
 use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
 
 /// Max tokens per forward call (prefill is chunked to this).
-pub const TMAX: usize = 512;
+pub const TMAX: usize = 1024;
+/// Prefill GEMM M buckets: each tile is autotuned at exactly its M, and a forward call of t rows uses the smallest bucket >= t.
+pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 768, 1024];
+/// Split-K changes bits (#61): a bucket whose range (previous bucket, bucket] holds an M below this stays plain-only.
+pub const SPLITK_MIN_M: usize = 128;
+/// dn_scan slicing buckets (by forward-call length).
+pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024];
+/// Bucket of a forward call of t rows: the smallest tuned bucket >= t.
+pub fn m_bucket(t: usize) -> usize { TUNE_BUCKETS.iter().copied().find(|&b| t <= b).unwrap_or(TMAX) }
 const D_HEAD: usize = 256;
 const LIN_DK: usize = 128;
 /// split-KV decode attention (#31): keys per split, max splits (partial buffer per kv head), fp32 words per partial
@@ -91,6 +99,8 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo) -> Option<std::path::PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|d| std::path::PathBuf::from(d).join(".cache").join("ferrix")))?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); bytes.hash(&mut h); }
+    // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
+    TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); SPLITK_MIN_M.hash(&mut h);
     let name: String = info.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     Some(base.join("tune").join(format!("{name}-{}sm-cc{}{}-{:016x}.json", info.sms, info.cc.0, info.cc.1, h.finish())))
 }
@@ -247,7 +257,7 @@ impl Core {
 }
 
 /// Prompt-length bucket for the dn_scan choice.
-pub fn scan_bucket(t: usize) -> usize { if t <= 64 { 64 } else if t <= 128 { 128 } else if t <= 256 { 256 } else { 512 } }
+pub fn scan_bucket(t: usize) -> usize { SCAN_BUCKETS.iter().copied().find(|&b| t <= b).unwrap_or(TMAX) }
 
 pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 
@@ -496,22 +506,24 @@ impl Engine {
         let (maxk, maxn) = (shapes.iter().map(|x| x.1).max().unwrap_or(0), shapes.iter().map(|x| x.0).max().unwrap_or(0));
         let mut seed = 0x2545F4914F6CDD1Du64;
         // uniform [-1, 1) as bf16 bits (f32 bits >> 16)
-        let xs: Vec<u16> = (0..512 * maxk).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
+        let xs: Vec<u16> = (0..TMAX * maxk).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
         let x = s.clone_htod(&xs)?;
-        let mut y = s.alloc_zeros::<u16>(512 * maxn)?;
-        let mut yref = s.alloc_zeros::<u16>(512 * maxn)?;
+        let mut y = s.alloc_zeros::<u16>(TMAX * maxn)?;
+        let mut yref = s.alloc_zeros::<u16>(TMAX * maxn)?;
         let mut tune = HashMap::new();
         let mut log = Vec::new();
         let mut detail: Vec<TuneRec> = Vec::new();
         for &(n, k) in &shapes {
             let w = ws.iter().find(|w| w.n == n && w.k == k).unwrap();
-            for bucket in [128usize, 256, 512] {
+            for (bi, &bucket) in TUNE_BUCKETS.iter().enumerate() {
+                let lo = if bi == 0 { 0 } else { TUNE_BUCKETS[bi - 1] };
+                let plain_only = lo + 1 < SPLITK_MIN_M; // this bucket also serves some M < SPLITK_MIN_M (#61)
                 let mut best: Option<(usize, f64)> = None;
                 let mut cands: Vec<(&'static str, f64)> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
                     let Some(f) = &c.k.tcv[vi] else { continue };
                     let run = |y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(f, &c.k.reduce, v, &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
-                    if !run(&mut y)? { continue; } // warm-up; also skips variants that cannot run this shape
+                    if (plain_only && v.splits > 1) || !run(&mut y)? { continue; } // split-K changes bits: plain-only where the bucket serves M < 128; warm-up also skips shapes a tile cannot run
                     let mut tmin = f64::MAX;
                     for _ in 0..3 {
                         let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -579,7 +591,7 @@ impl Engine {
         let mut st = s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)?;
         let mut pick = HashMap::new();
         let mut detail = Vec::new();
-        for bucket in [64usize, 128, 256, 512] {
+        for &bucket in SCAN_BUCKETS {
             let ti = bucket as i32;
             let mut cands: Vec<(&'static str, f64)> = Vec::new();
             let mut outs: Vec<Vec<u16>> = Vec::new();
@@ -817,7 +829,7 @@ impl Core {
                 let (_, warps, rpw, _) = GEMV_VARIANTS[vi];
                 launch!(self.gpu, self.k.gemv_v[vi], (div_ceil(w.n, warps * rpw), 1), 32 * warps, if vi == 0 { w.k * 4 } else { 0 }; x, &w.buf, y, &n, &k)
             } else if self.use_tc && w.k % 32 == 0 && w.n % 2 == 0 {
-                let bucket = if t <= 128 { 128 } else if t <= 256 { 256 } else { 512 };
+                let bucket = m_bucket(t);
                 let vi = self.tune.get(&(w.n, w.k, bucket)).copied().unwrap_or(0);
                 let (v, f) = (&TC_VARIANTS[vi], self.k.tcv[vi].as_ref().unwrap());
                 let ok = self.gpu.launch_tc(f, &self.k.reduce, v, x, &w.buf, y, &mut self.ws.borrow_mut(), t, w.n, w.k)?;
