@@ -346,6 +346,58 @@ pub fn attn_test(label: &str) -> R {
         println!("{:<12} {:>11.5} {:>11.5} | {:>9.4} {:>9.4} {:>6.1}x | {:>9.0} {:>9.0} {}", format!("{t} ({pos0})"), rel_fa, rel_si, t_fa, t_si, t_si / t_fa, fl / t_fa / 1e6, fl / t_si / 1e6, if pass { "" } else { "FAIL" });
         rows.push(json!({"tokens": t, "pos0": pos0, "rel_l2": {"fa": rel_fa, "simple": rel_si}, "ms": {"fa": t_fa, "simple": t_si}, "sampled_rows": pts.len(), "pass": pass}));
     }
+    // decode (one token, #31): split-KV kernels vs the simple decode kernel and an f64 reference on every head
+    let (dec_part, dec_merge) = (g.func("attn_dec_part")?, g.func("attn_dec_merge")?);
+    let maxd = 16448usize;
+    simple.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (4 * maxd) as i32)?;
+    let qd: Vec<u16> = (0..heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+    let kcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+    let vcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+    let (dq, dk, dv) = (g.stream.clone_htod(&qd)?, g.stream.clone_htod(&kcd)?, g.stream.clone_htod(&vcd)?);
+    let mut o_new = g.stream.alloc_zeros::<u16>(heads * 256)?;
+    let mut o_si = g.stream.alloc_zeros::<u16>(heads * 256)?;
+    let mut part = g.stream.alloc_zeros::<f32>(kvh * crate::model::DEC_MAX_SPLITS * 4 * crate::model::DEC_PART)?;
+    println!("\n{:<12} {:>11} {:>11} | {:>9} {:>7}", "ctx (decode)", "relL2 dec", "relL2 simple", "repeats", "splits");
+    let mut dec_pass = true;
+    for &ctx in &[1usize, 2, 37, 256, 257, 1025, 4097, 8193, 16385] {
+        let (p0, ml, hi, ki, lc) = ((ctx - 1) as i32, maxd as i32, heads as i32, kvh as i32, ctx as i32);
+        let splits = ctx.div_ceil(crate::model::DEC_SPLIT_KEYS).min(crate::model::DEC_MAX_SPLITS) as i32;
+        let run_new = |part: &mut cudarc::driver::CudaSlice<f32>, o: &mut cudarc::driver::CudaSlice<u16>| -> R {
+            launch!(g, dec_part, (splits, ki), 256, 0; &dq, &dk, &dv, &mut *part, &lc, &ml, &splits, &ki, &scale)?;
+            launch!(g, dec_merge, (heads, 1), 256, 0; &*part, o, &splits)
+        };
+        run_new(&mut part, &mut o_new)?;
+        launch!(g, simple, (1, heads), 256, ctx * 4; &dq, &dk, &dv, &mut o_si, &p0, &ml, &hi, &ki, &scale)?;
+        g.stream.synchronize()?;
+        let (h_new, h_si) = (g.stream.clone_dtoh(&o_new)?, g.stream.clone_dtoh(&o_si)?);
+        let (mut e_new, mut e_si, mut nr) = (0f64, 0f64, 0f64);
+        for hh in 0..heads {
+            let kvhh = hh / (heads / kvh);
+            let qrow: Vec<f64> = (0..256).map(|d| from_bf16(qd[hh * 256 + d])).collect();
+            let sc: Vec<f64> = (0..ctx).map(|j| (0..256).map(|d| qrow[d] * from_bf16(kcd[(kvhh * maxd + j) * 256 + d])).sum::<f64>() * scale as f64).collect();
+            let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+            let ex: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
+            let z: f64 = ex.iter().sum();
+            for d in 0..256 {
+                let r: f64 = (0..ctx).map(|j| ex[j] * from_bf16(vcd[(kvhh * maxd + j) * 256 + d])).sum::<f64>() / z;
+                e_new += (from_bf16(h_new[hh * 256 + d]) - r).powi(2);
+                e_si += (from_bf16(h_si[hh * 256 + d]) - r).powi(2);
+                nr += r * r;
+            }
+        }
+        let (rel_new, rel_si) = ((e_new / nr).sqrt(), (e_si / nr).sqrt());
+        let mut diff = 0usize;
+        for _ in 0..20 {
+            run_new(&mut part, &mut o_new)?;
+            g.stream.synchronize()?;
+            if g.stream.clone_dtoh(&o_new)? != h_new { diff += 1; }
+        }
+        let pass = rel_new.is_finite() && rel_new <= 0.01 && rel_new <= rel_si * 4.0 + 1e-3 && diff == 0;
+        dec_pass &= pass;
+        println!("{:<12} {:>11.5} {:>11.5} | {:>9} {:>7} {}", ctx, rel_new, rel_si, if diff == 0 { "identical".to_string() } else { format!("{diff} differ") }, splits, if pass { "" } else { "FAIL" });
+        rows.push(json!({"decode_ctx": ctx, "rel_l2": {"dec": rel_new, "simple": rel_si}, "repeats": 20, "differ": diff, "splits": splits, "pass": pass}));
+    }
+    pass_all &= dec_pass;
     let mut row = metrics::header(label, "attn-test", &g.info, &g.module_kind);
     row["shapes"] = Value::Array(rows);
     row["pass"] = Value::Bool(pass_all);

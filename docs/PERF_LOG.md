@@ -206,3 +206,41 @@ Note: the v7 vs v8 9-prompt comparison differs on 5 prompts, but that is from li
 **Gates, A vs main (2026-12-19).** `regress.py --acc`: 9 of 9 prompts identical to main's five-run modal output. `regress.py` speed: prefill 0.996 to 1.004 and decode 1.000 of main at every size from 64 to 8192 (16384 has no base).
 
 **Not run.** The device-to-device copy of the last hidden state (2 KB per prefill) and the token-id upload are not read back.
+
+## 2026-12-18 split-KV decode attention (#31; working tree on small-m-gemm, not committed)
+
+Decode attention ran one block per query head (8 blocks, 28 SMs) with one fp32 score per key in dynamic smem. The serial loops made each token cost about 0.44 ms more per 1000 keys (6 full-attention layers).
+
+Change: `attn_dec_part` (grid splits x KV heads, 256 keys per split) and `attn_dec_merge` (fixed-order log-sum-exp over splits). The 4 query heads of a KV group share each K/V load, each warp keeps an fp32 online softmax, and there are no atomics, so results are deterministic. Used for decode with context > 256 (`ctxlen > DEC_SPLIT_KEYS`). At 64 and 128 keys it was +0.5% slower in the first sweep (2 blocks, extra merge launch), so those keep `attn`. Prefill is unchanged.
+
+Decode ms/token, bench 128 generated tokens, 5 reps, A-B-A (base, split-KV, base):
+
+| ctx | base (mean of two runs) | split-KV | delta |
+|---|---|---|---|
+| 64 | 5.505 | 5.501 | -0.1% |
+| 128 | 5.537 | 5.529 | -0.2% |
+| 300 | 5.615 | 5.552 | -1.1% |
+| 512 | 5.710 | 5.564 | -2.5% |
+| 700 | 5.793 | 5.579 | -3.7% |
+| 1024 | 5.938 | 5.577 | -6.1% |
+| 1500 | 6.157 | 5.596 | -9.1% |
+| 2048 | 6.401 | 5.599 | -12.5% |
+| 3000 | 6.822 | 5.618 | -17.6% |
+| 4096 | 7.307 | 5.679 | -22.3% |
+| 8192 | 9.116 | 5.894 | -35.3% |
+| 16384 | 12.751 | 6.209 | -51.3% |
+
+Slope from 1024 to 16384 keys: 0.444 ms per 1000 keys before, 0.041 after.
+
+Prefill (same sweep, mean ms): 64 10.8 to 10.9, 1024 74.4 to 74.5, 4096 312 to 314, 16384 1531 to 1541 (+0.7%). The prefill path did not change; the two builds load different tune tables (168 picks differ), so +/-1% is table and run noise.
+
+**Accuracy.** Both builds replayed one tune table (`FERRIX_TUNE_FILE`), six verify runs each, 9 prompts.
+- Kernel level: decode relL2 vs f64 equals the `attn` kernel at every context from 1 to 16385 (attn-test PASS). Repeats are bit-identical (20 per context).
+- End to end: mean ratio (our logits error / HF bf16 error) new 1.030 (0.979 to 1.161), base 1.023 (0.970 to 1.062). Greedy prefix vs HF bf16, summed over 9 prompts (of 288): new 219, 219, 242, 242, 242, 233; base 262, 252, 242, 242, 223, 214.
+- Logits are read after prefill. Both builds scatter across runs the same way (issue #51), so the per-prompt differences are prefill noise.
+- p1 (22 prompt tokens, decode stays under 256 keys, so it never reaches the new kernel) diverges from base at generated token 9 in 2 of 6 runs. Those two runs also had off-mode prefill logits. Not explained beyond that; more runs needed to call it.
+
+**Verdict.** Decode is 6 to 51% faster from 1024 to 16384 keys and unchanged at 64 to 128. Accuracy is within the existing run-to-run spread. Working tree only: not committed.
+
+**Not run:** prefill attention (`attn_fa`) per-1000-key slope, unchanged and unmeasured here; more than six repeats per build; 2B and 4B models; concurrency; an A-E-A sanity-clean run (needs a commit).
+Rows: server `results/bench.jsonl`, labels `decE-A3-p*`, `decS-B2-p*`, `decE-A4-p*` (about 230 KB per row, mostly the embedded tune table, so not copied into this repo). Verify logs: server scratch `dbg/same-S1..6` and `dbg/same-E1..6`.
