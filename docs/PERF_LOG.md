@@ -263,20 +263,9 @@ Branch `decode-split-kv` against `upload-readback` (its parent). Same tune table
 - Reference, llama.cpp scratch build (not stock, commit unknown; `LD_LIBRARY_PATH` needed): tg128 at depth 128 / 1024 / 4096 / 8192 / 16384 = 6.59 / 6.65 / 6.75 / 6.91 / 7.24 ms/tok.
 - Not run: CI (the repo has none).
 
-### Gate results (2026-12-19)
-
-Branch `decode-split-kv` against `upload-readback` (its parent). Same tune table on both (main's), so only the decode kernels differ. Speed: `eval/regress.py`, one check per context size, tolerance 3%, two rounds of bench with 5 reps of 128 tokens. Accuracy: `eval/regress.py --acc`, 9 prompts, each row the modal output of 5 fresh processes.
-
-| context | 64 | 128 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 |
-|---|---|---|---|---|---|---|---|---|
-| decode ms/tok, upload-readback | 5.51 | 5.54 | 5.72 | 5.96 | 6.42 | 7.34 | 9.16 | no base (fails) |
-| decode ms/tok, this branch | 5.51 | 5.55 | 5.57 | 5.59 | 5.61 | 5.69 | 5.90 | 6.22 |
-| decode ratio, mean of 2 rounds | 1.00 | 1.00 | 0.97 | 0.94 | 0.87 | 0.78 | 0.65 | n/a |
-
-- Prefill: ratio 0.998 to 1.003 at all 12 sizes, so no change.
-- Decode: 16384 has no base: upload-readback fails there with `CUDA_ERROR_INVALID_VALUE` (the simple kernel's shared memory cap, issue #31).
-- Accuracy: 9 of 9 prompts identical to upload-readback in logits, greedy tokens and error.
-- Tests: attn-test (including the decode section), deltanet-test, gemm-test and gemv-var: PASS.
-- compute-sanitizer: memcheck and synccheck on attn-test, 0 errors. racecheck on the decode section, from a scratch build that skips the prefill cases (racecheck aborts the full attn-test at prefill case 7): 0 hazards.
-- Reference, llama.cpp scratch build (not stock, commit unknown; `LD_LIBRARY_PATH` needed): tg128 at depth 128 / 1024 / 4096 / 8192 / 16384 = 6.59 / 6.65 / 6.75 / 6.91 / 7.24 ms/tok.
-- Not run: CI (the repo has none).
+**Caveats (review, 2026-12-19).**
+- Dispatch: split-KV runs for t = 1 with more than 256 keys, when `FERRIX_ATTN` is not `simple` (`use_fa`). Tokens t = 2 to 15 still run the simple kernel (scores in shared memory), so the "t < 16" part of #31 is not covered.
+- Prefill: a prompt whose last chunk has one token (a length of 1 mod 512, since TMAX is 512) runs that token through split-KV too, so that prefill is not bit-identical to the simple kernel. None of the nine gate prompts has such a length.
+- Load: the shared-memory opt-in is sized by max_ctx (4 bytes per key plus ATTN_STATIC_SMEM) and covers the simple kernel, which runs for t < 16 and with `FERRIX_ATTN=simple`. On a card whose opt-in limit is 48 KB, max_ctx above about 12000 now fails at load.
+- The 16384 base in the 2026-12-18 section (12.751 ms) came from a dirty tree with an unnamed base build. The 2026-12-19 gate could not run 16384 on the base, so no clean comparison exists at that size.
+- llama.cpp: the scratch build is not stock (commit unknown). Its depth decode and ferrix's bench timing (which includes a per-step host readback) are not a like-for-like comparison.

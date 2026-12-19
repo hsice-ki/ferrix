@@ -125,8 +125,6 @@ __global__ void attn(const bf16* q, const bf16* kc, const bf16* vc, bf16* out, i
 // a KV group share each K/V row load; each warp keeps an online softmax (m, l, acc) per head for its keys (lane = 8 dims).
 // The block merges its 8 warps in fixed order; attn_dec_merge combines the splits in fixed order. Partials are fp32:
 // part[(kvh * splits + split) * 4 + head_in_group] = { m, l, acc[256] } with stride DEC_PART.
-#define DEC_SPLIT_KEYS 256
-#define DEC_MAX_SPLITS 64
 #define DEC_PART 258
 FD void dec_key(uint4 ku, uint4 vu, const float (&qf)[4][8], float (&m)[4], float (&l)[4], float (&acc)[4][8], float scale) {
     const bf16* ke = (const bf16*)&ku;
@@ -150,7 +148,7 @@ FD void dec_key(uint4 ku, uint4 vu, const float (&qf)[4][8], float (&m)[4], floa
     }
 }
 __global__ void __launch_bounds__(256) attn_dec_part(const bf16* q, const bf16* kc, const bf16* vc, float* part, int L, int maxlen,
-                                                    int splits, int kvheads, float scale) {
+                                                    int splits, float scale) {
     __shared__ float sm_m[8][4], sm_l[8][4];
     __shared__ __align__(16) float sm_acc[8][4][256];
     int s = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;

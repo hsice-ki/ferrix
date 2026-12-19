@@ -356,14 +356,14 @@ pub fn attn_test(label: &str) -> R {
     let (dq, dk, dv) = (g.stream.clone_htod(&qd)?, g.stream.clone_htod(&kcd)?, g.stream.clone_htod(&vcd)?);
     let mut o_new = g.stream.alloc_zeros::<u16>(heads * 256)?;
     let mut o_si = g.stream.alloc_zeros::<u16>(heads * 256)?;
-    let mut part = g.stream.alloc_zeros::<f32>(kvh * crate::model::DEC_MAX_SPLITS * 4 * crate::model::DEC_PART)?;
+    let mut part = g.stream.alloc_zeros::<f32>(crate::model::dec_part_len(kvh))?;
     println!("\n{:<12} {:>11} {:>11} | {:>9} {:>7}", "ctx (decode)", "relL2 dec", "relL2 simple", "repeats", "splits");
     let mut dec_pass = true;
     for &ctx in &[1usize, 2, 37, 256, 257, 1025, 4097, 8193, 16385] {
         let (p0, ml, hi, ki, lc) = ((ctx - 1) as i32, maxd as i32, heads as i32, kvh as i32, ctx as i32);
-        let splits = ctx.div_ceil(crate::model::DEC_SPLIT_KEYS).min(crate::model::DEC_MAX_SPLITS) as i32;
+        let splits = crate::model::dec_splits(ctx) as i32;
         let run_new = |part: &mut cudarc::driver::CudaSlice<f32>, o: &mut cudarc::driver::CudaSlice<u16>| -> R {
-            launch!(g, dec_part, (splits, ki), 256, 0; &dq, &dk, &dv, &mut *part, &lc, &ml, &splits, &ki, &scale)?;
+            launch!(g, dec_part, (splits, ki), 256, 0; &dq, &dk, &dv, &mut *part, &lc, &ml, &splits, &scale)?;
             launch!(g, dec_merge, (heads, 1), 256, 0; &*part, o, &splits)
         };
         run_new(&mut part, &mut o_new)?;
@@ -480,7 +480,7 @@ pub fn kernel_info(label: &str) -> R {
     // (kernel, threads per block, dynamic smem bytes)
     let mut list: Vec<(String, u32, u32)> = vec![
         ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0), ("dn_scan_s5".into(), 112, 0), ("dn_scan_s7".into(), 80, 0), ("dn_scan_s8".into(), 64, 0),
-        ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 128, crate::model::FA_SMEM as u32),
+        ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 128, crate::model::FA_SMEM as u32), ("attn_dec_part".into(), 256, 0), ("attn_dec_merge".into(), 256, 0),
     ];
     for v in crate::gpu::TC_VARIANTS { list.push((v.name.into(), v.threads() as u32, v.smem() as u32)); }
     println!("{:<20} {:>5} {:>6} {:>7} {:>9} {:>8} | blocks/SM", "kernel", "regs", "spill", "smem(s)", "smem(dyn)", "threads");
