@@ -5,14 +5,21 @@ use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
 use serde_json::Value;
 use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
 
-/// Max tokens per forward call (prefill is chunked to this).
-pub const TMAX: usize = 512;
+/// Max tokens per forward call: capacity of the prefill buffers. A prefill chunk is at most this (CHUNK_CANDIDATES, issue #81).
+pub const TMAX: usize = 1024;
 /// Prefill GEMM M buckets: each tile is autotuned at exactly its M, and a forward call of t rows uses the smallest bucket >= t.
-pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512];
+pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 640, 768, 896, 1024];
 /// Version of the K-order rules (kpart_allowed, tc_ref_index). Part of the tune-cache key, so a table tuned under other rules is never replayed.
 pub const KPART_POLICY: u32 = 3;
 /// dn_scan slicing buckets (by forward-call length).
-pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512];
+pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024];
+/// Prefill chunk candidates (tokens per forward call), timed at load on a CHUNK_PROBE-token prompt (issue #81). Multiples of 64 only:
+/// the DeltaNet chunk blocks then start at the same absolute positions for every candidate, so the bits cannot depend on the chunk.
+pub const CHUNK_CANDIDATES: &[usize] = &[256, 512, 768, 1024];
+/// Chunk used before the autotune, and its reference: a candidate is eligible only if its final logits match CHUNK_REF bit for bit.
+pub const CHUNK_REF: usize = 512;
+/// Length of the chunk autotune's probe prompt (two chunks of the largest candidate).
+pub const CHUNK_PROBE: usize = 2048;
 /// Bucket of a forward call of t rows: the smallest tuned bucket >= t.
 pub fn m_bucket(t: usize) -> usize { TUNE_BUCKETS.iter().copied().find(|&b| t <= b).unwrap_or(TMAX) }
 /// K order (#61, #55). Every plain tile sums K in the same order, so all plain tiles give the same bits. A split-K tile sums its partials
@@ -112,6 +119,7 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo) -> Option<std::path::PathBuf> {
     for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); bytes.hash(&mut h); }
     // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
     TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); KPART_POLICY.hash(&mut h);
+    CHUNK_CANDIDATES.hash(&mut h); CHUNK_REF.hash(&mut h); CHUNK_PROBE.hash(&mut h);
     let name: String = info.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     Some(base.join("tune").join(format!("{name}-{}sm-cc{}{}-{:016x}.json", info.sms, info.cc.0, info.cc.1, h.finish())))
 }
@@ -205,6 +213,10 @@ pub struct Core {
     pub tune_ms: f64,
     /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
     pub weight_bytes: u64,
+    /// prefill chunk: tokens per forward call (CHUNK_REF until tuned, or pinned by --chunk)
+    pub chunk: usize,
+    /// chunk autotune record per candidate: (chunk, best ms over 3 timed probes, logits bit-identical to CHUNK_REF)
+    pub chunk_detail: Vec<(usize, f64, bool)>,
 }
 
 /// One autotune decision: the shape, every candidate's time, and the winner (also written to results/autotune.jsonl).
@@ -273,7 +285,13 @@ pub fn scan_bucket(t: usize) -> usize { SCAN_BUCKETS.iter().copied().find(|&b| t
 pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 
 impl Engine {
-    pub fn load(dir: &Path, max_ctx: usize) -> R<Self> {
+    /// Load and tune. `chunk` pins the prefill chunk (a multiple of 64, at most TMAX); None times it at load (issue #81).
+    pub fn load(dir: &Path, max_ctx: usize, chunk: Option<usize>) -> R<Self> {
+        if let Some(c) = chunk {
+            if c == 0 || c % 64 != 0 || c > TMAX { return Err(format!("--chunk {c}: must be a multiple of 64 and at most {TMAX}").into()); }
+        }
+        // the chunk autotune times a CHUNK_PROBE-token prompt, so the context must hold one
+        let max_ctx = max_ctx.max(CHUNK_PROBE);
         let cfg = Cfg::load(dir)?;
         let gpu = Gpu::select()?;
         let st = Safetensors::open(&dir.join("model.safetensors"))?;
@@ -383,42 +401,56 @@ impl Engine {
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         let dec_len = dec_part_len(cfg.kv_heads);
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunk: CHUNK_REF, chunk_detail: Vec::new() };
         let mut e = Self { core, b, st: sts };
-        if e.core.use_tc && std::env::var("FERRIX_GEMM").map(|v| v == "tc" || v.is_empty()).unwrap_or(true) {
-            if let Ok(path) = std::env::var("FERRIX_TUNE_FILE") {
-                e.load_tuning(&path)?;
-                eprintln!("ferrix: GEMM/scan tuning replayed from {path} ({} tile choices, no timing)", e.core.tune.len());
-                return Ok(e);
-            }
-            // Per-GPU cache (issue #36): a card + kernel build seen before replays its table, no timing.
-            let cache = tune_cache_path(&e.core.gpu.info);
-            // Guard: a cached table is replayed only if a fixed forward reproduces the fingerprint stored with it.
-            // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
-            if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
-                let stored = cache_fingerprint(p);
-                e.load_tuning(&p.to_string_lossy())?;
-                let now = format!("{:016x}", e.fingerprint()?);
-                if stored.as_deref() == Some(now.as_str()) {
-                    eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} matches; delete it to re-tune)", p.display());
-                    return Ok(e);
-                }
-                eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}); re-tuning", p.display());
-                e.clear_tuning();
-            }
-            e.autotune()?;
-            if e.core.use_chunked { e.autotune_scan()?; }
-            e.autotune_gemv()?;
-            if let Some(p) = cache {
-                let mut row = crate::metrics::header("cache", "autotune", &e.core.gpu.info, &e.core.gpu.module_kind);
-                row["gemm_tuning"] = crate::tuning_json(&e);
-                row["fingerprint"] = Value::from(format!("{:016x}", e.fingerprint()?));
-                if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
-                std::fs::write(&p, format!("{row}\n"))?;
-            }
-            eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", e.core.tune.len(), e.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), e.core.tune_ms);
-        }
+        e.tune_at_load(chunk)?;
         Ok(e)
+    }
+
+    /// Tuning at load: replay a table (FERRIX_TUNE_FILE, or the per-GPU cache when its fingerprint matches), or time everything and
+    /// cache it (issue #36). The prefill chunk comes from the table, or is timed here unless `chunk` pins it (issue #81).
+    fn tune_at_load(&mut self, chunk: Option<usize>) -> R {
+        if !(self.core.use_tc && std::env::var("FERRIX_GEMM").map(|v| v == "tc" || v.is_empty()).unwrap_or(true)) {
+            self.core.chunk = chunk.unwrap_or(CHUNK_REF);
+            return Ok(());
+        }
+        if let Ok(path) = std::env::var("FERRIX_TUNE_FILE") {
+            self.load_tuning(&path)?;
+            self.core.chunk = chunk.unwrap_or(self.core.chunk);
+            eprintln!("ferrix: GEMM/scan tuning replayed from {path} ({} tile choices, no timing)", self.core.tune.len());
+            return Ok(());
+        }
+        // Per-GPU cache (issue #36): a card + kernel build seen before replays its table, no timing.
+        let cache = tune_cache_path(&self.core.gpu.info);
+        // Guard: a cached table is replayed only if a fixed forward reproduces the fingerprint stored with it.
+        // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
+        if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
+            let stored = cache_fingerprint(p);
+            let chunk_in_file = self.load_tuning(&p.to_string_lossy())?;
+            let now = format!("{:016x}", self.fingerprint()?);
+            // a table without a chunk choice is stale: the chunk is replayed with the rest (unless pinned)
+            if stored.as_deref() == Some(now.as_str()) && (chunk_in_file || chunk.is_some()) {
+                self.core.chunk = chunk.unwrap_or(self.core.chunk);
+                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} matches; delete it to re-tune)", p.display());
+                return Ok(());
+            }
+            eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}, chunk choice in file: {chunk_in_file}); re-tuning", p.display());
+            self.clear_tuning();
+        }
+        self.autotune()?;
+        if self.core.use_chunked { self.autotune_scan()?; }
+        self.autotune_gemv()?;
+        self.core.chunk = match chunk { Some(c) => c, None => self.autotune_chunk()? };
+        // a pinned run writes no cache: a cache file always holds a chunk that was timed
+        if let Some(p) = cache.filter(|_| chunk.is_none()) {
+            let mut row = crate::metrics::header("cache", "autotune", &self.core.gpu.info, &self.core.gpu.module_kind);
+            row["gemm_tuning"] = crate::tuning_json(self);
+            row["fingerprint"] = Value::from(format!("{:016x}", self.fingerprint()?));
+            if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
+            std::fs::write(&p, format!("{row}\n"))?;
+        }
+        eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", self.core.tune.len(), self.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), self.core.tune_ms);
+        Ok(())
     }
 
     /// Zero all recurrent / conv / KV state for a new sequence.
@@ -464,7 +496,8 @@ impl Engine {
 
     /// Replay a recorded tuning table (a `kind: autotune` row of results/autotune.jsonl for this GPU) instead of timing anything.
     /// Used so profiling and A-B-A runs execute exactly the kernels a normal run chose (timing under a profiler picks differently).
-    fn load_tuning(&mut self, path: &str) -> R {
+    /// Returns whether the table carries a chunk choice (`prefill_chunk`); without one the chunk is CHUNK_REF.
+    fn load_tuning(&mut self, path: &str) -> R<bool> {
         let text = std::fs::read_to_string(path)?;
         let gpu = self.core.gpu.info.name.clone();
         let row = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -501,7 +534,12 @@ impl Engine {
         self.core.tune_log = log;
         self.core.tune_detail = detail;
         self.core.scan_pick = scan;
-        Ok(())
+        let chunk = row["gemm_tuning"]["prefill_chunk"]["chosen"].as_u64().map(|c| c as usize);
+        if let Some(c) = chunk {
+            if c == 0 || c % 64 != 0 || c > TMAX { return Err(format!("{path}: prefill chunk {c} is not a multiple of 64 up to {TMAX}").into()); }
+        }
+        self.core.chunk = chunk.unwrap_or(CHUNK_REF);
+        Ok(chunk.is_some())
     }
 
     /// Time every tile variant on each distinct prefill GEMM shape (real weights, random activations) and keep the fastest.
@@ -583,6 +621,43 @@ impl Engine {
         self.core.tune_detail = detail;
         self.core.tune_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
+    }
+
+    /// Prefill `toks` in chunks of `chunk` tokens; logits are computed after the last chunk only.
+    pub fn prefill_chunks(&mut self, toks: &[u32], chunk: usize) -> R {
+        let n = toks.len().div_ceil(chunk);
+        for (i, ch) in toks.chunks(chunk).enumerate() { self.forward(ch, i * chunk, i + 1 == n, None)?; }
+        Ok(())
+    }
+
+    /// Prefill chunk (issue #81): prefill a CHUNK_PROBE-token prompt at every candidate chunk, time the fastest of 3 runs after a warm-up
+    /// (CUDA events), and keep the fastest candidate whose final logits match CHUNK_REF's bit for bit. Returns the chosen chunk.
+    fn autotune_chunk(&mut self) -> R<usize> {
+        let t0 = Instant::now();
+        let s = self.core.gpu.stream.clone();
+        let probe: Vec<u32> = (0..CHUNK_PROBE as u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        let mut runs: Vec<(usize, f64, Vec<u32>)> = Vec::new();
+        for &c in CHUNK_CANDIDATES {
+            let mut best = f64::MAX;
+            for rep in 0..4 {
+                self.reset()?;
+                let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                self.prefill_chunks(&probe, c)?;
+                let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                b.synchronize()?;
+                if rep > 0 { best = best.min(a.elapsed_ms(&b)? as f64); }
+            }
+            let bits: Vec<u32> = self.read_logits()?.iter().map(|x| x.to_bits()).collect();
+            runs.push((c, best, bits));
+        }
+        let Some(reference) = runs.iter().find(|r| r.0 == CHUNK_REF).map(|r| r.2.clone()) else { return Err("CHUNK_REF is not a chunk candidate".into()); };
+        let chosen = runs.iter().filter(|r| r.2 == reference).min_by(|x, y| x.1.total_cmp(&y.1)).map(|r| r.0).unwrap_or(CHUNK_REF);
+        self.reset()?;
+        self.core.chunk_detail = runs.iter().map(|r| (r.0, r.1, r.2 == reference)).collect();
+        self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
+        let list: Vec<String> = self.core.chunk_detail.iter().map(|(c, ms, same)| format!("{c}: {ms:.2} ms{}", if *same { "" } else { " (bits differ, excluded)" })).collect();
+        eprintln!("ferrix: prefill chunk {chosen} (probe {CHUNK_PROBE} tokens; {})", list.join(", "));
+        Ok(chosen)
     }
 
     /// Pick the dn_scan column-slice count per prompt-length bucket by timing every variant on synthetic data, and require the

@@ -2,6 +2,7 @@
 //! gemm-test: fp32 CUDA-core GEMM and tensor-core GEMM vs an f64 host reference on sampled outputs,
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
+use crate::model::{Engine, CHUNK_CANDIDATES, CHUNK_PROBE, CHUNK_REF};
 use crate::metrics;
 use cudarc::driver::{sys::CUevent_flags, PushKernelArg};
 use serde_json::{json, Value};
@@ -615,4 +616,27 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
     let c = g.stream.clone_dtoh(y)?;
     if c == a || c == b { return Ok(c); }
     Err("readback: three reads of one device buffer all differ".into())
+}
+
+/// chunk-test <model>: the prefill chunk must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
+/// CHUNK_PROBE-token prompt, a 1000-token prompt (a partial last chunk for most candidates) and an 8192-token prompt (long context),
+/// every candidate's final logits must match CHUNK_REF's bit for bit. Fails with the list of candidates that differ.
+pub fn chunk_test(dir: &std::path::Path) -> R {
+    let mut e = Engine::load(dir, 8192, Some(CHUNK_REF))?;
+    let mut bad = Vec::new();
+    for n in [CHUNK_PROBE, 1000, 8192] {
+        let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        e.reset()?;
+        e.prefill_chunks(&toks, CHUNK_REF)?;
+        let reference: Vec<u32> = e.read_logits()?.iter().map(|x| x.to_bits()).collect();
+        for &c in CHUNK_CANDIDATES {
+            e.reset()?;
+            e.prefill_chunks(&toks, c)?;
+            let same = e.read_logits()?.iter().map(|x| x.to_bits()).eq(reference.iter().copied());
+            println!("chunk {c:>5} on {n:>5} tokens: last-token logits {} the chunk {CHUNK_REF} bits", if same { "match" } else { "DIFFER from" });
+            if !same { bad.push(format!("chunk {c} on {n} tokens")); }
+        }
+    }
+    if bad.is_empty() { println!("PASS chunk invariance: every candidate reproduces the chunk {CHUNK_REF} bits"); return Ok(()); }
+    Err(format!("FAIL chunk invariance: {}", bad.join(", ")).into())
 }
