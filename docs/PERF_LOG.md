@@ -360,3 +360,26 @@ Branch `small-m-prefill` against `upload-readback` (its parent). This branch use
 - Speed (`eval/regress.py`, tolerance 3%): prefill ratio 0.93 to 1.02, 4 to 7% faster from 700 tokens up, +1.6% at 128, within 3% elsewhere. Decode 0.996 to 0.999. At 700, 3000, 4096 and 8192 the harness refused rows in at least one round: "prefill op embed claims 107 to 111% of peak bandwidth". 16384 has no base (see #31).
 - Tests: attn-test, deltanet-test, gemm-test and gemv-var: PASS. compute-sanitizer memcheck and synccheck on gemm-test: 0 errors.
 - Not run: racecheck (it aborts in the GEMM path), CI (the repo has none), review of the accuracy changes at `fr`, `p1`, `p2` and `p3`.
+
+## 2026-12-19 K order fixed: tuned prefill tiles are plain at every M (#55, #61)
+
+**What changed.** Autotune takes plain tiles only (`kpart_allowed`), so every bucket sums K in one order; the split-K pick and its 5% rule are gone. Small-M plain tiles (16 and 32-row M tiles, 4 to 8 stages) are candidates for M below 128. `cp_wait_n<NST - 2>()` replaces the wait chain. Tune buckets run from 16 to 512 (TMAX stays 512). `KPART_POLICY` is 3.
+
+**Why.** Before, bucket 128 could pick split-K (1024x2048, 1024x3584 and 512x1024 on this card) while buckets above it took plain tiles. The same row then summed K in two orders depending on its chunk size (#61).
+
+**Acceptance (#55).** A-B-A, 1 warm-up and 5 reps per run: base, candidate, base; the base column is the mean of the two base runs. Sanity warnings are empty in every row. Head ac4b913 against 96a301a:
+
+| tokens | prefill base ms | prefill cand ms | prefill ratio | decode ratio |
+|---|---|---|---|---|
+| 32 | 10.655 | 9.383 | 0.881 | 1.002 |
+| 64 | 11.071 | 10.175 | 0.919 | 1.001 |
+| 128 | 12.998 | 13.060 | 1.005 | 1.001 |
+| 512 | 38.451 | 38.472 | 1.001 | 1.002 |
+
+**Suite (same head).** Build and self-tests PASS (attn, deltanet, gemm, gemv-var, gemm-var). Tune table: no shape with more than one split-K partition across buckets. Determinism: 10 of 10 fresh processes, one logits hash (`444f70149a02`). Outputs on the nine prompts: five identical to 96a301a, four changed (fr, p1, p2, long); the candidate is unanimous (3 of 3 runs per prompt) and the base 5 of 5. Speed with `--speed` (64, 1024, 4096 tokens): prefill x0.920, x1.000, x1.001; decode x1.001, x1.002, x1.001.
+
+**Accuracy.** Greedy tokens against HF bf16, nine prompts of 32 tokens: 232 of 288 agree (base 201). Mean relL2 against fp32: 0.01275 (base 0.01328). p2 now matches HF bf16 on all 32 tokens (base 5) and HF fp32 on 5 (base 22).
+
+**Host.** The suite ran on a host that logged 510 machine-check events during the run (see the handoff note). Outputs were stable across the candidate's runs in this run.
+
+**Not run.** Chunk size 1024 (its own measurement). Readback and upload verification of logits and tokens (#74, #75). The 12-size sweep (the acceptance sizes were 32, 64, 128 and 512). A second GPU.
