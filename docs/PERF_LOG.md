@@ -401,9 +401,42 @@ Branch `small-m-prefill` against `upload-readback` (its parent). This branch use
 **Cost.** About 0.6% decode for one synchronise per forward call. A deferred check at the readback point would cost less, but it needs the LM head recomputed on a mismatch.
 
 ## 2026-12-19 prefill chunk 1024 (TMAX), measured only (#81)
+*Superseded by the chunk autotune entry below: chunk 1024 is now chosen by the load-time probe, and the bench rows of that entry are clean.*
 
 **Measured.** A-B-A, base TMAX 512, candidate TMAX 1024, same code and tune table, probe binaries built from the small-M head before the review fixes: prefill ratio 0.999 at 512 tokens, 0.949 at 1024, 0.947 at 2048 and 0.944 at 4096. The 2048 and 4096 candidate rows carry the sanity warning "prefill op embed claims 106 to 108% of peak bandwidth", so they are not quotable. Decode ratio 1.000 at every size.
 
 **Accuracy.** The nine prompts and the 1060-token prompt give identical logits and greedy output at TMAX 512 and 1024 (pinned table).
 
 **Status.** Not merged. #55 keeps 512 tokens and up unchanged. Open in #81.
+
+## 2026-12-19 prefill chunk chosen at load: 1024 on the RTX 3060 (#81)
+
+**What changed.** The prefill chunk (tokens per forward call) is chosen when the model loads, from `CHUNK_CANDIDATES` = 256, 512, 768, 1024. `TMAX` is 1024 (buffer capacity). A 2048-token probe is prefilled at every candidate (one warm-up, fastest of 3 runs, CUDA events). A candidate is eligible only if its final logits match chunk 512 bit for bit. `--chunk N` pins the chunk (multiple of 64) and `--chunk auto` (the default) times it; `generate`, `verify`, `bench` and the profiler take the flag. The choice is stored in the tune table (`gemm_tuning.prefill_chunk`), so a replayed table keeps it. `TUNE_BUCKETS` gained 640, 768, 896 and 1024, and `SCAN_BUCKETS` gained 1024, so every chunk length has tuned tiles and scan picks.
+
+**Load on the RTX 3060, first run.** GEMM tuning 8.9 s with the 22 buckets. Chunk probe about 2.5 s (4 candidates x 4 runs). Probe times, 2048 tokens: 256 170.43 ms, 512 157.08 ms, 768 150.69 ms, 1024 148.63 ms. All four were bit-identical to 512, so 1024 was chosen.
+
+**Sweep (A-B-A).** Command per row: `ferrix bench <model> --label chunk-<A1|B|A2>-p<P> --prompt-tokens <P> -n 128 --reps 5 --chunk 512|auto`. One process per size and round, under the GPU lock, 30 s pause before each round. A1 and A2 pin chunk 512; B is auto, which chose 1024. Prefill is the median of 5 timed runs. Ratio is B over the mean of A1 and A2. Rows are in `results/bench.jsonl` as `chunk-{A1,B,A2}-p{1024,2048,4096,8192}`. No row has a sanity warning.
+
+| prompt tok | A1 ms | B (auto) ms | A2 ms | B / A | prefill tok/s A1 / B / A2 | decode ms/tok A1 / B / A2 |
+|---|---|---|---|---|---|---|
+| 1024 | 76.69 | 73.09 | 77.51 | x0.948 | 13355 / 13981 / 13212 | 5.604 / 5.606 / 5.614 |
+| 2048 | 156.23 | 148.53 | 157.59 | x0.947 | 13135 / 13797 / 13000 | 5.628 / 5.635 / 5.636 |
+| 4096 | 324.78 | 307.97 | 325.28 | x0.948 | 12608 / 13300 / 12563 | 5.706 / 5.715 / 5.705 |
+| 8192 | 704.87 | 656.04 | 703.57 | x0.932 | 11623 / 12456 / 11644 | 5.927 / 5.917 / 5.919 |
+
+VRAM after the run is 1853 MiB at 1024 to 4096 tokens and 1917 MiB at 8192, the same for chunk 512 and 1024 (the 1024-row buffers are allocated either way).
+
+**Accuracy and invariance.** `ferrix chunk-test` (new): every candidate's final logits match chunk 512 bit for bit on a 2048-token, a 1000-token and an 8192-token prompt. `eval/suite.sh --table own --speed` (candidate 2014888 against origin/main 088f5b8): PASS on every stage. Self-tests PASS (attn, deltanet, gemm, gemv, gemm-var, chunk-test). K order: 7 shapes, none mixed. Determinism: 10 fresh processes, one hash. Output identical on 9 of 9 prompts (base 5 processes, candidate 3 each). Greedy tokens against HF bf16 232 of 288 for both, against fp32 180 for both, relL2 0.01275 for both.
+
+**Long context against main.** `generate` on a 9001-token prompt (one sentence repeated), 32 greedy tokens: the generated text is identical for main (chunk 512, `~/gate/suite-chunk/ferrix-base`) and this branch (auto, chunk 1024). Prefill 790.6 ms against 742.8 ms in that single run (not a speed claim; the sweep above is the speed measurement).
+
+**Suite speed (base to candidate, tolerance 3%).** Prefill x1.004 at 64 tokens (noise, one chunk), x0.944 at 1024 and x0.941 at 4096. Decode x1.000, x0.999, x1.000.
+
+**Verdict.** Keep. On this card the probe picks 1024, which is 5 to 7% faster prefill than 512 from 1024 to 8192 tokens, with identical bits and unchanged decode. Another card or model can pick another candidate; the choice is per card and per model (the table key includes the model through the fingerprint guard).
+
+**Notes.**
+- Machine checks (`journalctl -b 0`, `mce:`) on the host went from 34697 to 34820 during the first sweep and from 35043 to 35243 during the second. The owner is fixing the host. Paired A-B-A rounds were used to limit drift.
+- The first attempt at this sweep passed a comma list, which `bench` does not take, so it ran 128 tokens. Those three rows (labels `chunk-A1`, `chunk-B`, `chunk-A2`) are not used here.
+- `eval/suite.sh --table base` (the default) gives the candidate the base's table, which has no chunk, so the candidate then runs chunk 512. This run used `--table own`. `chunk-test` covers every chunk regardless of table.
+
+**Not run:** HF references at 4096 and 8192 tokens (torch and transformers are not installed on the host, and the install is not approved; the bit-identity checks above answer the question for this change, which is whether anything moved). Other GPUs and models (the probe has run only on the RTX 3060 and Qwen3.5-0.8B). The 9001-token check compares generated text, not logits.

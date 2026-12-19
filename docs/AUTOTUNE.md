@@ -4,7 +4,7 @@ Ferrix picks the tensor-core GEMM tile shape for each prefill matrix multiplicat
 
 ## What it does
 
-When a model loads (once per process; about 4.5 s the first time on the RTX 3060, then replayed from the cache) Ferrix finds every distinct weight shape used by the prefill GEMMs (N x K, N >= 256) and, for each, twenty prompt-size buckets (`TUNE_BUCKETS` in `src/model.rs`: M = 16 to 512 in steps of 16 or 32, then 768 and 1024; a call with t tokens uses the smallest bucket >= t). Prefill runs in chunks of up to `TMAX` = 1024 tokens, so a 2048-token prompt is two 1024-row calls. For every bucket it times each tile variant that fits the GPU's shared memory, using the real weights and random activations:
+When a model loads (once per process; about 11 s the first time on the RTX 3060 with the prefill chunk probe, then replayed from the cache) Ferrix finds every distinct weight shape used by the prefill GEMMs (N x K, N >= 256) and, for each, 22 prompt-size buckets (`TUNE_BUCKETS` in `src/model.rs`: M = 16 to 512 in steps of 16 or 32, then 640, 768, 896 and 1024; a call with t rows uses the smallest bucket >= t). Prefill runs in chunks of the prefill chunk, chosen at load (see "Prefill chunk" below); a 2048-token prompt at chunk 1024 is two 1024-row calls. For every bucket it times each tile variant that fits the GPU's shared memory, using the real weights and random activations:
 
 1. one warm-up launch, then the fastest of 3 timed launches (CUDA events);
 2. only plain tiles are candidates (`kpart_allowed`), at every M. A split-K tile sums K in another order, so it would change the bits of every prompt that picked it, and the K order would depend on the chunk size (#61).
@@ -20,16 +20,34 @@ Shapes the tuner does not cover (N < 256, e.g. the 16- and 512-wide projections)
 
 20 variants defined by one template in `kernels/ferrix.cu` (`gemm_tc_t`) and listed in `TC_VARIANTS` in `src/gpu.rs`: block tile BM x BN x BK, number of cp.async stages, warp layout, and a split-K factor (12 plain tiles and 8 split-K variants with 2-4 splits; split-K writes fp32 partials to a workspace and `splitk_reduce` adds them in fixed order). A variant is skipped on a GPU whose opt-in shared memory is smaller than `stages * (BM + BN) * (BK + 8) * 2` bytes. To add a variant: add a `TC_VARIANT(...)` line in the .cu file and a matching entry in `TC_VARIANTS`; the tuner and `gemm-tune` pick it up.
 
+## Prefill chunk (issue #81)
+
+The prefill chunk is the number of tokens per prefill forward call. Candidates are 256, 512, 768 and 1024 (`CHUNK_CANDIDATES`); `TMAX` = 1024 is the buffer capacity. The chunk is chosen when the model loads, after the GEMM, scan and GEMV tuning, the same way as the tiles:
+
+1. a probe prompt of 2048 tokens is prefilled at every candidate: one warm-up, then the fastest of 3 timed runs (CUDA events);
+2. a candidate is eligible only if its final logits match the logits of chunk 512 (`CHUNK_REF`) bit for bit. Any other candidate is reported as `bits differ, excluded`;
+3. the fastest eligible candidate is the chunk. It is stored in the tune table as `gemm_tuning.prefill_chunk`, so a replayed table keeps it. A cached table without a chunk choice is treated as stale.
+
+Why the choice cannot change the output: every tile is plain (K order fixed, #77), so a row's bits do not depend on the call's M; chunk sizes are multiples of 64, so the DeltaNet blocks start at the same absolute positions for every chunk. `ferrix chunk-test <model>` checks every candidate on a 2048-token, a 1000-token and an 8192-token prompt, and `eval/suite.sh` runs it.
+
+| control | effect |
+|---|---|
+| (nothing) or `--chunk auto` | autotune at load (or replay the cached choice) |
+| `--chunk N` | pins the chunk (multiple of 64, at most 1024) for `generate`, `verify`, `bench`, the profiler; no timing, no cache write |
+| `FERRIX_TUNE_FILE=<table>` | replays the chunk stored in the table (chunk 512 if the table has none) |
+
+Measured on the RTX 3060 for the 2048-token probe (2026-12-19): chunk 256 170.4 ms, 512 157.1 ms, 768 150.7 ms, 1024 148.6 ms. Chunk 1024 is chosen on this card. The decision and the bench rows are in `docs/PERF_LOG.md`.
+
 ## Where to see it
 
 | where | what |
 |---|---|
-| stderr on every load | `ferrix: GEMM autotune picked 21 tile choices for 7 shapes in 342 ms` |
+| stderr on every load | `ferrix: prefill chunk 1024 (probe 2048 tokens; 256: 170.43 ms, 512: 157.08 ms, 768: 150.69 ms, 1024: 148.63 ms)` and `ferrix: GEMM autotune picked 154 tile choices for 7 shapes in 8871 ms` |
 | `ferrix autotune <model>` | prints the whole table (shape, M bucket, chosen tile, TFLOP/s, the four fastest candidates) and records it in `results/autotune.jsonl`, keyed by `<GPU>-<model>` |
 | every `results/bench.jsonl` row | `gemm_tuning`: autotune time and, per shape and bucket, the chosen tile and the time of every candidate; `config.gemm` is `mma_bf16_autotuned` |
 | `scan_choices` in the same rows / `autotune` output | the dn_scan slicing per prompt-length bucket with every candidate's time |
 | `ferrix gemm-tune --m 64,128,300,512,1024` | offline sweep of all variants on the model's shapes at the M values given, with accuracy vs an f64 reference (`results/kernels.jsonl`) |
-| `ferrix bench <model> --prompt-tokens 64,300,1024,4096,16384` | one model load, one row per prompt length (`<label>-p<P>`), each with 1 warm-up and `--reps` timed runs |
+| `ferrix bench <model> --prompt-tokens P --chunk N\|auto` | one model load and one row per run (`--label`), with 1 warm-up and `--reps` timed runs; run once per prompt length |
 | `ferrix kernel-info` | registers, spills, shared memory and resident blocks per SM for every tuned kernel |
 
 Dev overrides for A-B-A and profiling runs (not user settings): `FERRIX_GEMM=tc64` pins the baseline tile and skips tuning, `FERRIX_GEMM=fp32` uses the CUDA-core kernel, `FERRIX_TUNE_FILE=results/autotune.jsonl` replays the last recorded table for this GPU instead of timing (use it under Nsight, which changes what the tuner would pick, FINDINGS F31).
@@ -49,7 +67,8 @@ At M = 128 the MLP-down shape picks a 3-way split-K variant (9% faster than the 
 
 ## Limits and open questions
 
-- The table is saved per GPU and kernel build and replayed when its fingerprint still matches (issue #36). The cache file name also hashes `TUNE_BUCKETS`, `SCAN_BUCKETS` and `KPART_POLICY`, so a bucket change re-tunes instead of replaying a table with missing entries. M < 128 buckets are covered since 2026-12-18 (issue #55), but split-K is still allowed at M >= 128 only; removing it there is issue #61.
+- The table is saved per GPU and kernel build and replayed when its fingerprint still matches (issue #36). The cache file name also hashes `TUNE_BUCKETS`, `SCAN_BUCKETS`, `KPART_POLICY` and the chunk constants, so a change re-tunes instead of replaying a table with missing entries. M < 128 buckets are covered (issue #55). Split-K tiles are not candidates: plain tiles only, at every M, so the K order does not depend on the picks (issue #61, closed by #77).
+- The chunk probe runs on the model's own weights and takes about 2.5 s; the first load on a card therefore costs about 11 s. Only the RTX 3060 has been measured.
 - Decode attention (one token) holds one fp32 score per key in dynamic shared memory, plus 1152 bytes static. The default 48 KB limit held it to 12000 keys; from 2026-12-18 `Engine::load` opts in to `4 * max_ctx` bytes and refuses a context the card cannot hold (about 24.5k keys on the RTX 3060, 99 KB opt-in). The kernel is still serial and gets slower with context (issue #31).
 - Near-ties (within about 3%) can flip between runs because only the fastest of 3 launches is compared; the choice is recorded in each row so a speed difference between two rows can be traced to a different pick.
 - Only GEMM tile shapes are tuned. The DeltaNet and attention kernels have fixed configurations; their block residency is reported by `kernel-info` (FINDINGS F18).
