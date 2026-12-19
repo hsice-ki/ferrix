@@ -7,6 +7,25 @@ use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Ins
 
 /// Max tokens per forward call (prefill is chunked to this).
 pub const TMAX: usize = 512;
+/// Prefill GEMM M buckets: each tile is autotuned at exactly its M, and a forward call of t rows uses the smallest bucket >= t.
+pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512];
+/// Version of the K-order rules (kpart_allowed, tc_ref_index). Part of the tune-cache key, so a table tuned under other rules is never replayed.
+pub const KPART_POLICY: u32 = 3;
+/// dn_scan slicing buckets (by forward-call length).
+pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512];
+/// Bucket of a forward call of t rows: the smallest tuned bucket >= t.
+pub fn m_bucket(t: usize) -> usize { TUNE_BUCKETS.iter().copied().find(|&b| t <= b).unwrap_or(TMAX) }
+/// K order (#61, #55). Every plain tile sums K in the same order, so all plain tiles give the same bits. A split-K tile sums its partials
+/// in another order, and a split pick at one bucket made the 128-row K order differ from the 160-row one. Tuned tiles are
+/// therefore plain at every M. Split-K tiles stay in the kernels, where the tests check them against their own partition.
+pub fn kpart_allowed(v: &crate::gpu::TcVariant) -> bool {
+    v.splits == 1
+}
+/// Reference tile of a K partition: tc_64x64x32_s3 for plain, tc_64x64x32_s3_k<kp> for split-K (same BK 32 and partition).
+pub fn tc_ref_index(kp: usize) -> usize {
+    let name = if kp == 1 { "tc_64x64x32_s3".to_string() } else { format!("tc_64x64x32_s3_k{kp}") };
+    crate::gpu::TC_VARIANTS.iter().position(|v| v.name == name).expect("reference tile of the K partition")
+}
 const D_HEAD: usize = 256;
 const LIN_DK: usize = 128;
 /// split-KV decode attention (#31): keys per split, max splits (partial buffer per kv head), fp32 words per partial
@@ -91,6 +110,8 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo) -> Option<std::path::PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|d| std::path::PathBuf::from(d).join(".cache").join("ferrix")))?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); bytes.hash(&mut h); }
+    // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
+    TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); KPART_POLICY.hash(&mut h);
     let name: String = info.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     Some(base.join("tune").join(format!("{name}-{}sm-cc{}{}-{:016x}.json", info.sms, info.cc.0, info.cc.1, h.finish())))
 }
@@ -247,7 +268,7 @@ impl Core {
 }
 
 /// Prompt-length bucket for the dn_scan choice.
-pub fn scan_bucket(t: usize) -> usize { if t <= 64 { 64 } else if t <= 128 { 128 } else if t <= 256 { 256 } else { 512 } }
+pub fn scan_bucket(t: usize) -> usize { SCAN_BUCKETS.iter().copied().find(|&b| t <= b).unwrap_or(TMAX) }
 
 pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 
@@ -496,22 +517,25 @@ impl Engine {
         let (maxk, maxn) = (shapes.iter().map(|x| x.1).max().unwrap_or(0), shapes.iter().map(|x| x.0).max().unwrap_or(0));
         let mut seed = 0x2545F4914F6CDD1Du64;
         // uniform [-1, 1) as bf16 bits (f32 bits >> 16)
-        let xs: Vec<u16> = (0..512 * maxk).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
+        let xs: Vec<u16> = (0..TMAX * maxk).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
         let x = s.clone_htod(&xs)?;
-        let mut y = s.alloc_zeros::<u16>(512 * maxn)?;
-        let mut yref = s.alloc_zeros::<u16>(512 * maxn)?;
+        let mut y = s.alloc_zeros::<u16>(TMAX * maxn)?;
+        let mut yref = s.alloc_zeros::<u16>(TMAX * maxn)?;
         let mut tune = HashMap::new();
         let mut log = Vec::new();
         let mut detail: Vec<TuneRec> = Vec::new();
+        // K order (#61): every candidate is a plain tile (kpart_allowed), so every bucket sums K in one order.
+        let ridx = tc_ref_index(1);
         for &(n, k) in &shapes {
             let w = ws.iter().find(|w| w.n == n && w.k == k).unwrap();
-            for bucket in [128usize, 256, 512] {
+            for &bucket in TUNE_BUCKETS {
                 let mut best: Option<(usize, f64)> = None;
                 let mut cands: Vec<(&'static str, f64)> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
                     let Some(f) = &c.k.tcv[vi] else { continue };
+                    if !kpart_allowed(v) { continue; }
                     let run = |y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(f, &c.k.reduce, v, &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
-                    if !run(&mut y)? { continue; } // warm-up; also skips variants that cannot run this shape
+                    if !run(&mut y)? { continue; } // warm-up; also skips shapes a tile cannot run
                     let mut tmin = f64::MAX;
                     for _ in 0..3 {
                         let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -521,28 +545,27 @@ impl Engine {
                         tmin = tmin.min(a.elapsed_ms(&b)? as f64);
                     }
                     cands.push((v.name, tmin));
-                    if vi == 0 { run(&mut yref)?; }
                     if best.map(|b| tmin < b.1).unwrap_or(true) { best = Some((vi, tmin)); }
                 }
-                let Some((mut vi, mut t)) = best else { continue };
-                // Split-K sums its partials in a different order than the plain kernels (all plain tiles are bit-identical to each
-                // other, FINDINGS F16). Only take it when it is clearly faster (>= 5%), so a near-tie never flips between runs.
-                if TC_VARIANTS[vi].splits > 1 {
-                    if let Some((bi, bt)) = cands.iter().enumerate().filter_map(|(ci, (name, t))| TC_VARIANTS.iter().position(|v| v.name == *name).filter(|&p| TC_VARIANTS[p].splits == 1).map(|p| (p, *t)).filter(|_| ci < cands.len())).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()) {
-                        if t > 0.95 * bt { vi = bi; t = bt; }
-                    }
-                }
+                let Some((mut vi, mut t)) = best else {
+                    tune.insert((n, k, bucket), ridx); // no candidate runs here: the reference tile does
+                    continue;
+                };
                 let mut fell_back = false;
-                if vi != 0 {
-                    // cross-check the winner against variant 0 on the full output
-                    let v = &TC_VARIANTS[vi];
-                    let f = c.k.tcv[vi].as_ref().unwrap();
-                    c.gpu.launch_tc(f, &c.k.reduce, v, &x, &w.buf, &mut y, &mut c.ws.borrow_mut(), bucket, n, k)?;
+                if vi != ridx {
+                    // The winner must give the reference's bits on the full output. Plain tiles do, and a split tile must match the
+                    // reference of its own partition; a different K order is rejected, not accepted within a tolerance.
+                    let (rv, rf) = (&TC_VARIANTS[ridx], c.k.tcv[ridx].as_ref().unwrap());
+                    c.gpu.launch_tc(rf, &c.k.reduce, rv, &x, &w.buf, &mut yref, &mut c.ws.borrow_mut(), bucket, n, k)?;
+                    let (wv, wf) = (&TC_VARIANTS[vi], c.k.tcv[vi].as_ref().unwrap());
+                    c.gpu.launch_tc(wf, &c.k.reduce, wv, &x, &w.buf, &mut y, &mut c.ws.borrow_mut(), bucket, n, k)?;
                     s.synchronize()?;
                     let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
-                    let (mut d, mut nrm) = (0f64, 0f64);
-                    for i in 0..bucket * n { let (p, q) = (f32::from_bits((a[i] as u32) << 16) as f64, f32::from_bits((r[i] as u32) << 16) as f64); d += (p - q) * (p - q); nrm += q * q; }
-                    if (d / nrm.max(1e-30)).sqrt() > 3e-3 { eprintln!("autotune: {} disagrees with the baseline tile on {n}x{k}@{bucket}; using the baseline", v.name); vi = 0; fell_back = true; }
+                    if a[..bucket * n] != r[..bucket * n] {
+                        eprintln!("autotune: {} is not bit-identical to {} on {n}x{k}@{bucket}; using {}", wv.name, rv.name, rv.name);
+                        vi = ridx;
+                        fell_back = true;
+                    }
                 }
                 tune.insert((n, k, bucket), vi);
                 detail.push(TuneRec { n, k, bucket, cands, chosen: TC_VARIANTS[vi].name, chosen_tflops: 2.0 * (bucket * n * k) as f64 / (t / 1e3) / 1e12, fell_back });
@@ -579,7 +602,7 @@ impl Engine {
         let mut st = s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)?;
         let mut pick = HashMap::new();
         let mut detail = Vec::new();
-        for bucket in [64usize, 128, 256, 512] {
+        for &bucket in SCAN_BUCKETS {
             let ti = bucket as i32;
             let mut cands: Vec<(&'static str, f64)> = Vec::new();
             let mut outs: Vec<Vec<u16>> = Vec::new();
@@ -817,7 +840,7 @@ impl Core {
                 let (_, warps, rpw, _) = GEMV_VARIANTS[vi];
                 launch!(self.gpu, self.k.gemv_v[vi], (div_ceil(w.n, warps * rpw), 1), 32 * warps, if vi == 0 { w.k * 4 } else { 0 }; x, &w.buf, y, &n, &k)
             } else if self.use_tc && w.k % 32 == 0 && w.n % 2 == 0 {
-                let bucket = if t <= 128 { 128 } else if t <= 256 { 256 } else { 512 };
+                let bucket = m_bucket(t);
                 let vi = self.tune.get(&(w.n, w.k, bucket)).copied().unwrap_or(0);
                 let (v, f) = (&TC_VARIANTS[vi], self.k.tcv[vi].as_ref().unwrap());
                 let ok = self.gpu.launch_tc(f, &self.k.reduce, v, x, &w.buf, y, &mut self.ws.borrow_mut(), t, w.n, w.k)?;

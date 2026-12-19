@@ -313,7 +313,7 @@ FD void cp_async16(uint32_t dst, const void* src, bool pred) {
 FD void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 FD void cp_wait_stages() { asm volatile("cp.async.wait_group 1;\n" ::); }  // TST-2 groups may stay in flight
 FD void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
-FD void cp_wait_n2() { asm volatile("cp.async.wait_group 2;\n" ::); }  // 4-stage pipeline: ST-2 groups in flight
+extern "C++" template <int N> FD void cp_wait_n() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }  // NST-2 groups may stay in flight (issue #55)
 FD void ldmatrix_x4_t(uint32_t* r, uint32_t addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
@@ -914,7 +914,7 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
     for (int s = 0; s < NST - 1; s++) { if (s < KT) load(s, s); cp_commit(); }
     for (int kt = 0; kt < KT; kt++) {
         // wait until tile kt has landed: at most NST-2 newer groups may be pending
-        if (NST == 2) cp_wait0(); else if (NST == 3) cp_wait_stages(); else cp_wait_n2();
+        cp_wait_n<NST - 2>();   // was wait_group 2 for every NST >= 4, which capped the pipeline at 3 tiles
         __syncthreads();
         if (kt + NST - 1 < KT) load((kt + NST - 1) % NST, kt + NST - 1);
         cp_commit();
@@ -987,6 +987,16 @@ TC_VARIANT(tc_64x64x32_s4_k3, 64, 64, 32, 4, 2, 2, true)
 TC_VARIANT(tc_128x64x32_s3_k2, 128, 64, 32, 3, 2, 2, true)
 TC_VARIANT(tc_128x64x32_s3_k3, 128, 64, 32, 3, 2, 2, true)
 TC_VARIANT(tc_64x128x32_s3_k2, 64, 128, 32, 3, 2, 2, true)
+// Small-M plain tiles (issue #55): 16/32-row M tiles and narrow N for prefill with M < 128. No split-K, so the
+// k16 accumulation order (and therefore the bits) match the other plain tiles.
+TC_VARIANT(tc_16x64x64_s4, 16, 64, 64, 4, 1, 2, false)
+TC_VARIANT(tc_32x32x32_s6, 32, 32, 32, 6, 1, 1, false)
+TC_VARIANT(tc_32x32x64_s4, 32, 32, 64, 4, 1, 1, false)
+TC_VARIANT(tc_32x64x64_s4, 32, 64, 64, 4, 1, 2, false)
+TC_VARIANT(tc_16x64x64_s6, 16, 64, 64, 6, 1, 2, false)
+TC_VARIANT(tc_16x64x32_s8, 16, 64, 32, 8, 1, 2, false)
+TC_VARIANT(tc_16x32x64_s8, 16, 32, 64, 8, 1, 1, false)
+TC_VARIANT(tc_16x128x64_s4, 16, 128, 64, 4, 1, 4, false)
 // Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
 
