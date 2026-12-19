@@ -240,7 +240,7 @@ Prefill (same sweep, mean ms): 64 10.8 to 10.9, 1024 74.4 to 74.5, 4096 312 to 3
 - Logits are read after prefill. Both builds scatter across runs the same way (issue #51), so the per-prompt differences are prefill noise.
 - p1 (22 prompt tokens, decode stays under 256 keys, so it never reaches the new kernel) diverges from base at generated token 9 in 2 of 6 runs. Those two runs also had off-mode prefill logits. Not explained beyond that; more runs needed to call it.
 
-**Verdict.** Decode is 6 to 51% faster from 1024 to 16384 keys and unchanged at 64 to 128. Accuracy is within the existing run-to-run spread. Working tree only: not committed.
+**Verdict.** Decode is 6 to 51% faster from 1024 to 16384 keys and unchanged at 64 to 128. Accuracy is within the existing run-to-run spread. Merged as #66.
 
 **Not run:** prefill attention (`attn_fa`) per-1000-key slope, unchanged and unmeasured here; more than six repeats per build; 2B and 4B models; concurrency; an A-E-A sanity-clean run (needs a commit).
 Rows: server `results/bench.jsonl`, labels `decE-A3-p*`, `decS-B2-p*`, `decE-A4-p*` (about 230 KB per row, mostly the embedded tune table, so not copied into this repo). Verify logs: server scratch `dbg/same-S1..6` and `dbg/same-E1..6`.
@@ -269,8 +269,8 @@ Branch `decode-split-kv` against `upload-readback` (its parent). Same tune table
 - Load: the shared-memory opt-in is sized by max_ctx (4 bytes per key plus ATTN_STATIC_SMEM) and covers the simple kernel, which runs for t < 16 and with `FERRIX_ATTN=simple`. On a card whose opt-in limit is 48 KB, max_ctx above about 12000 now fails at load.
 - The 16384 base in the 2026-12-18 section (12.751 ms) came from a dirty tree with an unnamed base build. The 2026-12-19 gate could not run 16384 on the base, so no clean comparison exists at that size.
 - llama.cpp: the scratch build is not stock (commit unknown). Its depth decode and ferrix's bench timing (which includes a per-step host readback) are not a like-for-like comparison.
-## 2026-12-18 small-M prefill tiles and buckets (#55; working tree on small-m-gemm, not committed)
 ## 2026-12-18 small-M prefill tiles and buckets (#55)
+*Superseded 2026-12-19: this entry measured the split-K rule, which the K-order fix removed (see the 2026-12-19 K-order entry).*
 
 **What changed.** Autotune buckets 16, 32 and 64 now sit beside 128, 256 and 512, and `Core::gemm` maps t <= 16, <= 32, <= 64 to them. Before, every t <= 128 used the M = 128 pick, which at M = 32 ran in_qkv at 5.1 TFLOP/s against 7.3 for `64x64x32_s4`. Below M = 128 only plain tiles are candidates (no split-K, issue #61). Eight new plain tiles: `16x64x64_s4`, `16x64x64_s6`, `16x64x32_s8`, `16x32x64_s8`, `16x128x64_s4`, `32x32x32_s6`, `32x32x64_s4`, `32x64x64_s4`. The cp.async wait is now `wait_group NST-2` for every stage count; it was `wait_group 2` for all NST >= 4, which kept about 3 tiles in flight. NST 2 to 4 are unchanged. On the NST >= 5 variants the fix gives 0 to 6% (gemm-tune, before and after the fix; in_qkv M=16 `16x64x64_s6` 3825 to 4000 GF). They still trail the NST 4 tiles on the large-N shapes. `ferrix gemm-tune --m 16,32,64,128` takes the M list and prints GB/s and % of 360.
 
@@ -291,11 +291,12 @@ Target in #55 was -25 to -33% at 32 tokens. Not met. Every B row carries the har
 
 **Bit identity and kernel check.** `gemm-tune` at M = 16, 32, 64, 128 over six prefill shapes (24 cases): every plain variant, including the new tiles and the NST >= 5 variants, matches `tc_64x64x32_s3` with max_abs_vs_first = 0. Only split-K variants differ. `gemm-test`: PASS.
 
-**Verdict.** Upgrade at 32 and 64 tokens (-5%, -2%), neutral at 128 and above. Issue #55 stays open. The GEMMs at 32 tokens reach 48 to 66% of the memory roof (docs/COMPUTE.md); the cause is not isolated. Candidates, untested: (1) the 16-row tiles run only 2 warps per block; (2) the N = 1024 shapes give few blocks (mlp.down: 32 blocks on 28 SMs). `16x64x64_s4` already uses BK = 64 and is not faster, so the per-k-tile sync is not shown to be the limit. Next step: an ncu run on mlp.down at M = 32 before any kernel change. Option left open: allowing split-K below M = 128 under the existing 5% rule would bring mlp.down back to main's 34.7 us per call (about 0.28 ms per prefill at 32 tokens). That waits on #61.
+**Verdict (superseded 2026-12-19).** Upgrade at 32 and 64 tokens (-5%, -2%), neutral at 128 and above. Issue #55 stays open. The GEMMs at 32 tokens reach 48 to 66% of the memory roof (docs/COMPUTE.md); the cause is not isolated. Candidates, untested: (1) the 16-row tiles run only 2 warps per block; (2) the N = 1024 shapes give few blocks (mlp.down: 32 blocks on 28 SMs). `16x64x64_s4` already uses BK = 64 and is not faster, so the per-k-tile sync is not shown to be the limit. Next step: an ncu run on mlp.down at M = 32 before any kernel change. Option left open: allowing split-K below M = 128 under the existing 5% rule would bring mlp.down back to main's 34.7 us per call (about 0.28 ms per prefill at 32 tokens). That waits on #61.
 
 **Not run:** the sanity-clean A-B-A (needs a commit); p1024 A-B-A (bucket 512 path unchanged); deltanet-test; the M = 96 sweep point from #55; the merged-projection measurement from #38.
 
 ## 2026-12-18 realistic prompt sizes: chunk 1024, 20 buckets, decode cap (#55)
+*Superseded 2026-12-19: TMAX 1024 and the 768 and 1024 buckets are reverted, because #55 says nothing changes at 512 and up. Some rows here were refused by the sanity check or taken on a dirty tree (MEASUREMENTS.md: sanity warnings must be empty before a row is quoted), so nothing below is a current measurement.*
 
 **What changed.** E is this working tree. A is main b147789 (`~/Desktop/ferrix-A`).
 - `TMAX` 512 to 1024: prefill runs in 1024-token chunks. VRAM after a run 1949 to 2013 MiB.
@@ -346,11 +347,12 @@ Per prompt, greedy prefix A to E: p1 28 to 32, p3 22 to 32, p5 32 to 12, others 
 - mlp.down with tile 64x128 reaches 23.6 TFLOP/s (84% of the 28.27 mma peak) at M = 448 (56 blocks) and 16.0 at M = 512 (64 blocks). The best M = 512 pick is split-K at 17.6 (best plain 17.5, 62%). If two blocks fit per SM, 56 blocks fill one wave and 64 spill into a second; not profiled. An L2-bound reading predicts similar rates at 448 and 512, so it does not explain the drop. This is issue #35.
 - Per-M oracle over the current bucket policy (plain-only rule): 6.6% at M = 48, 4 to 5% at 160 to 192, 3 to 6% at 288 to 448, 0% at 512. The 20-bucket list covers these points.
 
-**Verdict.** Adopt E. The gain is positive at every size from 300 tokens up (0.5 to 6%, below both main runs in every case), the error metric is unchanged, and decode now works to 16384 keys. Working tree only: not committed or merged. The 20-bucket list and the decode opt-in are the only changes that touch every size; the chunk size is one constant (`TMAX`). VRAM grows about 64 MiB.
+**Verdict (withdrawn 2026-12-19).** Adopt E was based on TMAX 1024 and on rows that failed the sanity check; it is not a current result. The gain is positive at every size from 300 tokens up (0.5 to 6%, below both main runs in every case), the error metric is unchanged, and decode now works to 16384 keys. Working tree only: not committed or merged. The 20-bucket list and the decode opt-in are the only changes that touch every size; the chunk size is one constant (`TMAX`). VRAM grows about 64 MiB.
 
 **Not run:** the sanity-clean A-E-A (needs a commit; rows are flagged dirty-tree); 2B and 4B models (sweep on 0.8B only); concurrency (the engine runs one sequence, multi-prompt prefill is issue #56); contexts above 16384 (the new cap is about 24.5k); another GPU; decode kernel speed (issue #31); ncu on mlp.down at M = 512 (issue #35); 9-prompt accuracy beyond the 9 prompts.
 
 ### Gate results (2026-12-19): FAILED, not mergeable
+*Superseded 2026-12-19: this gate ran the split-K rule. The plain-only rule replaced it; see the 2026-12-19 K-order entry.*
 
 Branch `small-m-prefill` against `upload-readback` (its parent). This branch uses its own tune table (140 choices: 7 shapes x 20 buckets). The base uses main's table (21 choices). Protocol as for #31.
 

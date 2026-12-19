@@ -313,7 +313,6 @@ FD void cp_async16(uint32_t dst, const void* src, bool pred) {
 FD void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 FD void cp_wait_stages() { asm volatile("cp.async.wait_group 1;\n" ::); }  // TST-2 groups may stay in flight
 FD void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
-FD void cp_wait_n2() { asm volatile("cp.async.wait_group 2;\n" ::); }  // 4-stage pipeline: ST-2 groups in flight
 extern "C++" template <int N> FD void cp_wait_n() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }  // NST-2 groups may stay in flight (issue #55)
 FD void ldmatrix_x4_t(uint32_t* r, uint32_t addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
