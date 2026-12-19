@@ -9,6 +9,16 @@ use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Ins
 pub const TMAX: usize = 512;
 const D_HEAD: usize = 256;
 const LIN_DK: usize = 128;
+/// split-KV decode attention (#31): keys per split, max splits (partial buffer per kv head), fp32 words per partial
+pub const DEC_SPLIT_KEYS: usize = 256;
+pub const DEC_MAX_SPLITS: usize = 64;
+pub const DEC_PART: usize = 258;
+/// Static shared memory of the simple attention kernel (red[32] + qs[256] floats), on top of its per-key scores.
+pub const ATTN_STATIC_SMEM: usize = 1152;
+/// Split-KV decode: splits for a context of `ctx` keys (one per DEC_SPLIT_KEYS, at most DEC_MAX_SPLITS).
+pub fn dec_splits(ctx: usize) -> usize { ctx.div_ceil(DEC_SPLIT_KEYS).min(DEC_MAX_SPLITS) }
+/// Floats in the split-KV partial buffer: one {m, l, acc[DEC_PART - 2]} per split and query head, for `kv_heads` KV heads.
+pub fn dec_part_len(kv_heads: usize) -> usize { kv_heads * DEC_MAX_SPLITS * 4 * DEC_PART }
 /// dynamic smem of attn_fa: (64 q rows + 32 k + 32 v) x 264 x 2 bytes
 pub const FA_SMEM: usize = (64 + 32 + 32) * 264 * 2;
 
@@ -119,6 +129,7 @@ enum LState {
 
 struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
+    attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction,
     sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemm_tc: CudaFunction, gemv: CudaFunction,
     conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
@@ -159,6 +170,7 @@ pub struct Core {
     pub use_fa: bool,
     /// split-K partial-sum workspace shared by every tuned GEMM (SPLITK_WS_FLOATS floats)
     ws: RefCell<CudaSlice<f32>>,
+    dec_partials: RefCell<CudaSlice<f32>>,
     /// autotuned tile choice per (N, K, M bucket) -> index into TC_VARIANTS; unlisted shapes use variant 0
     pub tune: HashMap<(usize, usize, usize), usize>,
     pub tune_log: Vec<(String, String)>,
@@ -304,12 +316,21 @@ impl Engine {
         let g = &gpu;
         let k = Kern {
             embed: g.func("embed")?, rmsnorm: g.func("rmsnorm")?, add_rms: g.func("add_rmsnorm")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
+            attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
             deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, reduce: g.func("splitk_reduce")?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
         };
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
+        }
+        // The simple attention kernel holds one fp32 score per key in dynamic smem (plus ATTN_STATIC_SMEM bytes), so past 12000 keys it needs the
+        // opt-in. Refuse at load when this card cannot hold max_ctx, instead of failing partway through a decode (#31).
+        let attn_smem = 4 * max_ctx;
+        if attn_smem + ATTN_STATIC_SMEM > 48 * 1024 {
+            let optin = gpu.smem_optin()?;
+            if attn_smem + ATTN_STATIC_SMEM > optin { return Err(format!("context {max_ctx} needs {} KiB shared memory for the simple attention kernel (prefill, decode up to 256 keys); this GPU allows {} KiB (#31)", (attn_smem + ATTN_STATIC_SMEM) >> 10, optin >> 10).into()); }
+            k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, attn_smem as i32)?;
         }
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
@@ -340,7 +361,8 @@ impl Engine {
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes };
+        let dec_len = dec_part_len(cfg.kv_heads);
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes };
         let mut e = Self { core, b, st: sts };
         if e.core.use_tc && std::env::var("FERRIX_GEMM").map(|v| v == "tc" || v.is_empty()).unwrap_or(true) {
             if let Ok(path) = std::env::var("FERRIX_TUNE_FILE") {
@@ -740,6 +762,13 @@ impl Engine {
                     if t >= 16 && c.use_tc && c.use_fa {
                         let ti = t as i32;
                         c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * t * nh * ctxlen * D_HEAD / 2) as u64, || launch!(c.gpu, c.k.attn_fa, (div_ceil(t, 64), nh), 128, FA_SMEM; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &ti, &nhi, &kvhi, &scale))?;
+                    } else if c.use_fa && t == 1 && nh == 4 * kvh && ctxlen > DEC_SPLIT_KEYS {
+                        // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
+                        let splits = dec_splits(ctxlen) as i32;
+                        let ctxi = ctxlen as i32;
+                        let mut part = c.dec_partials.borrow_mut();
+                        c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, kvhi), 256, 0; &b.q, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &scale))?;
+                        c.prof.timed(&c.gpu, "attn.dec_merge", (nh * splits as usize * DEC_PART * 4) as u64, 0, || launch!(c.gpu, c.k.attn_dec_merge, (nh, 1), 256, 0; &*part, &mut b.att, &splits))?;
                     } else {
                         c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &scale))?;
                     }

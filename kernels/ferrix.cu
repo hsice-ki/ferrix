@@ -121,6 +121,111 @@ __global__ void attn(const bf16* q, const bf16* kc, const bf16* vc, bf16* out, i
     out[((size_t)t * heads + h) * 256 + threadIdx.x] = b(acc / sum);
 }
 
+// Split-KV decode attention for one query token (#31). Grid (splits, kv heads), block 256 = 8 warps. The 4 query heads of
+// a KV group share each K/V row load; each warp keeps an online softmax (m, l, acc) per head for its keys (lane = 8 dims).
+// The block merges its 8 warps in fixed order; attn_dec_merge combines the splits in fixed order. Partials are fp32:
+// part[(kvh * splits + split) * 4 + head_in_group] = { m, l, acc[256] } with stride DEC_PART.
+#define DEC_PART 258
+FD void dec_key(uint4 ku, uint4 vu, const float (&qf)[4][8], float (&m)[4], float (&l)[4], float (&acc)[4][8], float scale) {
+    const bf16* ke = (const bf16*)&ku;
+    const bf16* ve = (const bf16*)&vu;
+    float kf[8], vf[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) { kf[i] = f(ke[i]); vf[i] = f(ve[i]); }
+#pragma unroll
+    for (int hh = 0; hh < 4; hh++) {
+        float d = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) d += qf[hh][i] * kf[i];
+        float sc = warp_sum(d) * scale;
+        float mn = fmaxf(m[hh], sc);
+        float alpha = expf(m[hh] - mn);  // 0 on the first key
+        float p = expf(sc - mn);
+        l[hh] = l[hh] * alpha + p;
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[hh][i] = acc[hh][i] * alpha + p * vf[i];
+        m[hh] = mn;
+    }
+}
+__global__ void __launch_bounds__(256) attn_dec_part(const bf16* q, const bf16* kc, const bf16* vc, float* part, int L, int maxlen,
+                                                    int splits, float scale) {
+    __shared__ float sm_m[8][4], sm_l[8][4];
+    __shared__ __align__(16) float sm_acc[8][4][256];
+    int s = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int chunk = (L + splits - 1) / splits;
+    int j0 = s * chunk, j1 = min(L, j0 + chunk);
+    const bf16* K = kc + (size_t)kvh * maxlen * 256;
+    const bf16* V = vc + (size_t)kvh * maxlen * 256;
+    float qf[4][8], m[4], l[4], acc[4][8];
+#pragma unroll
+    for (int hh = 0; hh < 4; hh++) {
+        uint4 qu = ((const uint4*)(q + (size_t)(kvh * 4 + hh) * 256))[lane];
+        const bf16* qe = (const bf16*)&qu;
+#pragma unroll
+        for (int i = 0; i < 8; i++) qf[hh][i] = f(qe[i]);
+        m[hh] = -INFINITY; l[hh] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[hh][i] = 0.f;
+    }
+    int j = j0 + warp;
+    for (; j + 24 < j1; j += 32) {  // four keys in flight per warp
+        uint4 ku[4], vu[4];
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            ku[u] = ((const uint4*)(K + (size_t)(j + 8 * u) * 256))[lane];
+            vu[u] = ((const uint4*)(V + (size_t)(j + 8 * u) * 256))[lane];
+        }
+#pragma unroll
+        for (int u = 0; u < 4; u++) dec_key(ku[u], vu[u], qf, m, l, acc, scale);
+    }
+    for (; j < j1; j += 8) dec_key(((const uint4*)(K + (size_t)j * 256))[lane], ((const uint4*)(V + (size_t)j * 256))[lane], qf, m, l, acc, scale);
+    if (lane == 0) {
+#pragma unroll
+        for (int hh = 0; hh < 4; hh++) { sm_m[warp][hh] = m[hh]; sm_l[warp][hh] = l[hh]; }
+    }
+#pragma unroll
+    for (int hh = 0; hh < 4; hh++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) sm_acc[warp][hh][lane * 8 + i] = acc[hh][i];
+    __syncthreads();
+    int d = tid;
+#pragma unroll
+    for (int hh = 0; hh < 4; hh++) {
+        float* p = part + ((size_t)(kvh * splits + s) * 4 + hh) * DEC_PART;
+        float M = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < 8; w++) M = fmaxf(M, sm_m[w][hh]);
+        if (M == -INFINITY) {  // empty split: no keys in any warp
+            if (d == 0) { p[0] = -INFINITY; p[1] = 0.f; }
+            p[2 + d] = 0.f;
+            continue;
+        }
+        float Lsum = 0.f, O = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+            float e = expf(sm_m[w][hh] - M);
+            Lsum += sm_l[w][hh] * e;
+            O += sm_acc[w][hh][d] * e;
+        }
+        if (d == 0) { p[0] = M; p[1] = Lsum; }
+        p[2 + d] = O;
+    }
+}
+// out[head][d] = sum_s acc_s e^(m_s - M) / sum_s l_s e^(m_s - M). Grid (heads), block 256 (one thread per dim).
+__global__ void __launch_bounds__(256) attn_dec_merge(const float* part, bf16* out, int splits) {
+    int h = blockIdx.x, kvh = h / 4, hh = h % 4, d = threadIdx.x;
+    float M = -INFINITY;
+    for (int s = 0; s < splits; s++) M = fmaxf(M, part[((size_t)(kvh * splits + s) * 4 + hh) * DEC_PART]);
+    float Lsum = 0.f, O = 0.f;
+    for (int s = 0; s < splits; s++) {
+        const float* p = part + ((size_t)(kvh * splits + s) * 4 + hh) * DEC_PART;
+        float e = expf(p[0] - M);  // exp(-inf) = 0 for empty splits
+        Lsum += p[1] * e;
+        O += p[2 + d] * e;
+    }
+    out[(size_t)h * 256 + d] = b(O / Lsum);
+}
+
 // out = a * sigmoid(gate); gate is the 2nd 256 of each 512 chunk of the q_proj output [T, heads, 512].
 __global__ void sigmoid_gate(const bf16* a, const bf16* qg, bf16* out, int heads) {
     size_t t = blockIdx.x;

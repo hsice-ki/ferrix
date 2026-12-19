@@ -206,3 +206,66 @@ Note: the v7 vs v8 9-prompt comparison differs on 5 prompts, but that is from li
 **Gates, A vs main (2026-12-19).** `regress.py --acc`: 9 of 9 prompts identical to main's five-run modal output. `regress.py` speed: prefill 0.996 to 1.004 and decode 1.000 of main at every size from 64 to 8192 (16384 has no base).
 
 **Not run.** The device-to-device copy of the last hidden state (2 KB per prefill) and the token-id upload are not read back.
+
+## 2026-12-18 split-KV decode attention (#31)
+
+Decode attention ran one block per query head (8 blocks, 28 SMs) with one fp32 score per key in dynamic smem. The serial loops made each token cost about 0.44 ms more per 1000 keys (6 full-attention layers).
+
+Change: `attn_dec_part` (grid splits x KV heads, 256 keys per split) and `attn_dec_merge` (fixed-order log-sum-exp over splits). The 4 query heads of a KV group share each K/V load, each warp keeps an fp32 online softmax, and there are no atomics, so results are deterministic. Used for decode with context > 256 (`ctxlen > DEC_SPLIT_KEYS`). At 64 and 128 keys it was +0.5% slower in the first sweep (2 blocks, extra merge launch), so those keep `attn`. Prefill is unchanged.
+
+Decode ms/token, bench 128 generated tokens, 5 reps, A-B-A (base, split-KV, base):
+
+| ctx | base (mean of two runs) | split-KV | delta |
+|---|---|---|---|
+| 64 | 5.505 | 5.501 | -0.1% |
+| 128 | 5.537 | 5.529 | -0.2% |
+| 300 | 5.615 | 5.552 | -1.1% |
+| 512 | 5.710 | 5.564 | -2.5% |
+| 700 | 5.793 | 5.579 | -3.7% |
+| 1024 | 5.938 | 5.577 | -6.1% |
+| 1500 | 6.157 | 5.596 | -9.1% |
+| 2048 | 6.401 | 5.599 | -12.5% |
+| 3000 | 6.822 | 5.618 | -17.6% |
+| 4096 | 7.307 | 5.679 | -22.3% |
+| 8192 | 9.116 | 5.894 | -35.3% |
+| 16384 | 12.751 | 6.209 | -51.3% |
+
+Slope from 1024 to 16384 keys: 0.444 ms per 1000 keys before, 0.041 after.
+
+Prefill (same sweep, mean ms): 64 10.8 to 10.9, 1024 74.4 to 74.5, 4096 312 to 314, 16384 1531 to 1541 (+0.7%). The prefill path did not change; the two builds load different tune tables (168 picks differ), so +/-1% is table and run noise.
+
+**Accuracy.** Both builds replayed one tune table (`FERRIX_TUNE_FILE`), six verify runs each, 9 prompts.
+- Kernel level: decode relL2 vs f64 equals the `attn` kernel at every context from 1 to 16385 (attn-test PASS). Repeats are bit-identical (20 per context).
+- End to end: mean ratio (our logits error / HF bf16 error) new 1.030 (0.979 to 1.161), base 1.023 (0.970 to 1.062). Greedy prefix vs HF bf16, summed over 9 prompts (of 288): new 219, 219, 242, 242, 242, 233; base 262, 252, 242, 242, 223, 214.
+- Logits are read after prefill. Both builds scatter across runs the same way (issue #51), so the per-prompt differences are prefill noise.
+- p1 (22 prompt tokens, decode stays under 256 keys, so it never reaches the new kernel) diverges from base at generated token 9 in 2 of 6 runs. Those two runs also had off-mode prefill logits. Not explained beyond that; more runs needed to call it.
+
+**Verdict.** Decode is 6 to 51% faster from 1024 to 16384 keys and unchanged at 64 to 128. Accuracy is within the existing run-to-run spread. Working tree only: not committed.
+
+**Not run:** prefill attention (`attn_fa`) per-1000-key slope, unchanged and unmeasured here; more than six repeats per build; 2B and 4B models; concurrency; an A-E-A sanity-clean run (needs a commit).
+Rows: server `results/bench.jsonl`, labels `decE-A3-p*`, `decS-B2-p*`, `decE-A4-p*` (about 230 KB per row, mostly the embedded tune table, so not copied into this repo). Verify logs: server scratch `dbg/same-S1..6` and `dbg/same-E1..6`.
+
+### Gate results (2026-12-19)
+
+Branch `decode-split-kv` against `upload-readback` (its parent). Same tune table on both (main's), so only the decode kernels differ. Speed: `eval/regress.py`, one check per context size, tolerance 3%, two rounds of bench with 5 reps of 128 tokens. Accuracy: `eval/regress.py --acc`, 9 prompts, each row the modal output of 5 fresh processes.
+
+| context | 64 | 128 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 |
+|---|---|---|---|---|---|---|---|---|
+| decode ms/tok, upload-readback | 5.51 | 5.54 | 5.72 | 5.96 | 6.42 | 7.34 | 9.16 | no base (fails) |
+| decode ms/tok, this branch | 5.51 | 5.55 | 5.57 | 5.59 | 5.61 | 5.69 | 5.90 | 6.22 |
+| decode ratio, mean of 2 rounds | 1.00 | 1.00 | 0.97 | 0.94 | 0.87 | 0.78 | 0.65 | n/a |
+
+- Prefill: ratio 0.998 to 1.003 at all 12 sizes, so no change.
+- Decode: 16384 has no base: upload-readback fails there with `CUDA_ERROR_INVALID_VALUE` (the simple kernel's shared memory cap, issue #31).
+- Accuracy: 9 of 9 prompts identical to upload-readback in logits, greedy tokens and error.
+- Tests: attn-test (including the decode section), deltanet-test, gemm-test and gemv-var: PASS.
+- compute-sanitizer: memcheck and synccheck on attn-test, 0 errors. racecheck on the decode section, from a scratch build that skips the prefill cases (racecheck aborts the full attn-test at prefill case 7): 0 hazards.
+- Reference, llama.cpp scratch build (not stock, commit unknown; `LD_LIBRARY_PATH` needed): tg128 at depth 128 / 1024 / 4096 / 8192 / 16384 = 6.59 / 6.65 / 6.75 / 6.91 / 7.24 ms/tok.
+- Not run: CI (the repo has none).
+
+**Caveats (review, 2026-12-19).**
+- Dispatch: split-KV runs for t = 1 with more than 256 keys, when `FERRIX_ATTN` is not `simple` (`use_fa`). Tokens t = 2 to 15 still run the simple kernel (scores in shared memory), so the "t < 16" part of #31 is not covered.
+- Prefill: a prompt whose last chunk has one token (a length of 1 mod 512, since TMAX is 512) runs that token through split-KV too, so that prefill is not bit-identical to the simple kernel. None of the nine gate prompts has such a length.
+- Load: the shared-memory opt-in is sized by max_ctx (4 bytes per key plus ATTN_STATIC_SMEM) and covers the simple kernel, which runs for t < 16 and with `FERRIX_ATTN=simple`. On a card whose opt-in limit is 48 KB, max_ctx above about 12000 now fails at load.
+- The 16384 base in the 2026-12-18 section (12.751 ms) came from a dirty tree with an unnamed base build. The 2026-12-19 gate could not run 16384 on the base, so no clean comparison exists at that size.
+- llama.cpp: the scratch build is not stock (commit unknown). Its depth decode and ferrix's bench timing (which includes a per-step host readback) are not a like-for-like comparison.
