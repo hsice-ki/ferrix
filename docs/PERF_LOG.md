@@ -270,6 +270,7 @@ Branch `decode-split-kv` against `upload-readback` (its parent). Same tune table
 - The 16384 base in the 2026-12-18 section (12.751 ms) came from a dirty tree with an unnamed base build. The 2026-12-19 gate could not run 16384 on the base, so no clean comparison exists at that size.
 - llama.cpp: the scratch build is not stock (commit unknown). Its depth decode and ferrix's bench timing (which includes a per-step host readback) are not a like-for-like comparison.
 ## 2026-12-18 small-M prefill tiles and buckets (#55; working tree on small-m-gemm, not committed)
+## 2026-12-18 small-M prefill tiles and buckets (#55)
 
 **What changed.** Autotune buckets 16, 32 and 64 now sit beside 128, 256 and 512, and `Core::gemm` maps t <= 16, <= 32, <= 64 to them. Before, every t <= 128 used the M = 128 pick, which at M = 32 ran in_qkv at 5.1 TFLOP/s against 7.3 for `64x64x32_s4`. Below M = 128 only plain tiles are candidates (no split-K, issue #61). Eight new plain tiles: `16x64x64_s4`, `16x64x64_s6`, `16x64x32_s8`, `16x32x64_s8`, `16x128x64_s4`, `32x32x32_s6`, `32x32x64_s4`, `32x64x64_s4`. The cp.async wait is now `wait_group NST-2` for every stage count; it was `wait_group 2` for all NST >= 4, which kept about 3 tiles in flight. NST 2 to 4 are unchanged. On the NST >= 5 variants the fix gives 0 to 6% (gemm-tune, before and after the fix; in_qkv M=16 `16x64x64_s6` 3825 to 4000 GF). They still trail the NST 4 tiles on the large-N shapes. `ferrix gemm-tune --m 16,32,64,128` takes the M list and prints GB/s and % of 360.
 
@@ -294,7 +295,7 @@ Target in #55 was -25 to -33% at 32 tokens. Not met. Every B row carries the har
 
 **Not run:** the sanity-clean A-B-A (needs a commit); p1024 A-B-A (bucket 512 path unchanged); deltanet-test; the M = 96 sweep point from #55; the merged-projection measurement from #38.
 
-## 2026-12-18 realistic prompt sizes: chunk 1024, 20 buckets, decode cap (working tree on small-m-gemm, not committed)
+## 2026-12-18 realistic prompt sizes: chunk 1024, 20 buckets, decode cap (#55)
 
 **What changed.** E is this working tree. A is main b147789 (`~/Desktop/ferrix-A`).
 - `TMAX` 512 to 1024: prefill runs in 1024-token chunks. VRAM after a run 1949 to 2013 MiB.
@@ -348,3 +349,12 @@ Per prompt, greedy prefix A to E: p1 28 to 32, p3 22 to 32, p5 32 to 12, others 
 **Verdict.** Adopt E. The gain is positive at every size from 300 tokens up (0.5 to 6%, below both main runs in every case), the error metric is unchanged, and decode now works to 16384 keys. Working tree only: not committed or merged. The 20-bucket list and the decode opt-in are the only changes that touch every size; the chunk size is one constant (`TMAX`). VRAM grows about 64 MiB.
 
 **Not run:** the sanity-clean A-E-A (needs a commit; rows are flagged dirty-tree); 2B and 4B models (sweep on 0.8B only); concurrency (the engine runs one sequence, multi-prompt prefill is issue #56); contexts above 16384 (the new cap is about 24.5k); another GPU; decode kernel speed (issue #31); ncu on mlp.down at M = 512 (issue #35); 9-prompt accuracy beyond the 9 prompts.
+
+### Gate results (2026-12-19): FAILED, not mergeable
+
+Branch `small-m-prefill` against `upload-readback` (its parent). This branch uses its own tune table (140 choices: 7 shapes x 20 buckets). The base uses main's table (21 choices). Protocol as for #31.
+
+- Accuracy (`eval/regress.py --acc`): FAIL. `fr` WORSE (relL2 x1.21, greedy prefix equal). `p3` WORSE (relL2 x1.30, greedy prefix 32 vs 22). `p1` CHANGED (greedy 32 vs 28). `p2` CHANGED (greedy 32 vs 5). `long` relL2 x0.81 with greedy equal. `p4`, `med`, `p5` and `p6` identical. The small-M tiles group the K reduction differently, so bits change below M 128 and in the 160 bucket that `p3` now uses.
+- Speed (`eval/regress.py`, tolerance 3%): prefill ratio 0.93 to 1.02, 4 to 7% faster from 700 tokens up, +1.6% at 128, within 3% elsewhere. Decode 0.996 to 0.999. At 700, 3000, 4096 and 8192 the harness refused rows in at least one round: "prefill op embed claims 107 to 111% of peak bandwidth". 16384 has no base (see #31).
+- Tests: attn-test, deltanet-test, gemm-test and gemv-var: PASS. compute-sanitizer memcheck and synccheck on gemm-test: 0 errors.
+- Not run: racecheck (it aborts in the GEMM path), CI (the repo has none), review of the accuracy changes at `fr`, `p1`, `p2` and `p3`.
