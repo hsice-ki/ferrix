@@ -407,7 +407,7 @@ pub fn attn_test(label: &str) -> R {
 }
 
 /// gemm-tune: every tensor-core tile variant on the model's prefill GEMM shapes: accuracy vs f64 and time.
-pub fn gemm_tune(label: &str) -> R {
+pub fn gemm_tune(label: &str, ms: &[usize]) -> R {
     use crate::gpu::TC_VARIANTS;
     let g = Gpu::select()?;
     if !g.tc_capable() { println!("no tensor-core path on this GPU"); return Ok(()); }
@@ -415,13 +415,13 @@ pub fn gemm_tune(label: &str) -> R {
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     // (op name, N, K): the prefill GEMMs of Qwen3.5-0.8B
     let ops: [(&str, usize, usize); 6] = [("in_qkv", 6144, 1024), ("mlp gate/up", 3584, 1024), ("mlp down", 1024, 3584), ("in_z", 2048, 1024), ("out_proj", 1024, 2048), ("q_proj", 4096, 1024)];
-    let ms = [128usize, 256, 512];
+
     let mut rows = Vec::new();
     print!("{:<12} {:>4} |", "op", "M");
     for v in TC_VARIANTS { print!(" {:>9}", v.name.trim_start_matches("tc_")); }
     println!(" | best");
     for &(op, n, k) in &ops {
-        for &m in &ms {
+        for &m in ms {
             let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
             let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
             let dx = g.stream.clone_htod(&x)?;
@@ -459,7 +459,9 @@ pub fn gemm_tune(label: &str) -> R {
             let best = res.iter().enumerate().filter_map(|(i, r)| r.map(|r| (i, r.0))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             print!("{:<12} {:>4} |", op, m);
             for r in &res { match r { Some((t, _, _)) => print!(" {:>9.0}", fl / t / 1e6), None => print!(" {:>9}", "-") } }
-            println!(" | {}", best.map(|(i, _)| TC_VARIANTS[i].name).unwrap_or("-"));
+            let bytes = ((n * k + m * k + m * n) * 2) as f64;
+            let bw = best.map(|(_, t)| bytes / t / 1e6).unwrap_or(0.0);
+            println!(" | {} {:.0} GB/s = {:.0}% of 360", best.map(|(i, _)| TC_VARIANTS[i].name).unwrap_or("-"), bw, bw / 3.6);
             let maxrel = res.iter().flatten().map(|r| r.1).fold(0.0, f64::max);
             let minrel = res.iter().flatten().map(|r| r.1).fold(f64::MAX, f64::min);
             rows.push(json!({"op": op, "m": m, "n": n, "k": k,
@@ -541,4 +543,76 @@ pub fn gemv_var_test(reps: usize) -> R {
     }
     println!("gemv-var: {bad} variant(s) with mismatch");
     Ok(())
+}
+
+/// gemm-var: the tensor-core GEMM tiles against the K order they must keep (#55, #61; kpart_allowed in model.rs). For each
+/// bucket and K partition, every tile of that partition must give the bits of its reference tile: all plain tiles sum K in one
+/// order, and a split-K tile must match the tile with its own split count and BK 32. Above bucket 128 only plain tiles run.
+pub fn gemm_var_test() -> R {
+    let g = Gpu::select()?;
+    let fs = g.load_tc_variants()?;
+    let reduce = g.func("splitk_reduce")?;
+    let shapes = [(6144usize, 1024usize), (2048, 1024), (1024, 2048), (3584, 1024), (1024, 3584), (4096, 1024), (512, 1024)];
+    let (mut bad, mut checks, mut faults, mut split_diff) = (0usize, 0usize, 0usize, 0usize);
+    let mut rng = Rng(0x55_0002);
+    for &(n, k) in &shapes {
+        let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| to_bf16(rng.f())).collect();
+        let wb: Vec<u8> = (0..n * k).flat_map(|_| to_bf16(rng.f() * 0.05).to_le_bytes()).collect();
+        let dx = g.stream.clone_htod(&x)?;
+        let dw = g.stream.clone_htod(&wb)?;
+        let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
+        for &bucket in crate::model::TUNE_BUCKETS {
+            for kp in [1usize, 2, 3, 4] {
+                if bucket > 128 && kp > 1 { continue; } // split-K tiles are checked up to M 128, where they were ever candidates
+                let r = crate::model::tc_ref_index(kp);
+                let mut yref = g.stream.alloc_zeros::<u16>(bucket * n)?;
+                if !g.launch_tc(fs[r].as_ref().unwrap(), &reduce, &crate::gpu::TC_VARIANTS[r], &dx, &dw, &mut yref, &mut ws, bucket, n, k)? { continue; }
+                let reference = read_verified(&g, &yref, &mut faults)?;
+                if kp == 1 && (bucket == 128 || bucket == 512) {
+                    // #61: which split-K tiles change the bits against the plain tile. Report only: split-K is not a candidate.
+                    for (vi, v) in crate::gpu::TC_VARIANTS.iter().enumerate().filter(|(_, v)| v.splits > 1) {
+                        let Some(f) = fs[vi].as_ref() else { continue };
+                        let mut y = g.stream.alloc_zeros::<u16>(bucket * n)?;
+                        if !g.launch_tc(f, &reduce, v, &dx, &dw, &mut y, &mut ws, bucket, n, k)? { continue; }
+                        let out = read_verified(&g, &y, &mut faults)?;
+                        let diff = out.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                        if diff > 0 {
+                            split_diff += 1;
+                            println!("INFO N={n:<5} K={k:<5} M={bucket:<5} {:<18} differs from plain {} in {diff} elements", v.name, crate::gpu::TC_VARIANTS[r].name);
+                        }
+                    }
+                }
+                for (vi, v) in crate::gpu::TC_VARIANTS.iter().enumerate() {
+                    if vi == r || v.splits != kp || (kp > 1 && v.bk != 32) { continue; }
+                    let Some(f) = fs[vi].as_ref() else { continue };
+                    let mut y = g.stream.alloc_zeros::<u16>(bucket * n)?;
+                    if !g.launch_tc(f, &reduce, v, &dx, &dw, &mut y, &mut ws, bucket, n, k)? { continue; }
+                    let out = read_verified(&g, &y, &mut faults)?;
+                    checks += 1;
+                    let diff = out.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                    if diff > 0 {
+                        bad += 1;
+                        println!("N={n:<5} K={k:<5} M={bucket:<5} partition={kp} {:<18} differs from {} in {diff} elements <-- MISMATCH", v.name, crate::gpu::TC_VARIANTS[r].name);
+                    }
+                }
+            }
+        }
+    }
+    println!("gemm-var: split-K variants that differ from plain at M 128 and 512: {split_diff} (informational, not counted)");
+    println!("gemm-var: {bad} variant(s) with mismatch over {checks} checks ({faults} readback faults corrected)");
+    println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
+    if bad > 0 { return Err("gemm-var: a tile changes the K order".into()); }
+    Ok(())
+}
+
+/// Read a device buffer to the host twice. A copy fault (issue #64) corrupts one transfer, not the device data, so the two
+/// reads disagree and a third read decides. Reads that still disagree are an error.
+fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize) -> R<Vec<u16>> {
+    let a = g.stream.clone_dtoh(y)?;
+    let b = g.stream.clone_dtoh(y)?;
+    if a == b { return Ok(a); }
+    *faults += 1;
+    let c = g.stream.clone_dtoh(y)?;
+    if c == a || c == b { return Ok(c); }
+    Err("readback: three reads of one device buffer all differ".into())
 }
