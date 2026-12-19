@@ -193,6 +193,9 @@ impl Gpu {
         self.info.cc.0 >= 8 && self.module_kind.starts_with("cubin")
     }
 
+    /// Largest dynamic shared-memory block this card allows with an opt-in, in bytes (48 KB default on every card).
+    pub fn smem_optin(&self) -> R<usize> { Ok(self.ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize) }
+
     /// Load every tile variant that fits this GPU's shared memory (opt-in limit), raising each kernel's dynamic smem cap.
     pub fn load_tc_variants(&self) -> R<Vec<Option<CudaFunction>>> {
         let optin = self.ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
