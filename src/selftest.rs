@@ -618,13 +618,13 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
     Err("readback: three reads of one device buffer all differ".into())
 }
 
-/// chunk-test <model>: the prefill chunk must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading; for a
-/// CHUNK_PROBE-token prompt and a 1000-token prompt (a partial last chunk for most candidates), every candidate's final logits must
-/// match CHUNK_REF's bit for bit. Fails with the list of candidates that differ.
+/// chunk-test <model>: the prefill chunk must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
+/// CHUNK_PROBE-token prompt, a 1000-token prompt (a partial last chunk for most candidates) and an 8192-token prompt (long context),
+/// every candidate's final logits must match CHUNK_REF's bit for bit. Fails with the list of candidates that differ.
 pub fn chunk_test(dir: &std::path::Path) -> R {
-    let mut e = Engine::load(dir, CHUNK_PROBE, Some(CHUNK_REF))?;
+    let mut e = Engine::load(dir, 8192, Some(CHUNK_REF))?;
     let mut bad = Vec::new();
-    for n in [CHUNK_PROBE, 1000] {
+    for n in [CHUNK_PROBE, 1000, 8192] {
         let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         e.reset()?;
         e.prefill_chunks(&toks, CHUNK_REF)?;
