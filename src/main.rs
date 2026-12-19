@@ -380,6 +380,7 @@ fn main() -> R {
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
         Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &opt(&a, "--m").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or(vec![128, 256, 512])),
         Some("gemv-var") => selftest::gemv_var_test(opt(&a, "--reps").and_then(|v| v.parse().ok()).unwrap_or(20)),
+        Some("gemm-var") => selftest::gemm_var_test(),
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),
         Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),
         _ => probe(),

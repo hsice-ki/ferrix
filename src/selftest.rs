@@ -545,3 +545,48 @@ pub fn gemv_var_test(reps: usize) -> R {
     println!("gemv-var: {bad} variant(s) with mismatch");
     Ok(())
 }
+
+/// gemm-var: the tensor-core GEMM tiles against the K order they must keep (#55, #61; kpart_allowed in model.rs). For each
+/// bucket and K partition, every tile of that partition must give the bits of its reference tile: all plain tiles sum K in one
+/// order, and a split-K tile must match the tile with its own split count and BK 32. Above bucket SPLITK_MIN_M only plain tiles run.
+pub fn gemm_var_test() -> R {
+    let g = Gpu::select()?;
+    let fs = g.load_tc_variants()?;
+    let reduce = g.func("splitk_reduce")?;
+    let shapes = [(6144usize, 1024usize), (2048, 1024), (1024, 2048), (3584, 1024), (1024, 3584), (4096, 1024), (512, 1024)];
+    let (mut bad, mut checks) = (0usize, 0usize);
+    let mut rng = Rng(0x55_0002);
+    for &(n, k) in &shapes {
+        let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| to_bf16(rng.f())).collect();
+        let wb: Vec<u8> = (0..n * k).flat_map(|_| to_bf16(rng.f() * 0.05).to_le_bytes()).collect();
+        let dx = g.stream.clone_htod(&x)?;
+        let dw = g.stream.clone_htod(&wb)?;
+        let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
+        for &bucket in crate::model::TUNE_BUCKETS {
+            for kp in [1usize, 2, 3, 4] {
+                if bucket > crate::model::SPLITK_MIN_M && kp > 1 { continue; }
+                let r = crate::model::tc_ref_index(kp);
+                let mut yref = g.stream.alloc_zeros::<u16>(bucket * n)?;
+                if !g.launch_tc(fs[r].as_ref().unwrap(), &reduce, &crate::gpu::TC_VARIANTS[r], &dx, &dw, &mut yref, &mut ws, bucket, n, k)? { continue; }
+                let reference = g.stream.clone_dtoh(&yref)?;
+                for (vi, v) in crate::gpu::TC_VARIANTS.iter().enumerate() {
+                    if vi == r || v.splits != kp || (kp > 1 && v.bk != 32) { continue; }
+                    let Some(f) = fs[vi].as_ref() else { continue };
+                    let mut y = g.stream.alloc_zeros::<u16>(bucket * n)?;
+                    if !g.launch_tc(f, &reduce, v, &dx, &dw, &mut y, &mut ws, bucket, n, k)? { continue; }
+                    let out = g.stream.clone_dtoh(&y)?;
+                    checks += 1;
+                    let diff = out.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                    if diff > 0 {
+                        bad += 1;
+                        println!("N={n:<5} K={k:<5} M={bucket:<5} partition={kp} {:<18} differs from {} in {diff} elements <-- MISMATCH", v.name, crate::gpu::TC_VARIANTS[r].name);
+                    }
+                }
+            }
+        }
+    }
+    println!("gemm-var: {bad} variant(s) with mismatch over {checks} checks");
+    println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
+    if bad > 0 { return Err("gemm-var: a tile changes the K order".into()); }
+    Ok(())
+}
