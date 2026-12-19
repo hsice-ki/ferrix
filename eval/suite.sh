@@ -220,6 +220,54 @@ PY
   elif [ "${DIFF:-1}" != 0 ]; then verdict PASS "output vs base: changed on $DIFF prompt(s), reported only ($RESULT)"
   else verdict PASS "output vs base: identical on all prompts ($RESULT)"; fi
 
+  # Accuracy (#63): greedy agreement with HF bf16 and fp32, and logit error against fp32, from the first run of each side.
+  # The candidate must not agree with HF bf16 on fewer greedy tokens than the base, summed over the prompts, unless --allow-change.
+  python3 -I - "$OUT" $PROMPTS > "$OUT/accuracy.txt" 2>&1 <<'PY'
+import sys, json, ast
+out, prompts = sys.argv[1], sys.argv[2:]
+def read(path):
+    d = {}
+    try:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            for key in ("greedy ours", "greedy hf fp32", "greedy hf bf16"):
+                if line.startswith(key):
+                    d[key] = ast.literal_eval(line.split(":", 1)[1].strip())
+            if line.startswith("logits:"):
+                d["rel"] = json.loads(line[len("logits:"):])["ours_vs_fp32"]["rel_l2"]
+    except Exception:
+        pass
+    return d
+def prefix(a, b):
+    n = 0
+    for x, y in zip(a or [], b or []):
+        if x != y:
+            break
+        n += 1
+    return n
+print("accuracy: greedy tokens matching the HF reference (of 32), first run of each side")
+print("prompt   base/bf16 cand/bf16 | base/fp32 cand/fp32 | rel-l2 base  rel-l2 cand")
+tot = {"bb": 0, "cb": 0, "bf": 0, "cf": 0}
+rb, rc = [], []
+for p in prompts:
+    b, c = read(f"{out}/acc-base-{p}-1.log"), read(f"{out}/acc-cand-{p}-1.log")
+    bb, cb = prefix(b.get("greedy ours"), b.get("greedy hf bf16")), prefix(c.get("greedy ours"), c.get("greedy hf bf16"))
+    bf, cf = prefix(b.get("greedy ours"), b.get("greedy hf fp32")), prefix(c.get("greedy ours"), c.get("greedy hf fp32"))
+    tot["bb"] += bb; tot["cb"] += cb; tot["bf"] += bf; tot["cf"] += cf
+    if "rel" in b: rb.append(b["rel"])
+    if "rel" in c: rc.append(c["rel"])
+    print("%-8s %9d %9d | %9d %9d | %11.5f %11.5f" % (p, bb, cb, bf, cf, b.get("rel", 0.0), c.get("rel", 0.0)))
+mb = sum(rb) / len(rb) if rb else 0.0
+mc = sum(rc) / len(rc) if rc else 0.0
+print("RESULT greedy_bf16_base=%d greedy_bf16_cand=%d greedy_fp32_base=%d greedy_fp32_cand=%d relL2_base=%.5f relL2_cand=%.5f" % (tot["bb"], tot["cb"], tot["bf"], tot["cf"], mb, mc))
+PY
+  cat "$OUT/accuracy.txt" >> "$SUMMARY"
+  ACC=$(grep '^RESULT greedy_bf16' "$OUT/accuracy.txt" || true)
+  ABASE=$(echo "$ACC" | sed -n 's/.*greedy_bf16_base=\([0-9]*\).*/\1/p'); ACAND=$(echo "$ACC" | sed -n 's/.*greedy_bf16_cand=\([0-9]*\).*/\1/p')
+  if [ -z "$ACC" ]; then verdict FAIL "accuracy: no result (see accuracy.txt)"
+  elif [ "${ACAND:-0}" -lt "${ABASE:-0}" ] && [ $ALLOW = 0 ]; then verdict FAIL "accuracy: greedy agreement with HF bf16 fell from $ABASE to $ACAND tokens ($ACC)"
+  elif [ "${ACAND:-0}" -lt "${ABASE:-0}" ]; then verdict PASS "accuracy: greedy agreement with HF bf16 fell from $ABASE to $ACAND, reported only ($ACC)"
+  else verdict PASS "accuracy: greedy agreement with HF bf16 $ACAND (base $ABASE) ($ACC)"; fi
+
   if [ $SPEED = 1 ]; then
     say "== speed vs base (bench 64, 1024, 4096 tokens; base, candidate, base; tolerance 3%)"
     mkdir -p "$OUT/bench"; cd "$OUT/bench" || exit 2
