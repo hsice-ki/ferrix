@@ -101,6 +101,23 @@ FERRIX_CACHE_DIR="$OUT/cache-cand" gpu 1500 "$CAND" verify "$MODEL" "$REF/p3" --
 TBL_CAND=$(table_of "$OUT/cache-cand")
 if [ -z "$TBL_CAND" ] || ! grep -q '^logits:' "$OUT/tbl-cand.log"; then verdict FAIL "tune table candidate (no table or no logits)"; exit 1; fi
 verdict PASS "tune table candidate ($(basename "$TBL_CAND"))"
+# K order (#55, #61): one split-K partition per shape across all M buckets. A split pick at one bucket and a plain pick at
+# another makes the same rows sum K in two orders.
+python3 -I - "$OUT/cache-cand" > "$OUT/korder.txt" 2>&1 <<'PY'
+import sys, json, glob, os
+files = sorted(glob.glob(sys.argv[1] + "/tune/*.json"), key=os.path.getmtime)
+choices = json.load(open(files[-1]))["gemm_tuning"]["choices"] if files else []
+parts = {}
+for c in choices:
+    p = c["chosen"].split("_k")[1] if "_k" in c["chosen"] else "1"
+    parts.setdefault(c["shape"].split("@")[0], set()).add(p)
+mixed = {s: sorted(p) for s, p in parts.items() if len(p) > 1}
+print(f"K order: {len(parts)} shapes, {len(mixed)} with more than one split-K partition across M buckets")
+for s, p in sorted(mixed.items()): print(f"  {s}: partitions {p}")
+print(f"RESULT mixed={len(mixed)}")
+PY
+cat "$OUT/korder.txt" >> "$SUMMARY"
+if grep -q '^RESULT mixed=0$' "$OUT/korder.txt"; then verdict PASS "K order fixed across M buckets"; else verdict FAIL "K order: a shape uses more than one split-K partition across M buckets (see korder.txt)"; fi
 if [ $QUICK = 0 ]; then
   unset FERRIX_TUNE_FILE
   mkdir -p "$OUT/cache-base"
