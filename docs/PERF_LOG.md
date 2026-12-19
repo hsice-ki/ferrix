@@ -383,3 +383,27 @@ Branch `small-m-prefill` against `upload-readback` (its parent). This branch use
 **Host.** The suite ran on a host that logged 510 machine-check events during the run (see the handoff note). Outputs were stable across the candidate's runs in this run.
 
 **Not run.** Chunk size 1024 (its own measurement). Readback and upload verification of logits and tokens (#74, #75). The 12-size sweep (the acceptance sizes were 32, 64, 128 and 512). A second GPU.
+
+## 2026-12-19 readback verification: logits and next token read twice (#74, #78)
+
+**What changed.** `read_logits` and `read_token` read twice and accept the value when the two reads agree; a third read decides when they differ.
+
+**Measured.** Decode A-B-A at 512 tokens, 5 reps, base is the mean of two runs: 5.554 ms base, 5.559 ms candidate, ratio 1.001; prefill ratio 1.000; sanity warnings empty. Outputs: the nine prompts give identical logits and greedy hashes. Injected first-read faults (one bit flipped in the first read of every readback): all nine prompts identical, 33 corrections per prompt.
+
+**Not run.** Other context sizes (the logits read does not depend on the context size).
+
+## 2026-12-19 copy verification: token ids and last hidden state (#75, #79)
+
+**What changed.** The token-id upload (once per forward call) and the device copy of the last hidden state (once per call that returns logits) are read back and copied again on a mismatch, up to 3 tries.
+
+**Measured.** Decode A-B-A at 512 tokens: 5.564 ms base, 5.598 ms candidate, ratio 1.006; prefill ratio 1.004; sanity warnings empty. Full suite on the merged main against 96a301a, speed stage at 64, 1024 and 4096 tokens: decode ratio 1.007, 1.006 and 1.008; prefill ratio 0.962, 0.999 and 1.000; sanity warnings empty. Injected first-read faults in both helpers: all nine prompts identical, 66 to 70 retries per prompt, no errors.
+
+**Cost.** About 0.6% decode for one synchronise per forward call. A deferred check at the readback point would cost less, but it needs the LM head recomputed on a mismatch.
+
+## 2026-12-19 prefill chunk 1024 (TMAX), measured only (#81)
+
+**Measured.** A-B-A, base TMAX 512, candidate TMAX 1024, same code and tune table, probe binaries built from the small-M head before the review fixes: prefill ratio 0.999 at 512 tokens, 0.949 at 1024, 0.947 at 2048 and 0.944 at 4096. The 2048 and 4096 candidate rows carry the sanity warning "prefill op embed claims 106 to 108% of peak bandwidth", so they are not quotable. Decode ratio 1.000 at every size.
+
+**Accuracy.** The nine prompts and the 1060-token prompt give identical logits and greedy output at TMAX 512 and 1024 (pinned table).
+
+**Status.** Not merged. #55 keeps 512 tokens and up unchanged. Open in #81.
