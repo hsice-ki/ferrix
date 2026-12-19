@@ -439,4 +439,21 @@ VRAM after the run is 1853 MiB at 1024 to 4096 tokens and 1917 MiB at 8192, the 
 - The first attempt at this sweep passed a comma list, which `bench` does not take, so it ran 128 tokens. Those three rows (labels `chunk-A1`, `chunk-B`, `chunk-A2`) are not used here.
 - `eval/suite.sh --table base` (the default) gives the candidate the base's table, which has no chunk, so the candidate then runs chunk 512. This run used `--table own`. `chunk-test` covers every chunk regardless of table.
 
-**Not run:** HF references at 4096 and 8192 tokens (torch and transformers are not installed on the host, and the install is not approved; the bit-identity checks above answer the question for this change, which is whether anything moved). Other GPUs and models (the probe has run only on the RTX 3060 and Qwen3.5-0.8B). The 9001-token check compares generated text, not logits.
+**HF references at 4096 and 8192 tokens (#87).** `eval/dump_reference.py` takes token ids (`--ids-file`) and computes the last-position logits only, so an 8192-token reference fits next to the fp32 model. Environment: torch 2.11.0+cu128, transformers 5.27.1, RTX 3060. Prompts: the first 4096 and first 8192 tokens of the repo's docs text. Each length was dumped twice. The 8192 pair is identical. The 4096 pair differs in one hidden-state word (layer 10, bit 10), and that file is the only one that differs; the logits and greedy tokens are identical in both runs.
+
+Verify (rows `long4096-{base,cand}-{1,2}` and `long8192-{base,cand}-{1,2}` in `results/accuracy.jsonl`), each build run twice:
+
+| tokens | build | logits rel-L2 vs fp32 | vs HF bf16 | HF bf16 vs fp32 | top-1 = fp32 | greedy prefix vs fp32 | vs bf16 |
+|---|---|---|---|---|---|---|---|
+| 4096 | main (chunk 512) | 0.009506 | 0.010972 | 0.006830 | yes | 32 | 32 |
+| 4096 | candidate (auto, 1024) | 0.009506 | 0.010972 | 0.006830 | yes | 32 | 32 |
+| 8192 | main (chunk 512) | 0.010133 | 0.010010 | 0.010188 | yes | 5 | 32 |
+| 8192 | candidate (auto, 1024) | 0.010133 | 0.010010 | 0.010188 | yes | 5 | 32 |
+
+Main and the candidate give identical logits and greedy tokens, and each build repeats identically. At 8192 the candidate matches HF bf16 on all 32 tokens. Its first split from HF fp32 (token 5) is the split HF bf16 also makes, so it is a bf16 near-tie, not a regression.
+
+The stored 9-prompt references came from an older software stack. This environment does not reproduce their p3 hidden states bit for bit (fp32 relL2 1.4e-3 at layer 12, 2.2e-3 at the logits). The two reference sets are therefore not comparable with each other.
+
+The HF dumps were pinned to NUMA node 0 (the GPU's node). The one flipped word is the bit-10 fault class of #64. The host diagnosis is in #64 and #87; it does not change the verify rows above, which repeat exactly.
+
+**Not run:** other GPUs and models (the probe ran only on the RTX 3060 and Qwen3.5-0.8B). The default `--table base` of the suite (`chunk-test` covers every chunk regardless of the table). The 9001-token check compares generated text, not logits.
