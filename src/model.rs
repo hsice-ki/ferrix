@@ -561,7 +561,7 @@ impl Engine {
                     let best_plain = cands.iter().filter_map(|(name, t)| TC_VARIANTS.iter().position(|v| v.name == *name && v.splits == 1).map(|p| (p, *t))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
                     if let Some((bi, bt)) = best_plain { if t > 0.95 * bt { vi = bi; t = bt; } }
                 }
-                let ridx = tc_ref_index(if bucket == SPLITK_MIN_M { TC_VARIANTS[vi].splits } else { kp });
+                let ridx = tc_ref_index(if bucket == SPLITK_MIN_M { TC_VARIANTS[vi].splits } else if bucket < SPLITK_MIN_M { kp } else { 1 });
                 if bucket == SPLITK_MIN_M { kp = TC_VARIANTS[vi].splits; }
                 let mut fell_back = false;
                 if vi != ridx {
