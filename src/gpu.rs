@@ -258,6 +258,20 @@ impl Gpu {
         Err(format!("{name}: upload read back wrong {UPLOAD_TRIES} times").into())
     }
 
+    /// Read a device buffer to the host. A device-to-host copy can flip one bit (issue #64) while the device data stays right, so
+    /// the value is kept only when two reads agree; a third read decides when the first two differ.
+    pub fn read_verified<T: cudarc::driver::DeviceRepr + PartialEq>(&self, name: &str, dev: &cudarc::driver::CudaSlice<T>) -> R<Vec<T>> {
+        let a = self.stream.clone_dtoh(dev)?;
+        let b = self.stream.clone_dtoh(dev)?;
+        if a == b { return Ok(a); }
+        let c = self.stream.clone_dtoh(dev)?;
+        if c == a || c == b {
+            eprintln!("ferrix: {name} read back faulted once; kept the value that two reads agreed on");
+            return Ok(c);
+        }
+        Err(format!("{name}: three reads of one device buffer all differ").into())
+    }
+
     pub fn vram_used(&self) -> R<usize> {
         let (free, total) = self.ctx.mem_get_info()?;
         Ok(total - free)
