@@ -194,3 +194,15 @@ Change: `add_rmsnorm` kernel (h += x, then rmsnorm(h), same rounding and summati
 
 Small gain, kept. Not a prefill win.
 Note: the v7 vs v8 9-prompt comparison differs on 5 prompts, but that is from live autotune choosing different tiles per load; with the table replayed the two binaries agree (FINDINGS F31, F32).
+
+## 2026-12-19 weight read-back on upload (#51, #64)
+
+**What changed.** `Gpu::upload_verified` reads each uploaded weight (and `inv_freq`) back and compares the bytes; a mismatch uploads it again, up to 3 tries, then the load fails. Kernels and forward math are unchanged.
+
+**Determinism, p3 (148 tokens), pinned table.** 100 fresh processes of the committed build: 100 identical logits (`444f70149a02`). Main, same table, no check: 23 of 100 odd, and 4 of 9 prompts disagree among five runs. Before the check, the same tree gave odd logits in 9 of 60 and 7 of 60 processes (readback debug build; 320 tensors digested per process: 9 of the 10 processes with a mismatched tensor had odd logits, and none of the 50 without one did).
+
+**Load cost.** About 0.8 s more per verify run (1.8 s vs 1.0 s wall, 200 runs each, different builds). 44 of 200 processes re-uploaded at least once (62 re-uploads in all).
+
+**Gates, A vs main (2026-12-19).** `regress.py --acc`: 9 of 9 prompts identical to main's five-run modal output. `regress.py` speed: prefill 0.996 to 1.004 and decode 1.000 of main at every size from 64 to 8192 (16384 has no base).
+
+**Not run.** The device-to-device copy of the last hidden state (2 KB per prefill) and the token-id upload are not read back.

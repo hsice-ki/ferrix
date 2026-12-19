@@ -253,9 +253,9 @@ impl Engine {
                 return Err(format!("{name}: expected bf16 [{n},{k}], got {:?} {:?}", t.dtype, t.shape).into());
             }
             weight_bytes += (n * k * 2) as u64;
-            Ok(W { buf: s.clone_htod(st.bytes(name).unwrap())?, n, k })
+            Ok(W { buf: gpu.upload_verified(name, st.bytes(name).unwrap())?, n, k })
         };
-        let f = |name: &str| -> R<CudaSlice<f32>> { Ok(s.clone_htod(&f32s(&st, name)?)?) };
+        let f = |name: &str| -> R<CudaSlice<f32>> { Ok(gpu.upload_verified(name, &f32s(&st, name)?)?) };
         let (hd, it, lh) = (cfg.hidden, cfg.inter, cfg.lin_heads);
         let embed = w(&format!("{p}embed_tokens.weight"), cfg.vocab, hd)?;
         let mut layers = Vec::new();
@@ -299,7 +299,7 @@ impl Engine {
         // inv_freq = 1 / theta^(2i/rot), computed in f32 like torch
         let half = cfg.rot_dim / 2;
         let inv: Vec<f32> = (0..half).map(|i| 1.0f32 / (cfg.rope_theta as f32).powf((2 * i) as f32 / cfg.rot_dim as f32)).collect();
-        let inv_freq = s.clone_htod(&inv)?;
+        let inv_freq = gpu.upload_verified("inv_freq", &inv)?;
 
         let g = &gpu;
         let k = Kern {
