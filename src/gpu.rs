@@ -52,6 +52,15 @@ macro_rules! tcv { ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr
     ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr, $wn:expr, $k:expr) => { TcVariant { name: $n, bm: $bm, bn: $bn, bk: $bk, st: $st, wm: $wm, wn: $wn, splits: $k } }; }
 /// Floats of split-K workspace: splits x M x N must fit (largest case: 4 splits x 512 x 2048).
 pub const SPLITK_WS_FLOATS: usize = 4 * 512 * 2048;
+
+/// Upload attempts before a weight is reported as corrupt (Gpu::upload_verified).
+const UPLOAD_TRIES: usize = 3;
+
+/// The bytes of a plain-data slice, for the bitwise compare in Gpu::upload_verified.
+fn as_bytes<T: cudarc::driver::DeviceRepr>(v: &[T]) -> &[u8] {
+    // SAFETY: DeviceRepr types are plain data (no padding, no pointers); the slice covers exactly the bytes of v.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
 pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_64x64x32_s3", 64, 64, 32, 3, 2, 2),
     tcv!("tc_64x64x32_s4", 64, 64, 32, 4, 2, 2),
@@ -221,6 +230,21 @@ impl Gpu {
 
     pub fn func(&self, name: &str) -> R<CudaFunction> {
         Ok(self.module.load_function(name)?)
+    }
+
+    /// Upload `host`, read it back and compare the bytes (#51, #64). On the RTX 3060 the GPU copy path flipped one bit in
+    /// about 1 of every 1.6 GB copied, so a copy that reads back wrong is uploaded again, up to UPLOAD_TRIES times. The
+    /// compare is bitwise: NaN and -0.0 are checked as they are stored.
+    pub fn upload_verified<T: cudarc::driver::DeviceRepr>(&self, name: &str, host: &[T]) -> R<cudarc::driver::CudaSlice<T>> {
+        for attempt in 1..=UPLOAD_TRIES {
+            let dev = self.stream.clone_htod(host)?;
+            self.stream.synchronize()?;
+            let back = self.stream.clone_dtoh(&dev)?;
+            self.stream.synchronize()?;
+            if as_bytes(&back) == as_bytes(host) { return Ok(dev); }
+            eprintln!("ferrix: {name} read back wrong (try {attempt} of {UPLOAD_TRIES})");
+        }
+        Err(format!("{name}: upload read back wrong {UPLOAD_TRIES} times").into())
     }
 
     pub fn vram_used(&self) -> R<usize> {
