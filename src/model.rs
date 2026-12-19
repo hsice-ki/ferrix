@@ -474,11 +474,17 @@ impl Engine {
         let (mut tune, mut log, mut detail) = (HashMap::new(), Vec::new(), Vec::new());
         for c in row["gemm_tuning"]["choices"].as_array().into_iter().flatten() {
             let (n, k, b) = (c["n"].as_u64().unwrap_or(0) as usize, c["k"].as_u64().unwrap_or(0) as usize, c["m_bucket"].as_u64().unwrap_or(0) as usize);
-            let vi = find(c["chosen"].as_str().unwrap_or("")).ok_or("unknown tile in tuning file")?;
+            let mut vi = find(c["chosen"].as_str().unwrap_or("")).ok_or("unknown tile in tuning file")?;
+            let substituted = TC_VARIANTS[vi].splits > 1;
+            if substituted {
+                // K order (#61): a pinned table may not put split-K into use. The plain reference takes its place, and the record says so.
+                eprintln!("ferrix: tuning file picks split-K {} for {n}x{k}@M{b}; the plain reference {} is used (K order is plain at every M)", TC_VARIANTS[vi].name, TC_VARIANTS[tc_ref_index(1)].name);
+                vi = tc_ref_index(1);
+            }
             if self.core.k.tcv[vi].is_none() { return Err(format!("{}: tile {} does not fit this GPU", path, TC_VARIANTS[vi].name).into()); }
             tune.insert((n, k, b), vi);
             log.push((format!("{n}x{k}@M{b}"), format!("{} (replayed)", TC_VARIANTS[vi].name)));
-            detail.push(TuneRec { n, k, bucket: b, cands: Vec::new(), chosen: TC_VARIANTS[vi].name, chosen_tflops: c["chosen_tflops"].as_f64().unwrap_or(0.0), fell_back: false });
+            detail.push(TuneRec { n, k, bucket: b, cands: Vec::new(), chosen: TC_VARIANTS[vi].name, chosen_tflops: c["chosen_tflops"].as_f64().unwrap_or(0.0), fell_back: substituted });
         }
         let mut scan = HashMap::new();
         for c in row["gemm_tuning"]["scan_choices"].as_array().into_iter().flatten() {
