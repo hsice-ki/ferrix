@@ -12,17 +12,16 @@ pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256
 /// K order (#61, #55): the bucket that picks each shape's split-K partition. kpart_allowed holds every other bucket to it.
 pub const SPLITK_MIN_M: usize = 128;
 /// Version of the K-order rules (kpart_allowed, tc_ref_index). Part of the tune-cache key, so a table tuned under other rules is never replayed.
-pub const KPART_POLICY: u32 = 2;
+pub const KPART_POLICY: u32 = 3;
 /// dn_scan slicing buckets (by forward-call length).
 pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024];
 /// Bucket of a forward call of t rows: the smallest tuned bucket >= t.
 pub fn m_bucket(t: usize) -> usize { TUNE_BUCKETS.iter().copied().find(|&b| t <= b).unwrap_or(TMAX) }
-/// K order (#61, #55). Every plain tile sums K in the same order, so all plain tiles give the same bits. A split-K tile sums its
-/// partials in another order, so each shape keeps one partition for every M: the split count that bucket SPLITK_MIN_M picked.
-/// Buckets below that bucket take only tiles of that partition (split tiles with BK 32); buckets above it take plain tiles
-/// only, as the 256 and 512 picks of main do.
-pub fn kpart_allowed(bucket: usize, kp: usize, v: &crate::gpu::TcVariant) -> bool {
-    if bucket == SPLITK_MIN_M { true } else if bucket < SPLITK_MIN_M { v.splits == kp && (kp == 1 || v.bk == 32) } else { v.splits == 1 }
+/// K order (#61, #55). Every plain tile sums K in the same order, so all plain tiles give the same bits. A split-K tile sums its partials
+/// in another order, and a split pick at bucket SPLITK_MIN_M made the 128-row K order differ from the 160-row one. Tuned tiles are
+/// therefore plain at every M. Split-K tiles stay in the kernels, where the tests check them against their own partition.
+pub fn kpart_allowed(v: &crate::gpu::TcVariant) -> bool {
+    v.splits == 1
 }
 /// Reference tile of a K partition: tc_64x64x32_s3 for plain, tc_64x64x32_s3_k<kp> for split-K (same BK 32 and partition).
 pub fn tc_ref_index(kp: usize) -> usize {
@@ -537,7 +536,7 @@ impl Engine {
                 let mut cands: Vec<(&'static str, f64)> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
                     let Some(f) = &c.k.tcv[vi] else { continue };
-                    if !kpart_allowed(bucket, kp, v) { continue; }
+                    if !kpart_allowed(v) { continue; }
                     let run = |y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(f, &c.k.reduce, v, &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
                     if !run(&mut y)? { continue; } // warm-up; also skips shapes a tile cannot run
                     let mut tmin = f64::MAX;
