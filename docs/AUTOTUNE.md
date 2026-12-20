@@ -12,7 +12,7 @@ When a model loads (once per process; about 11 s the first time on the RTX 3060 
 
 The tuner also picks the DeltaNet scan's column-slice count per prompt length (4, 5, 7 or 8 slices per head: 64 / 80 / 112 / 128 blocks, bit-identical results, winner cross-checked bit-for-bit). It picks 4 slices at every length on the RTX 3060 (FINDINGS F24); more SMs may prefer more slices.
 
-The decode GEMV is tuned the same way (10 variants: the shared-memory reference kernel and register-resident ones with 4-16 warps and 1-2 rows per warp, per matrix shape, over the model's real weights rotated so the L2 cache cannot serve them). Every variant must be bit-identical to the reference kernel on the real weights or the reference is used. See FINDINGS F28.
+The decode GEMV is tuned the same way (14 variants: the shared-memory reference kernel and register-resident ones with 4-16 warps and 1-2 rows per warp, instanced for K = 1024, 2048, 2560, 3584 and 4096, per matrix shape, over the model's real weights rotated so the L2 cache cannot serve them). Every variant must be bit-identical to the reference kernel on the real weights or the reference is used. See FINDINGS F28.
 
 Shapes the tuner does not cover (N < 256, e.g. the 16- and 512-wide projections) use the baseline tile; so do GPUs where no variant fits. The decode path (one token) uses a separate GEMV kernel and is not tuned.
 
@@ -67,7 +67,7 @@ At M = 128 the MLP-down shape picks a 3-way split-K variant (9% faster than the 
 
 ## Limits and open questions
 
-- The table is saved per GPU and kernel build and replayed when its fingerprint still matches (issue #36). The cache file name also hashes `TUNE_BUCKETS`, `SCAN_BUCKETS`, `KPART_POLICY` and the chunk constants, so a change re-tunes instead of replaying a table with missing entries. M < 128 buckets are covered (issue #55). Split-K tiles are not candidates: plain tiles only, at every M, so the K order does not depend on the picks (issue #61, closed by #77).
+- The table is saved per GPU, per model shape and per kernel build, and replayed when its fingerprint still matches (issues #36 and #24). The file name carries the model shape (hidden, FFN, layers, heads, linear heads), so a 0.8B table is never replayed for 2B or 4B and each model keeps its own file. The cache file name also hashes `TUNE_BUCKETS`, `SCAN_BUCKETS`, `KPART_POLICY` and the chunk constants, so a change re-tunes instead of replaying a table with missing entries. M < 128 buckets are covered (issue #55). Split-K tiles are not candidates: plain tiles only, at every M, so the K order does not depend on the picks (issue #61, closed by #77).
 - The chunk probe runs on the model's own weights and takes about 2.5 s; the first load on a card therefore costs about 11 s. Only the RTX 3060 has been measured.
 - Decode attention (one token) holds one fp32 score per key in dynamic shared memory, plus 1152 bytes static. The default 48 KB limit held it to 12000 keys; from 2026-12-18 `Engine::load` opts in to `4 * max_ctx` bytes and refuses a context the card cannot hold (about 24.5k keys on the RTX 3060, 99 KB opt-in). The kernel is still serial and gets slower with context (issue #31).
 - Near-ties (within about 3%) can flip between runs because only the fastest of 3 launches is compared; the choice is recorded in each row so a speed difference between two rows can be traced to a different pick.

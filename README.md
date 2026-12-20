@@ -3,7 +3,7 @@
 An LLM inference engine written in Rust and CUDA, with no Python in the engine. NVIDIA GPUs only, CUDA 12.x.
 Ferrix measures your GPU when a model loads and picks its kernel variants (GEMM tiles, DeltaNet scan slicing, decode GEMV) from those measurements instead of from hard-coded values for one card.
 
-Status: early. Qwen3.5-0.8B (bf16, safetensors) runs end to end, and its output matches Hugging Face at bf16 noise level.
+Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. On the nine suite prompts, their greedy output and logits sit as far from Hugging Face's fp32 model as Hugging Face's own bf16 model does.
 
 ## Speed
 
