@@ -31,7 +31,7 @@ Tensor pipe 0%, FMA 4.5%, ALU 10.3%, LSU 16.3%; DRAM 1.67 GB per token against 1
 
 ## Measured peaks and the prefill roofline (2026-12-18, RTX 3060, sm_86)
 
-Probes: `peak.cu` (peaks, DRAM, numerics) and `flush.cu` (fp16 accumulation error). Both are scratch tools in `~/Desktop/peak-bench` on gpu-server, not in the repo. Run under the GPU lock.
+Probes: `peak.cu` (peaks, DRAM, numerics) and `flush.cu` (fp16 accumulation error). Both are scratch tools kept outside the repo. Run them with the GPU idle.
 
 | quantity | measured | note |
 |---|---|---|
