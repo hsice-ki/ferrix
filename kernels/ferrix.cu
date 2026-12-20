@@ -1275,6 +1275,12 @@ GEMV_VARIANT(gv_w8_r2_k8, 8, 2, 8)
 GEMV_VARIANT(gv_w4_r1_k8, 4, 1, 8)
 GEMV_VARIANT(gv_w8_r1_k14, 8, 1, 14)
 GEMV_VARIANT(gv_w4_r1_k14, 4, 1, 14)
+// Qwen3.5 4B: K = 2560 (hidden) and 4096 (attention / DeltaNet out). KC 24 (2B MLP down) and 36 (4B MLP down) stay on the
+// reference kernel: a KC-row of uint4 per lane no longer fits the register file.
+GEMV_VARIANT(gv_w8_r1_k10, 8, 1, 10)
+GEMV_VARIANT(gv_w4_r1_k10, 4, 1, 10)
+GEMV_VARIANT(gv_w8_r1_k16, 8, 1, 16)
+GEMV_VARIANT(gv_w4_r1_k16, 4, 1, 16)
 
 // Fused residual add + RMSNorm (#41): h = bf16(h + x), then y = rmsnorm(h) with the same rounding and summation order as
 // `add` followed by `rmsnorm` (one block per row, 256 threads), so the result is bit-identical to the two-kernel path.

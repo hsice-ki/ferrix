@@ -526,7 +526,10 @@ pub fn kernel_info(label: &str) -> R {
 pub fn gemv_var_test(reps: usize) -> R {
     use std::hash::Hasher;
     let g = Gpu::select()?;
-    let shapes = [(248320usize, 1024usize), (3584, 1024), (1024, 3584), (6144, 1024), (2048, 1024), (16, 1024), (1024, 2048), (4096, 1024), (512, 1024)];
+    // Qwen3.5 0.8B (first nine), then the 2B (hidden 2048) and 4B (hidden 2560) projections (N, K); K values without a variant
+    // are checked against the reference kernel only.
+    let shapes = [(248320usize, 1024usize), (3584, 1024), (1024, 3584), (6144, 1024), (2048, 1024), (16, 1024), (1024, 2048), (4096, 1024), (512, 1024),
+        (6144, 2048), (4096, 2048), (512, 2048), (2048, 2048), (6144, 2048), (2048, 6144), (8192, 2560), (4096, 2560), (1024, 2560), (9216, 2560), (2560, 4096), (2560, 9216), (32, 2560)];
     let mut bad = 0usize;
     for &(n, k) in &shapes {
         let mut rng = Rng(0x52_0001 ^ ((n as u64) << 20) ^ k as u64);
