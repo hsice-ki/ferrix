@@ -2,7 +2,7 @@
 
 Hardware-counter profiles of individual kernels. Numbers here come from the GPU, not from our own byte or FLOP estimates, and they supersede those estimates where they disagree. One section per profiled kernel and commit.
 
-How to reproduce (on gpu-server, GPU idle, bounded, under the lock; `-s` skips launches so the capture lands on the T = 512 case of `deltanet-test`):
+How to reproduce (GPU idle, bounded, under the lock; `-s` skips launches so the capture lands on the T = 512 case of `deltanet-test`):
 
 ```
 export CUDA_VISIBLE_DEVICES=<uuid> PATH=/usr/local/cuda/bin:$PATH

@@ -55,7 +55,7 @@ Result of A and B: neither is a gain. Base dn_scan stays the best of the three. 
 ## How to reproduce
 ```
 scripts/run.sh deltanet-test
-bash /tmp/dnprof2.sh        # per-op prefill profile, label scratch-dn (gpu-server)
+# per-op prefill profile: an unversioned helper script was used (label scratch-dn)
 ```
 The dnprof2 script deletes its scratch rows, so the numbers above are not kept in `results/`.
 

@@ -13,7 +13,7 @@ Files (committed, see `docs/PERF_LOG.md` for the readable history):
 
 Read `FINDINGS.md` first: it lists the checks every number must pass and the mistakes already made.
 
-## Commands (on gpu-server, via `scripts/run.sh`)
+## Commands (via `scripts/run.sh`, which is `cargo run --release --`)
 
 ```
 bench    <model_dir> --label L [--prompt-tokens P] [-n N] [--reps R]
