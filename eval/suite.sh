@@ -1,9 +1,10 @@
 #!/bin/bash
 # Ferrix test suite. Run it after every change, on a machine with the CUDA GPU (cargo, git and python3 on PATH):
-#   eval/suite.sh --model <HF model dir> --ref <reference dir> [--tree DIR] [--base REV] [--table base|own]
+#   eval/suite.sh --model <HF model dir> --ref <reference dir> [--gpu N] [--tree DIR] [--base REV] [--table base|own]
 #                 [--out DIR] [--runs N] [--speed] [--quick] [--allow-change]
 # --model          Hugging Face model folder (model.safetensors, config.json)
 # --ref            folder with one sub-folder per prompt: fr p1 p2 p3 p4 med p5 p6 long
+# --gpu            CUDA card index to test on (default 0). Every build and run in one suite call uses that card.
 # --tree           git checkout to test (default: the repo this script lives in)
 # --base           revision to compare with (default origin/main). It is built from git archive; the tree is not touched.
 # --table          tune table used by both builds in the output comparison: base (default; the base's table, so only code
@@ -20,11 +21,12 @@ set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MODEL=""; REF=""; TREE="$REPO"; BASE_REV="origin/main"; OUT="$REPO/target/suite-out"
-TABLE="base"; RUNS=3; SPEED=0; QUICK=0; ALLOW=0
+TABLE="base"; RUNS=3; SPEED=0; QUICK=0; ALLOW=0; GPU=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=$2; shift 2 ;;
     --ref) REF=$2; shift 2 ;;
+    --gpu) GPU=$2; shift 2 ;;
     --tree) TREE=$2; shift 2 ;;
     --base) BASE_REV=$2; shift 2 ;;
     --table) TABLE=$2; shift 2 ;;
@@ -46,14 +48,16 @@ SUMMARY="$OUT/summary.txt"; : > "$SUMMARY"
 FAILS=0
 say(){ echo "$*" | tee -a "$SUMMARY"; }
 verdict(){ say "$1 $2"; [ "$1" = FAIL ] && FAILS=$((FAILS + 1)); return 0; }
-UUID=$(nvidia-smi --query-gpu=uuid --format=csv,noheader | head -1 | tr -d ' ')
+case "$GPU" in ''|*[!0-9]*) echo "--gpu must be a CUDA card index (0, 1, ...)" >&2; exit 2 ;; esac
+UUID=$(nvidia-smi -i "$GPU" --query-gpu=uuid --format=csv,noheader | tr -d ' ')
+[ -n "$UUID" ] || { echo "no GPU with index $GPU" >&2; exit 2; }
 export CUDA_VISIBLE_DEVICES=$UUID
 LOCK="/tmp/gpu-$UUID.lock"
 gpu(){ local t=$1; shift; timeout "$t" flock -w 900 "$LOCK" "$@"; }
 PROMPTS="fr p1 p2 p3 p4 med p5 p6 long"
 [ $QUICK = 1 ] && TABLE="own"
 
-say "suite: tree=$(git -C "$TREE" rev-parse --short HEAD) branch=$(git -C "$TREE" rev-parse --abbrev-ref HEAD) dirty=$(git -C "$TREE" status --porcelain -- src kernels build.rs Cargo.toml | wc -l) base=$BASE_REV table=$TABLE quick=$QUICK speed=$SPEED"
+say "suite: tree=$(git -C "$TREE" rev-parse --short HEAD) branch=$(git -C "$TREE" rev-parse --abbrev-ref HEAD) dirty=$(git -C "$TREE" status --porcelain -- src kernels build.rs Cargo.toml | wc -l) base=$BASE_REV table=$TABLE quick=$QUICK speed=$SPEED gpu=$GPU"
 
 # build SRC TARGET LOG: the sources are touched first so the crate is always recompiled (no stale binary is ever tested)
 build(){
