@@ -71,7 +71,7 @@ Measured results are committed in `results/*.jsonl`, one JSON row per run.
 
 ## Contributing
 
-Issues and pull requests are welcome. Before sending a change, run `eval/suite.sh` and, for speed claims, compare against a baseline build on the same GPU with the same protocol (see [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md)). A result is only reported as better if it holds at several prompt lengths.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
