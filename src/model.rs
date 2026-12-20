@@ -487,6 +487,21 @@ impl Engine {
         Ok(h.finish())
     }
 
+    /// Hash of the logits of a 16-token prefill and four decode steps (issue #52). The decode steps run the GEMV picks.
+    fn decode_fingerprint(&mut self) -> R<u64> {
+        use std::hash::Hasher;
+        let toks: Vec<u32> = (0..20u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        self.reset()?;
+        self.forward(&toks[..16], 0, false, None)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (i, &t) in toks[16..].iter().enumerate() {
+            self.forward(&[t], 16 + i, true, None)?;
+            for x in self.read_logits()? { h.write_u32(x.to_bits()); }
+        }
+        self.reset()?;
+        Ok(h.finish())
+    }
+
     /// Drop every tuning pick so a fresh autotune starts clean.
     fn clear_tuning(&mut self) {
         let c = &mut self.core;
@@ -745,6 +760,7 @@ impl Engine {
         let maxn = by_shape.iter().map(|x| x.0 .0).max().unwrap_or(0);
         let mut y = s.alloc_zeros::<u16>(maxn)?;
         let (mut pick, mut detail) = (HashMap::new(), Vec::new());
+        let (mut pairs, mut differ) = (0usize, 0usize);
         for ((n, k), insts) in &by_shape {
             let rot: Vec<&&W> = insts.iter().take(8).collect();
             let (ni, ki) = (*n as i32, *k as i32);
@@ -769,6 +785,7 @@ impl Engine {
                 cands.push((name, tmin));
                 idx.push(vi);
             }
+            for o in outs.iter().skip(1) { pairs += 1; differ += usize::from(o != &outs[0]); }
             let Some(bi) = (0..cands.len()).min_by(|&p, &q| cands[p].1.partial_cmp(&cands[q].1).unwrap()) else { continue };
             let mut vi = idx[bi];
             if outs[bi] != outs[0] { eprintln!("autotune: gemv {} differs from the reference kernel on {n}x{k}; using the reference", cands[bi].0); vi = 0; }
@@ -779,6 +796,23 @@ impl Engine {
         self.core.gemv_pick = pick;
         self.core.gemv_detail = detail;
         self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
+        // Issue #52: decode logits under the live picks, and under each variant forced on every shape it fits (reference elsewhere).
+        println!("gemv identity: {pairs} variant/shape pairs on the real weights, {differ} differ from the reference");
+        if self.core.max_ctx < 20 { return Ok(()); }
+        let live_map = self.core.gemv_pick.clone();
+        let shapes: Vec<(usize, usize)> = live_map.keys().copied().collect();
+        let live = self.decode_fingerprint()?;
+        let (mut sets, mut other) = (0usize, Vec::new());
+        for (vi, &(name, _, _, kc)) in GEMV_VARIANTS.iter().enumerate() {
+            let fit = |k: usize| kc == 0 || kc * 256 == k;
+            if !shapes.iter().any(|&(_, k)| fit(k)) { continue; }
+            self.core.gemv_pick = shapes.iter().map(|&(n, k)| ((n, k), if fit(k) { vi } else { 0 })).collect();
+            sets += 1;
+            let fp = self.decode_fingerprint()?;
+            if fp != live { other.push(format!("{name} {fp:016x}")); }
+        }
+        self.core.gemv_pick = live_map;
+        println!("decode logits fingerprint {live:016x}: {sets} forced GEMV sets, {} with another fingerprint{}", other.len(), other.iter().map(|s| format!(" ({s})")).collect::<String>());
         Ok(())
     }
 

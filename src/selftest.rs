@@ -506,13 +506,13 @@ pub fn kernel_info(label: &str) -> R {
     Ok(())
 }
 
-/// gemv-var: check every decode GEMV variant against the reference `gemv`, bit for bit, on shapes whose K matches the
-/// variant's KC (K = KC * 256). Each variant runs `reps` times. Any bit difference from `gemv`, or more than one output
-/// hash across reps, is reported (issue #52).
+/// gemv-var: check every decode GEMV variant against the reference `gemv`, bit for bit, on every decode shape of Qwen3.5-0.8B
+/// (N x K, from results/autotune.jsonl gemv_choices). Each variant runs `reps` times. Any bit difference from `gemv`, or more
+/// than one output hash across reps, fails the test (issue #52).
 pub fn gemv_var_test(reps: usize) -> R {
     use std::hash::Hasher;
     let g = Gpu::select()?;
-    let shapes = [(4096usize, 1024usize), (1024, 2048), (1024, 3584), (2048, 1024), (248320, 1024)];
+    let shapes = [(248320usize, 1024usize), (3584, 1024), (1024, 3584), (6144, 1024), (2048, 1024), (16, 1024), (1024, 2048), (4096, 1024), (512, 1024)];
     let mut bad = 0usize;
     for &(n, k) in &shapes {
         let mut rng = Rng(0x52_0001 ^ ((n as u64) << 20) ^ k as u64);
@@ -543,6 +543,7 @@ pub fn gemv_var_test(reps: usize) -> R {
         }
     }
     println!("gemv-var: {bad} variant(s) with mismatch");
+    if bad > 0 { return Err(format!("gemv-var: {bad} variant(s) with mismatch").into()); }
     Ok(())
 }
 
