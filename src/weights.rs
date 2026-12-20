@@ -40,7 +40,10 @@ impl Safetensors {
         for path in paths {
             let (mmap, data_start, found) = Self::parse(path)?;
             let shard = shards.len();
-            for (name, info) in found { tensors.insert(name, TensorInfo { shard, ..info }); }
+            for (name, info) in found {
+                if tensors.contains_key(&name) { return Err(format!("{name} is in two shards").into()); }
+                tensors.insert(name, TensorInfo { shard, ..info });
+            }
             shards.push((mmap, data_start));
         }
         Ok(Self { shards, tensors })
