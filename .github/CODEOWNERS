@@ -1,0 +1,9 @@
+# Code that runs at build/CI time or controls what runs needs the maintainer's review.
+/.github/ @hsice-ki
+/build.rs @hsice-ki
+/scripts/ @hsice-ki
+/eval/ @hsice-ki
+/Cargo.toml @hsice-ki
+/Cargo.lock @hsice-ki
+/kernels/ @hsice-ki
+/LICENSE @hsice-ki
