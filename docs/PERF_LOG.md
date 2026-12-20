@@ -1,7 +1,7 @@
 # Perf log
 
 One entry per measured change. Raw rows are in `results/*.jsonl`; fields are defined in `MEASUREMENTS.md`.
-Host GPU_HOST, RTX 3060 12 GB (GPU_UUID), peak 360 GB/s, Qwen3.5-0.8B bf16. Protocol: 1 warm-up + 5 measured runs, no 30 s pauses, no A-B-A (baseline entry), warm.
+Test machine: RTX 3060 12 GB, peak 360 GB/s, Qwen3.5-0.8B bf16. Protocol: 1 warm-up + 5 measured runs, no 30 s pauses, no A-B-A (baseline entry), warm.
 
 ## 2026-12-17 v0 baseline (git 3a339fa)
 
@@ -274,7 +274,7 @@ Branch `decode-split-kv` against `upload-readback` (its parent). Same tune table
 
 **What changed.** Autotune buckets 16, 32 and 64 now sit beside 128, 256 and 512, and `Core::gemm` maps t <= 16, <= 32, <= 64 to them. Before, every t <= 128 used the M = 128 pick, which at M = 32 ran in_qkv at 5.1 TFLOP/s against 7.3 for `64x64x32_s4`. Below M = 128 only plain tiles are candidates (no split-K, issue #61). Eight new plain tiles: `16x64x64_s4`, `16x64x64_s6`, `16x64x32_s8`, `16x32x64_s8`, `16x128x64_s4`, `32x32x32_s6`, `32x32x64_s4`, `32x64x64_s4`. The cp.async wait is now `wait_group NST-2` for every stage count; it was `wait_group 2` for all NST >= 4, which kept about 3 tiles in flight. NST 2 to 4 are unchanged. On the NST >= 5 variants the fix gives 0 to 6% (gemm-tune, before and after the fix; in_qkv M=16 `16x64x64_s6` 3825 to 4000 GF). They still trail the NST 4 tiles on the large-N shapes. `ferrix gemm-tune --m 16,32,64,128` takes the M list and prints GB/s and % of 360.
 
-**Prefill and decode, A-B-A.** A = b147789 (`~/Desktop/ferrix-A`), B = working tree. Each run is bench with 1 warm-up and 5 reps, 30 s pauses, under the GPU lock.
+**Prefill and decode, A-B-A.** A = b147789 (a separate checkout), B = working tree. Each run is bench with 1 warm-up and 5 reps, 30 s pauses, under the GPU lock.
 
 | prompt tok | A1 ms | B ms | A2 ms | B vs A mean | prefill tok/s A1 / B / A2 | decode ms/tok A1 / B / A2 |
 |---|---|---|---|---|---|---|
@@ -298,7 +298,7 @@ Target in #55 was -25 to -33% at 32 tokens. Not met. Every B row carries the har
 ## 2026-12-18 realistic prompt sizes: chunk 1024, 20 buckets, decode cap (#55)
 *Superseded 2026-12-19: TMAX 1024 and the 768 and 1024 buckets are reverted, because #55 says nothing changes at 512 and up. Some rows here were refused by the sanity check or taken on a dirty tree (MEASUREMENTS.md: sanity warnings must be empty before a row is quoted), so nothing below is a current measurement.*
 
-**What changed.** E is this working tree. A is main b147789 (`~/Desktop/ferrix-A`).
+**What changed.** E is this working tree. A is main b147789 (a separate checkout).
 - `TMAX` 512 to 1024: prefill runs in 1024-token chunks. VRAM after a run 1949 to 2013 MiB.
 - `TUNE_BUCKETS`: 20 buckets (16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 768, 1024). It was 6.
 - Split-K rule by bucket range. Bucket 128 had taken split-K for M 65 to 128 (`tc_64x64x32_s3_k3` at 512x1024), which changes bits for those prompt lengths. Now every bucket whose range holds an M below 128 is plain-only.
@@ -435,7 +435,7 @@ VRAM after the run is 1853 MiB at 1024 to 4096 tokens and 1917 MiB at 8192, the 
 **Verdict.** Keep. On this card the probe picks 1024, which is 5 to 7% faster prefill than 512 from 1024 to 8192 tokens, with identical bits and unchanged decode. Another card or model can pick another candidate; the choice is per card and per model (the table key includes the model through the fingerprint guard).
 
 **Notes.**
-- Machine checks (`journalctl -b 0`, `mce:`) on the host went from 34697 to 34820 during the first sweep and from 35043 to 35243 during the second. The owner is fixing the host. Paired A-B-A rounds were used to limit drift.
+- Machine checks (`journalctl -b 0`, `mce:`) on the host went from 34697 to 34820 during the first sweep and from 35043 to 35243 during the second. The host was logging machine-check errors, so absolute numbers carry some noise. Paired A-B-A rounds were used to limit drift.
 - The first attempt at this sweep passed a comma list, which `bench` does not take, so it ran 128 tokens. Those three rows (labels `chunk-A1`, `chunk-B`, `chunk-A2`) are not used here.
 - `eval/suite.sh --table base` (the default) gives the candidate the base's table, which has no chunk, so the candidate then runs chunk 512. This run used `--table own`. `chunk-test` covers every chunk regardless of table.
 
