@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: cargo install cargo-audit --locked && cargo audit --deny warnings
+      - run: cargo install cargo-audit --locked && cargo audit --deny warnings --ignore RUSTSEC-2024-0436  # paste: unmaintained, transitive, no fix exists
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10
