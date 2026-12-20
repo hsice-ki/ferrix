@@ -60,6 +60,8 @@ pub struct Cfg {
     pub rope_theta: f64,
     pub rot_dim: usize,
     pub lin_heads: usize,
+    /// DeltaNet key heads (q and k); lin_heads (the value heads) is a whole multiple of it (4B: 2x)
+    pub lin_k_heads: usize,
     pub conv_k: usize,
     pub eos: u32,
     pub linear: Vec<bool>,
@@ -83,17 +85,18 @@ impl Cfg {
             rope_theta: rp["rope_theta"].as_f64().ok_or("rope_theta")?,
             rot_dim: (head_dim as f64 * rp["partial_rotary_factor"].as_f64().unwrap_or(1.0)) as usize,
             lin_heads: u("linear_num_value_heads")? as usize,
+            lin_k_heads: u("linear_num_key_heads")? as usize,
             conv_k: u("linear_conv_kernel_dim")? as usize,
             eos: u("eos_token_id")? as u32,
             linear: t["layer_types"].as_array().ok_or("layer_types")?.iter().map(|x| x == "linear_attention").collect(),
         };
-        // The kernels are written for this shape family (Qwen3.5 0.8B). Others need generalizing, see issues.
+        // Shape family the kernels cover: 4:1 GQA attention, DeltaNet value heads a whole multiple of the key heads (0.8B and 2B: equal; 4B: 2x).
         let ok = head_dim == D_HEAD
             && c.heads * 4 / 4 == c.heads
             && c.heads == 4 * c.kv_heads
             && u("linear_key_head_dim")? as usize == LIN_DK
             && u("linear_value_head_dim")? as usize == LIN_DK
-            && u("linear_num_key_heads")? as usize == c.lin_heads
+            && c.lin_k_heads > 0 && c.lin_heads % c.lin_k_heads == 0
             && c.conv_k == 4
             && c.hidden % 256 == 0
             && c.inter % 256 == 0
@@ -103,13 +106,13 @@ impl Cfg {
         }
         Ok(c)
     }
-    fn conv_dim(&self) -> usize { 3 * self.lin_heads * LIN_DK }
+    fn conv_dim(&self) -> usize { (2 * self.lin_k_heads + self.lin_heads) * LIN_DK }
 }
 
-/// Tuning cache file for this GPU model and this kernel build (issue #36). FERRIX_CACHE_DIR overrides the folder.
-/// The key is GPU name, SM count, compute capability and a hash of all embedded cubins, so a new card or a
-/// kernel change re-tunes automatically.
-fn tune_cache_path(info: &crate::gpu::GpuInfo) -> Option<std::path::PathBuf> {
+/// Tuning cache file for this GPU, this model and this kernel build (issues #36, #24). FERRIX_CACHE_DIR overrides the folder.
+/// The key is GPU name, SM count, compute capability, the model's shape and a hash of all embedded cubins, so a new card,
+/// a new model or a kernel change gets its own table and re-tunes automatically.
+fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
     let base = std::env::var_os("FERRIX_CACHE_DIR").map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ferrix")))
@@ -120,8 +123,11 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo) -> Option<std::path::PathBuf> {
     // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
     TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); KPART_POLICY.hash(&mut h);
     CHUNK_CANDIDATES.hash(&mut h); CHUNK_REF.hash(&mut h); CHUNK_PROBE.hash(&mut h);
+    cfg.hidden.hash(&mut h); cfg.inter.hash(&mut h); cfg.layers.hash(&mut h); cfg.heads.hash(&mut h); cfg.kv_heads.hash(&mut h);
+    cfg.vocab.hash(&mut h); cfg.lin_k_heads.hash(&mut h); cfg.lin_heads.hash(&mut h); cfg.conv_k.hash(&mut h); cfg.rot_dim.hash(&mut h); cfg.linear.hash(&mut h);
+    let model = format!("h{}-i{}-l{}-q{}kv{}-lk{}lv{}", cfg.hidden, cfg.inter, cfg.layers, cfg.heads, cfg.kv_heads, cfg.lin_k_heads, cfg.lin_heads);
     let name: String = info.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    Some(base.join("tune").join(format!("{name}-{}sm-cc{}{}-{:016x}.json", info.sms, info.cc.0, info.cc.1, h.finish())))
+    Some(base.join("tune").join(format!("{name}-{}sm-cc{}{}-{model}-{:016x}.json", info.sms, info.cc.0, info.cc.1, h.finish())))
 }
 
 /// Fingerprint stored in a tuning cache file's first row (issue #36 guard), if present.
@@ -421,7 +427,7 @@ impl Engine {
             return Ok(());
         }
         // Per-GPU cache (issue #36): a card + kernel build seen before replays its table, no timing.
-        let cache = tune_cache_path(&self.core.gpu.info);
+        let cache = tune_cache_path(&self.core.gpu.info, &self.core.cfg);
         // Guard: a cached table is replayed only if a fixed forward reproduces the fingerprint stored with it.
         // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
         if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
@@ -854,11 +860,11 @@ impl Engine {
                     c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
                     c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
                     c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
-                    let (ti, ci, hi) = (t as i32, cd as i32, lh as i32);
+                    let (ti, ci, hi, hki) = (t as i32, cd as i32, lh as i32, c.cfg.lin_k_heads as i32);
                     let chunked = t > 1 && c.use_chunked;
                     if chunked {
                         // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
-                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi))?;
+                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
                     } else {
                         let blocks = div_ceil(t * cd, 256).min(4096);
                         c.prof.timed(&c.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.conv_silu, (blocks, 1), 256, 0; &b.qkv, &*conv, conv_w, &mut b.conv, &ti, &ci))?;
@@ -873,7 +879,7 @@ impl Engine {
                         let (_, ns, thr) = SCAN_VARIANTS[vi];
                         c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
                     } else {
-                        c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi))?;
+                        c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
                     }
                     let rows = (t * lh) as i64;
                     let eps = c.cfg.eps;

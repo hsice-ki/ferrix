@@ -588,27 +588,30 @@ __global__ void conv_state(const bf16* x, bf16* st, int T, int C) {
 
 // Gated delta rule, recurrent form, sequential over T. grid (H, 128/VB), block VB=32 (one warp).
 // Each thread owns one value column of the 128x128 fp32 state in registers. S layout [H][k][v].
+// qkv row layout [q: Hk x 128][k: Hk x 128][v: H x 128]. Value head h reads key head h / (H / Hk), as HF repeat_interleave does
+// (Qwen3.5 4B: H = 32 value heads over Hk = 16 key heads). With Hk == H this is the plain layout.
 // shortcut: sequential in T (no chunked algorithm) and only H*4 warps => low occupancy on prefill.
 #define DK 128
 #define VB 32
 __global__ void deltanet(const bf16* qkv, const bf16* a, const bf16* bt, const float* A_log,
-                         const float* dt_bias, float* S, bf16* out, int T, int H) {
+                         const float* dt_bias, float* S, bf16* out, int T, int H, int Hk) {
     int h = blockIdx.x, lane = threadIdx.x, vc = blockIdx.y * VB + lane;
+    int kh = h / (H / Hk);
     __shared__ float qs[DK], ks[DK];
     float s[DK];
     float* Sg = S + (size_t)h * DK * DK;
 #pragma unroll
     for (int i = 0; i < DK; i++) s[i] = Sg[(size_t)i * DK + vc];
     float Aexp = expf(A_log[h]), dtb = dt_bias[h];
-    size_t row = (size_t)3 * H * DK;
+    size_t row = (size_t)(2 * Hk + H) * DK;
     for (int t = 0; t < T; t++) {
         const bf16* r = qkv + (size_t)t * row;
         float qv[4], kv[4], qq = 0.f, kk = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; i++) {
             int d = lane + 32 * i;
-            qv[i] = f(r[h * DK + d]);
-            kv[i] = f(r[H * DK + h * DK + d]);
+            qv[i] = f(r[kh * DK + d]);
+            kv[i] = f(r[Hk * DK + kh * DK + d]);
             qq += qv[i] * qv[i];
             kk += kv[i] * kv[i];
         }
@@ -623,7 +626,7 @@ __global__ void deltanet(const bf16* qkv, const bf16* a, const bf16* bt, const f
         float sp = x > 20.f ? x : log1pf(expf(x));
         float decay = expf(-Aexp * sp);
         float beta = rb(1.f / (1.f + expf(-f(bt[(size_t)t * H + h]))));
-        float vv = f(r[2 * H * DK + h * DK + vc]);
+        float vv = f(r[2 * Hk * DK + h * DK + vc]);
         float kvm = 0.f;
 #pragma unroll
         for (int i = 0; i < DK; i++) { s[i] *= decay; kvm += s[i] * ks[i]; }
@@ -645,11 +648,12 @@ __global__ void deltanet(const bf16* qkv, const bf16* a, const bf16* bt, const f
 // 3) dn_scan (grid H x 4 value slices of 32 columns, sequential over chunks): S columns are independent, so each block
 //    owns a 128x32 state slice in smem and does v_new = u - wS, o = (q e^cum) S + Aq v_new, S = e^cum_last S + kdec^T v_new.
 __global__ void dn_prep_qkv(const bf16* qkv, const bf16* a, const bf16* bt, const float* A_log, const float* dt_bias,
-                            float* qn, float* kn, float* vf, float* g, float* beta, int T, int H) {
+                            float* qn, float* kn, float* vf, float* g, float* beta, int T, int H, int Hk) {
     int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;  // 128 threads
     __shared__ float sh[32];
-    const bf16* r = qkv + (size_t)t * 3 * H * DK;
-    float qv = f(r[h * DK + d]), kv = f(r[H * DK + h * DK + d]), vv = f(r[2 * H * DK + h * DK + d]);
+    int kh = h / (H / Hk);
+    const bf16* r = qkv + (size_t)t * (2 * Hk + H) * DK;
+    float qv = f(r[kh * DK + d]), kv = f(r[Hk * DK + kh * DK + d]), vv = f(r[2 * Hk * DK + h * DK + d]);
     float qq = block_sum(qv * qv, sh);
     float kk = block_sum(kv * kv, sh);
     size_t o = ((size_t)h * T + t) * DK + d;
@@ -668,17 +672,19 @@ __global__ void dn_prep_qkv(const bf16* qkv, const bf16* a, const bf16* bt, cons
 
 // dn_conv_prep: causal depthwise conv (kernel 4) + SiLU fused into dn_prep_qkv for the chunked path. Same arithmetic and
 // rounding as conv_silu followed by dn_prep_qkv (conv output rounded to bf16 first), so results are bit-identical.
-// x = raw in_proj_qkv output [T, 3*H*128]; st = conv state [3*H*128, 3] (rolled afterwards by conv_state); w = [3*H*128, 4].
+// x = raw in_proj_qkv output [T, (2*Hk+H)*128]; st = conv state [(2*Hk+H)*128, 3] (rolled afterwards by conv_state); w = [(2*Hk+H)*128, 4].
+// Value head h takes the q and k channels of key head h / (H / Hk) (see deltanet).
 __global__ void dn_conv_prep(const bf16* x, const bf16* st, const float* w, const bf16* a, const bf16* bt,
                              const float* A_log, const float* dt_bias, float* qn, float* kn, float* vf, float* g,
-                             float* beta, int T, int H) {
+                             float* beta, int T, int H, int Hk) {
     int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;  // 128 threads
     __shared__ float sh[32];
-    int C = 3 * H * DK;
+    int C = (2 * Hk + H) * DK;
+    int kh = h / (H / Hk);
     float val[3];
 #pragma unroll
     for (int part = 0; part < 3; part++) {
-        int c = part * H * DK + h * DK + d;
+        int c = part == 2 ? 2 * Hk * DK + h * DK + d : part * Hk * DK + kh * DK + d;
         float acc = 0.f;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
