@@ -3,13 +3,22 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # nvcc only compiles here; GitHub runners have no GPU, so tests run on a real GPU before merge.
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gcc g++
-      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy
       - run: . "$HOME/.cargo/env" && cargo build --release --locked && cargo test --release --locked --no-run
+      - run: . "$HOME/.cargo/env" && cargo clippy --release --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
