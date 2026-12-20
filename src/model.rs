@@ -300,7 +300,7 @@ impl Engine {
         let max_ctx = max_ctx.max(CHUNK_PROBE);
         let cfg = Cfg::load(dir)?;
         let gpu = Gpu::select()?;
-        let st = Safetensors::open(&dir.join("model.safetensors"))?;
+        let st = Safetensors::open_model_dir(dir)?;
         let s = gpu.stream.clone();
         let p = "model.language_model.";
         let mut weight_bytes = 0u64;
