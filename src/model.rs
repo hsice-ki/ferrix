@@ -797,7 +797,7 @@ impl Engine {
         self.core.gemv_detail = detail;
         self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
         // Issue #52: decode logits under the live picks, and under each variant forced on every shape it fits (reference elsewhere).
-        println!("gemv identity: {pairs} variant/shape pairs on the real weights, {differ} differ from the reference");
+        eprintln!("gemv identity: {pairs} variant/shape pairs on the real weights, {differ} differ from the reference");
         if self.core.max_ctx < 20 { return Ok(()); }
         let live_map = self.core.gemv_pick.clone();
         let shapes: Vec<(usize, usize)> = live_map.keys().copied().collect();
@@ -812,7 +812,7 @@ impl Engine {
             if fp != live { other.push(format!("{name} {fp:016x}")); }
         }
         self.core.gemv_pick = live_map;
-        println!("decode logits fingerprint {live:016x}: {sets} forced GEMV sets, {} with another fingerprint{}", other.len(), other.iter().map(|s| format!(" ({s})")).collect::<String>());
+        eprintln!("decode logits fingerprint {live:016x}: {sets} forced GEMV sets, {} with another fingerprint{}", other.len(), other.iter().map(|s| format!(" ({s})")).collect::<String>());
         Ok(())
     }
 
