@@ -1,0 +1,15 @@
+name: build
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # nvcc only compiles here; GitHub runners have no GPU, so tests run on a real GPU before merge.
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gcc g++
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - run: . "$HOME/.cargo/env" && cargo build --release --locked && cargo test --release --locked --no-run
