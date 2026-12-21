@@ -100,6 +100,7 @@ pub const GEMV_VARIANTS: &[(&str, usize, usize, usize)] = &[
     ("gv_w8_r1_k8", 8, 1, 8), ("gv_w8_r2_k8", 8, 2, 8), ("gv_w4_r1_k8", 4, 1, 8),
     ("gv_w8_r1_k14", 8, 1, 14), ("gv_w4_r1_k14", 4, 1, 14),
     ("gv_w8_r1_k10", 8, 1, 10), ("gv_w4_r1_k10", 4, 1, 10), ("gv_w8_r1_k16", 8, 1, 16), ("gv_w4_r1_k16", 4, 1, 16),
+    ("gvg_w8_r1_k24_g8", 8, 1, 24), ("gvg_w8_r1_k24_g12", 8, 1, 24), ("gvg_w4_r2_k24_g8", 4, 2, 24), ("gvg_w8_r2_k24_g8", 8, 2, 24),
 ];
 
 /// dn_scan variants: kernel name, column slices per head, threads per block (4 x widest slice).
