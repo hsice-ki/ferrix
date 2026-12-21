@@ -344,6 +344,15 @@ fn census(a: &[String]) -> R {
     Ok(())
 }
 
+/// `--shapes name:N:K,...` for gemm-tune; empty when absent.
+fn shape_list(v: Option<&str>) -> Vec<(String, usize, usize)> {
+    let Some(s) = v else { return Vec::new() };
+    s.split(',').map(|x| match x.split(':').collect::<Vec<_>>().as_slice() {
+        [name, n, k] => (name.to_string(), n.parse().expect("--shapes N"), k.parse().expect("--shapes K")),
+        _ => panic!("--shapes expects name:N:K,..."),
+    }).collect()
+}
+
 fn probe() -> R {
     let g = gpu::Gpu::select()?;
     println!("{}", serde_json::to_string_pretty(&g.info.json())?);
@@ -380,7 +389,7 @@ fn main() -> R {
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
-        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &opt(&a, "--m").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or(vec![16, 32, 64, 96, 128, 256, 512])),
+        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &opt(&a, "--m").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or(vec![16, 32, 64, 96, 128, 256, 512]), &shape_list(opt(&a, "--shapes"))),
         Some("gemv-var") => selftest::gemv_var_test(opt(&a, "--reps").and_then(|v| v.parse().ok()).unwrap_or(20)),
         Some("gemm-var") => selftest::gemm_var_test(),
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),

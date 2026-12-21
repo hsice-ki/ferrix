@@ -422,20 +422,23 @@ pub fn attn_test(label: &str) -> R {
 }
 
 /// gemm-tune: every tensor-core tile variant on the model's prefill GEMM shapes: accuracy vs f64 and time.
-pub fn gemm_tune(label: &str, ms: &[usize]) -> R {
+/// `shapes` (name, N, K) replaces the default Qwen3.5-0.8B list when not empty.
+pub fn gemm_tune(label: &str, ms: &[usize], shapes: &[(String, usize, usize)]) -> R {
     use crate::gpu::TC_VARIANTS;
     let g = Gpu::select()?;
     if !g.tc_capable() { println!("no tensor-core path on this GPU"); return Ok(()); }
     let fns = g.load_tc_variants()?;
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     // (op name, N, K): the prefill GEMMs of Qwen3.5-0.8B
-    let ops: [(&str, usize, usize); 6] = [("in_qkv", 6144, 1024), ("mlp gate/up", 3584, 1024), ("mlp down", 1024, 3584), ("in_z", 2048, 1024), ("out_proj", 1024, 2048), ("q_proj", 4096, 1024)];
+    let default: [(&str, usize, usize); 6] = [("in_qkv", 6144, 1024), ("mlp gate/up", 3584, 1024), ("mlp down", 1024, 3584), ("in_z", 2048, 1024), ("out_proj", 1024, 2048), ("q_proj", 4096, 1024)];
+    let ops: Vec<(String, usize, usize)> = if shapes.is_empty() { default.iter().map(|&(o, n, k)| (o.to_string(), n, k)).collect() } else { shapes.to_vec() };
 
     let mut rows = Vec::new();
     print!("{:<12} {:>4} |", "op", "M");
     for v in TC_VARIANTS { print!(" {:>9}", v.name.trim_start_matches("tc_")); }
     println!(" | best");
-    for &(op, n, k) in &ops {
+    for (op, n, k) in &ops {
+        let (n, k) = (*n, *k);
         for &m in ms {
             let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
             let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
