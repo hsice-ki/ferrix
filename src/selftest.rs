@@ -526,10 +526,10 @@ pub fn kernel_info(label: &str) -> R {
 pub fn gemv_var_test(reps: usize) -> R {
     use std::hash::Hasher;
     let g = Gpu::select()?;
-    // Qwen3.5 0.8B (first nine), then the 2B (hidden 2048) and 4B (hidden 2560) projections (N, K); K values without a variant
-    // are checked against the reference kernel only.
+    // Qwen3.5 0.8B (first nine), then the 2B (hidden 2048) and 4B (hidden 2560) projections (N, K). K = 9216 (KC 36) leaves a
+    // partial last group for both G = 8 and G = 12.
     let shapes = [(248320usize, 1024usize), (3584, 1024), (1024, 3584), (6144, 1024), (2048, 1024), (16, 1024), (1024, 2048), (4096, 1024), (512, 1024),
-        (6144, 2048), (4096, 2048), (512, 2048), (2048, 2048), (6144, 2048), (2048, 6144), (8192, 2560), (4096, 2560), (1024, 2560), (9216, 2560), (2560, 4096), (2560, 9216), (32, 2560)];
+        (6144, 2048), (4096, 2048), (512, 2048), (2048, 2048), (2048, 6144), (2048, 9216), (8192, 2560), (4096, 2560), (1024, 2560), (9216, 2560), (2560, 4096), (2560, 9216), (32, 2560)];
     let mut bad = 0usize;
     for &(n, k) in &shapes {
         let mut rng = Rng(0x52_0001 ^ ((n as u64) << 20) ^ k as u64);
@@ -543,7 +543,7 @@ pub fn gemv_var_test(reps: usize) -> R {
         launch!(g, refv, (n.div_ceil(8), 1), 256, k * 4; &dx, &dw, &mut y0, &ni, &ki)?;
         let reference = g.stream.clone_dtoh(&y0)?;
         for &(name, warps, rpw, kc) in crate::gpu::GEMV_VARIANTS {
-            if kc * 256 != k { continue; }
+            if name == "gemv" || (kc != 0 && kc * 256 != k) || k % 256 != 0 { continue; }
             let f = g.func(name)?;
             let (mut diff, mut hs) = (0usize, std::collections::BTreeSet::new());
             for _ in 0..reps {

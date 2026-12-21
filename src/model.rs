@@ -792,7 +792,10 @@ impl Engine {
                 idx.push(vi);
             }
             for o in outs.iter().skip(1) { pairs += 1; differ += usize::from(o != &outs[0]); }
-            let Some(bi) = (0..cands.len()).min_by(|&p, &q| cands[p].1.partial_cmp(&cands[q].1).unwrap()) else { continue };
+            let Some(bi) = (0..cands.len()).min_by(|&p, &q| cands[p].1.partial_cmp(&cands[q].1).unwrap()) else {
+                eprintln!("autotune: gemv {n}x{k}: no variant fits (K % 256 != 0); using the reference kernel");
+                continue;
+            };
             let mut vi = idx[bi];
             if outs[bi] != outs[0] { eprintln!("autotune: gemv {} differs from the reference kernel on {n}x{k}; using the reference", cands[bi].0); vi = 0; }
             pick.insert((*n, *k), vi);
