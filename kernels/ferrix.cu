@@ -320,6 +320,16 @@ FD void cp_async16(uint32_t dst, const void* src, bool pred) {
     int sz = pred ? 16 : 0;  // src-size 0 => zero fill
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(sz));
 }
+// L2 evict_first policy for weights: each weight byte is read once per GEMM, so it should not push the activations out of L2.
+FD uint64_t ef_policy() {
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));
+    return p;
+}
+FD void cp_async16_ef(uint32_t dst, const void* src, bool pred, uint64_t pol) {
+    int sz = pred ? 16 : 0;  // src-size 0 => zero fill
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(dst), "l"(src), "r"(sz), "l"(pol));
+}
 FD void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 FD void cp_wait_stages() { asm volatile("cp.async.wait_group 1;\n" ::); }  // TST-2 groups may stay in flight
 FD void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
@@ -930,7 +940,7 @@ __global__ void argmax_bf16(const bf16* x, int n, int* out) {
 // PART = split-K: gridDim.z splits the K tiles (tile i of z splits goes to split i*z/KT); each split writes its fp32
 // partial sums to ws[z][M][N] and `splitk_reduce` adds them in fixed z order (deterministic) and rounds to bf16.
 // All variants share one signature (X, W, Y, ws, M, N, K); non-split variants ignore ws.
-template <int TM, int TN, int TK, int NST, int WM, int WN, bool PART>
+template <int TM, int TN, int TK, int NST, int WM, int WN, bool PART, bool HINT = false>
 __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y, float* ws, int M, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN, LD = TK + 8, MI = TM / WM / 16, NJ = TN / WN / 8, CH = TK / 8;
@@ -949,6 +959,8 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
 #pragma unroll
             for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
     int KT = K / TK, kt0 = 0;
+    uint64_t pol = 0;
+    if (HINT) pol = ef_policy();
     if (PART) {
         int z = blockIdx.z, nz = gridDim.z;
         kt0 = (int)((long long)KT * z / nz);
@@ -966,7 +978,8 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
         for (int c = tid; c < TN * CH; c += NT) {
             int r = c / CH, ch = c % CH, gn = n0 + r;
             bool ok = gn < N;
-            cp_async16(smem_u32(&b[r * LD + ch * 8]), W + (size_t)(ok ? gn : 0) * K + k0 + ch * 8, ok);
+            if (HINT) cp_async16_ef(smem_u32(&b[r * LD + ch * 8]), W + (size_t)(ok ? gn : 0) * K + k0 + ch * 8, ok, pol);
+            else cp_async16(smem_u32(&b[r * LD + ch * 8]), W + (size_t)(ok ? gn : 0) * K + k0 + ch * 8, ok);
         }
     };
 #pragma unroll
@@ -1065,6 +1078,20 @@ TC_VARIANT(tc_128x128x32_s2w4, 128, 128, 32, 2, 2, 2, false)
 TC_VARIANT(tc_128x128x32_s3w4, 128, 128, 32, 3, 2, 2, false)
 TC_VARIANT(tc_128x64x32_s2w4m, 128, 64, 32, 2, 4, 1, false)
 TC_VARIANT(tc_64x128x32_s2w4n, 64, 128, 32, 2, 1, 4, false)
+// M=64 weight-stream tiles: BN=128 keeps more weight bytes in flight per KB of smem; deeper stages cover DRAM latency (plain K order).
+TC_VARIANT(tc_64x32x32_s6, 64, 32, 32, 6, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s5, 64, 128, 32, 5, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s6, 64, 128, 32, 6, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s6w8, 64, 128, 32, 6, 2, 4, false)
+TC_VARIANT(tc_64x128x64_s3, 64, 128, 64, 3, 2, 2, false)
+// Same tiles with evict_first weight loads (bits unchanged; only the L2 policy differs).
+#define TC_VARIANT_H(NAME, TM, TN, TK, NST, WM, WN)                                                             \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* W, bf16* Y,      \
+                                                                    float* ws, int M, int N, int K) {            \
+        gemm_tc_t<TM, TN, TK, NST, WM, WN, false, true>(X, W, Y, ws, M, N, K);                                   \
+    }
+TC_VARIANT_H(tc_64x64x32_s4_h, 64, 64, 32, 4, 2, 2)
+TC_VARIANT_H(tc_64x128x32_s6_h, 64, 128, 32, 6, 2, 2)
 // Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
 
@@ -1172,6 +1199,10 @@ DUAL_VARIANT(dual_128x64x32_s2, 128, 64, 32, 2, 2, 2)
 DUAL_VARIANT(dual_64x64x32_s2, 64, 64, 32, 2, 2, 2)
 DUAL_VARIANT(dual_128x32x32_s2, 128, 32, 32, 2, 2, 1)
 DUAL_VARIANT(dual_128x64x32_s3, 128, 64, 32, 3, 2, 2)
+// 64-row fused tiles with deeper stages (two weight streams per stage: gate and up).
+DUAL_VARIANT(dual_64x64x32_s4, 64, 64, 32, 4, 2, 2)
+DUAL_VARIANT(dual_64x64x32_s6, 64, 64, 32, 6, 2, 2)
+DUAL_VARIANT(dual_64x128x32_s3, 64, 128, 32, 3, 2, 4)
 
 // y[i] = bf16(sum_z ws[z][i]) with the splits added in z order, two elements per thread (M*N is even).
 extern "C" __global__ void splitk_reduce(const float* __restrict__ ws, bf16* __restrict__ y, int M, int N, int splits) {

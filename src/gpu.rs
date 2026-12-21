@@ -98,6 +98,13 @@ pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_128x128x32_s3w4", 128, 128, 32, 3, 2, 2),
     tcv!("tc_128x64x32_s2w4m", 128, 64, 32, 2, 4, 1),
     tcv!("tc_64x128x32_s2w4n", 64, 128, 32, 2, 1, 4),
+    tcv!("tc_64x32x32_s6", 64, 32, 32, 6, 2, 2),
+    tcv!("tc_64x128x32_s5", 64, 128, 32, 5, 2, 2),
+    tcv!("tc_64x128x32_s6", 64, 128, 32, 6, 2, 2),
+    tcv!("tc_64x128x32_s6w8", 64, 128, 32, 6, 2, 4),
+    tcv!("tc_64x128x64_s3", 64, 128, 64, 3, 2, 2),
+    tcv!("tc_64x64x32_s4_h", 64, 64, 32, 4, 2, 2),
+    tcv!("tc_64x128x32_s6_h", 64, 128, 32, 6, 2, 2),
 ];
 
 /// Fused gate+up GEMM with SwiGLU epilogue (kernels `dual_*`, prefill MLP): block tile bm x bn of the intermediate, bk-deep stages.
@@ -113,6 +120,9 @@ pub const DUAL_VARIANTS: &[DualVariant] = &[
     DualVariant { name: "dual_64x64x32_s2", bm: 64, bn: 64, bk: 32, stages: 2, wm: 2, wn: 2 },
     DualVariant { name: "dual_128x32x32_s2", bm: 128, bn: 32, bk: 32, stages: 2, wm: 2, wn: 1 },
     DualVariant { name: "dual_128x64x32_s3", bm: 128, bn: 64, bk: 32, stages: 3, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x64x32_s4", bm: 64, bn: 64, bk: 32, stages: 4, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x64x32_s6", bm: 64, bn: 64, bk: 32, stages: 6, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x128x32_s3", bm: 64, bn: 128, bk: 32, stages: 3, wm: 2, wn: 4 },
 ];
 
 /// Decode GEMV variants: kernel name, warps per block, rows per warp, K / 256 or 0. 0 means any K % 256 == 0 (K is a kernel
