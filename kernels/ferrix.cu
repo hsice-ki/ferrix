@@ -1059,11 +1059,16 @@ TC_VARIANT(tc_64x128x32_s2w4n, 64, 128, 32, 2, 1, 4, false)
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
 
 // ---- Fused gate+up GEMM with SwiGLU epilogue (prefill MLP): Y[M,N] = silu(X Wg^T) * (X Wu^T), bf16 out, sm_80+ ----
-// Both products accumulate in fp32 and the epilogue works on the fp32 sums: one bf16 rounding, at the end. The unfused
-// path rounded gate and silu(gate) to bf16 first. A stage loads the gate and up tiles of the same N range together.
+// Both products accumulate in fp32. The epilogue rounds gate, up and silu(gate) to bf16 exactly as the unfused path does
+// (gemm stores gate and up as bf16, swiglu stores silu(gate) as bf16), so both paths give the same bits and the tuner may
+// pick either. A stage loads the gate and up tiles of the same N range together.
 // Block tile TM x TN of the N = intermediate outputs. Dynamic smem = NST * (TM + 2 * TN) * (TK + 8) * 2 bytes.
 // Requires K % TK == 0, N even.
-__device__ __forceinline__ float swiglu_f(float g, float u) { return g / (1.f + expf(-g)) * u; }
+// Same roundings as gemm (gate, up to bf16) and swiglu (silu(gate) to bf16, product to bf16), so the bits match the unfused path.
+__device__ __forceinline__ float swiglu_f(float g, float u) {
+    float gv = rb(g), uv = rb(u);
+    return rb(rb(gv / (1.f + expf(-gv))) * uv);
+}
 template <int TM, int TN, int TK, int NST, int WM, int WN>
 __device__ __forceinline__ void gemm_dual_t(const bf16* X, const bf16* Wg, const bf16* Wu, bf16* Y, int M, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

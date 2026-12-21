@@ -236,8 +236,9 @@ pub struct Core {
     pub scan_pick: HashMap<usize, usize>,
     /// autotuned decode GEMV kernel per (N, K) (index into GEMV_VARIANTS; unlisted = 0)
     pub gemv_pick: HashMap<(usize, usize), usize>,
-    /// autotuned fused gate+up+SwiGLU tile per prompt-length bucket (index into DUAL_VARIANTS; unlisted = DUAL_DEFAULT)
-    pub dual_pick: HashMap<usize, usize>,
+    /// autotuned gate+up+SwiGLU path per prompt-length bucket: Some(index into DUAL_VARIANTS) for the fused tile, None for the
+    /// unfused kernels; unlisted buckets use DUAL_DEFAULT
+    pub dual_pick: HashMap<usize, Option<usize>>,
     pub gemv_detail: Vec<GemvRec>,
     pub scan_detail: Vec<ScanRec>,
     pub tune_detail: Vec<TuneRec>,
@@ -599,7 +600,8 @@ impl Engine {
         let mut dual = HashMap::new();
         for c in row["gemm_tuning"]["dual_choices"].as_array().into_iter().flatten() {
             let name = c["chosen"].as_str().unwrap_or("");
-            if let Some(vi) = DUAL_VARIANTS.iter().position(|v| v.name == name) { dual.insert(c["m_bucket"].as_u64().unwrap_or(0) as usize, vi); }
+            let bucket = c["m_bucket"].as_u64().unwrap_or(0) as usize;
+            if name == "unfused" { dual.insert(bucket, None); } else if let Some(vi) = DUAL_VARIANTS.iter().position(|v| v.name == name) { dual.insert(bucket, Some(vi)); }
         }
         self.core.dual_pick = dual;
         let chunk = row["gemm_tuning"]["prefill_chunk"]["chosen"].as_u64().map(|c| c as usize);
@@ -696,10 +698,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Fused gate+up+SwiGLU tile per prompt-length bucket (t >= 16). Only dual tiles compete: they all sum K in one order, so every
-    /// pick gives the same bits. The unfused path rounds gate and silu(gate) to bf16 first, so it is not a candidate here.
+    /// Gate+up+SwiGLU path per prompt-length bucket (t >= 16): a fused dual tile, or the unfused gate, up and swiglu kernels (None).
+    /// The fused epilogue rounds like the unfused path, so every candidate gives the same bits; the pick only changes speed. The
+    /// unfused path is the reference: a fused tile must beat it by TUNE_MARGIN and match its bits to be kept.
     fn autotune_dual(&mut self) -> R {
         let t0 = Instant::now();
+        let b = &mut self.b;
         let c = &self.core;
         let s = c.gpu.stream.clone();
         let (n, k) = (c.cfg.inter, c.cfg.hidden);
@@ -710,42 +714,54 @@ impl Engine {
         let x = s.clone_htod(&xs)?;
         let mut y = s.alloc_zeros::<u16>(TMAX * n)?;
         let mut yref = s.alloc_zeros::<u16>(TMAX * n)?;
-        let live: Vec<usize> = (0..DUAL_VARIANTS.len()).filter(|&vi| c.k.dual[vi].is_some()).collect();
+        // candidates: each fused tile that fits this GPU, then the unfused path (None, the reference)
+        let mut live: Vec<Option<usize>> = (0..DUAL_VARIANTS.len()).filter(|&vi| c.k.dual[vi].is_some()).map(Some).collect();
+        live.push(None);
+        let rpos = live.len() - 1;
+        let run = |cand: Option<usize>, bucket: usize, y: &mut CudaSlice<u16>, b: &mut Bufs| -> R<()> {
+            match cand {
+                Some(vi) => c.gpu.launch_dual(c.k.dual[vi].as_ref().unwrap(), &DUAL_VARIANTS[vi], &x, &gate.buf, &up.buf, y, bucket, n, k),
+                None => {
+                    c.gemm("mlp.gate", &x, gate, &mut b.mg, bucket)?;
+                    c.gemm("mlp.up", &x, up, &mut b.mu, bucket)?;
+                    let nn = (bucket * n) as i64;
+                    launch!(c.gpu, c.k.swiglu, (div_ceil(bucket * n, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, y, &nn)?;
+                    Ok(())
+                }
+            }
+        };
         let mut pick = HashMap::new();
         let mut log = Vec::new();
-        if live.is_empty() { self.core.dual_pick = pick; return Ok(()); }
-        // the default tile is the reference: another tile must beat it by TUNE_MARGIN and give its bits
-        let rpos = live.iter().position(|&vi| vi == DUAL_DEFAULT).unwrap_or(0);
-        let ridx = live[rpos];
-        for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b >= 16) {
-            let run = |vi: usize, y: &mut CudaSlice<u16>| -> R<()> { c.gpu.launch_dual(c.k.dual[vi].as_ref().unwrap(), &DUAL_VARIANTS[vi], &x, &gate.buf, &up.buf, y, bucket, n, k) };
-            for &vi in &live { run(vi, &mut y)?; } // warm-up
+        for &bucket in TUNE_BUCKETS.iter().filter(|&&bk| bk >= 16) {
+            for &cand in &live { run(cand, bucket, &mut y, &mut *b)?; } // warm-up
             // interleaved: each round times every candidate once; the median over rounds is compared
             let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
             for _ in 0..TUNE_REPS {
-                for (ci, &vi) in live.iter().enumerate() {
+                for (ci, &cand) in live.iter().enumerate() {
                     let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                    run(vi, &mut y)?;
-                    let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                    b.synchronize()?;
-                    times[ci].push(a.elapsed_ms(&b)? as f64);
+                    run(cand, bucket, &mut y, &mut *b)?;
+                    let e = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    e.synchronize()?;
+                    times[ci].push(a.elapsed_ms(&e)? as f64);
                 }
             }
             let meds: Vec<f64> = times.iter_mut().map(|t| median(t)).collect();
             let bi = pick_stable(&meds, Some(rpos));
-            let mut vi = live[bi];
-            if vi != ridx {
-                run(ridx, &mut yref)?;
-                run(vi, &mut y)?;
+            let mut chosen = live[bi];
+            if chosen.is_some() {
+                // the fused output must equal the unfused bits on the full bucket, or the unfused path is kept
+                run(None, bucket, &mut yref, &mut *b)?;
+                run(chosen, bucket, &mut y, &mut *b)?;
                 s.synchronize()?;
                 let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
                 if a[..bucket * n] != r[..bucket * n] {
-                    eprintln!("autotune: {} is not bit-identical to {} on dual {n}x{k}@{bucket}; using {}", DUAL_VARIANTS[vi].name, DUAL_VARIANTS[ridx].name, DUAL_VARIANTS[ridx].name);
-                    vi = ridx;
+                    eprintln!("autotune: fused {} is not bit-identical to the unfused path on {n}x{k}@{bucket}; using the unfused path", DUAL_VARIANTS[chosen.unwrap()].name);
+                    chosen = None;
                 }
             }
-            pick.insert(bucket, vi);
-            log.push((format!("dual {n}x{k}@M{bucket}"), format!("{} ({:.3} ms)", DUAL_VARIANTS[vi].name, meds[bi])));
+            let name = chosen.map(|vi| DUAL_VARIANTS[vi].name).unwrap_or("unfused");
+            pick.insert(bucket, chosen);
+            log.push((format!("gate+up {n}x{k}@M{bucket}"), format!("{name} ({:.3} ms)", meds[bi])));
         }
         self.core.dual_pick = pick;
         self.core.tune_log.extend(log);
@@ -1086,7 +1102,7 @@ impl Core {
     /// gate, up and swiglu kernels (decode, short chunks, no tensor cores, or no fused variant fits this GPU).
     fn gate_up_fused(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
         if !self.use_tc || t < 16 || gate.k % 32 != 0 || gate.n % 2 != 0 { return Ok(false); }
-        let vi = self.dual_pick.get(&m_bucket(t)).copied().unwrap_or(DUAL_DEFAULT);
+        let vi = match self.dual_pick.get(&m_bucket(t)).copied().unwrap_or(Some(DUAL_DEFAULT)) { Some(vi) => vi, None => return Ok(false) };
         let Some(f) = self.k.dual.get(vi).and_then(|f| f.as_ref()) else { return Ok(false) };
         let bytes = (2 * gate.n * gate.k * 2 + t * gate.k * 2 + t * gate.n * 2) as u64;
         let flops = (4 * t * gate.n * gate.k) as u64;
