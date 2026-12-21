@@ -1058,6 +1058,106 @@ TC_VARIANT(tc_64x128x32_s2w4n, 64, 128, 32, 2, 1, 4, false)
 // Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
 
+// ---- Fused gate+up GEMM with SwiGLU epilogue (prefill MLP): Y[M,N] = silu(X Wg^T) * (X Wu^T), bf16 out, sm_80+ ----
+// Both products accumulate in fp32 and the epilogue works on the fp32 sums: one bf16 rounding, at the end. The unfused
+// path rounded gate and silu(gate) to bf16 first. A stage loads the gate and up tiles of the same N range together.
+// Block tile TM x TN of the N = intermediate outputs. Dynamic smem = NST * (TM + 2 * TN) * (TK + 8) * 2 bytes.
+// Requires K % TK == 0, N even.
+__device__ __forceinline__ float swiglu_f(float g, float u) { return g / (1.f + expf(-g)) * u; }
+template <int TM, int TN, int TK, int NST, int WM, int WN>
+__device__ __forceinline__ void gemm_dual_t(const bf16* X, const bf16* Wg, const bf16* Wu, bf16* Y, int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NT = 32 * WM * WN, LD = TK + 8, MI = TM / WM / 16, NJ = TN / WN / 8, CH = TK / 8;
+    static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
+    extern __shared__ __align__(16) unsigned char smraw[];
+    bf16* As = (bf16*)smraw;
+    bf16* Bg = As + NST * TM * LD;
+    bf16* Bu = Bg + NST * TN * LD;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int wm = warp % WM, wn = warp / WM;
+    int m0 = blockIdx.y * TM, n0 = blockIdx.x * TN;
+    float accg[MI][NJ][4], accu[MI][NJ][4];
+#pragma unroll
+    for (int i = 0; i < MI; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) accg[i][j][e] = accu[i][j][e] = 0.f;
+    int KT = K / TK;
+    auto load = [&](int stage, int kt) {
+        int k0 = kt * TK;
+        bf16* a = As + stage * TM * LD;
+        bf16* bg = Bg + stage * TN * LD;
+        bf16* bu = Bu + stage * TN * LD;
+        for (int c = tid; c < TM * CH; c += NT) {
+            int r = c / CH, ch = c % CH, gm = m0 + r;
+            bool ok = gm < M;
+            cp_async16(smem_u32(&a[r * LD + ch * 8]), X + (size_t)(ok ? gm : 0) * K + k0 + ch * 8, ok);
+        }
+        for (int c = tid; c < TN * CH; c += NT) {
+            int r = c / CH, ch = c % CH, gn = n0 + r;
+            bool ok = gn < N;
+            size_t off = (size_t)(ok ? gn : 0) * K + k0 + ch * 8;
+            cp_async16(smem_u32(&bg[r * LD + ch * 8]), Wg + off, ok);
+            cp_async16(smem_u32(&bu[r * LD + ch * 8]), Wu + off, ok);
+        }
+    };
+#pragma unroll
+    for (int s = 0; s < NST - 1; s++) { if (s < KT) load(s, s); cp_commit(); }
+    for (int kt = 0; kt < KT; kt++) {
+        cp_wait_n<NST - 2>();
+        __syncthreads();
+        if (kt + NST - 1 < KT) load((kt + NST - 1) % NST, kt + NST - 1);
+        cp_commit();
+        const bf16* a = As + (kt % NST) * TM * LD;
+        const bf16* bg = Bg + (kt % NST) * TN * LD;
+        const bf16* bu = Bu + (kt % NST) * TN * LD;
+#pragma unroll
+        for (int ks = 0; ks < TK; ks += 16) {
+            uint32_t af[MI][4], gf[NJ][2], uf[NJ][2];
+#pragma unroll
+            for (int mi = 0; mi < MI; mi++) {
+                int row = wm * (TM / WM) + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                ldmatrix_x4(af[mi], smem_u32(&a[row * LD + ks + (lane >> 4) * 8]));
+            }
+#pragma unroll
+            for (int nj = 0; nj < NJ / 2; nj++) {
+                int n = wn * (TN / WN) + nj * 16 + ((lane >> 4) & 1) * 8 + (lane & 7);
+                uint32_t r[4];
+                ldmatrix_x4(r, smem_u32(&bg[n * LD + ks + ((lane >> 3) & 1) * 8]));
+                gf[nj * 2][0] = r[0]; gf[nj * 2][1] = r[1]; gf[nj * 2 + 1][0] = r[2]; gf[nj * 2 + 1][1] = r[3];
+                ldmatrix_x4(r, smem_u32(&bu[n * LD + ks + ((lane >> 3) & 1) * 8]));
+                uf[nj * 2][0] = r[0]; uf[nj * 2][1] = r[1]; uf[nj * 2 + 1][0] = r[2]; uf[nj * 2 + 1][1] = r[3];
+            }
+#pragma unroll
+            for (int mi = 0; mi < MI; mi++)
+#pragma unroll
+                for (int nj = 0; nj < NJ; nj++) { mma16816(accg[mi][nj], af[mi], gf[nj]); mma16816(accu[mi][nj], af[mi], uf[nj]); }
+        }
+    }
+#pragma unroll
+    for (int mi = 0; mi < MI; mi++)
+#pragma unroll
+        for (int nj = 0; nj < NJ; nj++) {
+            int row = m0 + wm * (TM / WM) + mi * 16 + (lane >> 2);
+            int col = n0 + wn * (TN / WN) + nj * 8 + (lane & 3) * 2;
+            if (col < N) {
+                if (row < M) *(__nv_bfloat162*)(Y + (size_t)row * N + col) = __floats2bfloat162_rn(swiglu_f(accg[mi][nj][0], accu[mi][nj][0]), swiglu_f(accg[mi][nj][1], accu[mi][nj][1]));
+                if (row + 8 < M) *(__nv_bfloat162*)(Y + (size_t)(row + 8) * N + col) = __floats2bfloat162_rn(swiglu_f(accg[mi][nj][2], accu[mi][nj][2]), swiglu_f(accg[mi][nj][3], accu[mi][nj][3]));
+            }
+        }
+#endif
+}
+#define DUAL_VARIANT(NAME, TM, TN, TK, NST, WM, WN)                                                                    \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* Wg, const bf16* Wu, bf16* Y, \
+                                                                     int M, int N, int K) {                            \
+        gemm_dual_t<TM, TN, TK, NST, WM, WN>(X, Wg, Wu, Y, M, N, K);                                                    \
+    }
+DUAL_VARIANT(dual_128x64x32_s2, 128, 64, 32, 2, 2, 2)
+DUAL_VARIANT(dual_64x64x32_s2, 64, 64, 32, 2, 2, 2)
+DUAL_VARIANT(dual_128x32x32_s2, 128, 32, 32, 2, 2, 1)
+DUAL_VARIANT(dual_128x64x32_s3, 128, 64, 32, 3, 2, 2)
+
 // y[i] = bf16(sum_z ws[z][i]) with the splits added in z order, two elements per thread (M*N is even).
 extern "C" __global__ void splitk_reduce(const float* __restrict__ ws, bf16* __restrict__ y, int M, int N, int splits) {
     size_t n2 = (size_t)M * N / 2;

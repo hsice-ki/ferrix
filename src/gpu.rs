@@ -100,6 +100,21 @@ pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_64x128x32_s2w4n", 64, 128, 32, 2, 1, 4),
 ];
 
+/// Fused gate+up GEMM with SwiGLU epilogue (kernels `dual_*`, prefill MLP): block tile bm x bn of the intermediate, bk-deep stages.
+#[derive(Clone, Copy, Debug)]
+pub struct DualVariant { pub name: &'static str, pub bm: usize, pub bn: usize, pub bk: usize, pub stages: usize, pub wm: usize, pub wn: usize }
+impl DualVariant {
+    pub fn threads(&self) -> usize { 32 * self.wm * self.wn }
+    /// dynamic shared memory: the A tile plus the gate and up B tiles, per stage
+    pub fn smem(&self) -> usize { self.stages * (self.bm + 2 * self.bn) * (self.bk + 8) * 2 }
+}
+pub const DUAL_VARIANTS: &[DualVariant] = &[
+    DualVariant { name: "dual_128x64x32_s2", bm: 128, bn: 64, bk: 32, stages: 2, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x64x32_s2", bm: 64, bn: 64, bk: 32, stages: 2, wm: 2, wn: 2 },
+    DualVariant { name: "dual_128x32x32_s2", bm: 128, bn: 32, bk: 32, stages: 2, wm: 2, wn: 1 },
+    DualVariant { name: "dual_128x64x32_s3", bm: 128, bn: 64, bk: 32, stages: 3, wm: 2, wn: 2 },
+];
+
 /// Decode GEMV variants: kernel name, warps per block, rows per warp, K / 256 or 0. 0 means any K % 256 == 0 (K is a kernel
 /// argument); a nonzero kc means the kernel needs K == kc * 256 (the fixed-K `gv_*` candidates, fastest where they fit).
 /// The shared-memory `gemv` kernel (any K % 256 == 0) is variant 0 and the bit-exact reference for the others.
@@ -228,6 +243,33 @@ impl Gpu {
                 Ok(Some(f))
             })
             .collect()
+    }
+
+    /// Load every fused gate+up variant that fits this GPU's shared memory (opt-in limit), raising each kernel's dynamic smem cap.
+    pub fn load_dual_variants(&self) -> R<Vec<Option<CudaFunction>>> {
+        let optin = self.ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
+        DUAL_VARIANTS
+            .iter()
+            .map(|v| -> R<Option<CudaFunction>> {
+                if !self.tc_capable() || v.smem() > optin { return Ok(None); }
+                let f = self.func(v.name)?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v.smem() as i32)?;
+                Ok(Some(f))
+            })
+            .collect()
+    }
+
+    /// Launch fused gate+up variant `v`: Y[m,n] = silu(X Wg^T) * (X Wu^T) with n = intermediate size and k = hidden size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dual(&self, f: &CudaFunction, v: &DualVariant, x: &cudarc::driver::CudaSlice<u16>, wg: &cudarc::driver::CudaSlice<u8>,
+                       wu: &cudarc::driver::CudaSlice<u8>, y: &mut cudarc::driver::CudaSlice<u16>, m: usize, n: usize, k: usize) -> R<()> {
+        use cudarc::driver::PushKernelArg;
+        let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (n.div_ceil(v.bn) as u32, m.div_ceil(v.bm) as u32, 1), block_dim: (v.threads() as u32, 1, 1), shared_mem_bytes: v.smem() as u32 };
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(x).arg(wg).arg(wu).arg(&mut *y).arg(&mi).arg(&ni).arg(&ki);
+        unsafe { lb.launch(cfg)?; }
+        Ok(())
     }
 
     /// Launch tile variant `v` for Y[m,n] = X[m,k] W[n,k]^T; split-K variants add the fixed-order reduction. `ws` is the
