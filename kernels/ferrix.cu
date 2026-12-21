@@ -1342,3 +1342,40 @@ extern "C" __global__ void __launch_bounds__(256) add_rmsnorm(bf16* h, const bf1
     for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = b(f(h[base + i]) * inv * (1.f + w[i]));
 }
 
+// ---- fp32 residual stream: h is kept in fp32 across layers; layer outputs (x) stay bf16 like the weights ----
+extern "C" __global__ void embed_f32(const bf16* table, const int* tok, float* out, int D) {
+    const bf16* src = table + (size_t)tok[blockIdx.x] * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t)blockIdx.x * D + i] = f(src[i]);
+}
+
+// RMSNorm of fp32 rows -> bf16 (same math as `rmsnorm`, input not rounded).
+extern "C" __global__ void rmsnorm_fin(const float* x, bf16* y, const float* w, int D, float eps) {
+    __shared__ float sh[32];
+    const float* xr = x + (size_t)blockIdx.x * D;
+    bf16* yr = y + (size_t)blockIdx.x * D;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) { float v = xr[i]; s += v * v; }
+    s = block_sum(s, sh);
+    float inv = 1.f / sqrtf(s / (float)D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = b(xr[i] * inv * (1.f + w[i]));
+}
+
+extern "C" __global__ void add_f32(float* h, const bf16* x, long n) {
+    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x)
+        h[i] = h[i] + f(x[i]);
+}
+
+extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, const bf16* x, bf16* y, const float* w, int D, float eps) {
+    __shared__ float sh[32];
+    size_t base = (size_t)blockIdx.x * D;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = h[base + i] + f(x[base + i]);
+        h[base + i] = v;
+        s += v * v;
+    }
+    s = block_sum(s, sh);
+    float inv = 1.f / sqrtf(s / (float)D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = b(h[base + i] * inv * (1.f + w[i]));
+}
+
