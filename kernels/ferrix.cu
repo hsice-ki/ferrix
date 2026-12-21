@@ -1046,6 +1046,15 @@ TC_VARIANT(tc_16x64x64_s6, 16, 64, 64, 6, 1, 2, false)
 TC_VARIANT(tc_16x64x32_s8, 16, 64, 32, 8, 1, 2, false)
 TC_VARIANT(tc_16x32x64_s8, 16, 32, 64, 8, 1, 1, false)
 TC_VARIANT(tc_16x128x64_s4, 16, 128, 64, 4, 1, 4, false)
+// Stage count and warp layout (gemm-tune pg1: the 3 blocks/SM of 2 stages and 4-warp 64x64 warp tiles are untested on the 2B/4B shapes)
+TC_VARIANT(tc_128x64x32_s2, 128, 64, 32, 2, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s2, 64, 128, 32, 2, 2, 2, false)
+TC_VARIANT(tc_64x64x32_s2, 64, 64, 32, 2, 2, 2, false)
+TC_VARIANT(tc_128x128x32_s2, 128, 128, 32, 2, 2, 4, false)
+TC_VARIANT(tc_128x128x32_s2w4, 128, 128, 32, 2, 2, 2, false)
+TC_VARIANT(tc_128x128x32_s3w4, 128, 128, 32, 3, 2, 2, false)
+TC_VARIANT(tc_128x64x32_s2w4m, 128, 64, 32, 2, 4, 1, false)
+TC_VARIANT(tc_64x128x32_s2w4n, 64, 128, 32, 2, 1, 4, false)
 // Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
 

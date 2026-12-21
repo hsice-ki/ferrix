@@ -90,6 +90,14 @@ pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_16x64x32_s8", 16, 64, 32, 8, 1, 2),
     tcv!("tc_16x32x64_s8", 16, 32, 64, 8, 1, 1),
     tcv!("tc_16x128x64_s4", 16, 128, 64, 4, 1, 4),
+    tcv!("tc_128x64x32_s2", 128, 64, 32, 2, 2, 2),
+    tcv!("tc_64x128x32_s2", 64, 128, 32, 2, 2, 2),
+    tcv!("tc_64x64x32_s2", 64, 64, 32, 2, 2, 2),
+    tcv!("tc_128x128x32_s2", 128, 128, 32, 2, 2, 4),
+    tcv!("tc_128x128x32_s2w4", 128, 128, 32, 2, 2, 2),
+    tcv!("tc_128x128x32_s3w4", 128, 128, 32, 3, 2, 2),
+    tcv!("tc_128x64x32_s2w4m", 128, 64, 32, 2, 4, 1),
+    tcv!("tc_64x128x32_s2w4n", 64, 128, 32, 2, 1, 4),
 ];
 
 /// Decode GEMV variants: kernel name, warps per block, rows per warp, K / 256 or 0. 0 means any K % 256 == 0 (K is a kernel
