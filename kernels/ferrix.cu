@@ -245,6 +245,16 @@ __global__ void swiglu(const bf16* g, const bf16* u, bf16* o, long n) {
     }
 }
 
+// dst[t][j] = src[t * ld + off + j], j < cols: splits the merged in_a | in_b output into its two matrices (exact copy)
+extern "C" __global__ void split_cols(const bf16* src, bf16* dst, int T, int ld, int off, int cols) {
+    long n = (long)T * cols;
+    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
+        long t = i / cols;
+        int j = (int)(i - t * cols);
+        dst[i] = src[t * ld + off + j];
+    }
+}
+
 // h += x
 __global__ void add(bf16* h, const bf16* x, long n) {
     for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x)

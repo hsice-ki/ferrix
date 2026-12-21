@@ -165,7 +165,7 @@ pub struct W {
 }
 
 enum Mixer {
-    Linear { qkv: W, z: W, b: W, a: W, conv_w: CudaSlice<f32>, a_log: CudaSlice<f32>, dt_bias: CudaSlice<f32>, norm_w: CudaSlice<f32>, out: W },
+    Linear { qkv: W, z: W, b: W, a: W, ab: W, conv_w: CudaSlice<f32>, a_log: CudaSlice<f32>, dt_bias: CudaSlice<f32>, norm_w: CudaSlice<f32>, out: W },
     Attn { q: W, k: W, v: W, o: W, q_norm: CudaSlice<f32>, k_norm: CudaSlice<f32> },
 }
 
@@ -195,7 +195,7 @@ struct Kern {
     reduce: CudaFunction,
     /// decode GEMV variants, index = position in GEMV_VARIANTS (0 = shared-memory reference kernel `gemv`)
     gemv_v: Vec<CudaFunction>,
-    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction, gemv_f: Vec<CudaFunction>, rmsnorm_f: CudaFunction,
+    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction, gemv_f: Vec<CudaFunction>, rmsnorm_f: CudaFunction, split_cols: CudaFunction,
 }
 
 struct Bufs {
@@ -204,6 +204,8 @@ struct Bufs {
     dn: CudaSlice<u16>, gn: CudaSlice<u16>,
     qg: CudaSlice<u16>, q: CudaSlice<u16>, kp: CudaSlice<u16>, vp: CudaSlice<u16>, att: CudaSlice<u16>, att2: CudaSlice<u16>,
     mg: CudaSlice<u16>, mu: CudaSlice<u16>, ma: CudaSlice<u16>,
+    /// prefill only: in_a | in_b in one GEMM output [T][2 * lh], split into a and bb after it
+    ab: CudaSlice<u16>,
     // chunked DeltaNet scratch (fp32): q, k, v, u, w [H][TMAX][128]; g, beta, cum [H][TMAX]; Aq [H][chunks][64][64]; clast [H][chunks]
     dq: CudaSlice<f32>, dk: CudaSlice<f32>, dv: CudaSlice<f32>, du: CudaSlice<f32>, dw: CudaSlice<f32>,
     dg: CudaSlice<f32>, dbeta: CudaSlice<f32>, dcum: CudaSlice<f32>, daq: CudaSlice<f32>, dcl: CudaSlice<f32>,
@@ -339,6 +341,11 @@ impl Engine {
             Ok(W { buf: gpu.upload_verified(name, st.bytes(name).unwrap())?, n, k })
         };
         let f = |name: &str| -> R<CudaSlice<f32>> { Ok(gpu.upload_verified(name, &f32s(&st, name)?)?) };
+        // in_a then in_b stacked along N ([2 * lh, hd]) for the prefill GEMM. Not counted in weight_bytes: decode reads the separate tensors.
+        let cat = |a: &str, b: &str, n: usize, k: usize| -> R<W> {
+            let v: Vec<u8> = st.bytes(a).unwrap().iter().chain(st.bytes(b).unwrap().iter()).copied().collect();
+            Ok(W { buf: gpu.upload_verified(a, &v)?, n: 2 * n, k })
+        };
         let (hd, it, lh) = (cfg.hidden, cfg.inter, cfg.lin_heads);
         let embed = w(&format!("{p}embed_tokens.weight"), cfg.vocab, hd)?;
         let mut layers = Vec::new();
@@ -352,6 +359,7 @@ impl Engine {
                     z: w(&format!("{l}linear_attn.in_proj_z.weight"), vd, hd)?,
                     b: w(&format!("{l}linear_attn.in_proj_b.weight"), lh, hd)?,
                     a: w(&format!("{l}linear_attn.in_proj_a.weight"), lh, hd)?,
+                    ab: cat(&format!("{l}linear_attn.in_proj_a.weight"), &format!("{l}linear_attn.in_proj_b.weight"), lh, hd)?,
                     conv_w: f(&format!("{l}linear_attn.conv1d.weight"))?,
                     a_log: f(&format!("{l}linear_attn.A_log"))?,
                     dt_bias: f(&format!("{l}linear_attn.dt_bias"))?,
@@ -386,7 +394,7 @@ impl Engine {
 
         let g = &gpu;
         let k = Kern {
-            embed: g.func("embed_f32")?, rmsnorm: g.func("rmsnorm")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
+            embed: g.func("embed_f32")?, rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
@@ -407,7 +415,7 @@ impl Engine {
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
         let b = Bufs {
             tok: s.alloc_zeros::<i32>(TMAX)?, h: s.alloc_zeros::<f32>(TMAX * hd)?, xn: z(TMAX * hd)?, tmp: z(TMAX * hd)?,
-            qkv: z(TMAX * cd)?, conv: z(TMAX * cd)?, z: z(TMAX * lh * LIN_DK)?, a: z(TMAX * lh)?, bb: z(TMAX * lh)?,
+            qkv: z(TMAX * cd)?, conv: z(TMAX * cd)?, z: z(TMAX * lh * LIN_DK)?, a: z(TMAX * lh)?, bb: z(TMAX * lh)?, ab: z(TMAX * 2 * lh)?,
             dn: z(TMAX * lh * LIN_DK)?, gn: z(TMAX * lh * LIN_DK)?,
             qg: z(TMAX * hv * 2)?, q: z(TMAX * hv)?, kp: z(TMAX * cfg.kv_heads * D_HEAD)?, vp: z(TMAX * cfg.kv_heads * D_HEAD)?,
             att: z(TMAX * hv)?, att2: z(TMAX * hv)?,
@@ -993,12 +1001,18 @@ impl Engine {
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
             if li == 0 { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &l.in_norm, t, hd)?; }
             match (&l.mixer, ls) {
-                (Mixer::Linear { qkv, z, b: wb, a: wa, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
+                (Mixer::Linear { qkv, z, b: wb, a: wa, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
                     let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
                     c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
                     c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
-                    c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
-                    c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
+                    if t == 1 {
+                        c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
+                        c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
+                    } else {
+                        // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts), then split
+                        c.gemm("lin.in_ab", &b.xn, ab, &mut b.ab, t)?;
+                        c.split_ab(&b.ab, &mut b.a, &mut b.bb, t, lh)?;
+                    }
                     let (ti, ci, hi, hki) = (t as i32, cd as i32, lh as i32, c.cfg.lin_k_heads as i32);
                     let chunked = t > 1 && c.use_chunked;
                     if chunked {
@@ -1098,6 +1112,16 @@ impl Engine {
 }
 
 impl Core {
+    /// Split the merged in_a | in_b output (`ab`, rows of 2 * lh) into `a` and `bb`: one exact strided copy per matrix.
+    fn split_ab(&self, ab: &CudaSlice<u16>, a: &mut CudaSlice<u16>, bb: &mut CudaSlice<u16>, t: usize, lh: usize) -> R {
+        let (ti, ld, lhi, zero) = (t as i32, (2 * lh) as i32, lh as i32, 0i32);
+        let blocks = div_ceil(t * lh, 256).min(4096);
+        self.prof.timed(&self.gpu, "lin.split_ab", (t * 2 * lh * 2) as u64, 0, || {
+            launch!(self.gpu, self.k.split_cols, (blocks, 1), 256, 0; ab, &mut *a, &ti, &ld, &zero, &lhi)?;
+            launch!(self.gpu, self.k.split_cols, (blocks, 1), 256, 0; ab, &mut *bb, &ti, &ld, &lhi, &lhi)
+        })
+    }
+
     /// Fused gate+up+SwiGLU for a prefill chunk (t >= 16 on tensor cores). Returns false when the caller must run the unfused
     /// gate, up and swiglu kernels (decode, short chunks, no tensor cores, or no fused variant fits this GPU).
     fn gate_up_fused(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
