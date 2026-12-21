@@ -16,10 +16,13 @@ tok = AutoTokenizer.from_pretrained(model_dir)
 ids = json.load(open(sys.argv[4])) if src == "--ids-file" else tok(src, add_special_tokens=False)["input_ids"]
 os.makedirs(out_dir, exist_ok=True)
 json.dump(ids, open(f"{out_dir}/ids.json", "w"))
-x = torch.tensor([ids]).cuda()
+# FERRIX_REF_FP32_DEVICE=cpu runs the fp32 reference on the CPU (Qwen3.5 4B does not fit fp32 on a 12 GB card); bf16 is always on the GPU.
+DEV = {"fp32": os.environ.get("FERRIX_REF_FP32_DEVICE", "cuda"), "bf16": "cuda"}
 
 for name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
-    m = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dt).cuda().eval()
+    dev = DEV[name]
+    x = torch.tensor([ids], device=dev)
+    m = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dt).to(dev).eval()
     d = f"{out_dir}/{name}"; os.makedirs(d, exist_ok=True)
     with torch.no_grad():
         o = m(x, output_hidden_states=True, logits_to_keep=1)
@@ -29,4 +32,5 @@ for name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
         g = m.generate(x, max_new_tokens=32, do_sample=False)[0, len(ids):].tolist()
     json.dump(g, open(f"{d}/greedy.json", "w"))
     print(name, "layers+1 hidden states:", len(o.hidden_states), "greedy:", tok.decode(g)[:80].replace("\n", " "))
-    del m; torch.cuda.empty_cache()
+    del m
+    if dev == "cuda": torch.cuda.empty_cache()

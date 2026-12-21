@@ -355,7 +355,7 @@ fn main() -> R {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
         Some("info") => {
-            let st = weights::Safetensors::open(&PathBuf::from(&a[1]).join("model.safetensors"))?;
+            let st = weights::Safetensors::open_model_dir(&PathBuf::from(&a[1]))?;
             let total: usize = st.tensors.values().map(|t| t.numel() * t.dtype.size()).sum();
             println!("{} tensors, {} bytes", st.tensors.len(), total);
             let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();

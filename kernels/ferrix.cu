@@ -588,27 +588,30 @@ __global__ void conv_state(const bf16* x, bf16* st, int T, int C) {
 
 // Gated delta rule, recurrent form, sequential over T. grid (H, 128/VB), block VB=32 (one warp).
 // Each thread owns one value column of the 128x128 fp32 state in registers. S layout [H][k][v].
+// qkv row layout [q: Hk x 128][k: Hk x 128][v: H x 128]. Value head h reads key head h / (H / Hk), as HF repeat_interleave does
+// (Qwen3.5 4B: H = 32 value heads over Hk = 16 key heads). With Hk == H this is the plain layout.
 // shortcut: sequential in T (no chunked algorithm) and only H*4 warps => low occupancy on prefill.
 #define DK 128
 #define VB 32
 __global__ void deltanet(const bf16* qkv, const bf16* a, const bf16* bt, const float* A_log,
-                         const float* dt_bias, float* S, bf16* out, int T, int H) {
+                         const float* dt_bias, float* S, bf16* out, int T, int H, int Hk) {
     int h = blockIdx.x, lane = threadIdx.x, vc = blockIdx.y * VB + lane;
+    int kh = h / (H / Hk);
     __shared__ float qs[DK], ks[DK];
     float s[DK];
     float* Sg = S + (size_t)h * DK * DK;
 #pragma unroll
     for (int i = 0; i < DK; i++) s[i] = Sg[(size_t)i * DK + vc];
     float Aexp = expf(A_log[h]), dtb = dt_bias[h];
-    size_t row = (size_t)3 * H * DK;
+    size_t row = (size_t)(2 * Hk + H) * DK;
     for (int t = 0; t < T; t++) {
         const bf16* r = qkv + (size_t)t * row;
         float qv[4], kv[4], qq = 0.f, kk = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; i++) {
             int d = lane + 32 * i;
-            qv[i] = f(r[h * DK + d]);
-            kv[i] = f(r[H * DK + h * DK + d]);
+            qv[i] = f(r[kh * DK + d]);
+            kv[i] = f(r[Hk * DK + kh * DK + d]);
             qq += qv[i] * qv[i];
             kk += kv[i] * kv[i];
         }
@@ -623,7 +626,7 @@ __global__ void deltanet(const bf16* qkv, const bf16* a, const bf16* bt, const f
         float sp = x > 20.f ? x : log1pf(expf(x));
         float decay = expf(-Aexp * sp);
         float beta = rb(1.f / (1.f + expf(-f(bt[(size_t)t * H + h]))));
-        float vv = f(r[2 * H * DK + h * DK + vc]);
+        float vv = f(r[2 * Hk * DK + h * DK + vc]);
         float kvm = 0.f;
 #pragma unroll
         for (int i = 0; i < DK; i++) { s[i] *= decay; kvm += s[i] * ks[i]; }
@@ -645,11 +648,12 @@ __global__ void deltanet(const bf16* qkv, const bf16* a, const bf16* bt, const f
 // 3) dn_scan (grid H x 4 value slices of 32 columns, sequential over chunks): S columns are independent, so each block
 //    owns a 128x32 state slice in smem and does v_new = u - wS, o = (q e^cum) S + Aq v_new, S = e^cum_last S + kdec^T v_new.
 __global__ void dn_prep_qkv(const bf16* qkv, const bf16* a, const bf16* bt, const float* A_log, const float* dt_bias,
-                            float* qn, float* kn, float* vf, float* g, float* beta, int T, int H) {
+                            float* qn, float* kn, float* vf, float* g, float* beta, int T, int H, int Hk) {
     int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;  // 128 threads
     __shared__ float sh[32];
-    const bf16* r = qkv + (size_t)t * 3 * H * DK;
-    float qv = f(r[h * DK + d]), kv = f(r[H * DK + h * DK + d]), vv = f(r[2 * H * DK + h * DK + d]);
+    int kh = h / (H / Hk);
+    const bf16* r = qkv + (size_t)t * (2 * Hk + H) * DK;
+    float qv = f(r[kh * DK + d]), kv = f(r[Hk * DK + kh * DK + d]), vv = f(r[2 * Hk * DK + h * DK + d]);
     float qq = block_sum(qv * qv, sh);
     float kk = block_sum(kv * kv, sh);
     size_t o = ((size_t)h * T + t) * DK + d;
@@ -668,17 +672,19 @@ __global__ void dn_prep_qkv(const bf16* qkv, const bf16* a, const bf16* bt, cons
 
 // dn_conv_prep: causal depthwise conv (kernel 4) + SiLU fused into dn_prep_qkv for the chunked path. Same arithmetic and
 // rounding as conv_silu followed by dn_prep_qkv (conv output rounded to bf16 first), so results are bit-identical.
-// x = raw in_proj_qkv output [T, 3*H*128]; st = conv state [3*H*128, 3] (rolled afterwards by conv_state); w = [3*H*128, 4].
+// x = raw in_proj_qkv output [T, (2*Hk+H)*128]; st = conv state [(2*Hk+H)*128, 3] (rolled afterwards by conv_state); w = [(2*Hk+H)*128, 4].
+// Value head h takes the q and k channels of key head h / (H / Hk) (see deltanet).
 __global__ void dn_conv_prep(const bf16* x, const bf16* st, const float* w, const bf16* a, const bf16* bt,
                              const float* A_log, const float* dt_bias, float* qn, float* kn, float* vf, float* g,
-                             float* beta, int T, int H) {
+                             float* beta, int T, int H, int Hk) {
     int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;  // 128 threads
     __shared__ float sh[32];
-    int C = 3 * H * DK;
+    int C = (2 * Hk + H) * DK;
+    int kh = h / (H / Hk);
     float val[3];
 #pragma unroll
     for (int part = 0; part < 3; part++) {
-        int c = part * H * DK + h * DK + d;
+        int c = part == 2 ? 2 * Hk * DK + h * DK + d : part * Hk * DK + kh * DK + d;
         float acc = 0.f;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
@@ -841,6 +847,49 @@ __global__ void gated_rmsnorm(const bf16* x, const bf16* z, const float* w, bf16
         float g = f(z[r * 128 + d]);
         out[r * 128 + d] = b(wn * (g / (1.f + expf(-g))));
     }
+}
+
+// Final logits in fp32: y[N] = W[N,K] * x[K], same loop as `gemv` but the result is not rounded to bf16, so two close
+// logits are not forced into an exact tie. One warp per row. Dynamic smem: K floats. K % 8 == 0.
+__global__ void lm_head_f32(const bf16* x, const bf16* W, float* y, int N, int K) {
+    extern __shared__ float xs[];
+    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i] = f(x[i]);
+    __syncthreads();
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int n = blockIdx.x * 8 + warp;
+    if (n >= N) return;
+    const uint4* wr = (const uint4*)(W + (size_t)n * K);
+    float acc = 0.f;
+#pragma unroll 4
+    for (int i = lane; i < K / 8; i += 32) {
+        uint4 u = wr[i];
+        const bf16* e = (const bf16*)&u;
+        const float* xp = xs + i * 8;
+#pragma unroll
+        for (int j = 0; j < 8; j++) acc += f(e[j]) * xp[j];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[n] = acc;
+}
+
+// Greedy token on fp32 logits = lowest index of the max. Single block of 1024 threads.
+__global__ void argmax_f32(const float* x, int n, int* out) {
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    int tid = threadIdx.x;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = tid; i < n; i += 1024) { float v = x[i]; if (v > bv) { bv = v; bi = i; } }
+    sv[tid] = bv; si[tid] = bi;
+    __syncthreads();
+    for (int s = 512; s > 0; s >>= 1) {
+        if (tid < s) {
+            float ov = sv[tid + s]; int oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) { sv[tid] = ov; si[tid] = oi; }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *out = si[0];
 }
 
 // Greedy token = lowest index of the max. Single block of 1024 threads.
@@ -1216,8 +1265,8 @@ SCAN_VARIANT(dn_scan_s8, 8)
 // bf16 chunks, issue ALL weight loads of a row group first, then convert and accumulate. One warp handles RPW rows;
 // lane l owns the 8-element chunks (j * 32 + l) * 8 for j < KC (K = KC * 256). The element-to-lane mapping and the
 // per-lane accumulation order are identical to `gemv`, so every variant is bit-identical to it.
-template <int WARPS, int RPW, int KC>
-__device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* __restrict__ W, bf16* __restrict__ y, int N) {
+template <int WARPS, int RPW, int KC, bool F32 = false>
+__device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* __restrict__ W, void* __restrict__ y, int N) {
     constexpr int K = KC * 256;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row0 = (blockIdx.x * WARPS + warp) * RPW;
@@ -1252,7 +1301,9 @@ __device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* _
 #pragma unroll
     for (int r = 0; r < RPW; r++) {
         float a = warp_sum(acc[r]);
-        if (lane == 0 && row0 + r < N) y[row0 + r] = b(a);
+        if (lane == 0 && row0 + r < N) {
+            if constexpr (F32) ((float*)y)[row0 + r] = a; else ((bf16*)y)[row0 + r] = b(a);
+        }
     }
 }
 #define GEMV_VARIANT(NAME, WARPS, RPW, KC)                                                                            \
@@ -1269,6 +1320,32 @@ GEMV_VARIANT(gv_w8_r2_k8, 8, 2, 8)
 GEMV_VARIANT(gv_w4_r1_k8, 4, 1, 8)
 GEMV_VARIANT(gv_w8_r1_k14, 8, 1, 14)
 GEMV_VARIANT(gv_w4_r1_k14, 4, 1, 14)
+// Qwen3.5 4B: K = 2560 (hidden) and 4096 (attention / DeltaNet out). KC 24 (2B MLP down) and 36 (4B MLP down) stay on the
+// reference kernel: a KC-row of uint4 per lane no longer fits the register file.
+GEMV_VARIANT(gv_w8_r1_k10, 8, 1, 10)
+GEMV_VARIANT(gv_w4_r1_k10, 4, 1, 10)
+GEMV_VARIANT(gv_w8_r1_k16, 8, 1, 16)
+GEMV_VARIANT(gv_w4_r1_k16, 4, 1, 16)
+
+// fp32-output twins (name + "_f"): same loop and order, the final logits are not rounded to bf16.
+#define GEMV_VARIANT_F(NAME, WARPS, RPW, KC)                                                                          \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+                                                                     float* __restrict__ y, int N, int K) {          \
+        gemv_t<WARPS, RPW, KC, true>(x, W, y, N);                                                                    \
+    }
+GEMV_VARIANT_F(gv_w8_r1_k4, 8, 1, 4)
+GEMV_VARIANT_F(gv_w8_r2_k4, 8, 2, 4)
+GEMV_VARIANT_F(gv_w4_r1_k4, 4, 1, 4)
+GEMV_VARIANT_F(gv_w16_r1_k4, 16, 1, 4)
+GEMV_VARIANT_F(gv_w8_r1_k8, 8, 1, 8)
+GEMV_VARIANT_F(gv_w8_r2_k8, 8, 2, 8)
+GEMV_VARIANT_F(gv_w4_r1_k8, 4, 1, 8)
+GEMV_VARIANT_F(gv_w8_r1_k14, 8, 1, 14)
+GEMV_VARIANT_F(gv_w4_r1_k14, 4, 1, 14)
+GEMV_VARIANT_F(gv_w8_r1_k10, 8, 1, 10)
+GEMV_VARIANT_F(gv_w4_r1_k10, 4, 1, 10)
+GEMV_VARIANT_F(gv_w8_r1_k16, 8, 1, 16)
+GEMV_VARIANT_F(gv_w4_r1_k16, 4, 1, 16)
 
 // Fused residual add + RMSNorm (#41): h = bf16(h + x), then y = rmsnorm(h) with the same rounding and summation order as
 // `add` followed by `rmsnorm` (one block per row, 256 threads), so the result is bit-identical to the two-kernel path.
@@ -1285,5 +1362,42 @@ extern "C" __global__ void __launch_bounds__(256) add_rmsnorm(bf16* h, const bf1
     s = block_sum(s, sh);
     float inv = 1.f / sqrtf(s / (float)D + eps);
     for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = b(f(h[base + i]) * inv * (1.f + w[i]));
+}
+
+// ---- fp32 residual stream: h is kept in fp32 across layers; layer outputs (x) stay bf16 like the weights ----
+extern "C" __global__ void embed_f32(const bf16* table, const int* tok, float* out, int D) {
+    const bf16* src = table + (size_t)tok[blockIdx.x] * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t)blockIdx.x * D + i] = f(src[i]);
+}
+
+// RMSNorm of fp32 rows -> bf16 (same math as `rmsnorm`, input not rounded).
+extern "C" __global__ void rmsnorm_fin(const float* x, bf16* y, const float* w, int D, float eps) {
+    __shared__ float sh[32];
+    const float* xr = x + (size_t)blockIdx.x * D;
+    bf16* yr = y + (size_t)blockIdx.x * D;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) { float v = xr[i]; s += v * v; }
+    s = block_sum(s, sh);
+    float inv = 1.f / sqrtf(s / (float)D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = b(xr[i] * inv * (1.f + w[i]));
+}
+
+extern "C" __global__ void add_f32(float* h, const bf16* x, long n) {
+    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x)
+        h[i] = h[i] + f(x[i]);
+}
+
+extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, const bf16* x, bf16* y, const float* w, int D, float eps) {
+    __shared__ float sh[32];
+    size_t base = (size_t)blockIdx.x * D;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = h[base + i] + f(x[base + i]);
+        h[base + i] = v;
+        s += v * v;
+    }
+    s = block_sum(s, sh);
+    float inv = 1.f / sqrtf(s / (float)D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = b(h[base + i] * inv * (1.f + w[i]));
 }
 

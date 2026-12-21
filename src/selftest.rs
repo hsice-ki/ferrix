@@ -97,18 +97,21 @@ fn gauss(r: &mut Rng) -> f32 {
     ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
 }
 
-/// Host f64 gated delta rule (same math as the recurrent kernel and HF torch_recurrent_gated_delta_rule).
-fn ref_deltanet(qkv: &[u16], a: &[u16], bt: &[u16], a_log: &[f32], dt: &[f32], t: usize, h: usize) -> (Vec<f64>, Vec<f64>) {
+/// Host f64 gated delta rule (same math as the recurrent kernel and HF torch_recurrent_gated_delta_rule). Value head hh reads
+/// key head hh / (h / hk); the qkv row is [q: hk x 128][k: hk x 128][v: h x 128].
+fn ref_deltanet(qkv: &[u16], a: &[u16], bt: &[u16], a_log: &[f32], dt: &[f32], t: usize, h: usize, hk: usize) -> (Vec<f64>, Vec<f64>) {
     let mut out = vec![0f64; t * h * 128];
     let mut sall = vec![0f64; h * 128 * 128];
-    let rowlen = 3 * h * 128;
+    let rowlen = (2 * hk + h) * 128;
+    let rr = h / hk;
     for hh in 0..h {
+        let kh = hh / rr;
         let s = &mut sall[hh * 128 * 128..(hh + 1) * 128 * 128];
         for tt in 0..t {
             let r = &qkv[tt * rowlen..(tt + 1) * rowlen];
-            let q: Vec<f64> = (0..128).map(|d| from_bf16(r[hh * 128 + d])).collect();
-            let k: Vec<f64> = (0..128).map(|d| from_bf16(r[h * 128 + hh * 128 + d])).collect();
-            let v: Vec<f64> = (0..128).map(|d| from_bf16(r[2 * h * 128 + hh * 128 + d])).collect();
+            let q: Vec<f64> = (0..128).map(|d| from_bf16(r[kh * 128 + d])).collect();
+            let k: Vec<f64> = (0..128).map(|d| from_bf16(r[hk * 128 + kh * 128 + d])).collect();
+            let v: Vec<f64> = (0..128).map(|d| from_bf16(r[2 * hk * 128 + hh * 128 + d])).collect();
             let qs = 1.0 / (q.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt() / (128f64).sqrt();
             let ks = 1.0 / (k.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
             let x = from_bf16(a[tt * h + hh]) + dt[hh] as f64;
@@ -127,24 +130,22 @@ fn ref_deltanet(qkv: &[u16], a: &[u16], bt: &[u16], a_log: &[f32], dt: &[f32], t
     (out, sall)
 }
 
-/// deltanet-test: chunked prefill kernels vs the recurrent kernel vs an f64 host reference, random gates and inputs,
-/// including state carry across two calls (split) and partial chunks.
-pub fn deltanet_test(label: &str) -> R {
-    let g = Gpu::select()?;
+/// One DeltaNet head layout (h value heads over hk key heads): chunked prefill kernels vs the recurrent kernel vs an f64 host
+/// reference, random gates and inputs, including state carry across two calls (split) and partial chunks.
+fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Value>) -> R<bool> {
     let (rec, prep, chunk, scan) = (g.func("deltanet")?, g.func("dn_prep_qkv")?, g.func("dn_chunk")?, g.func("dn_scan")?);
     let (conv_k, conv_state_k, conv_prep) = (g.func("conv_silu")?, g.func("conv_state")?, g.func("dn_conv_prep")?);
-    let h = 16usize;
-    let mut rng = Rng(0xD1B54A32D192ED03);
+    let rowlen = (2 * hk + h) * 128;
+    let hki = hk as i32;
     // (tokens, split point or 0): split runs the same tokens as two calls, carrying the state
     let cases: [(usize, usize); 7] = [(5, 0), (64, 0), (100, 0), (200, 130), (300, 128), (512, 0), (333, 77)];
     let a_log: Vec<f32> = (0..h).map(|_| (0.01 + rng.f().abs() * 15.99).ln()).collect();
     let dt: Vec<f32> = (0..h).map(|_| gauss(&mut rng) * 0.5).collect();
     let (d_alog, d_dt) = (g.stream.clone_htod(&a_log)?, g.stream.clone_htod(&dt)?);
-    let mut rows = Vec::new();
     let mut pass_all = true;
     println!("{:<12} {:>12} {:>12} | {:>11} {:>11} | {:>9} {:>9} {:>7}", "T (split)", "out chunk", "out recur", "state chunk", "state recur", "chunk ms", "recur ms", "speedup");
     for &(t, split) in &cases {
-        let qkv: Vec<u16> = (0..t * 3 * h * 128).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let qkv: Vec<u16> = (0..t * rowlen).map(|_| to_bf16(gauss(&mut rng))).collect();
         let a: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
         let bt: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng))).collect();
         let (dqkv, da, db) = (g.stream.clone_htod(&qkv)?, g.stream.clone_htod(&a)?, g.stream.clone_htod(&bt)?);
@@ -161,19 +162,19 @@ pub fn deltanet_test(label: &str) -> R {
         for &(s0, s1) in &spans {
             let n = s1 - s0;
             let ni = n as i32;
-            let (qv, av, bv) = (dqkv.slice(s0 * 3 * h * 128..s1 * 3 * h * 128), da.slice(s0 * h..s1 * h), db.slice(s0 * h..s1 * h));
+            let (qv, av, bv) = (dqkv.slice(s0 * rowlen..s1 * rowlen), da.slice(s0 * h..s1 * h), db.slice(s0 * h..s1 * h));
             // chunked: scratch is sized for the whole test so any n fits
-            launch!(g, prep, (n, h), 128, 0; &qv, &av, &bv, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ni, &hi)?;
+            launch!(g, prep, (n, h), 128, 0; &qv, &av, &bv, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ni, &hi, &hki)?;
             launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ni, &hi)?;
             let mut ov = o_chunk.slice_mut(s0 * h * 128..s1 * h * 128);
             launch!(g, scan, (h, 4), 128, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut ov, &ni, &hi)?;
             let mut ov2 = o_rec.slice_mut(s0 * h * 128..s1 * h * 128);
-            launch!(g, rec, (h, 4), 32, 0; &qv, &av, &bv, &d_alog, &d_dt, &mut s_rec, &mut ov2, &ni, &hi)?;
+            launch!(g, rec, (h, 4), 32, 0; &qv, &av, &bv, &d_alog, &d_dt, &mut s_rec, &mut ov2, &ni, &hi, &hki)?;
         }
         g.stream.synchronize()?;
         let (hc, hr) = (g.stream.clone_dtoh(&o_chunk)?, g.stream.clone_dtoh(&o_rec)?);
         let (sc, sr) = (g.stream.clone_dtoh(&s_chunk)?, g.stream.clone_dtoh(&s_rec)?);
-        let (ro, rs) = ref_deltanet(&qkv, &a, &bt, &a_log, &dt, t, h);
+        let (ro, rs) = ref_deltanet(&qkv, &a, &bt, &a_log, &dt, t, h, hk);
         let rel = |x: f64, y: f64, acc: &mut (f64, f64)| { acc.0 += (x - y).powi(2); acc.1 += y * y; };
         let (mut oc, mut or_, mut s_c, mut s_r) = ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0));
         for i in 0..ro.len() { rel(from_bf16(hc[i]), ro[i], &mut oc); rel(from_bf16(hr[i]), ro[i], &mut or_); }
@@ -186,7 +187,7 @@ pub fn deltanet_test(label: &str) -> R {
         let run_c = |dq: &mut cudarc::driver::CudaSlice<f32>, dk: &mut cudarc::driver::CudaSlice<f32>, dv: &mut cudarc::driver::CudaSlice<f32>, dg: &mut cudarc::driver::CudaSlice<f32>, dbeta: &mut cudarc::driver::CudaSlice<f32>,
                      du: &mut cudarc::driver::CudaSlice<f32>, dw: &mut cudarc::driver::CudaSlice<f32>, daq: &mut cudarc::driver::CudaSlice<f32>, dcum: &mut cudarc::driver::CudaSlice<f32>, dcl: &mut cudarc::driver::CudaSlice<f32>,
                      s: &mut cudarc::driver::CudaSlice<f32>, o: &mut cudarc::driver::CudaSlice<u16>| -> R {
-            launch!(g, prep, (n, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut *dq, &mut *dk, &mut *dv, &mut *dg, &mut *dbeta, &ni, &hi)?;
+            launch!(g, prep, (n, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut *dq, &mut *dk, &mut *dv, &mut *dg, &mut *dbeta, &ni, &hi, &hki)?;
             launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &*dq, &*dk, &*dv, &*dg, &*dbeta, &mut *du, &mut *dw, &mut *daq, &mut *dcum, &mut *dcl, &ni, &hi)?;
             launch!(g, scan, (h, 4), 128, 0; &*dq, &*dk, &*du, &*dw, &*daq, &*dcum, &*dcl, &mut *s, &mut *o, &ni, &hi)
         };
@@ -200,10 +201,10 @@ pub fn deltanet_test(label: &str) -> R {
         };
         let t_c = time_ev(&mut || run_c(&mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &mut s_chunk, &mut o_chunk))?;
         // per-kernel breakdown of the chunked path (same buffers, state values do not affect timing)
-        let t_prep = time_ev(&mut || launch!(g, prep, (n, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ni, &hi))?;
+        let t_prep = time_ev(&mut || launch!(g, prep, (n, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ni, &hi, &hki))?;
         let t_chunk = time_ev(&mut || launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ni, &hi))?;
         let t_scan = time_ev(&mut || launch!(g, scan, (h, 4), 128, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut o_chunk, &ni, &hi))?;
-        let t_r = time_ev(&mut || launch!(g, rec, (h, 4), 32, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut s_rec, &mut o_rec, &ni, &hi))?;
+        let t_r = time_ev(&mut || launch!(g, rec, (h, 4), 32, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut s_rec, &mut o_rec, &ni, &hi, &hki))?;
         // pass: chunked is as close to the f64 reference as the recurrent kernel (both are bf16-output limited), finite
         let pass = e_oc.is_finite() && e_oc <= e_or * 1.5 + 1e-4 && e_sc <= e_sr * 3.0 + 1e-5;
         pass_all &= pass;
@@ -215,7 +216,7 @@ pub fn deltanet_test(label: &str) -> R {
     // every dn_scan slicing must give bit-identical output and state to the 4-slice kernel (columns are independent)
     {
         let t = 333usize;
-        let qkv: Vec<u16> = (0..t * 3 * h * 128).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let qkv: Vec<u16> = (0..t * rowlen).map(|_| to_bf16(gauss(&mut rng))).collect();
         let a: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
         let bt: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng))).collect();
         let (dqkv, da, db) = (g.stream.clone_htod(&qkv)?, g.stream.clone_htod(&a)?, g.stream.clone_htod(&bt)?);
@@ -224,7 +225,7 @@ pub fn deltanet_test(label: &str) -> R {
         let (mut dg, mut dbeta, mut dcum) = (mk(h * t)?, mk(h * t)?, mk(h * t)?);
         let (mut daq, mut dcl) = (mk(h * t.div_ceil(64) * 64 * 64)?, mk(h * t.div_ceil(64))?);
         let (ti, hi) = (t as i32, h as i32);
-        launch!(g, prep, (t, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ti, &hi)?;
+        launch!(g, prep, (t, h), 128, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut dq, &mut dk, &mut dv, &mut dg, &mut dbeta, &ti, &hi, &hki)?;
         launch!(g, chunk, (h, t.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ti, &hi)?;
         let mut base: Option<(Vec<u16>, Vec<f32>)> = None;
         for &(name, ns, thr) in crate::gpu::SCAN_VARIANTS {
@@ -251,7 +252,7 @@ pub fn deltanet_test(label: &str) -> R {
     }
     // fused conv+prep must be bit-identical to conv_silu followed by dn_prep_qkv, with a nonzero conv state
     {
-        let (t, cdim) = (200usize, 3 * h * 128);
+        let (t, cdim) = (200usize, rowlen);
         let raw: Vec<u16> = (0..t * cdim).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
         let stv: Vec<u16> = (0..cdim * 3).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
         let cw: Vec<f32> = (0..cdim * 4).map(|_| gauss(&mut rng) * 0.5).collect();
@@ -264,8 +265,8 @@ pub fn deltanet_test(label: &str) -> R {
         let (mut q2, mut k2, mut v2, mut g2, mut b2) = (mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t)?, mk(h * t)?);
         let (ti, ci, hi) = (t as i32, cdim as i32, h as i32);
         launch!(g, conv_k, (t * cdim / 256, 1), 256, 0; &draw, &dst, &dcw, &mut conv_out, &ti, &ci)?;
-        launch!(g, prep, (t, h), 128, 0; &conv_out, &da, &db, &d_alog, &d_dt, &mut q1, &mut k1, &mut v1, &mut g1, &mut b1, &ti, &hi)?;
-        launch!(g, conv_prep, (t, h), 128, 0; &draw, &dst, &dcw, &da, &db, &d_alog, &d_dt, &mut q2, &mut k2, &mut v2, &mut g2, &mut b2, &ti, &hi)?;
+        launch!(g, prep, (t, h), 128, 0; &conv_out, &da, &db, &d_alog, &d_dt, &mut q1, &mut k1, &mut v1, &mut g1, &mut b1, &ti, &hi, &hki)?;
+        launch!(g, conv_prep, (t, h), 128, 0; &draw, &dst, &dcw, &da, &db, &d_alog, &d_dt, &mut q2, &mut k2, &mut v2, &mut g2, &mut b2, &ti, &hi, &hki)?;
         let _ = &conv_state_k;
         g.stream.synchronize()?;
         let mut maxd = 0f32;
@@ -276,6 +277,19 @@ pub fn deltanet_test(label: &str) -> R {
         println!("fused conv+prep vs conv_silu + dn_prep_qkv: max |diff| = {maxd:e}");
         if maxd != 0.0 { pass_all = false; println!("FAIL: fused conv+prep differs"); }
         rows.push(json!({"fused_conv_prep_max_abs_diff": maxd}));
+    }
+    Ok(pass_all)
+}
+
+/// deltanet-test: the 0.8B and 2B layout (16 value heads over 16 key heads) and the 4B layout (32 value heads over 16 key heads,
+/// each key head shared by two value heads).
+pub fn deltanet_test(label: &str) -> R {
+    let g = Gpu::select()?;
+    let mut rows = Vec::new();
+    let mut pass_all = true;
+    for (h, hk, seed) in [(16usize, 16usize, 0xD1B54A32D192ED03u64), (32, 16, 0x4B42_0026_0000_0001)] {
+        println!("-- {h} value heads over {hk} key heads");
+        pass_all &= deltanet_case(&g, Rng(seed), h, hk, &mut rows)?;
     }
     let mut row = metrics::header(label, "deltanet-test", &g.info, &g.module_kind);
     row["shapes"] = Value::Array(rows);
@@ -506,13 +520,16 @@ pub fn kernel_info(label: &str) -> R {
     Ok(())
 }
 
-/// gemv-var: check every decode GEMV variant against the reference `gemv`, bit for bit, on shapes whose K matches the
-/// variant's KC (K = KC * 256). Each variant runs `reps` times. Any bit difference from `gemv`, or more than one output
-/// hash across reps, is reported (issue #52).
+/// gemv-var: check every decode GEMV variant against the reference `gemv`, bit for bit, on every decode shape of Qwen3.5-0.8B
+/// (N x K, from results/autotune.jsonl gemv_choices). Each variant runs `reps` times. Any bit difference from `gemv`, or more
+/// than one output hash across reps, fails the test (issue #52).
 pub fn gemv_var_test(reps: usize) -> R {
     use std::hash::Hasher;
     let g = Gpu::select()?;
-    let shapes = [(4096usize, 1024usize), (1024, 2048), (1024, 3584), (2048, 1024), (248320, 1024)];
+    // Qwen3.5 0.8B (first nine), then the 2B (hidden 2048) and 4B (hidden 2560) projections (N, K); K values without a variant
+    // are checked against the reference kernel only.
+    let shapes = [(248320usize, 1024usize), (3584, 1024), (1024, 3584), (6144, 1024), (2048, 1024), (16, 1024), (1024, 2048), (4096, 1024), (512, 1024),
+        (6144, 2048), (4096, 2048), (512, 2048), (2048, 2048), (6144, 2048), (2048, 6144), (8192, 2560), (4096, 2560), (1024, 2560), (9216, 2560), (2560, 4096), (2560, 9216), (32, 2560)];
     let mut bad = 0usize;
     for &(n, k) in &shapes {
         let mut rng = Rng(0x52_0001 ^ ((n as u64) << 20) ^ k as u64);
@@ -543,6 +560,7 @@ pub fn gemv_var_test(reps: usize) -> R {
         }
     }
     println!("gemv-var: {bad} variant(s) with mismatch");
+    if bad > 0 { return Err(format!("gemv-var: {bad} variant(s) with mismatch").into()); }
     Ok(())
 }
 

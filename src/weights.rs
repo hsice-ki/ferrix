@@ -10,24 +10,53 @@ impl Dtype {
 }
 
 #[derive(Debug, Clone)]
-pub struct TensorInfo { pub dtype: Dtype, pub shape: Vec<usize>, start: usize, end: usize }
+pub struct TensorInfo { pub dtype: Dtype, pub shape: Vec<usize>, start: usize, end: usize, shard: usize }
 
 impl TensorInfo {
     pub fn numel(&self) -> usize { self.shape.iter().product() }
 }
 
-pub struct Safetensors { mmap: Mmap, data_start: usize, pub tensors: BTreeMap<String, TensorInfo> }
+/// The weights of a model: one mapped file per shard (`(mmap, data_start)`), and every tensor with the shard it lives in.
+pub struct Safetensors { shards: Vec<(Mmap, usize)>, pub tensors: BTreeMap<String, TensorInfo> }
 
 type Err = Box<dyn std::error::Error>;
 
 impl Safetensors {
-    pub fn open(path: &Path) -> Result<Self, Err> {
+    /// The model's weights: `model.safetensors` when the folder has it, else every shard named in `model.safetensors.index.json`.
+    pub fn open_model_dir(dir: &Path) -> Result<Self, Err> {
+        let single = dir.join("model.safetensors");
+        if single.exists() { return Self::open_files(&[single]); }
+        let index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
+        let map = index["weight_map"].as_object().ok_or("model.safetensors.index.json: no weight_map")?;
+        let mut files: Vec<String> = map.values().filter_map(|v| v.as_str().map(String::from)).collect();
+        files.sort();
+        files.dedup();
+        Self::open_files(&files.iter().map(|f| dir.join(f)).collect::<Vec<_>>())
+    }
+
+    fn open_files(paths: &[std::path::PathBuf]) -> Result<Self, Err> {
+        let mut shards = Vec::new();
+        let mut tensors = BTreeMap::new();
+        for path in paths {
+            let (mmap, data_start, found) = Self::parse(path)?;
+            let shard = shards.len();
+            for (name, info) in found {
+                if tensors.contains_key(&name) { return Err(format!("{name} is in two shards").into()); }
+                tensors.insert(name, TensorInfo { shard, ..info });
+            }
+            shards.push((mmap, data_start));
+        }
+        Ok(Self { shards, tensors })
+    }
+
+    /// One safetensors file: its map, the start of its data, and its tensors (the caller sets the shard index).
+    fn parse(path: &Path) -> Result<(Mmap, usize, Vec<(String, TensorInfo)>), Err> {
         let mmap = unsafe { Mmap::map(&File::open(path)?)? };
         if mmap.len() < 8 { return Err("file shorter than header length field".into()); }
         let hlen = u64::from_le_bytes(mmap[..8].try_into()?) as usize;
         let data_start = 8usize.checked_add(hlen).filter(|&e| e <= mmap.len()).ok_or("header length exceeds file")?;
         let header: serde_json::Value = serde_json::from_slice(&mmap[8..data_start])?;
-        let mut tensors = BTreeMap::new();
+        let mut found = Vec::new();
         for (name, v) in header.as_object().ok_or("header not an object")? {
             if name == "__metadata__" { continue; }
             let dtype = match v["dtype"].as_str() {
@@ -37,17 +66,18 @@ impl Safetensors {
             let shape: Vec<usize> = v["shape"].as_array().ok_or("shape")?.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect();
             let off = v["data_offsets"].as_array().ok_or("data_offsets")?;
             let (start, end) = (off[0].as_u64().ok_or("offset")? as usize, off[1].as_u64().ok_or("offset")? as usize);
-            let info = TensorInfo { dtype, shape, start, end };
+            let info = TensorInfo { dtype, shape, start, end, shard: 0 };
             if end < start || data_start + end > mmap.len() || info.numel() * dtype.size() != end - start {
                 return Err(format!("{name}: offsets/shape inconsistent").into());
             }
-            tensors.insert(name.clone(), info);
+            found.push((name.clone(), info));
         }
-        Ok(Self { mmap, data_start, tensors })
+        Ok((mmap, data_start, found))
     }
 
     pub fn bytes(&self, name: &str) -> Option<&[u8]> {
         let t = self.tensors.get(name)?;
-        Some(&self.mmap[self.data_start + t.start..self.data_start + t.end])
+        let (mmap, data_start) = &self.shards[t.shard];
+        Some(&mmap[data_start + t.start..data_start + t.end])
     }
 }
