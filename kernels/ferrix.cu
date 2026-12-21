@@ -1092,6 +1092,13 @@ TC_VARIANT(tc_64x128x64_s3, 64, 128, 64, 3, 2, 2, false)
     }
 TC_VARIANT_H(tc_64x64x32_s4_h, 64, 64, 32, 4, 2, 2)
 TC_VARIANT_H(tc_64x128x32_s6_h, 64, 128, 32, 6, 2, 2)
+// Deep BN=64 stages for N=2048 shapes (only 32 CTAs: each needs more weight bytes in flight), TK=64 with 8 warps.
+TC_VARIANT(tc_64x64x32_s6, 64, 64, 32, 6, 2, 2, false)
+TC_VARIANT(tc_64x64x32_s8, 64, 64, 32, 8, 2, 2, false)
+TC_VARIANT(tc_64x64x64_s4, 64, 64, 64, 4, 2, 2, false)
+TC_VARIANT(tc_64x128x64_s3w8, 64, 128, 64, 3, 2, 4, false)
+TC_VARIANT_H(tc_64x64x32_s6_h, 64, 64, 32, 6, 2, 2)
+TC_VARIANT_H(tc_64x128x64_s3_h, 64, 128, 64, 3, 2, 2)
 // Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
 
@@ -1203,6 +1210,9 @@ DUAL_VARIANT(dual_128x64x32_s3, 128, 64, 32, 3, 2, 2)
 DUAL_VARIANT(dual_64x64x32_s4, 64, 64, 32, 4, 2, 2)
 DUAL_VARIANT(dual_64x64x32_s6, 64, 64, 32, 6, 2, 2)
 DUAL_VARIANT(dual_64x128x32_s3, 64, 128, 32, 3, 2, 4)
+DUAL_VARIANT(dual_64x64x32_s3, 64, 64, 32, 3, 2, 2)
+DUAL_VARIANT(dual_64x64x64_s3, 64, 64, 64, 3, 2, 2)
+DUAL_VARIANT(dual_64x128x64_s2, 64, 128, 64, 2, 2, 4)
 
 // y[i] = bf16(sum_z ws[z][i]) with the splits added in z order, two elements per thread (M*N is even).
 extern "C" __global__ void splitk_reduce(const float* __restrict__ ws, bf16* __restrict__ y, int M, int N, int splits) {
