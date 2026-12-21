@@ -93,12 +93,16 @@ pub const TC_VARIANTS: &[TcVariant] = &[
 ];
 
 /// Decode GEMV variants: kernel name, warps per block, rows per warp, K / 256 or 0. 0 means any K % 256 == 0 (K is a kernel
-/// argument); a nonzero kc would mean the kernel needs K == kc * 256. No entry is fixed-K now.
+/// argument); a nonzero kc means the kernel needs K == kc * 256 (the fixed-K `gv_*` candidates, fastest where they fit).
 /// The shared-memory `gemv` kernel (any K % 256 == 0) is variant 0 and the bit-exact reference for the others.
 pub const GEMV_VARIANTS: &[(&str, usize, usize, usize)] = &[
     ("gemv", 8, 1, 0),
     ("gvk_w8_r1_g8", 8, 1, 0), ("gvk_w8_r1_g12", 8, 1, 0), ("gvk_w8_r2_g8", 8, 2, 0), ("gvk_w8_r2_g12", 8, 2, 0),
     ("gvk_w4_r1_g8", 4, 1, 0), ("gvk_w4_r1_g12", 4, 1, 0), ("gvk_w4_r2_g8", 4, 2, 0), ("gvk_w16_r1_g8", 16, 1, 0),
+    ("gv_w8_r1_k4", 8, 1, 4), ("gv_w8_r2_k4", 8, 2, 4), ("gv_w4_r1_k4", 4, 1, 4), ("gv_w16_r1_k4", 16, 1, 4),
+    ("gv_w8_r1_k8", 8, 1, 8), ("gv_w8_r2_k8", 8, 2, 8), ("gv_w4_r1_k8", 4, 1, 8),
+    ("gv_w8_r1_k14", 8, 1, 14), ("gv_w4_r1_k14", 4, 1, 14),
+    ("gv_w8_r1_k10", 8, 1, 10), ("gv_w4_r1_k10", 4, 1, 10), ("gv_w8_r1_k16", 8, 1, 16), ("gv_w4_r1_k16", 4, 1, 16),
 ];
 
 /// dn_scan variants: kernel name, column slices per head, threads per block (4 x widest slice).

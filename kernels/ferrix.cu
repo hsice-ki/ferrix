@@ -1261,10 +1261,91 @@ SCAN_VARIANT(dn_scan_s8, 8)
 
 // ---- GEMV family for decode (t = 1): y[N] = W[N,K] x[K], bf16 in, fp32 accumulate ----
 // The v0 kernel (`gemv`) stages x in shared memory and syncs before streaming W, and each launch pays about 6.5 us of ramp,
-// prologue and drain on top of the DRAM time (nsys + Nsight, docs/FINDINGS.md F28). These variants read x straight from global
-// (no shared-memory staging or sync), issue the weight loads of a chunk group first, then convert and accumulate. One warp handles RPW rows;
+// prologue and drain on top of the DRAM time (nsys + Nsight, docs/FINDINGS.md F28). These variants keep x in registers as raw
+// bf16 chunks, issue ALL weight loads of a row group first, then convert and accumulate. One warp handles RPW rows;
 // lane l owns the 8-element chunks (j * 32 + l) * 8 for j < KC (K = KC * 256). The element-to-lane mapping and the
 // per-lane accumulation order are identical to `gemv`, so every variant is bit-identical to it.
+template <int WARPS, int RPW, int KC, bool F32 = false>
+__device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* __restrict__ W, void* __restrict__ y, int N) {
+    constexpr int K = KC * 256;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row0 = (blockIdx.x * WARPS + warp) * RPW;
+    if (row0 >= N) return;
+    uint4 wv[RPW][KC];
+#pragma unroll
+    for (int r = 0; r < RPW; r++)
+#pragma unroll
+        for (int j = 0; j < KC; j++) {
+            int n = min(row0 + r, N - 1);
+            wv[r][j] = __ldcs((const uint4*)(W + (size_t)n * K) + j * 32 + lane);  // streaming load: weights are read once
+        }
+    uint4 xv[KC];
+#pragma unroll
+    for (int j = 0; j < KC; j++) xv[j] = ((const uint4*)x)[j * 32 + lane];
+    float acc[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; r++) acc[r] = 0.f;
+#pragma unroll
+    for (int j = 0; j < KC; j++) {
+        const bf16* xe = (const bf16*)&xv[j];
+        float xf[8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) xf[e] = f(xe[e]);
+#pragma unroll
+        for (int r = 0; r < RPW; r++) {
+            const bf16* we = (const bf16*)&wv[r][j];
+#pragma unroll
+            for (int e = 0; e < 8; e++) acc[r] += f(we[e]) * xf[e];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; r++) {
+        float a = warp_sum(acc[r]);
+        if (lane == 0 && row0 + r < N) {
+            if constexpr (F32) ((float*)y)[row0 + r] = a; else ((bf16*)y)[row0 + r] = b(a);
+        }
+    }
+}
+#define GEMV_VARIANT(NAME, WARPS, RPW, KC)                                                                            \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+                                                                 bf16* __restrict__ y, int N, int K) {               \
+        gemv_t<WARPS, RPW, KC>(x, W, y, N);                                                                          \
+    }
+GEMV_VARIANT(gv_w8_r1_k4, 8, 1, 4)
+GEMV_VARIANT(gv_w8_r2_k4, 8, 2, 4)
+GEMV_VARIANT(gv_w4_r1_k4, 4, 1, 4)
+GEMV_VARIANT(gv_w16_r1_k4, 16, 1, 4)
+GEMV_VARIANT(gv_w8_r1_k8, 8, 1, 8)
+GEMV_VARIANT(gv_w8_r2_k8, 8, 2, 8)
+GEMV_VARIANT(gv_w4_r1_k8, 4, 1, 8)
+GEMV_VARIANT(gv_w8_r1_k14, 8, 1, 14)
+GEMV_VARIANT(gv_w4_r1_k14, 4, 1, 14)
+// Fixed-K variants (kc = K / 256 in GEMV_VARIANTS): x preloaded in registers, the fastest on the K values they cover. The generic
+// gemv_g variants above handle every other K, and autotune picks the faster one per shape.
+GEMV_VARIANT(gv_w8_r1_k10, 8, 1, 10)
+GEMV_VARIANT(gv_w4_r1_k10, 4, 1, 10)
+GEMV_VARIANT(gv_w8_r1_k16, 8, 1, 16)
+GEMV_VARIANT(gv_w4_r1_k16, 4, 1, 16)
+
+// fp32-output twins (name + "_f"): same loop and order, the final logits are not rounded to bf16.
+#define GEMV_VARIANT_F(NAME, WARPS, RPW, KC)                                                                          \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+                                                                     float* __restrict__ y, int N, int K) {          \
+        gemv_t<WARPS, RPW, KC, true>(x, W, y, N);                                                                    \
+    }
+GEMV_VARIANT_F(gv_w8_r1_k4, 8, 1, 4)
+GEMV_VARIANT_F(gv_w8_r2_k4, 8, 2, 4)
+GEMV_VARIANT_F(gv_w4_r1_k4, 4, 1, 4)
+GEMV_VARIANT_F(gv_w16_r1_k4, 16, 1, 4)
+GEMV_VARIANT_F(gv_w8_r1_k8, 8, 1, 8)
+GEMV_VARIANT_F(gv_w8_r2_k8, 8, 2, 8)
+GEMV_VARIANT_F(gv_w4_r1_k8, 4, 1, 8)
+GEMV_VARIANT_F(gv_w8_r1_k14, 8, 1, 14)
+GEMV_VARIANT_F(gv_w4_r1_k14, 4, 1, 14)
+GEMV_VARIANT_F(gv_w8_r1_k10, 8, 1, 10)
+GEMV_VARIANT_F(gv_w4_r1_k10, 4, 1, 10)
+GEMV_VARIANT_F(gv_w8_r1_k16, 8, 1, 16)
+GEMV_VARIANT_F(gv_w4_r1_k16, 4, 1, 16)
 // Any K % 256 == 0, read at runtime (KC = K / 256). Same element-to-lane mapping and the same per-lane accumulation order as `gemv`
 // (chunks j ascending, elements e ascending), so the output is bit-identical. Weights are loaded and consumed in groups of G chunks
 // and x is read per chunk, so KC uint4 chunks never have to be live at once; the last group may be partial (KC % G chunks).
