@@ -1265,8 +1265,8 @@ SCAN_VARIANT(dn_scan_s8, 8)
 // bf16 chunks, issue ALL weight loads of a row group first, then convert and accumulate. One warp handles RPW rows;
 // lane l owns the 8-element chunks (j * 32 + l) * 8 for j < KC (K = KC * 256). The element-to-lane mapping and the
 // per-lane accumulation order are identical to `gemv`, so every variant is bit-identical to it.
-template <int WARPS, int RPW, int KC>
-__device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* __restrict__ W, bf16* __restrict__ y, int N) {
+template <int WARPS, int RPW, int KC, bool F32 = false>
+__device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* __restrict__ W, void* __restrict__ y, int N) {
     constexpr int K = KC * 256;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row0 = (blockIdx.x * WARPS + warp) * RPW;
@@ -1301,7 +1301,9 @@ __device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* _
 #pragma unroll
     for (int r = 0; r < RPW; r++) {
         float a = warp_sum(acc[r]);
-        if (lane == 0 && row0 + r < N) y[row0 + r] = b(a);
+        if (lane == 0 && row0 + r < N) {
+            if constexpr (F32) ((float*)y)[row0 + r] = a; else ((bf16*)y)[row0 + r] = b(a);
+        }
     }
 }
 #define GEMV_VARIANT(NAME, WARPS, RPW, KC)                                                                            \
@@ -1324,6 +1326,26 @@ GEMV_VARIANT(gv_w8_r1_k10, 8, 1, 10)
 GEMV_VARIANT(gv_w4_r1_k10, 4, 1, 10)
 GEMV_VARIANT(gv_w8_r1_k16, 8, 1, 16)
 GEMV_VARIANT(gv_w4_r1_k16, 4, 1, 16)
+
+// fp32-output twins (name + "_f"): same loop and order, the final logits are not rounded to bf16.
+#define GEMV_VARIANT_F(NAME, WARPS, RPW, KC)                                                                          \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+                                                                     float* __restrict__ y, int N, int K) {          \
+        gemv_t<WARPS, RPW, KC, true>(x, W, y, N);                                                                    \
+    }
+GEMV_VARIANT_F(gv_w8_r1_k4, 8, 1, 4)
+GEMV_VARIANT_F(gv_w8_r2_k4, 8, 2, 4)
+GEMV_VARIANT_F(gv_w4_r1_k4, 4, 1, 4)
+GEMV_VARIANT_F(gv_w16_r1_k4, 16, 1, 4)
+GEMV_VARIANT_F(gv_w8_r1_k8, 8, 1, 8)
+GEMV_VARIANT_F(gv_w8_r2_k8, 8, 2, 8)
+GEMV_VARIANT_F(gv_w4_r1_k8, 4, 1, 8)
+GEMV_VARIANT_F(gv_w8_r1_k14, 8, 1, 14)
+GEMV_VARIANT_F(gv_w4_r1_k14, 4, 1, 14)
+GEMV_VARIANT_F(gv_w8_r1_k10, 8, 1, 10)
+GEMV_VARIANT_F(gv_w4_r1_k10, 4, 1, 10)
+GEMV_VARIANT_F(gv_w8_r1_k16, 8, 1, 16)
+GEMV_VARIANT_F(gv_w4_r1_k16, 4, 1, 16)
 
 // Fused residual add + RMSNorm (#41): h = bf16(h + x), then y = rmsnorm(h) with the same rounding and summation order as
 // `add` followed by `rmsnorm` (one block per row, 256 threads), so the result is bit-identical to the two-kernel path.
