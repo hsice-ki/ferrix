@@ -86,3 +86,54 @@ Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 
 ## Regression gate (`eval/regress.py`, issue #29)
 `python eval/regress.py <candidate_label> <baseline_label> [--tol 0.03]` compares prefill p50 ms and decode ms/token p50 of two bench rows. It exits 1 if the candidate is more than `tol` slower, and refuses rows from a dirty tree or with sanity warnings. Accuracy mode: `python eval/regress.py --acc <tag> <base_tag> [--acc-tol 0.10]` checks the 9 prompt rows; WORSE if rel L2 grows past tol or greedy prefix shrinks; CHANGED if the greedy prefix moves either way (review, #50). Tested on real rows: scan-b build 2839989 vs a81c411 flags p6 CHANGED (32 vs 6).
 Tests: same row vs itself passes; `--tol -0.5` fails (exit 1); unknown label fails; dirty row refused (`v8-B-new-p128`).
+
+## Baselines per model and card (2026-12-20)
+
+Measured on commit `ba46735` with `bench <model> --prompt-tokens P -n 128 --reps 3` (one warm-up per bench call). Each cell is the median of three bench calls. Cards: GeForce RTX 3050 8 GB (224 GB/s peak) and RTX 3060 12 GB (360 GB/s peak), both compute capability 8.6, driver 580.196.07, CUDA 12.9.
+
+Prefill is prompt tokens per second. Decode is generated tokens per second, measured after a prompt of the stated length.
+
+| Model | Card | Prefill 64 | Prefill 512 | Prefill 2048 | Prefill 8192 | Decode 64 | Decode 512 | Decode 2048 | Decode 8192 |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen3.5 0.8B | RTX 3050 | 4893 | 9527 | 10041 | 9040 | 121.3 | 120.5 | 119.6 | 114.0 |
+| Qwen3.5 0.8B | RTX 3060 | 6181 | 13149 | 13740 | 12387 | 180.1 | 178.2 | 177.2 | 168.6 |
+| Qwen3.5 2B | RTX 3050 | 2445 | 4529 | 4831 | 4611 | 51.1 | 50.9 | 50.8 | 49.8 |
+| Qwen3.5 2B | RTX 3060 | 3082 | 6069 | 6394 | 6035 | 79.0 | 78.6 | 78.3 | 76.5 |
+| Qwen3.5 4B | RTX 3050 | — | — | — | — | — | — | — | — |
+| Qwen3.5 4B | RTX 3060 | 1398 | 2480 | 2521 | 2361 | 35.2 | 35.0 | 34.9 | 34.1 |
+
+The 4B does not fit on the RTX 3050: its bf16 weights are 9.3 GB and the card has 8 GB.
+
+Latency, derived from the table:
+
+| Model | Card | Decode time per token (64-token prompt) | Time to first token, 2048-token prompt | Time to first token, 8192-token prompt |
+|---|---|---|---|---|
+| Qwen3.5 0.8B | RTX 3050 | 8.2 ms | 0.20 s | 0.91 s |
+| Qwen3.5 0.8B | RTX 3060 | 5.6 ms | 0.15 s | 0.66 s |
+| Qwen3.5 2B | RTX 3050 | 19.6 ms | 0.42 s | 1.78 s |
+| Qwen3.5 2B | RTX 3060 | 12.7 ms | 0.32 s | 1.36 s |
+| Qwen3.5 4B | RTX 3060 | 28.4 ms | 0.81 s | 3.47 s |
+
+Decode limit. Decode reads every weight once per token, so its ceiling is card bandwidth divided by bytes read per token (`decode.est_bytes_per_tok`, from the shapes):
+
+| Model | Bytes per token | Limit on RTX 3050 | Limit on RTX 3060 | Measured at 64 (3050 / 3060) | Share of limit (3050 / 3060) |
+|---|---|---|---|---|---|
+| Qwen3.5 0.8B | 1.54 GB | 145 tok/s | 233 tok/s | 121.3 / 180.1 | 84% / 77% |
+| Qwen3.5 2B | 3.87 GB | 58 tok/s | 93 tok/s | 51.1 / 79.0 | 88% / 85% |
+| Qwen3.5 4B | 8.63 GB | — | 42 tok/s | — / 35.2 | — / 84% |
+
+Prefill FLOP rate. Achieved TFLOP/s at a 512-token prompt is prefill tok/s times layer FLOPs per token (0.8B 1.035 GFLOP, 2B 2.85, 4B 7.36). This leaves out attention scores and the lm_head:
+
+| Model | RTX 3050 | RTX 3060 |
+|---|---|---|
+| Qwen3.5 0.8B | 9.9 TFLOP/s | 13.6 TFLOP/s |
+| Qwen3.5 2B | 12.9 TFLOP/s | 17.3 TFLOP/s |
+| Qwen3.5 4B | — | 18.3 TFLOP/s |
+
+Earlier `gemm-test` ceilings (not re-measured in this pass): 12.6 TFLOP/s on the RTX 3050 and 19.5 on the RTX 3060. The 2B on the RTX 3050 reaches 12.9, above its ceiling, so that ceiling is not a hard limit for these shapes. Re-measure it before quoting a percentage of peak for prefill.
+
+Caveats:
+
+- The decode limits use peak bandwidth, so 100% is not reachable. Shares of limit are estimates.
+- 0.8B on both cards matches the pre-change baseline (commit `df8c091`, same protocol) within 1.1% at every length. The largest gap is prefill at 64 tokens on the RTX 3050 (4893 against 4937). Decode is within 0.4%.
+- 2B and 4B were measured at 64 to 8192 prompt tokens. Their output checks cover only the nine suite prompts (up to 1060 tokens).
