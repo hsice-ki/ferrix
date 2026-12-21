@@ -131,9 +131,28 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg) -> Option<std::path::P
 }
 
 /// Fingerprint stored in a tuning cache file's first row (issue #36 guard), if present.
-fn cache_fingerprint(p: &Path) -> Option<String> {
+fn cache_fingerprint(p: &Path) -> Option<String> { cache_field(p, "fingerprint") }
+
+/// A string field of a tuning cache file's first row (the prefill "fingerprint", the "decode_fingerprint").
+fn cache_field(p: &Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(p).ok()?;
-    serde_json::from_str::<Value>(text.lines().next()?).ok()?["fingerprint"].as_str().map(String::from)
+    serde_json::from_str::<Value>(text.lines().next()?).ok()?[key].as_str().map(String::from)
+}
+
+/// Timed repeats per candidate in the tuners; the median of these is compared, candidates interleaved so clock drift hits all alike.
+const TUNE_REPS: usize = 7;
+/// A candidate replaces the default only if its median is at least 2% faster: run-to-run noise on one shape is about that size.
+const TUNE_MARGIN: f64 = 0.02;
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// Index of the fastest median, unless the default (an index into `meds`) is within TUNE_MARGIN of it: then the default stays.
+fn pick_stable(meds: &[f64], default: Option<usize>) -> usize {
+    let best = (0..meds.len()).min_by(|&x, &y| meds[x].total_cmp(&meds[y])).unwrap();
+    match default { Some(d) if d != best && meds[best] >= meds[d] * (1.0 - TUNE_MARGIN) => d, _ => best }
 }
 
 /// bf16 weight matrix [n, k] row-major, raw bits on device.
@@ -432,15 +451,17 @@ impl Engine {
         // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
         if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
             let stored = cache_fingerprint(p);
+            let stored_dec = cache_field(p, "decode_fingerprint");
             let chunk_in_file = self.load_tuning(&p.to_string_lossy())?;
             let now = format!("{:016x}", self.fingerprint()?);
+            let now_dec = format!("{:016x}", self.guard_decode_fingerprint()?);
             // a table without a chunk choice is stale: the chunk is replayed with the rest (unless pinned)
-            if stored.as_deref() == Some(now.as_str()) && (chunk_in_file || chunk.is_some()) {
+            if stored.as_deref() == Some(now.as_str()) && stored_dec.as_deref() == Some(now_dec.as_str()) && (chunk_in_file || chunk.is_some()) {
                 self.core.chunk = chunk.unwrap_or(self.core.chunk);
-                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} matches; delete it to re-tune)", p.display());
+                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} and decode fingerprint {now_dec} match; delete it to re-tune)", p.display());
                 return Ok(());
             }
-            eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}, chunk choice in file: {chunk_in_file}); re-tuning", p.display());
+            eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}; decode stored {stored_dec:?}, now {now_dec}; chunk choice in file: {chunk_in_file}); re-tuning", p.display());
             self.clear_tuning();
         }
         self.autotune()?;
@@ -452,8 +473,12 @@ impl Engine {
             let mut row = crate::metrics::header("cache", "autotune", &self.core.gpu.info, &self.core.gpu.module_kind);
             row["gemm_tuning"] = crate::tuning_json(self);
             row["fingerprint"] = Value::from(format!("{:016x}", self.fingerprint()?));
+            row["decode_fingerprint"] = Value::from(format!("{:016x}", self.guard_decode_fingerprint()?));
             if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
-            std::fs::write(&p, format!("{row}\n"))?;
+            // temp file in the same folder, then rename: a crash mid-write never leaves a truncated table at the cache path
+            let tmp = p.with_extension(format!("json.tmp{}", std::process::id()));
+            std::fs::write(&tmp, format!("{row}\n"))?;
+            if let Err(e) = std::fs::rename(&tmp, &p) { let _ = std::fs::remove_file(&tmp); return Err(e.into()); }
         }
         eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", self.core.tune.len(), self.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), self.core.tune_ms);
         Ok(())
@@ -491,6 +516,15 @@ impl Engine {
         for x in self.read_logits()? { h.write_u32(x.to_bits()); }
         self.reset()?;
         Ok(h.finish())
+    }
+
+    /// Decode fingerprint for the cache guard; 0 when the context is too short to run the four decode steps (autotune_gemv skips them too).
+    fn guard_decode_fingerprint(&mut self) -> R<u64> {
+        if self.core.max_ctx < 20 {
+            eprintln!("ferrix: max_ctx {} < 20: decode fingerprint skipped, the cache guard checks the prefill fingerprint only", self.core.max_ctx);
+            return Ok(0);
+        }
+        self.decode_fingerprint()
     }
 
     /// Hash of the logits of a 16-token prefill and four decode steps (issue #52). The decode steps run the GEMV picks.
@@ -594,28 +628,33 @@ impl Engine {
         for &(n, k) in &shapes {
             let w = ws.iter().find(|w| w.n == n && w.k == k).unwrap();
             for &bucket in TUNE_BUCKETS {
-                let mut best: Option<(usize, f64)> = None;
-                let mut cands: Vec<(&'static str, f64)> = Vec::new();
+                let run = |vi: usize, y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(c.k.tcv[vi].as_ref().unwrap(), &c.k.reduce, &TC_VARIANTS[vi], &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
+                let mut live: Vec<usize> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
-                    let Some(f) = &c.k.tcv[vi] else { continue };
-                    if !kpart_allowed(v) { continue; }
-                    let run = |y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(f, &c.k.reduce, v, &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
-                    if !run(&mut y)? { continue; } // warm-up; also skips shapes a tile cannot run
-                    let mut tmin = f64::MAX;
-                    for _ in 0..3 {
+                    if c.k.tcv[vi].is_none() || !kpart_allowed(v) { continue; }
+                    if run(vi, &mut y)? { live.push(vi); } // warm-up; also skips shapes a tile cannot run
+                }
+                // interleaved: each round times every candidate once; the median over rounds is compared
+                let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
+                for _ in 0..TUNE_REPS {
+                    for (ci, &vi) in live.iter().enumerate() {
                         let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                        run(&mut y)?;
+                        run(vi, &mut y)?;
                         let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                         b.synchronize()?;
-                        tmin = tmin.min(a.elapsed_ms(&b)? as f64);
+                        times[ci].push(a.elapsed_ms(&b)? as f64);
                     }
-                    cands.push((v.name, tmin));
-                    if best.map(|b| tmin < b.1).unwrap_or(true) { best = Some((vi, tmin)); }
                 }
-                let Some((mut vi, mut t)) = best else {
+                let meds: Vec<f64> = times.iter_mut().map(|t| median(t)).collect();
+                let cands: Vec<(&'static str, f64)> = live.iter().zip(&meds).map(|(&vi, &m)| (TC_VARIANTS[vi].name, m)).collect();
+                if live.is_empty() {
+                    eprintln!("autotune: no GEMM tile runs {n}x{k}@M{bucket}; using the reference tile {}", TC_VARIANTS[ridx].name);
                     tune.insert((n, k, bucket), ridx); // no candidate runs here: the reference tile does
                     continue;
-                };
+                }
+                // the reference tile is the default; another tile must beat it by TUNE_MARGIN
+                let bi = pick_stable(&meds, live.iter().position(|&vi| vi == ridx));
+                let (mut vi, t) = (live[bi], meds[bi]);
                 let mut fell_back = false;
                 if vi != ridx {
                     // The winner must give the reference's bits on the full output. Plain tiles do, and a split tile must match the
@@ -657,22 +696,28 @@ impl Engine {
         let t0 = Instant::now();
         let s = self.core.gpu.stream.clone();
         let probe: Vec<u32> = (0..CHUNK_PROBE as u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        let mut runs: Vec<(usize, f64, Vec<u32>)> = Vec::new();
-        for &c in CHUNK_CANDIDATES {
-            let mut best = f64::MAX;
-            for rep in 0..4 {
+        // round 0 is the warm-up (and the run whose logits are compared); rounds 1..=TUNE_REPS are timed, candidates interleaved
+        let mut times: Vec<Vec<f64>> = vec![Vec::new(); CHUNK_CANDIDATES.len()];
+        let mut bitsv: Vec<Vec<u32>> = vec![Vec::new(); CHUNK_CANDIDATES.len()];
+        for rep in 0..=TUNE_REPS {
+            for (ci, &c) in CHUNK_CANDIDATES.iter().enumerate() {
                 self.reset()?;
                 let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                 self.prefill_chunks(&probe, c)?;
                 let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                 b.synchronize()?;
-                if rep > 0 { best = best.min(a.elapsed_ms(&b)? as f64); }
+                if rep == 0 { bitsv[ci] = self.read_logits()?.iter().map(|x| x.to_bits()).collect(); } else { times[ci].push(a.elapsed_ms(&b)? as f64); }
             }
-            let bits: Vec<u32> = self.read_logits()?.iter().map(|x| x.to_bits()).collect();
-            runs.push((c, best, bits));
         }
+        let runs: Vec<(usize, f64, Vec<u32>)> = CHUNK_CANDIDATES.iter().zip(times.iter_mut().zip(bitsv)).map(|(&c, (t, bits))| (c, median(t), bits)).collect();
         let Some(reference) = runs.iter().find(|r| r.0 == CHUNK_REF).map(|r| r.2.clone()) else { return Err("CHUNK_REF is not a chunk candidate".into()); };
-        let chosen = runs.iter().filter(|r| r.2 == reference).min_by(|x, y| x.1.total_cmp(&y.1)).map(|r| r.0).unwrap_or(CHUNK_REF);
+        // CHUNK_REF is the default; another chunk must beat it by TUNE_MARGIN
+        let ok: Vec<&(usize, f64, Vec<u32>)> = runs.iter().filter(|r| r.2 == reference).collect();
+        let meds: Vec<f64> = ok.iter().map(|r| r.1).collect();
+        let chosen = if ok.is_empty() {
+            eprintln!("ferrix: no prefill chunk candidate reproduces the reference logits; using CHUNK_REF {CHUNK_REF}");
+            CHUNK_REF
+        } else { ok[pick_stable(&meds, ok.iter().position(|r| r.0 == CHUNK_REF))].0 };
         self.reset()?;
         self.core.chunk_detail = runs.iter().map(|r| (r.0, r.1, r.2 == reference)).collect();
         self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -708,23 +753,28 @@ impl Engine {
             let ti = bucket as i32;
             let mut cands: Vec<(&'static str, f64)> = Vec::new();
             let mut outs: Vec<Vec<u16>> = Vec::new();
-            for (vi, &(name, ns, thr)) in SCAN_VARIANTS.iter().enumerate() {
-                let mut run = |st: &mut CudaSlice<f32>, dn: &mut CudaSlice<u16>| -> R { launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, st, dn, &ti, &hi) };
+            let mut run = |vi: usize, st: &mut CudaSlice<f32>, dn: &mut CudaSlice<u16>| -> R { let (_, ns, thr) = SCAN_VARIANTS[vi]; launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, st, dn, &ti, &hi) };
+            for vi in 0..SCAN_VARIANTS.len() {
                 s.memset_zeros(&mut st)?;
-                run(&mut st, &mut b.dn)?; // warm-up, from zero state: this output is the one compared
+                run(vi, &mut st, &mut b.dn)?; // warm-up, from zero state: this output is the one compared
                 s.synchronize()?;
                 outs.push(s.clone_dtoh(&b.dn)?[..bucket * lh * LIN_DK].to_vec());
-                let mut tmin = f64::MAX;
-                for _ in 0..3 {
+            }
+            // interleaved: each round times every variant once; the median over rounds is compared
+            let mut times: Vec<Vec<f64>> = vec![Vec::new(); SCAN_VARIANTS.len()];
+            for _ in 0..TUNE_REPS {
+                for vi in 0..SCAN_VARIANTS.len() {
                     let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                    run(&mut st, &mut b.dn)?;
+                    run(vi, &mut st, &mut b.dn)?;
                     let e = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                     e.synchronize()?;
-                    tmin = tmin.min(a.elapsed_ms(&e)? as f64);
+                    times[vi].push(a.elapsed_ms(&e)? as f64);
                 }
-                cands.push((name, tmin));
             }
-            let mut vi = (0..cands.len()).min_by(|&x, &y| cands[x].1.partial_cmp(&cands[y].1).unwrap()).unwrap();
+            let meds: Vec<f64> = times.iter_mut().map(|t| median(t)).collect();
+            for (vi, &(name, _, _)) in SCAN_VARIANTS.iter().enumerate() { cands.push((name, meds[vi])); }
+            // the baseline slicing (variant 0) is the default; another must beat it by TUNE_MARGIN
+            let mut vi = pick_stable(&meds, Some(0));
             let mut fell_back = false;
             if outs[vi] != outs[0] { eprintln!("autotune: {} output differs from the baseline slicing at T={bucket}; using the baseline", cands[vi].0); vi = 0; fell_back = true; }
             pick.insert(bucket, vi);
