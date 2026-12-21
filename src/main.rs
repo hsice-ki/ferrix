@@ -260,7 +260,10 @@ fn bench(a: &[String]) -> R {
 
 /// The autotune table as JSON: per (N, K, M bucket) every candidate's time in ms and the pick.
 pub fn tuning_json(e: &Engine) -> Value {
+    let mut dual: Vec<(usize, usize)> = e.core.dual_pick.iter().map(|(b, v)| (*b, *v)).collect();
+    dual.sort();
     json!({"autotune_ms": e.core.tune_ms,
+        "dual_choices": dual.iter().map(|(b, v)| json!({"m_bucket": b, "chosen": crate::gpu::DUAL_VARIANTS[*v].name})).collect::<Vec<_>>(),
         "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "n": r.n, "k": r.k, "m_bucket": r.bucket,
             "chosen": r.chosen, "chosen_tflops": r.chosen_tflops, "fell_back_to_baseline": r.fell_back,
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),

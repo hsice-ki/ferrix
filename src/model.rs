@@ -16,7 +16,7 @@ pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024];
 /// Prefill chunk candidates (tokens per forward call), timed at load on a CHUNK_PROBE-token prompt (issue #81). Multiples of 64 only:
 /// the DeltaNet chunk blocks then start at the same absolute positions for every candidate, so the bits cannot depend on the chunk.
 pub const CHUNK_CANDIDATES: &[usize] = &[256, 512, 768, 1024];
-/// Fused gate+up+SwiGLU variant (index into DUAL_VARIANTS) used for prefill chunks; the first measurement build pins it.
+/// Fused gate+up+SwiGLU variant (index into DUAL_VARIANTS) for prefill buckets the autotune has no pick for.
 pub const DUAL_DEFAULT: usize = 0;
 /// Chunk used before the autotune, and its reference: a candidate is eligible only if its final logits match CHUNK_REF bit for bit.
 pub const CHUNK_REF: usize = 512;
@@ -236,6 +236,8 @@ pub struct Core {
     pub scan_pick: HashMap<usize, usize>,
     /// autotuned decode GEMV kernel per (N, K) (index into GEMV_VARIANTS; unlisted = 0)
     pub gemv_pick: HashMap<(usize, usize), usize>,
+    /// autotuned fused gate+up+SwiGLU tile per prompt-length bucket (index into DUAL_VARIANTS; unlisted = DUAL_DEFAULT)
+    pub dual_pick: HashMap<usize, usize>,
     pub gemv_detail: Vec<GemvRec>,
     pub scan_detail: Vec<ScanRec>,
     pub tune_detail: Vec<TuneRec>,
@@ -430,7 +432,7 @@ impl Engine {
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         let dec_len = dec_part_len(cfg.kv_heads);
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunk: CHUNK_REF, chunk_detail: Vec::new() };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunk: CHUNK_REF, chunk_detail: Vec::new() };
         let mut e = Self { core, b, st: sts };
         e.tune_at_load(chunk)?;
         Ok(e)
@@ -469,6 +471,7 @@ impl Engine {
             self.clear_tuning();
         }
         self.autotune()?;
+        self.autotune_dual()?;
         if self.core.use_chunked { self.autotune_scan()?; }
         self.autotune_gemv()?;
         self.core.chunk = match chunk { Some(c) => c, None => self.autotune_chunk()? };
@@ -550,7 +553,7 @@ impl Engine {
     fn clear_tuning(&mut self) {
         let c = &mut self.core;
         c.tune.clear(); c.tune_log.clear(); c.tune_detail.clear(); c.scan_pick.clear(); c.scan_detail.clear();
-        c.gemv_pick.clear(); c.gemv_detail.clear(); c.tune_ms = 0.0;
+        c.gemv_pick.clear(); c.gemv_detail.clear(); c.dual_pick.clear(); c.tune_ms = 0.0;
     }
 
     /// Replay a recorded tuning table (a `kind: autotune` row of results/autotune.jsonl for this GPU) instead of timing anything.
@@ -593,6 +596,12 @@ impl Engine {
         self.core.tune_log = log;
         self.core.tune_detail = detail;
         self.core.scan_pick = scan;
+        let mut dual = HashMap::new();
+        for c in row["gemm_tuning"]["dual_choices"].as_array().into_iter().flatten() {
+            let name = c["chosen"].as_str().unwrap_or("");
+            if let Some(vi) = DUAL_VARIANTS.iter().position(|v| v.name == name) { dual.insert(c["m_bucket"].as_u64().unwrap_or(0) as usize, vi); }
+        }
+        self.core.dual_pick = dual;
         let chunk = row["gemm_tuning"]["prefill_chunk"]["chosen"].as_u64().map(|c| c as usize);
         if let Some(c) = chunk {
             if c == 0 || c % 64 != 0 || c > TMAX { return Err(format!("{path}: prefill chunk {c} is not a multiple of 64 up to {TMAX}").into()); }
@@ -684,6 +693,63 @@ impl Engine {
         self.core.tune_log = log;
         self.core.tune_detail = detail;
         self.core.tune_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Fused gate+up+SwiGLU tile per prompt-length bucket (t >= 16). Only dual tiles compete: they all sum K in one order, so every
+    /// pick gives the same bits. The unfused path rounds gate and silu(gate) to bf16 first, so it is not a candidate here.
+    fn autotune_dual(&mut self) -> R {
+        let t0 = Instant::now();
+        let c = &self.core;
+        let s = c.gpu.stream.clone();
+        let (n, k) = (c.cfg.inter, c.cfg.hidden);
+        let (gate, up) = (&c.layers[0].gate, &c.layers[0].up);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        // uniform [-1, 1) as bf16 bits (f32 bits >> 16), as in autotune
+        let xs: Vec<u16> = (0..TMAX * k).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
+        let x = s.clone_htod(&xs)?;
+        let mut y = s.alloc_zeros::<u16>(TMAX * n)?;
+        let mut yref = s.alloc_zeros::<u16>(TMAX * n)?;
+        let live: Vec<usize> = (0..DUAL_VARIANTS.len()).filter(|&vi| c.k.dual[vi].is_some()).collect();
+        let mut pick = HashMap::new();
+        let mut log = Vec::new();
+        if live.is_empty() { self.core.dual_pick = pick; return Ok(()); }
+        // the default tile is the reference: another tile must beat it by TUNE_MARGIN and give its bits
+        let rpos = live.iter().position(|&vi| vi == DUAL_DEFAULT).unwrap_or(0);
+        let ridx = live[rpos];
+        for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b >= 16) {
+            let run = |vi: usize, y: &mut CudaSlice<u16>| -> R<()> { c.gpu.launch_dual(c.k.dual[vi].as_ref().unwrap(), &DUAL_VARIANTS[vi], &x, &gate.buf, &up.buf, y, bucket, n, k) };
+            for &vi in &live { run(vi, &mut y)?; } // warm-up
+            // interleaved: each round times every candidate once; the median over rounds is compared
+            let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
+            for _ in 0..TUNE_REPS {
+                for (ci, &vi) in live.iter().enumerate() {
+                    let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    run(vi, &mut y)?;
+                    let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    b.synchronize()?;
+                    times[ci].push(a.elapsed_ms(&b)? as f64);
+                }
+            }
+            let meds: Vec<f64> = times.iter_mut().map(|t| median(t)).collect();
+            let bi = pick_stable(&meds, Some(rpos));
+            let mut vi = live[bi];
+            if vi != ridx {
+                run(ridx, &mut yref)?;
+                run(vi, &mut y)?;
+                s.synchronize()?;
+                let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
+                if a[..bucket * n] != r[..bucket * n] {
+                    eprintln!("autotune: {} is not bit-identical to {} on dual {n}x{k}@{bucket}; using {}", DUAL_VARIANTS[vi].name, DUAL_VARIANTS[ridx].name, DUAL_VARIANTS[ridx].name);
+                    vi = ridx;
+                }
+            }
+            pick.insert(bucket, vi);
+            log.push((format!("dual {n}x{k}@M{bucket}"), format!("{} ({:.3} ms)", DUAL_VARIANTS[vi].name, meds[bi])));
+        }
+        self.core.dual_pick = pick;
+        self.core.tune_log.extend(log);
+        self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
 
@@ -1019,11 +1085,12 @@ impl Core {
     /// Fused gate+up+SwiGLU for a prefill chunk (t >= 16 on tensor cores). Returns false when the caller must run the unfused
     /// gate, up and swiglu kernels (decode, short chunks, no tensor cores, or no fused variant fits this GPU).
     fn gate_up_fused(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
-        let Some(f) = self.k.dual.get(DUAL_DEFAULT).and_then(|f| f.as_ref()) else { return Ok(false) };
         if !self.use_tc || t < 16 || gate.k % 32 != 0 || gate.n % 2 != 0 { return Ok(false); }
+        let vi = self.dual_pick.get(&m_bucket(t)).copied().unwrap_or(DUAL_DEFAULT);
+        let Some(f) = self.k.dual.get(vi).and_then(|f| f.as_ref()) else { return Ok(false) };
         let bytes = (2 * gate.n * gate.k * 2 + t * gate.k * 2 + t * gate.n * 2) as u64;
         let flops = (4 * t * gate.n * gate.k) as u64;
-        self.prof.timed(&self.gpu, "mlp.gate_up_swiglu", bytes, flops, || self.gpu.launch_dual(f, &DUAL_VARIANTS[DUAL_DEFAULT], x, &gate.buf, &up.buf, y, t, gate.n, gate.k))?;
+        self.prof.timed(&self.gpu, "mlp.gate_up_swiglu", bytes, flops, || self.gpu.launch_dual(f, &DUAL_VARIANTS[vi], x, &gate.buf, &up.buf, y, t, gate.n, gate.k))?;
         Ok(true)
     }
 
