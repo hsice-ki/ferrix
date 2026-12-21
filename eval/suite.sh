@@ -273,10 +273,11 @@ PY
   cat "$OUT/accuracy.txt" >> "$SUMMARY"
   ACC=$(grep '^RESULT greedy_bf16' "$OUT/accuracy.txt" || true)
   ABASE=$(echo "$ACC" | sed -n 's/.*greedy_bf16_base=\([0-9]*\).*/\1/p'); ACAND=$(echo "$ACC" | sed -n 's/.*greedy_bf16_cand=\([0-9]*\).*/\1/p')
+  accv(){ echo "$ACC" | sed -n "s/.*$1=\([0-9.]*\).*/\1/p"; }; FB=$(accv greedy_fp32_base); FC=$(accv greedy_fp32_cand); RB=$(accv relL2_base); RC=$(accv relL2_cand)
   if [ -z "$ACC" ]; then verdict FAIL "accuracy: no result (see accuracy.txt)"
-  elif [ "${ACAND:-0}" -lt "${ABASE:-0}" ] && [ $ALLOW = 0 ]; then verdict FAIL "accuracy: greedy agreement with HF bf16 fell from $ABASE to $ACAND tokens ($ACC)"
-  elif [ "${ACAND:-0}" -lt "${ABASE:-0}" ]; then verdict PASS "accuracy: greedy agreement with HF bf16 fell from $ABASE to $ACAND, reported only ($ACC)"
-  else verdict PASS "accuracy: greedy agreement with HF bf16 $ACAND (base $ABASE) ($ACC)"; fi
+  elif [ "${FC:-0}" -lt "${FB:-0}" ] && [ $ALLOW = 0 ]; then verdict FAIL "accuracy: greedy agreement with HF fp32 fell from $FB to $FC tokens ($ACC)"
+  elif awk "BEGIN{exit !(${RC:-1} > ${RB:-0} * 1.03)}" && [ $ALLOW = 0 ]; then verdict FAIL "accuracy: mean logit error against HF fp32 rose from $RB to $RC ($ACC)"
+  else verdict PASS "accuracy vs HF fp32: greedy $FC (base $FB), mean logit error $RC (base $RB); agreement with HF bf16 $ACAND (base $ABASE) is reported only ($ACC)"; fi
 
   if [ $SPEED = 1 ]; then
     say "== speed vs base (bench 64, 1024, 4096 tokens; base, candidate, base; tolerance 3%)"
