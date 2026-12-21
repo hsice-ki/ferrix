@@ -849,6 +849,49 @@ __global__ void gated_rmsnorm(const bf16* x, const bf16* z, const float* w, bf16
     }
 }
 
+// Final logits in fp32: y[N] = W[N,K] * x[K], same loop as `gemv` but the result is not rounded to bf16, so two close
+// logits are not forced into an exact tie. One warp per row. Dynamic smem: K floats. K % 8 == 0.
+__global__ void lm_head_f32(const bf16* x, const bf16* W, float* y, int N, int K) {
+    extern __shared__ float xs[];
+    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i] = f(x[i]);
+    __syncthreads();
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int n = blockIdx.x * 8 + warp;
+    if (n >= N) return;
+    const uint4* wr = (const uint4*)(W + (size_t)n * K);
+    float acc = 0.f;
+#pragma unroll 4
+    for (int i = lane; i < K / 8; i += 32) {
+        uint4 u = wr[i];
+        const bf16* e = (const bf16*)&u;
+        const float* xp = xs + i * 8;
+#pragma unroll
+        for (int j = 0; j < 8; j++) acc += f(e[j]) * xp[j];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[n] = acc;
+}
+
+// Greedy token on fp32 logits = lowest index of the max. Single block of 1024 threads.
+__global__ void argmax_f32(const float* x, int n, int* out) {
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    int tid = threadIdx.x;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = tid; i < n; i += 1024) { float v = x[i]; if (v > bv) { bv = v; bi = i; } }
+    sv[tid] = bv; si[tid] = bi;
+    __syncthreads();
+    for (int s = 512; s > 0; s >>= 1) {
+        if (tid < s) {
+            float ov = sv[tid + s]; int oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) { sv[tid] = ov; si[tid] = oi; }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *out = si[0];
+}
+
 // Greedy token = lowest index of the max. Single block of 1024 threads.
 __global__ void argmax_bf16(const bf16* x, int n, int* out) {
     __shared__ float sv[1024];

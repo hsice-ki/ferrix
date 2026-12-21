@@ -172,7 +172,7 @@ struct Kern {
     reduce: CudaFunction,
     /// decode GEMV variants, index = position in GEMV_VARIANTS (0 = shared-memory reference kernel `gemv`)
     gemv_v: Vec<CudaFunction>,
-    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction,
+    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction, lm_head: CudaFunction,
 }
 
 struct Bufs {
@@ -184,7 +184,7 @@ struct Bufs {
     // chunked DeltaNet scratch (fp32): q, k, v, u, w [H][TMAX][128]; g, beta, cum [H][TMAX]; Aq [H][chunks][64][64]; clast [H][chunks]
     dq: CudaSlice<f32>, dk: CudaSlice<f32>, dv: CudaSlice<f32>, du: CudaSlice<f32>, dw: CudaSlice<f32>,
     dg: CudaSlice<f32>, dbeta: CudaSlice<f32>, dcum: CudaSlice<f32>, daq: CudaSlice<f32>, dcl: CudaSlice<f32>,
-    last: CudaSlice<u16>, last_n: CudaSlice<u16>, logits: CudaSlice<u16>, next: CudaSlice<i32>,
+    last: CudaSlice<u16>, last_n: CudaSlice<u16>, logits: CudaSlice<f32>, next: CudaSlice<i32>,
 }
 
 pub struct Core {
@@ -364,7 +364,7 @@ impl Engine {
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
-            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, reduce: g.func("splitk_reduce")?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_bf16")?,
+            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, reduce: g.func("splitk_reduce")?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, lm_head: g.func("lm_head_f32")?,
         };
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
@@ -390,7 +390,7 @@ impl Engine {
             du: s.alloc_zeros::<f32>(lh * TMAX * LIN_DK)?, dw: s.alloc_zeros::<f32>(lh * TMAX * LIN_DK)?,
             dg: s.alloc_zeros::<f32>(lh * TMAX)?, dbeta: s.alloc_zeros::<f32>(lh * TMAX)?, dcum: s.alloc_zeros::<f32>(lh * TMAX)?,
             daq: s.alloc_zeros::<f32>(lh * TMAX * 64)?, dcl: s.alloc_zeros::<f32>(lh * (TMAX / 64))?,
-            last: z(hd)?, last_n: z(hd)?, logits: z(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
+            last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
         };
         let sts = (0..cfg.layers)
             .map(|i| -> R<LState> {
@@ -830,7 +830,7 @@ impl Engine {
 
     pub fn read_logits(&self) -> R<Vec<f32>> {
         self.core.gpu.stream.synchronize()?;
-        Ok(self.core.gpu.read_verified("logits", &self.b.logits)?.into_iter().map(|u| f32::from_bits((u as u32) << 16)).collect())
+        self.core.gpu.read_verified("logits", &self.b.logits)
     }
 
     pub fn take_prof(&self) -> R<BTreeMap<&'static str, Agg>> { self.core.prof.drain() }
@@ -942,9 +942,10 @@ impl Engine {
         if logits {
             c.gpu.copy_row_verified(&b.h, (t - 1) * hd, hd, &mut b.last)?;
             c.rmsnorm("norm.final", &b.last, hd, &mut b.last_n, hd, &c.final_norm, 1, hd)?;
-            c.gemm("lm_head", &b.last_n, &c.embed, &mut b.logits, 1)?;
-            let nv = c.cfg.vocab as i32;
-            c.prof.timed(&c.gpu, "argmax", (c.cfg.vocab * 2) as u64, 0, || launch!(c.gpu, c.k.argmax, (1, 1), 1024, 0; &b.logits, &nv, &mut b.next))?;
+            // fp32 logits (not rounded to bf16): the tied embedding read once, one warp per vocab row.
+            let (nv, kv) = (c.cfg.vocab as i32, c.embed.k as i32);
+            c.prof.timed(&c.gpu, "lm_head", (c.embed.n * c.embed.k * 2) as u64, (2 * c.embed.n * c.embed.k) as u64, || launch!(c.gpu, c.k.lm_head, (div_ceil(c.embed.n, 8), 1), 256, c.embed.k * 4; &b.last_n, &c.embed.buf, &mut b.logits, &nv, &kv))?;
+            c.prof.timed(&c.gpu, "argmax", (c.cfg.vocab * 4) as u64, 0, || launch!(c.gpu, c.k.argmax, (1, 1), 1024, 0; &b.logits, &nv, &mut b.next))?;
         }
         Ok(())
     }
