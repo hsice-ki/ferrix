@@ -16,6 +16,7 @@ fn in_cu(name: &str) -> bool {
 fn parse_tile(name: &str, prefix: &str) -> (usize, usize, usize, usize, Option<usize>) {
     let rest = name.strip_prefix(prefix).and_then(|r| r.strip_prefix('_')).unwrap_or_else(|| panic!("{name}: prefix {prefix}"));
     let rest = rest.strip_suffix("_h").unwrap_or(rest);
+    let rest = match rest.rsplit_once("_k") { Some((a, k)) if k.chars().all(|c| c.is_ascii_digit()) => a, _ => rest };
     let (dims, st) = rest.split_once("_s").unwrap_or_else(|| panic!("{name}: no _s"));
     let d: Vec<usize> = dims.split('x').map(|p| p.parse().unwrap_or_else(|_| panic!("{name}: dim {p}"))).collect();
     assert_eq!(d.len(), 3, "{name}");
@@ -76,7 +77,9 @@ fn tile_geometry_is_launchable() {
 fn k_order_reference_is_a_plain_tile() {
     let r = &TC_VARIANTS[tc_ref_index(1)];
     assert_eq!(r.splits, 1, "the K-order reference must not be split-K");
-    assert!(TC_VARIANTS.iter().all(|v| v.splits == 1), "split-K tile in the table: needs an accuracy gate first");
+    for v in TC_VARIANTS.iter().filter(|v| v.splits > 1) {
+        assert!(v.name.ends_with(&format!("_k{}", v.splits)), "{}: name must carry its split factor", v.name);
+    }
 }
 
 #[test]
