@@ -166,7 +166,7 @@ pub struct W {
 }
 
 enum Mixer {
-    Linear { qkv: W, z: W, b: W, a: W, ab: W, conv_w: CudaSlice<f32>, a_log: CudaSlice<f32>, dt_bias: CudaSlice<f32>, norm_w: CudaSlice<f32>, out: W },
+    Linear { qkv: W, z: W, ab: W, conv_w: CudaSlice<f32>, a_log: CudaSlice<f32>, dt_bias: CudaSlice<f32>, norm_w: CudaSlice<f32>, out: W },
     Attn { q: W, k: W, v: W, o: W, q_norm: CudaSlice<f32>, k_norm: CudaSlice<f32> },
 }
 
@@ -361,8 +361,6 @@ impl Engine {
                 Mixer::Linear {
                     qkv: w(&format!("{l}linear_attn.in_proj_qkv.weight"), cd, hd)?,
                     z: w(&format!("{l}linear_attn.in_proj_z.weight"), vd, hd)?,
-                    b: w(&format!("{l}linear_attn.in_proj_b.weight"), lh, hd)?,
-                    a: w(&format!("{l}linear_attn.in_proj_a.weight"), lh, hd)?,
                     ab: cat(&format!("{l}linear_attn.in_proj_a.weight"), &format!("{l}linear_attn.in_proj_b.weight"), lh, hd)?,
                     conv_w: f(&format!("{l}linear_attn.conv1d.weight"))?,
                     a_log: f(&format!("{l}linear_attn.A_log"))?,
@@ -926,7 +924,7 @@ impl Engine {
         for l in &c.layers {
             ws.extend([&l.gate, &l.up, &l.down]);
             match &l.mixer {
-                Mixer::Linear { qkv, z, b, a, out, .. } => ws.extend([qkv, z, b, a, out]),
+                Mixer::Linear { qkv, z, ab, out, .. } => ws.extend([qkv, z, ab, out]),
                 Mixer::Attn { q, k, v, o, .. } => ws.extend([q, k, v, o]),
             }
         }
@@ -1070,18 +1068,14 @@ impl Engine {
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
             if li == 0 { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &l.in_norm, t, hd)?; }
             match (&l.mixer, ls) {
-                (Mixer::Linear { qkv, z, b: wb, a: wa, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
+                (Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
                     let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
                     c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
                     c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
-                    if t == 1 {
-                        c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
-                        c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
-                    } else {
-                        // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts), then split
-                        c.gemm("lin.in_ab", &b.xn, ab, &mut b.ab, t)?;
-                        c.split_ab(&b.ab, &mut b.a, &mut b.bb, t, lh)?;
-                    }
+                    // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts)
+                    c.gemm("lin.in_ab", &b.xn, ab, &mut b.ab, t)?;
+                    // at t == 1 the output row is [a | b], so the two halves are read in place; longer chunks are split
+                    if t > 1 { c.split_ab(&b.ab, &mut b.a, &mut b.bb, t, lh)?; }
                     let (ti, ci, hi, hki) = (t as i32, cd as i32, lh as i32, c.cfg.lin_k_heads as i32);
                     let chunked = t > 1 && c.use_chunked;
                     if chunked {
@@ -1104,7 +1098,8 @@ impl Engine {
                         let (_, ns, thr) = SCAN_VARIANTS[vi];
                         c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
                     } else {
-                        c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &b.a, &b.bb, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
+                        let (av, bv) = if t == 1 { (b.ab.slice(0..lh), b.ab.slice(lh..2 * lh)) } else { (b.a.slice(0..t * lh), b.bb.slice(0..t * lh)) };
+                        c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
                     }
                     let rows = (t * lh) as i64;
                     let eps = c.cfg.eps;
