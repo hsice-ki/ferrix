@@ -1514,6 +1514,54 @@ GEMV_VARIANT(gv_w4_r1_k10, 4, 1, 10)
 GEMV_VARIANT(gv_w8_r1_k16, 8, 1, 16)
 GEMV_VARIANT(gv_w4_r1_k16, 4, 1, 16)
 
+// Decode MLP: gate and up GEMVs and SwiGLU in one launch. One warp computes row n of both matrices with the accumulation order
+// of gemv_t above, rounds each to bf16 as the separate GEMV outputs were, then applies the same SwiGLU as `swiglu`: bit-identical
+// to gemv(gate), gemv(up), swiglu.
+template <int WARPS, int KC>
+__device__ __forceinline__ void gemv_swiglu_t(const bf16* __restrict__ x, const bf16* __restrict__ Wg, const bf16* __restrict__ Wu, bf16* __restrict__ y, int N) {
+    constexpr int K = KC * 256;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row = blockIdx.x * WARPS + warp;
+    if (row >= N) return;
+    uint4 wg[KC], wu[KC];
+#pragma unroll
+    for (int j = 0; j < KC; j++) {
+        wg[j] = __ldcs((const uint4*)(Wg + (size_t)row * K) + j * 32 + lane);
+        wu[j] = __ldcs((const uint4*)(Wu + (size_t)row * K) + j * 32 + lane);
+    }
+    uint4 xv[KC];
+#pragma unroll
+    for (int j = 0; j < KC; j++) xv[j] = ((const uint4*)x)[j * 32 + lane];
+    float ag = 0.f, au = 0.f;
+#pragma unroll
+    for (int j = 0; j < KC; j++) {
+        const bf16* xe = (const bf16*)&xv[j];
+        float xf[8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) xf[e] = f(xe[e]);
+        const bf16* ge = (const bf16*)&wg[j];
+        const bf16* ue = (const bf16*)&wu[j];
+#pragma unroll
+        for (int e = 0; e < 8; e++) ag += f(ge[e]) * xf[e];
+#pragma unroll
+        for (int e = 0; e < 8; e++) au += f(ue[e]) * xf[e];
+    }
+    ag = warp_sum(ag);
+    au = warp_sum(au);
+    if (lane == 0) {
+        float gv = rb(ag);
+        y[row] = b(rb(gv / (1.f + expf(-gv))) * rb(au));
+    }
+}
+#define GEMV_SWIGLU(NAME, WARPS, KC)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const bf16* __restrict__ x, const bf16* __restrict__ Wg, \
+                                                                 const bf16* __restrict__ Wu, bf16* __restrict__ y, int N) { \
+        gemv_swiglu_t<WARPS, KC>(x, Wg, Wu, y, N);                                                                   \
+    }
+GEMV_SWIGLU(gvs_w8_k4, 8, 4)
+GEMV_SWIGLU(gvs_w8_k8, 8, 8)
+GEMV_SWIGLU(gvs_w8_k10, 8, 10)
+
 // fp32-output twins (name + "_f"): same loop and order, the final logits are not rounded to bf16.
 #define GEMV_VARIANT_F(NAME, WARPS, RPW, KC)                                                                          \
     extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const bf16* __restrict__ x, const bf16* __restrict__ W, \
