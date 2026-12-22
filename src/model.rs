@@ -188,7 +188,7 @@ struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
     attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction,
     sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemm_tc: CudaFunction, gemv: CudaFunction,
-    conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction,
+    conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
     tcv: Vec<Option<CudaFunction>>,
     /// fused gate+up+SwiGLU variants (index = position in DUAL_VARIANTS; None if it does not fit this GPU)
@@ -401,7 +401,7 @@ impl Engine {
             embed: g.func("embed_f32")?, rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
-            gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
+            gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
             deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
         };
         if gpu.tc_capable() {
@@ -1087,11 +1087,14 @@ impl Engine {
                     if chunked {
                         // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
                         c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
+                    } else if t == 1 {
+                        // decode: the conv and the state roll in one launch (bit-identical to conv_silu + conv_state)
+                        c.prof.timed(&c.gpu, "lin.conv", (cd * 12) as u64, (cd * 8) as u64, || launch!(c.gpu, c.k.conv_step, (div_ceil(cd, 256), 1), 256, 0; &b.qkv, &mut *conv, conv_w, &mut b.conv, &ci))?;
                     } else {
                         let blocks = div_ceil(t * cd, 256).min(4096);
                         c.prof.timed(&c.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.conv_silu, (blocks, 1), 256, 0; &b.qkv, &*conv, conv_w, &mut b.conv, &ti, &ci))?;
                     }
-                    c.prof.timed(&c.gpu, "lin.conv_state", (cd * 12) as u64, 0, || launch!(c.gpu, c.k.conv_state, (div_ceil(cd, 128), 1), 128, 0; &b.qkv, &mut *conv, &ti, &ci))?;
+                    if t > 1 { c.prof.timed(&c.gpu, "lin.conv_state", (cd * 12) as u64, 0, || launch!(c.gpu, c.k.conv_state, (div_ceil(cd, 128), 1), 128, 0; &b.qkv, &mut *conv, &ti, &ci))?; }
                     let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
                     if chunked {
                         let nch = div_ceil(t, 64);
