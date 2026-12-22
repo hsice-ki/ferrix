@@ -570,7 +570,7 @@ impl Engine {
         if !self.use_graph { return Ok(()); }
         use std::hash::Hasher;
         let toks: Vec<u32> = (0..262u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        let mut run = |e: &mut Self, graph: bool| -> R<Vec<u64>> {
+        let run = |e: &mut Self, graph: bool| -> R<Vec<u64>> {
             e.reset()?;
             e.forward(&toks[..250], 0, false, None)?;
             let mut hs = Vec::new();
