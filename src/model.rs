@@ -44,6 +44,23 @@ pub const DEC_MAX_SPLITS: usize = 64;
 pub const DEC_PART: usize = 258;
 /// Static shared memory of the simple attention kernel (red[32] + qs[256] floats), on top of its per-key scores.
 pub const ATTN_STATIC_SMEM: usize = 1152;
+/// Most keys the simple attention kernel scores when the flash kernel is there to take over: 4 bytes per key plus ATTN_STATIC_SMEM fill the
+/// 99 KB of shared memory a block may use on sm_86. One number for every card, so a prompt gives the same bits everywhere (#31).
+pub const ATTN_SIMPLE_KEYS: usize = 25_056;
+/// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
+const VRAM_RESERVE: usize = 256 << 20;
+/// Tokens of context to allocate: `want`, or for None the model's full context cut to what `free` bytes hold with VRAM_RESERVE kept back.
+/// `kv_bytes` is the KV cache of one token; `smem_keys` bounds the context where the flash attention kernel is not used.
+pub fn pick_ctx(want: Option<usize>, max_pos: usize, kv_bytes: usize, free: usize, smem_keys: usize) -> Result<usize, String> {
+    let fit = free.saturating_sub(VRAM_RESERVE) / kv_bytes;
+    match want {
+        None => Ok(max_pos.min(fit).min(smem_keys)),
+        Some(n) if n > max_pos => Err(format!("context {n}: this model supports at most {max_pos} tokens")),
+        Some(n) if n > smem_keys => Err(format!("context {n}: without the flash attention kernel this card can score at most {smem_keys} keys (#31)")),
+        Some(n) if n > fit => Err(format!("context {n} needs {} MiB of KV cache; {fit} tokens fit in this card's free memory", (n * kv_bytes) >> 20)),
+        Some(n) => Ok(n),
+    }
+}
 /// Split-KV decode: splits for a context of `ctx` keys (one per DEC_SPLIT_KEYS, at most DEC_MAX_SPLITS).
 pub fn dec_splits(ctx: usize) -> usize { ctx.div_ceil(DEC_SPLIT_KEYS).min(DEC_MAX_SPLITS) }
 /// Floats in the split-KV partial buffer: one {m, l, acc[DEC_PART - 2]} per split and query head, for `kv_heads` KV heads.
@@ -67,6 +84,8 @@ pub struct Cfg {
     pub lin_k_heads: usize,
     pub conv_k: usize,
     pub eos: u32,
+    /// longest context the model was trained for (config.json, max_position_embeddings)
+    pub max_pos: usize,
     pub linear: Vec<bool>,
 }
 
@@ -91,6 +110,7 @@ impl Cfg {
             lin_k_heads: u("linear_num_key_heads")? as usize,
             conv_k: u("linear_conv_kernel_dim")? as usize,
             eos: u("eos_token_id")? as u32,
+            max_pos: u("max_position_embeddings")? as usize,
             linear: t["layer_types"].as_array().ok_or("layer_types")?.iter().map(|x| x == "linear_attention").collect(),
         };
         // Shape family the kernels cover: 4:1 GQA attention, DeltaNet value heads a whole multiple of the key heads (0.8B and 2B: equal; 4B: 2x).
@@ -325,13 +345,12 @@ pub fn scan_bucket(t: usize) -> usize { SCAN_BUCKETS.iter().copied().find(|&b| t
 pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 
 impl Engine {
-    /// Load and tune. `chunk` pins the prefill chunk (a multiple of 64, at most TMAX); None times it at load (issue #81).
-    pub fn load(dir: &Path, max_ctx: usize, chunk: Option<usize>) -> R<Self> {
+    /// Load and tune. `max_ctx` is the context to allocate; None takes the model's full context, or as much of it as this card's memory holds.
+    /// `chunk` pins the prefill chunk (a multiple of 64, at most TMAX); None times it at load (issue #81).
+    pub fn load(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>) -> R<Self> {
         if let Some(c) = chunk {
             if c == 0 || c % 64 != 0 || c > TMAX { return Err(format!("--chunk {c}: must be a multiple of 64 and at most {TMAX}").into()); }
         }
-        // the chunk autotune times a CHUNK_PROBE-token prompt, so the context must hold one
-        let max_ctx = max_ctx.max(CHUNK_PROBE);
         let cfg = Cfg::load(dir)?;
         let gpu = Gpu::select()?;
         let st = Safetensors::open_model_dir(dir)?;
@@ -407,14 +426,6 @@ impl Engine {
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
         }
-        // The simple attention kernel holds one fp32 score per key in dynamic smem (plus ATTN_STATIC_SMEM bytes), so past 12000 keys it needs the
-        // opt-in. Refuse at load when this card cannot hold max_ctx, instead of failing partway through a decode (#31).
-        let attn_smem = 4 * max_ctx;
-        if attn_smem + ATTN_STATIC_SMEM > 48 * 1024 {
-            let optin = gpu.smem_optin()?;
-            if attn_smem + ATTN_STATIC_SMEM > optin { return Err(format!("context {max_ctx} needs {} KiB shared memory for the simple attention kernel (prefill, decode up to 256 keys); this GPU allows {} KiB (#31)", (attn_smem + ATTN_STATIC_SMEM) >> 10, optin >> 10).into()); }
-            k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, attn_smem as i32)?;
-        }
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
         let b = Bufs {
@@ -430,6 +441,20 @@ impl Engine {
             daq: s.alloc_zeros::<f32>(lh * TMAX * 64)?, dcl: s.alloc_zeros::<f32>(lh * (TMAX / 64))?,
             last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
         };
+        // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
+        let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
+        let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
+        let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
+        s.synchronize()?;
+        let flash = use_tc && use_fa;
+        let smem_keys = if flash { usize::MAX } else { (gpu.smem_optin()? - ATTN_STATIC_SMEM) / 4 };
+        let kv_bytes = cfg.linear.iter().filter(|x| !**x).count() * 2 * cfg.kv_heads * D_HEAD * 2; // bf16 K and V, all full-attention layers
+        // the chunk autotune times a CHUNK_PROBE-token prompt, so the context must hold one
+        let max_ctx = pick_ctx(max_ctx, cfg.max_pos, kv_bytes, gpu.vram_free()?, smem_keys)?.max(CHUNK_PROBE);
+        let simple_smem = 4 * if flash { max_ctx.min(ATTN_SIMPLE_KEYS) } else { max_ctx };
+        if simple_smem + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the kernel must opt in
+            k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, simple_smem as i32)?;
+        }
         let sts = (0..cfg.layers)
             .map(|i| -> R<LState> {
                 Ok(if cfg.linear[i] {
@@ -440,10 +465,6 @@ impl Engine {
             })
             .collect::<R<Vec<_>>>()?;
         s.synchronize()?;
-        // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
-        let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
-        let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
-        let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         let dec_len = dec_part_len(cfg.kv_heads);
         let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunk: CHUNK_REF, chunk_detail: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
@@ -506,13 +527,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Zero all recurrent / conv / KV state for a new sequence.
+    /// Zero the recurrent and conv state for a new sequence. The KV cache is not cleared: attention never reads past the tokens stored so far,
+    /// and clearing a full-context cache would add milliseconds to every prompt.
     pub fn reset(&mut self) -> R {
         let s = self.core.gpu.stream.clone();
         for l in self.st.iter_mut() {
             match l {
                 LState::Lin { conv, s: st } => { s.memset_zeros(conv)?; s.memset_zeros(st)?; }
-                LState::Attn { k, v } => { s.memset_zeros(k)?; s.memset_zeros(v)?; }
+                LState::Attn { .. } => {}
             }
         }
         Ok(())
@@ -1110,9 +1132,10 @@ impl Engine {
                     let ctxlen = pos0 + t;
                     // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
                     let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
-                    if t >= 16 && c.use_tc && c.use_fa {
+                    // t of 2 to 15 (a prompt's last tokens) runs the simple kernel while its shared memory can hold one score per key, the flash kernel past that (#31)
+                    if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > ATTN_SIMPLE_KEYS)) {
                         let ti = t as i32;
-                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * t * nh * ctxlen * D_HEAD / 2) as u64, || launch!(c.gpu, c.k.attn_fa, (div_ceil(t, 64), nh), 128, FA_SMEM; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &ti, &nhi, &kvhi, &scale))?;
+                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * nh * D_HEAD * (t * pos0 + t * (t + 1) / 2)) as u64, || launch!(c.gpu, c.k.attn_fa, (div_ceil(t, 64), nh), 128, FA_SMEM; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &ti, &nhi, &kvhi, &scale))?;
                     } else if c.use_fa && t == 1 && nh == 4 * kvh && ctxlen > DEC_SPLIT_KEYS {
                         // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
                         let splits = dec_splits(ctxlen) as i32;

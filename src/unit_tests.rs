@@ -1,7 +1,7 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
-use crate::model::{m_bucket, tc_ref_index, TMAX, TUNE_BUCKETS};
+use crate::model::{m_bucket, pick_ctx, tc_ref_index, ATTN_SIMPLE_KEYS, ATTN_STATIC_SMEM, TMAX, TUNE_BUCKETS};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -105,6 +105,26 @@ fn m_buckets_cover_every_prompt_length() {
         assert!(b >= t && TUNE_BUCKETS.contains(&b), "t={t} -> bucket {b}");
     }
     assert_eq!(m_bucket(TMAX + 1), TMAX, "longer prompts run in TMAX chunks");
+}
+
+#[test]
+fn context_is_the_models_or_what_fits() {
+    const GIB: usize = 1 << 30;
+    let (max, kv) = (262_144, 12_288); // Qwen3.5 0.8B and 2B
+    assert_eq!(pick_ctx(None, max, kv, 11 * GIB, usize::MAX), Ok(max), "room for all of it");
+    let small = pick_ctx(None, max, kv, 2 * GIB, usize::MAX).unwrap();
+    assert!(small < max && small * kv < 2 * GIB, "cut to the free memory");
+    assert_eq!(pick_ctx(Some(small), max, kv, 2 * GIB, usize::MAX), Ok(small), "auto and an explicit request share one limit");
+    assert!(pick_ctx(Some(small + 1), max, kv, 2 * GIB, usize::MAX).is_err());
+    assert!(pick_ctx(Some(max + 1), max, kv, 99 * GIB, usize::MAX).is_err(), "past the model's positions");
+    assert_eq!(pick_ctx(None, max, kv, 11 * GIB, 12_000), Ok(12_000), "no flash kernel: shared memory is the limit");
+    assert!(pick_ctx(Some(12_001), max, kv, 11 * GIB, 12_000).is_err());
+    assert_eq!(pick_ctx(None, max, kv, 0, usize::MAX), Ok(0), "no free memory");
+}
+
+#[test]
+fn simple_attention_scores_fit_sm86_shared_memory() {
+    assert_eq!(4 * ATTN_SIMPLE_KEYS + ATTN_STATIC_SMEM, SMEM_SM86);
 }
 
 /// GPU: every tile variant gives the same bits as the plain reference tile at every M bucket.

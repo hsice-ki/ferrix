@@ -86,7 +86,7 @@ __global__ void kv_store(const bf16* k, const bf16* v, bf16* kc, bf16* vc, int p
 }
 
 // Causal attention, one block (256 threads) per (token, head). Scores live in dynamic smem [pos0+T] floats.
-// shortcut: smem scores cap the context (48 KB default => ~12k tokens), upgrade with a tiled/online-softmax kernel.
+// The scores in smem cap the context it can serve; longer ones run attn_fa or the split-KV pair (ATTN_SIMPLE_KEYS, model.rs).
 __global__ void attn(const bf16* q, const bf16* kc, const bf16* vc, bf16* out, int pos0, int maxlen,
                      int heads, int kvheads, float scale) {
     extern __shared__ float sm[];
@@ -419,7 +419,7 @@ __global__ void __launch_bounds__(128) gemm_tc(const bf16* X, const bf16* W, bf1
 #endif
 }
 
-// Flash-style causal attention for prefill, sm_80+ (empty stub elsewhere: dispatch on tc_capable and t >= 16).
+// Flash-style causal attention for prefill, sm_80+ (empty stub elsewhere: dispatch on tc_capable).
 // Block = 64 query rows of one q head (4 warps x 16 rows), keys in tiles of 32, head_dim 256.
 // S = Q K^T and O += P V on tensor cores (bf16 in, fp32 accumulate); softmax stats and O stay fp32;
 // P is rounded to bf16 for the PV product (as flash/sdpa kernels do). K and V tiles are cp.async double-phase prefetched.

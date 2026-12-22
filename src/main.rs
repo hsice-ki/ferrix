@@ -19,6 +19,13 @@ fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
 }
 fn has(a: &[String], k: &str) -> bool { a.iter().any(|x| x == k) }
 fn num<T: std::str::FromStr>(a: &[String], k: &str, d: T) -> T { opt(a, k).and_then(|s| s.parse().ok()).unwrap_or(d) }
+/// `--ctx N` allocates a context of N tokens; `auto` or no flag takes the model's full context, or what fits in this card's memory (#31).
+fn ctx_pin(a: &[String]) -> R<Option<usize>> {
+    match opt(a, "--ctx") {
+        None | Some("auto") => Ok(None),
+        Some(v) => Ok(Some(v.parse().map_err(|_| format!("--ctx {v}: expected a number or auto"))?)),
+    }
+}
 /// `--chunk N` pins the prefill chunk (a multiple of 64, at most TMAX); `auto` or no flag times it at load (issue #81).
 fn chunk_pin(a: &[String]) -> R<Option<usize>> {
     match opt(a, "--chunk") {
@@ -115,7 +122,7 @@ fn verify(a: &[String]) -> R {
     let label = opt(a, "--label").unwrap_or("verify");
     let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(format!("{refd}/ids.json"))?)?;
     let t = ids.len();
-    let mut e = Engine::load(&dir, (t + 64).max(256), chunk_pin(a)?)?;
+    let mut e = Engine::load(&dir, Some(t + 64), chunk_pin(a)?)?;
     let hd = e.core.cfg.hidden;
     e.reset()?;
     let mut cap = Vec::new();
@@ -165,10 +172,13 @@ fn verify(a: &[String]) -> R {
 fn generate(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let tk = tok::Tok::load(&dir)?;
-    let ids = tk.encode(opt(a, "--prompt").ok_or("--prompt required")?)?;
+    // --prompt-file: Linux passes at most 128 KB in one argument (about 32K tokens), less than a full context
+    let ids = match opt(a, "--prompt-file") {
+        Some(f) => tk.encode(&std::fs::read_to_string(f)?)?,
+        None => tk.encode(opt(a, "--prompt").ok_or("--prompt or --prompt-file required")?)?,
+    };
     let n = num(a, "-n", 64usize);
-    let ctx = num(a, "--ctx", 4096usize);
-    let mut e = Engine::load(&dir, ctx, chunk_pin(a)?)?;
+    let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
     if has(a, "--profile") { e.core.prof.on.set(true); }
     let mut all = ids.clone();
     let mut printed = String::new();
@@ -183,7 +193,7 @@ fn generate(a: &[String]) -> R {
             }
         }
     })?;
-    println!("\n---\nprompt {} tok | prefill {:.1} ms ({:.0} tok/s) | decode {} tok, {:.2} ms/tok ({:.1} tok/s)", ids.len(), r.prefill_ms, ids.len() as f64 / r.prefill_ms * 1e3, r.decode_ms.len(), r.decode_ms.iter().sum::<f64>() / r.decode_ms.len().max(1) as f64, 1e3 * r.decode_ms.len() as f64 / r.decode_ms.iter().sum::<f64>().max(1e-9));
+    println!("\n---\nprompt {} tok | prefill {:.1} ms ({:.0} tok/s) | decode {} tok, {:.2} ms/tok ({:.1} tok/s) | context {} tok", ids.len(), r.prefill_ms, ids.len() as f64 / r.prefill_ms * 1e3, r.decode_ms.len(), r.decode_ms.iter().sum::<f64>() / r.decode_ms.len().max(1) as f64, 1e3 * r.decode_ms.len() as f64 / r.decode_ms.iter().sum::<f64>().max(1e-9), e.core.max_ctx);
     if has(a, "--profile") {
         let (tbl, total) = metrics::prof_table(&e.take_prof()?, &e.core.gpu.info);
         metrics::print_prof(&tbl);
@@ -197,16 +207,16 @@ fn bench(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let label = opt(a, "--label").ok_or("--label required (rows are keyed by label)")?;
     let (p, n, reps) = (num(a, "--prompt-tokens", 128usize), num(a, "-n", 128usize), num(a, "--reps", 5usize));
-    let ctx = (p + n + 8).max(256);
+    let ctx = p + n.max(8); // the warm-up decodes 8 tokens
     let tk = tok::Tok::load(&dir)?;
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
     let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
     let t_load = Instant::now();
-    let mut e = Engine::load(&dir, ctx, chunk_pin(a)?)?;
+    let mut e = Engine::load(&dir, Some(ctx), chunk_pin(a)?)?;
     let load_s = t_load.elapsed().as_secs_f64();
     let info = e.core.gpu.info.clone();
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
-    run(&mut e, &prompt, 8, false, |_| {})?; // warm-up: JIT, caches, clocks
+    run(&mut e, &prompt[..p.min(CHUNK_PROBE)], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
     let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
         let r = run(&mut e, &prompt, n, false, |_| {})?;
@@ -281,7 +291,7 @@ pub fn tuning_json(e: &Engine) -> Value {
 /// autotune <model>: run the load-time GEMM tuner, print the whole table, and record it in results/autotune.jsonl.
 fn autotune_cmd(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
-    let e = Engine::load(&dir, 1024, None)?; // the autotune command always times the chunk
+    let e = Engine::load(&dir, Some(1024), None)?; // the autotune command always times the chunk
     let label = opt(a, "--label").map(String::from).unwrap_or_else(|| format!("{}-{}", e.core.gpu.info.name.replace(' ', "_"), dir.file_name().and_then(|s| s.to_str()).unwrap_or("model")));
     println!("{} | {} | autotune {:.0} ms", e.core.gpu.info.name, e.core.gpu.module_kind, e.core.tune_ms);
     println!("{:<14} {:>6} | {:<18} {:>8} | other candidates (ms)", "shape N x K", "M", "chosen", "TFLOP/s");
@@ -318,7 +328,7 @@ fn census(a: &[String]) -> R {
     let tk = tok::Tok::load(&dir)?;
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
     let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
-    let mut e = Engine::load(&dir, (p + nd + 8).max(256), chunk_pin(a)?)?;
+    let mut e = Engine::load(&dir, Some(p + nd + 8), chunk_pin(a)?)?;
     run(&mut e, &prompt, 4, false, |_| {})?; // warm-up outside the profiled region
     e.reset()?;
     let prefill = |e: &mut Engine| -> R {
