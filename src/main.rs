@@ -4,6 +4,8 @@ mod metrics;
 mod model;
 mod selftest;
 mod tok;
+#[cfg(test)]
+mod unit_tests;
 mod weights;
 
 use gpu::R;
