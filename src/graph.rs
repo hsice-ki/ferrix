@@ -5,6 +5,7 @@
 use crate::gpu::R;
 use cudarc::driver::{sys, CudaGraph, CudaStream};
 use std::ffi::c_void;
+use std::sync::Arc;
 
 /// Which kernel a captured node is, and so which of its arguments change per token.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,7 +51,7 @@ pub struct Kernels { pub rope: sys::CUfunction, pub kv_store: sys::CUfunction, p
 impl DecodeGraph {
     /// Capture one decode token. `body` launches the token on `stream` and returns how many launches it made;
     /// `attn_layers` is the number of full-attention layers and `long` selects the split-KV attention topology.
-    pub fn capture(stream: &CudaStream, k: &Kernels, attn_layers: usize, long: bool, body: impl FnOnce() -> R<u64>) -> R<Self> {
+    pub fn capture(stream: &Arc<CudaStream>, k: &Kernels, attn_layers: usize, long: bool, body: impl FnOnce() -> R<u64>) -> R<Self> {
         stream.synchronize()?;
         stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         let launches = body();
