@@ -1,5 +1,6 @@
 #[macro_use]
 mod gpu;
+mod graph;
 mod metrics;
 mod model;
 mod selftest;
@@ -70,7 +71,7 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
     while out.len() < n && !(stop_eos && tok == e.core.cfg.eos) {
         let t = Instant::now();
         let (s0, ) = (ev(e)?, );
-        e.forward(&[tok], pos, true, None)?;
+        e.forward_decode(tok, pos)?;
         let s1 = ev(e)?;
         decode_enq_ms.push(t.elapsed().as_secs_f64() * 1e3);
         pos += 1;

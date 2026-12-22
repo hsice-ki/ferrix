@@ -1,5 +1,6 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
 use crate::gpu::{Agg, Gpu, Prof, DUAL_VARIANTS, GEMV_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
+use crate::graph::{DecodeGraph, Kind};
 use crate::weights::{Dtype, Safetensors};
 use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
 use serde_json::Value;
@@ -289,6 +290,9 @@ pub struct Engine {
     pub core: Core,
     b: Bufs,
     st: Vec<LState>,
+    /// decode-token graphs, [context <= DEC_SPLIT_KEYS (plain attention), longer (split-KV attention)]; captured on first use
+    graphs: [Option<DecodeGraph>; 2],
+    use_graph: bool,
 }
 
 fn bf16_to_f32(bits: &[u8]) -> Vec<f32> {
@@ -442,7 +446,8 @@ impl Engine {
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         let dec_len = dec_part_len(cfg.kv_heads);
         let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunk: CHUNK_REF, chunk_detail: Vec::new() };
-        let mut e = Self { core, b, st: sts };
+        let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
+        let mut e = Self { core, b, st: sts, graphs: [None, None], use_graph };
         e.tune_at_load(chunk)?;
         Ok(e)
     }
@@ -984,15 +989,51 @@ impl Engine {
 
     /// Run `toks` at positions pos0.. through the model. With `logits`, computes last-token logits + greedy argmax.
     /// `cap` receives the hidden state (bf16 bits) after every layer, for verification.
-    pub fn forward(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>) -> R {
+    pub fn forward(&mut self, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<u16>>>) -> R {
+        self.forward_launches(toks, pos0, logits, cap, true)
+    }
+
+    /// One decode token (greedy, with logits). Replays a CUDA graph of the token's launches when it can, else runs `forward`.
+    pub fn forward_decode(&mut self, tok: u32, pos: usize) -> R {
+        let c = &self.core;
+        let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
+        if !self.use_graph || c.prof.on.get() || !c.use_fa || nh != 4 * kvh || pos + 1 > c.max_ctx { return self.forward(&[tok], pos, true, None); }
+        let ctx = pos + 1;
+        let long = ctx > DEC_SPLIT_KEYS;
+        self.core.gpu.ids_upload_verified(&[tok as i32], &mut self.b.tok)?;
+        if self.graphs[long as usize].is_none() {
+            let before = self.core.prof.launches.get();
+            self.core.gpu.stream.synchronize()?;
+            self.core.gpu.stream.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let r = self.forward_launches(&[tok], pos, true, None, false);
+            let g = self.core.gpu.stream.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?;
+            r?;
+            let g = g.ok_or("decode graph: capture produced no graph")?;
+            let k = &self.core.k;
+            let al = self.core.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
+            let (plain, split) = if long { (0, al) } else { (al, 0) };
+            let funcs = [(Kind::Rope, k.rope.cu_function()), (Kind::KvStore, k.kv_store.cu_function()), (Kind::Attn, k.attn.cu_function()),
+                         (Kind::DecPart, k.attn_dec_part.cu_function()), (Kind::DecMerge, k.attn_dec_merge.cu_function())];
+            let expect = [(Kind::Rope, 2 * al), (Kind::KvStore, al), (Kind::Attn, plain), (Kind::DecPart, split), (Kind::DecMerge, split)];
+            let launches = self.core.prof.launches.get() - before;
+            self.graphs[long as usize] = Some(DecodeGraph::new(g, &funcs, &expect, launches)?);
+        }
+        let g = self.graphs[long as usize].as_mut().unwrap();
+        self.core.prof.launches.set(self.core.prof.launches.get() + g.launches);
+        g.run(pos, ctx, if long { dec_splits(ctx) } else { 0 })
+    }
+
+    fn forward_launches(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>, upload: bool) -> R {
         let t = toks.len();
-        let Engine { core: c, b, st } = self;
+        let Engine { core: c, b, st, .. } = self;
         if t == 0 || t > TMAX || pos0 + t > c.max_ctx {
             return Err(format!("forward: t={t} pos0={pos0} out of range (TMAX {TMAX}, max_ctx {})", c.max_ctx).into());
         }
         let hd = c.cfg.hidden;
-        let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
-        c.gpu.ids_upload_verified(&ids, &mut b.tok)?;
+        if upload {
+            let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
+            c.gpu.ids_upload_verified(&ids, &mut b.tok)?;
+        }
         {
             let (d, ) = (hd as i32, );
             c.prof.timed(&c.gpu, "embed", (t * hd * 4) as u64, 0, || launch!(c.gpu, c.k.embed, (t, 1), 256, 0; &c.embed.buf, &b.tok, &mut b.h, &d))?;
