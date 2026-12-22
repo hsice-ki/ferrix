@@ -1,8 +1,8 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
 use crate::gpu::{Agg, Gpu, Prof, DUAL_VARIANTS, GEMV_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
-use crate::graph::{DecodeGraph, Kind};
+use crate::graph::{DecodeGraph, Kernels};
 use crate::weights::{Dtype, Safetensors};
-use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaView, PushKernelArg};
 use serde_json::Value;
 use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
 
@@ -1018,50 +1018,41 @@ impl Engine {
     /// Run `toks` at positions pos0.. through the model. With `logits`, computes last-token logits + greedy argmax.
     /// `cap` receives the hidden state (bf16 bits) after every layer, for verification.
     pub fn forward(&mut self, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<u16>>>) -> R {
-        self.forward_launches(toks, pos0, logits, cap, true)
+        if toks.is_empty() || toks.len() > TMAX || pos0 + toks.len() > self.core.max_ctx {
+            return Err(format!("forward: t={} pos0={pos0} out of range (TMAX {TMAX}, max_ctx {})", toks.len(), self.core.max_ctx).into());
+        }
+        let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
+        self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
+        self.forward_launches(toks, pos0, logits, cap)
     }
 
     /// One decode token (greedy, with logits). Replays a CUDA graph of the token's launches when it can, else runs `forward`.
     pub fn forward_decode(&mut self, tok: u32, pos: usize) -> R {
-        let c = &self.core;
-        let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
-        if !self.use_graph || c.prof.on.get() || !c.use_fa || nh != 4 * kvh || pos + 1 > c.max_ctx { return self.forward(&[tok], pos, true, None); }
+        if !self.use_graph || !self.core.graph_ok() || pos + 1 > self.core.max_ctx { return self.forward(&[tok], pos, true, None); }
         let ctx = pos + 1;
         let long = ctx > DEC_SPLIT_KEYS;
         self.core.gpu.ids_upload_verified(&[tok as i32], &mut self.b.tok)?;
         if self.graphs[long as usize].is_none() {
-            let before = self.core.prof.launches.get();
-            self.core.gpu.stream.synchronize()?;
-            self.core.gpu.stream.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let r = self.forward_launches(&[tok], pos, true, None, false);
-            let g = self.core.gpu.stream.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?;
-            r?;
-            let g = g.ok_or("decode graph: capture produced no graph")?;
-            let k = &self.core.k;
+            let (stream, k) = (self.core.gpu.stream.clone(), &self.core.k);
+            let kernels = Kernels { rope: k.rope.cu_function(), kv_store: k.kv_store.cu_function(), attn: k.attn.cu_function(), dec_part: k.attn_dec_part.cu_function(), dec_merge: k.attn_dec_merge.cu_function() };
             let al = self.core.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
-            let (plain, split) = if long { (0, al) } else { (al, 0) };
-            let funcs = [(Kind::Rope, k.rope.cu_function()), (Kind::KvStore, k.kv_store.cu_function()), (Kind::Attn, k.attn.cu_function()),
-                         (Kind::DecPart, k.attn_dec_part.cu_function()), (Kind::DecMerge, k.attn_dec_merge.cu_function())];
-            let expect = [(Kind::Rope, 2 * al), (Kind::KvStore, al), (Kind::Attn, plain), (Kind::DecPart, split), (Kind::DecMerge, split)];
-            let launches = self.core.prof.launches.get() - before;
-            self.graphs[long as usize] = Some(DecodeGraph::new(g, &funcs, &expect, launches)?);
+            let g = DecodeGraph::capture(&stream, &kernels, al, long, || {
+                let before = self.core.prof.launches.get();
+                self.forward_launches(&[tok], pos, true, None)?;
+                Ok(self.core.prof.launches.get() - before)
+            })?;
+            self.graphs[long as usize] = Some(g);
         }
         let g = self.graphs[long as usize].as_mut().unwrap();
         self.core.prof.launches.set(self.core.prof.launches.get() + g.launches);
         g.run(pos, ctx, if long { dec_splits(ctx) } else { 0 })
     }
 
-    fn forward_launches(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>, upload: bool) -> R {
+    /// The launches of `forward`, with the token ids already on the GPU and `toks.len()` already range-checked.
+    fn forward_launches(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>) -> R {
         let t = toks.len();
         let Engine { core: c, b, st, .. } = self;
-        if t == 0 || t > TMAX || pos0 + t > c.max_ctx {
-            return Err(format!("forward: t={t} pos0={pos0} out of range (TMAX {TMAX}, max_ctx {})", c.max_ctx).into());
-        }
         let hd = c.cfg.hidden;
-        if upload {
-            let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
-            c.gpu.ids_upload_verified(&ids, &mut b.tok)?;
-        }
         {
             let (d, ) = (hd as i32, );
             c.prof.timed(&c.gpu, "embed", (t * hd * 4) as u64, 0, || launch!(c.gpu, c.k.embed, (t, 1), 256, 0; &c.embed.buf, &b.tok, &mut b.h, &d))?;
@@ -1076,21 +1067,15 @@ impl Engine {
                     c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
                     // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts)
                     c.gemm("lin.in_ab", &b.xn, ab, &mut b.ab, t)?;
-                    // at t == 1 the output row is [a | b], so the two halves are read in place; longer chunks are split
-                    if t > 1 { c.split_ab(&b.ab, &mut b.a, &mut b.bb, t, lh)?; }
+                    let (av, bv) = c.ab_views(&b.ab, &mut b.a, &mut b.bb, t, lh)?;
                     let (ti, ci, hi, hki) = (t as i32, cd as i32, lh as i32, c.cfg.lin_k_heads as i32);
                     let chunked = t > 1 && c.use_chunked;
                     if chunked {
                         // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
-                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &b.a, &b.bb, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
-                    } else if t == 1 {
-                        // decode: the conv and the state roll in one launch (bit-identical to conv_silu + conv_state)
-                        c.prof.timed(&c.gpu, "lin.conv", (cd * 12) as u64, (cd * 8) as u64, || launch!(c.gpu, c.k.conv_step, (div_ceil(cd, 256), 1), 256, 0; &b.qkv, &mut *conv, conv_w, &mut b.conv, &ci))?;
+                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
                     } else {
-                        let blocks = div_ceil(t * cd, 256).min(4096);
-                        c.prof.timed(&c.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.conv_silu, (blocks, 1), 256, 0; &b.qkv, &*conv, conv_w, &mut b.conv, &ti, &ci))?;
+                        c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
                     }
-                    if t > 1 { c.prof.timed(&c.gpu, "lin.conv_state", (cd * 12) as u64, 0, || launch!(c.gpu, c.k.conv_state, (div_ceil(cd, 128), 1), 128, 0; &b.qkv, &mut *conv, &ti, &ci))?; }
                     let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
                     if chunked {
                         let nch = div_ceil(t, 64);
@@ -1100,7 +1085,6 @@ impl Engine {
                         let (_, ns, thr) = SCAN_VARIANTS[vi];
                         c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
                     } else {
-                        let (av, bv) = if t == 1 { (b.ab.slice(0..lh), b.ab.slice(lh..2 * lh)) } else { (b.a.slice(0..t * lh), b.bb.slice(0..t * lh)) };
                         c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
                     }
                     let rows = (t * lh) as i64;
@@ -1144,7 +1128,7 @@ impl Engine {
                 _ => return Err("layer kind / state mismatch".into()),
             }
             c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, t, hd)?;
-            if !c.gate_up_fused(&b.xn, &l.gate, &l.up, &mut b.ma, t)? && !c.gate_up_gemv(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
+            if !c.gate_up(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
                 c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
                 c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
                 let n = (t * c.cfg.inter) as i64;
@@ -1201,6 +1185,34 @@ impl Core {
         let flops = (4 * t * gate.n * gate.k) as u64;
         self.prof.timed(&self.gpu, "mlp.gate_up_swiglu", bytes, flops, || self.gpu.launch_dual(f, &DUAL_VARIANTS[vi], x, &gate.buf, &up.buf, y, t, gate.n, gate.k))?;
         Ok(true)
+    }
+
+    /// Gate, up and SwiGLU in one launch where a fused kernel covers the shape (prefill GEMM or decode GEMV); false otherwise.
+    fn gate_up(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
+        Ok(self.gate_up_fused(x, gate, up, y, t)? || self.gate_up_gemv(x, gate, up, y, t)?)
+    }
+
+    /// The decode graph needs the flash-attention path, 4 query heads per KV head, and no per-kernel profiling.
+    fn graph_ok(&self) -> bool { self.use_fa && self.cfg.heads == 4 * self.cfg.kv_heads && !self.prof.on.get() }
+
+    /// The a and b gate columns of the in_a | in_b output for `t` tokens. At t == 1 the row is [a | b] and is read in place;
+    /// longer chunks are split into `a` and `bb` first.
+    fn ab_views<'a>(&self, ab: &'a CudaSlice<u16>, a: &'a mut CudaSlice<u16>, bb: &'a mut CudaSlice<u16>, t: usize, lh: usize) -> R<(CudaView<'a, u16>, CudaView<'a, u16>)> {
+        if t == 1 { return Ok((ab.slice(0..lh), ab.slice(lh..2 * lh))); }
+        self.split_ab(ab, a, bb, t, lh)?;
+        Ok((a.slice(0..t * lh), bb.slice(0..t * lh)))
+    }
+
+    /// Short conv + SiLU of `t` tokens, then roll the conv state. At t == 1 both are one launch (bit-identical to the two).
+    fn conv_roll(&self, qkv: &CudaSlice<u16>, conv: &mut CudaSlice<u16>, conv_w: &CudaSlice<f32>, out: &mut CudaSlice<u16>, t: usize) -> R {
+        let cd = self.cfg.conv_dim();
+        let (ti, ci) = (t as i32, cd as i32);
+        if t == 1 {
+            return self.prof.timed(&self.gpu, "lin.conv", (cd * 12) as u64, (cd * 8) as u64, || launch!(self.gpu, self.k.conv_step, (div_ceil(cd, 256), 1), 256, 0; qkv, &mut *conv, conv_w, &mut *out, &ci));
+        }
+        let blocks = div_ceil(t * cd, 256).min(4096);
+        self.prof.timed(&self.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(self.gpu, self.k.conv_silu, (blocks, 1), 256, 0; qkv, &*conv, conv_w, &mut *out, &ti, &ci))?;
+        self.prof.timed(&self.gpu, "lin.conv_state", (cd * 12) as u64, 0, || launch!(self.gpu, self.k.conv_state, (div_ceil(cd, 128), 1), 128, 0; qkv, &mut *conv, &ti, &ci))
     }
 
     /// Decode (t = 1): gate GEMV, up GEMV and SwiGLU in one launch. Returns false when no kernel covers this K.

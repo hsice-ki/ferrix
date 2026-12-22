@@ -3,7 +3,7 @@
 //! from token to token (the position, the context length and the split count); they are patched on the instantiated graph
 //! before each replay, so every kernel runs with the same arguments as in the plain launch path and the output is identical.
 use crate::gpu::R;
-use cudarc::driver::{sys, CudaGraph};
+use cudarc::driver::{sys, CudaGraph, CudaStream};
 use std::ffi::c_void;
 
 /// Which kernel a captured node is, and so which of its arguments change per token.
@@ -44,10 +44,29 @@ fn nargs(k: Kind) -> usize {
     match k { Kind::Rope => 5, Kind::KvStore => 7, Kind::Attn => 9, Kind::DecPart => 8, Kind::DecMerge => 3 }
 }
 
+/// Function handles of the kernels whose arguments change per token.
+pub struct Kernels { pub rope: sys::CUfunction, pub kv_store: sys::CUfunction, pub attn: sys::CUfunction, pub dec_part: sys::CUfunction, pub dec_merge: sys::CUfunction }
+
 impl DecodeGraph {
+    /// Capture one decode token. `body` launches the token on `stream` and returns how many launches it made;
+    /// `attn_layers` is the number of full-attention layers and `long` selects the split-KV attention topology.
+    pub fn capture(stream: &CudaStream, k: &Kernels, attn_layers: usize, long: bool, body: impl FnOnce() -> R<u64>) -> R<Self> {
+        stream.synchronize()?;
+        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let launches = body();
+        let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
+        let launches = launches?;
+        let graph = graph.ok_or("decode graph: capture produced no graph")?;
+        let al = attn_layers;
+        let (plain, split) = if long { (0, al) } else { (al, 0) };
+        let funcs = [(Kind::Rope, k.rope), (Kind::KvStore, k.kv_store), (Kind::Attn, k.attn), (Kind::DecPart, k.dec_part), (Kind::DecMerge, k.dec_merge)];
+        let expect = [(Kind::Rope, 2 * al), (Kind::KvStore, al), (Kind::Attn, plain), (Kind::DecPart, split), (Kind::DecMerge, split)];
+        Self::new(graph, &funcs, &expect, launches)
+    }
+
     /// Index the kernel nodes of a captured graph. `funcs` maps each patched kernel to its function handle;
     /// `expect` is how many nodes of each kind the model must produce (a mismatch means a launch changed and the patching is stale).
-    pub fn new(graph: CudaGraph, funcs: &[(Kind, sys::CUfunction)], expect: &[(Kind, usize)], launches: u64) -> R<Self> {
+    fn new(graph: CudaGraph, funcs: &[(Kind, sys::CUfunction)], expect: &[(Kind, usize)], launches: u64) -> R<Self> {
         let g = graph.cu_graph();
         let mut n = 0usize;
         ck(unsafe { sys::cuGraphGetNodes(g, std::ptr::null_mut(), &mut n) }, "cuGraphGetNodes (count)")?;
