@@ -449,6 +449,7 @@ impl Engine {
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let mut e = Self { core, b, st: sts, graphs: [None, None], use_graph };
         e.tune_at_load(chunk)?;
+        e.graph_identity()?;
         Ok(e)
     }
 
@@ -561,6 +562,33 @@ impl Engine {
         }
         self.reset()?;
         Ok(h.finish())
+    }
+
+    /// The decode graph must give the same logits, bit for bit, as plain launches: 12 tokens across the 256-key point where the
+    /// attention kernel changes. On any difference the graph is switched off for this run.
+    fn graph_identity(&mut self) -> R {
+        if !self.use_graph { return Ok(()); }
+        use std::hash::Hasher;
+        let toks: Vec<u32> = (0..262u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        let mut run = |e: &mut Self, graph: bool| -> R<Vec<u64>> {
+            e.reset()?;
+            e.forward(&toks[..250], 0, false, None)?;
+            let mut hs = Vec::new();
+            for (i, &t) in toks[250..].iter().enumerate() {
+                if graph { e.forward_decode(t, 250 + i)?; } else { e.forward(&[t], 250 + i, true, None)?; }
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for x in e.read_logits()? { h.write_u32(x.to_bits()); }
+                hs.push(h.finish());
+            }
+            Ok(hs)
+        };
+        let plain = run(self, false)?;
+        let graph = run(self, true)?;
+        self.reset()?;
+        let diff = plain.iter().zip(&graph).filter(|(a, b)| a != b).count();
+        eprintln!("decode graph identity: {} tokens across ctx 256, {diff} differ{}", plain.len(), if diff > 0 { " -> graph off" } else { "" });
+        if diff > 0 { self.use_graph = false; }
+        Ok(())
     }
 
     /// Drop every tuning pick so a fresh autotune starts clean.
