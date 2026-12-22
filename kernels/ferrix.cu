@@ -245,6 +245,16 @@ __global__ void swiglu(const bf16* g, const bf16* u, bf16* o, long n) {
     }
 }
 
+// dst[t][j] = src[t * ld + off + j], j < cols: splits the merged in_a | in_b output into its two matrices (exact copy)
+extern "C" __global__ void split_cols(const bf16* src, bf16* dst, int T, int ld, int off, int cols) {
+    long n = (long)T * cols;
+    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
+        long t = i / cols;
+        int j = (int)(i - t * cols);
+        dst[i] = src[t * ld + off + j];
+    }
+}
+
 // h += x
 __global__ void add(bf16* h, const bf16* x, long n) {
     for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x)
@@ -309,6 +319,16 @@ FD uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(
 FD void cp_async16(uint32_t dst, const void* src, bool pred) {
     int sz = pred ? 16 : 0;  // src-size 0 => zero fill
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(sz));
+}
+// L2 evict_first policy for weights: each weight byte is read once per GEMM, so it should not push the activations out of L2.
+FD uint64_t ef_policy() {
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));
+    return p;
+}
+FD void cp_async16_ef(uint32_t dst, const void* src, bool pred, uint64_t pol) {
+    int sz = pred ? 16 : 0;  // src-size 0 => zero fill
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(dst), "l"(src), "r"(sz), "l"(pol));
 }
 FD void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 FD void cp_wait_stages() { asm volatile("cp.async.wait_group 1;\n" ::); }  // TST-2 groups may stay in flight
@@ -920,7 +940,7 @@ __global__ void argmax_bf16(const bf16* x, int n, int* out) {
 // PART = split-K: gridDim.z splits the K tiles (tile i of z splits goes to split i*z/KT); each split writes its fp32
 // partial sums to ws[z][M][N] and `splitk_reduce` adds them in fixed z order (deterministic) and rounds to bf16.
 // All variants share one signature (X, W, Y, ws, M, N, K); non-split variants ignore ws.
-template <int TM, int TN, int TK, int NST, int WM, int WN, bool PART>
+template <int TM, int TN, int TK, int NST, int WM, int WN, bool PART, bool HINT = false>
 __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y, float* ws, int M, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN, LD = TK + 8, MI = TM / WM / 16, NJ = TN / WN / 8, CH = TK / 8;
@@ -939,6 +959,8 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
 #pragma unroll
             for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
     int KT = K / TK, kt0 = 0;
+    uint64_t pol = 0;
+    if (HINT) pol = ef_policy();
     if (PART) {
         int z = blockIdx.z, nz = gridDim.z;
         kt0 = (int)((long long)KT * z / nz);
@@ -956,7 +978,8 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
         for (int c = tid; c < TN * CH; c += NT) {
             int r = c / CH, ch = c % CH, gn = n0 + r;
             bool ok = gn < N;
-            cp_async16(smem_u32(&b[r * LD + ch * 8]), W + (size_t)(ok ? gn : 0) * K + k0 + ch * 8, ok);
+            if (HINT) cp_async16_ef(smem_u32(&b[r * LD + ch * 8]), W + (size_t)(ok ? gn : 0) * K + k0 + ch * 8, ok, pol);
+            else cp_async16(smem_u32(&b[r * LD + ch * 8]), W + (size_t)(ok ? gn : 0) * K + k0 + ch * 8, ok);
         }
     };
 #pragma unroll
@@ -1046,8 +1069,156 @@ TC_VARIANT(tc_16x64x64_s6, 16, 64, 64, 6, 1, 2, false)
 TC_VARIANT(tc_16x64x32_s8, 16, 64, 32, 8, 1, 2, false)
 TC_VARIANT(tc_16x32x64_s8, 16, 32, 64, 8, 1, 1, false)
 TC_VARIANT(tc_16x128x64_s4, 16, 128, 64, 4, 1, 4, false)
+// Stage count and warp layout (gemm-tune pg1: the 3 blocks/SM of 2 stages and 4-warp 64x64 warp tiles are untested on the 2B/4B shapes)
+TC_VARIANT(tc_128x64x32_s2, 128, 64, 32, 2, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s2, 64, 128, 32, 2, 2, 2, false)
+TC_VARIANT(tc_64x64x32_s2, 64, 64, 32, 2, 2, 2, false)
+TC_VARIANT(tc_128x128x32_s2, 128, 128, 32, 2, 2, 4, false)
+TC_VARIANT(tc_128x128x32_s2w4, 128, 128, 32, 2, 2, 2, false)
+TC_VARIANT(tc_128x128x32_s3w4, 128, 128, 32, 3, 2, 2, false)
+TC_VARIANT(tc_128x64x32_s2w4m, 128, 64, 32, 2, 4, 1, false)
+TC_VARIANT(tc_64x128x32_s2w4n, 64, 128, 32, 2, 1, 4, false)
+// M=64 weight-stream tiles: BN=128 keeps more weight bytes in flight per KB of smem; deeper stages cover DRAM latency (plain K order).
+TC_VARIANT(tc_64x32x32_s6, 64, 32, 32, 6, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s5, 64, 128, 32, 5, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s6, 64, 128, 32, 6, 2, 2, false)
+TC_VARIANT(tc_64x128x32_s6w8, 64, 128, 32, 6, 2, 4, false)
+TC_VARIANT(tc_64x128x64_s3, 64, 128, 64, 3, 2, 2, false)
+// Same tiles with evict_first weight loads (bits unchanged; only the L2 policy differs).
+#define TC_VARIANT_H(NAME, TM, TN, TK, NST, WM, WN)                                                             \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* W, bf16* Y,      \
+                                                                    float* ws, int M, int N, int K) {            \
+        gemm_tc_t<TM, TN, TK, NST, WM, WN, false, true>(X, W, Y, ws, M, N, K);                                   \
+    }
+TC_VARIANT_H(tc_64x64x32_s4_h, 64, 64, 32, 4, 2, 2)
+TC_VARIANT_H(tc_64x128x32_s6_h, 64, 128, 32, 6, 2, 2)
+// Deep BN=64 stages for N=2048 shapes (only 32 CTAs: each needs more weight bytes in flight), TK=64 with 8 warps.
+TC_VARIANT(tc_64x64x32_s6, 64, 64, 32, 6, 2, 2, false)
+TC_VARIANT(tc_64x64x32_s8, 64, 64, 32, 8, 2, 2, false)
+TC_VARIANT(tc_64x64x64_s4, 64, 64, 64, 4, 2, 2, false)
+TC_VARIANT(tc_64x128x64_s3w8, 64, 128, 64, 3, 2, 4, false)
+TC_VARIANT_H(tc_64x64x32_s6_h, 64, 64, 32, 6, 2, 2)
+TC_VARIANT_H(tc_64x128x64_s3_h, 64, 128, 64, 3, 2, 2)
+// Round 3: more warps per SM at TK=64 (the 8-warp layout won), wider N tile, and narrow N tile for the N=2048 shapes.
+TC_VARIANT(tc_64x128x64_s3w16, 64, 128, 64, 3, 4, 4, false)
+TC_VARIANT(tc_64x256x64_s2w8, 64, 256, 64, 2, 2, 4, false)
+TC_VARIANT(tc_64x32x64_s4, 64, 32, 64, 4, 2, 2, false)
+TC_VARIANT(tc_64x64x64_s3w8, 64, 64, 64, 3, 2, 4, false)
 // Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
+
+// ---- Fused gate+up GEMM with SwiGLU epilogue (prefill MLP): Y[M,N] = silu(X Wg^T) * (X Wu^T), bf16 out, sm_80+ ----
+// Both products accumulate in fp32. The epilogue rounds gate, up and silu(gate) to bf16 exactly as the unfused path does
+// (gemm stores gate and up as bf16, swiglu stores silu(gate) as bf16), so both paths give the same bits and the tuner may
+// pick either. A stage loads the gate and up tiles of the same N range together.
+// Block tile TM x TN of the N = intermediate outputs. Dynamic smem = NST * (TM + 2 * TN) * (TK + 8) * 2 bytes.
+// Requires K % TK == 0, N even.
+// Same roundings as gemm (gate, up to bf16) and swiglu (silu(gate) to bf16, product to bf16), so the bits match the unfused path.
+__device__ __forceinline__ float swiglu_f(float g, float u) {
+    float gv = rb(g), uv = rb(u);
+    return rb(rb(gv / (1.f + expf(-gv))) * uv);
+}
+template <int TM, int TN, int TK, int NST, int WM, int WN>
+__device__ __forceinline__ void gemm_dual_t(const bf16* X, const bf16* Wg, const bf16* Wu, bf16* Y, int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NT = 32 * WM * WN, LD = TK + 8, MI = TM / WM / 16, NJ = TN / WN / 8, CH = TK / 8;
+    static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
+    extern __shared__ __align__(16) unsigned char smraw[];
+    bf16* As = (bf16*)smraw;
+    bf16* Bg = As + NST * TM * LD;
+    bf16* Bu = Bg + NST * TN * LD;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int wm = warp % WM, wn = warp / WM;
+    int m0 = blockIdx.y * TM, n0 = blockIdx.x * TN;
+    float accg[MI][NJ][4], accu[MI][NJ][4];
+#pragma unroll
+    for (int i = 0; i < MI; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) accg[i][j][e] = accu[i][j][e] = 0.f;
+    int KT = K / TK;
+    auto load = [&](int stage, int kt) {
+        int k0 = kt * TK;
+        bf16* a = As + stage * TM * LD;
+        bf16* bg = Bg + stage * TN * LD;
+        bf16* bu = Bu + stage * TN * LD;
+        for (int c = tid; c < TM * CH; c += NT) {
+            int r = c / CH, ch = c % CH, gm = m0 + r;
+            bool ok = gm < M;
+            cp_async16(smem_u32(&a[r * LD + ch * 8]), X + (size_t)(ok ? gm : 0) * K + k0 + ch * 8, ok);
+        }
+        for (int c = tid; c < TN * CH; c += NT) {
+            int r = c / CH, ch = c % CH, gn = n0 + r;
+            bool ok = gn < N;
+            size_t off = (size_t)(ok ? gn : 0) * K + k0 + ch * 8;
+            cp_async16(smem_u32(&bg[r * LD + ch * 8]), Wg + off, ok);
+            cp_async16(smem_u32(&bu[r * LD + ch * 8]), Wu + off, ok);
+        }
+    };
+#pragma unroll
+    for (int s = 0; s < NST - 1; s++) { if (s < KT) load(s, s); cp_commit(); }
+    for (int kt = 0; kt < KT; kt++) {
+        cp_wait_n<NST - 2>();
+        __syncthreads();
+        if (kt + NST - 1 < KT) load((kt + NST - 1) % NST, kt + NST - 1);
+        cp_commit();
+        const bf16* a = As + (kt % NST) * TM * LD;
+        const bf16* bg = Bg + (kt % NST) * TN * LD;
+        const bf16* bu = Bu + (kt % NST) * TN * LD;
+#pragma unroll
+        for (int ks = 0; ks < TK; ks += 16) {
+            uint32_t af[MI][4], gf[NJ][2], uf[NJ][2];
+#pragma unroll
+            for (int mi = 0; mi < MI; mi++) {
+                int row = wm * (TM / WM) + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                ldmatrix_x4(af[mi], smem_u32(&a[row * LD + ks + (lane >> 4) * 8]));
+            }
+#pragma unroll
+            for (int nj = 0; nj < NJ / 2; nj++) {
+                int n = wn * (TN / WN) + nj * 16 + ((lane >> 4) & 1) * 8 + (lane & 7);
+                uint32_t r[4];
+                ldmatrix_x4(r, smem_u32(&bg[n * LD + ks + ((lane >> 3) & 1) * 8]));
+                gf[nj * 2][0] = r[0]; gf[nj * 2][1] = r[1]; gf[nj * 2 + 1][0] = r[2]; gf[nj * 2 + 1][1] = r[3];
+                ldmatrix_x4(r, smem_u32(&bu[n * LD + ks + ((lane >> 3) & 1) * 8]));
+                uf[nj * 2][0] = r[0]; uf[nj * 2][1] = r[1]; uf[nj * 2 + 1][0] = r[2]; uf[nj * 2 + 1][1] = r[3];
+            }
+#pragma unroll
+            for (int mi = 0; mi < MI; mi++)
+#pragma unroll
+                for (int nj = 0; nj < NJ; nj++) { mma16816(accg[mi][nj], af[mi], gf[nj]); mma16816(accu[mi][nj], af[mi], uf[nj]); }
+        }
+    }
+#pragma unroll
+    for (int mi = 0; mi < MI; mi++)
+#pragma unroll
+        for (int nj = 0; nj < NJ; nj++) {
+            int row = m0 + wm * (TM / WM) + mi * 16 + (lane >> 2);
+            int col = n0 + wn * (TN / WN) + nj * 8 + (lane & 3) * 2;
+            if (col < N) {
+                if (row < M) *(__nv_bfloat162*)(Y + (size_t)row * N + col) = __floats2bfloat162_rn(swiglu_f(accg[mi][nj][0], accu[mi][nj][0]), swiglu_f(accg[mi][nj][1], accu[mi][nj][1]));
+                if (row + 8 < M) *(__nv_bfloat162*)(Y + (size_t)(row + 8) * N + col) = __floats2bfloat162_rn(swiglu_f(accg[mi][nj][2], accu[mi][nj][2]), swiglu_f(accg[mi][nj][3], accu[mi][nj][3]));
+            }
+        }
+#endif
+}
+#define DUAL_VARIANT(NAME, TM, TN, TK, NST, WM, WN)                                                                    \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* Wg, const bf16* Wu, bf16* Y, \
+                                                                     int M, int N, int K) {                            \
+        gemm_dual_t<TM, TN, TK, NST, WM, WN>(X, Wg, Wu, Y, M, N, K);                                                    \
+    }
+DUAL_VARIANT(dual_128x64x32_s2, 128, 64, 32, 2, 2, 2)
+DUAL_VARIANT(dual_64x64x32_s2, 64, 64, 32, 2, 2, 2)
+DUAL_VARIANT(dual_128x32x32_s2, 128, 32, 32, 2, 2, 1)
+DUAL_VARIANT(dual_128x64x32_s3, 128, 64, 32, 3, 2, 2)
+// 64-row fused tiles with deeper stages (two weight streams per stage: gate and up).
+DUAL_VARIANT(dual_64x64x32_s4, 64, 64, 32, 4, 2, 2)
+DUAL_VARIANT(dual_64x64x32_s6, 64, 64, 32, 6, 2, 2)
+DUAL_VARIANT(dual_64x128x32_s3, 64, 128, 32, 3, 2, 4)
+DUAL_VARIANT(dual_64x64x32_s3, 64, 64, 32, 3, 2, 2)
+DUAL_VARIANT(dual_64x64x64_s3, 64, 64, 64, 3, 2, 2)
+DUAL_VARIANT(dual_64x128x64_s2, 64, 128, 64, 2, 2, 4)
+DUAL_VARIANT(dual_64x128x64_s2w16, 64, 128, 64, 2, 4, 4)
 
 // y[i] = bf16(sum_z ws[z][i]) with the splits added in z order, two elements per thread (M*N is even).
 extern "C" __global__ void splitk_reduce(const float* __restrict__ ws, bf16* __restrict__ y, int M, int N, int splits) {
@@ -1320,8 +1491,8 @@ GEMV_VARIANT(gv_w8_r2_k8, 8, 2, 8)
 GEMV_VARIANT(gv_w4_r1_k8, 4, 1, 8)
 GEMV_VARIANT(gv_w8_r1_k14, 8, 1, 14)
 GEMV_VARIANT(gv_w4_r1_k14, 4, 1, 14)
-// Qwen3.5 4B: K = 2560 (hidden) and 4096 (attention / DeltaNet out). KC 24 (2B MLP down) and 36 (4B MLP down) stay on the
-// reference kernel: a KC-row of uint4 per lane no longer fits the register file.
+// Fixed-K variants (kc = K / 256 in GEMV_VARIANTS): x preloaded in registers, the fastest on the K values they cover. The generic
+// gemv_g variants above handle every other K, and autotune picks the faster one per shape.
 GEMV_VARIANT(gv_w8_r1_k10, 8, 1, 10)
 GEMV_VARIANT(gv_w4_r1_k10, 4, 1, 10)
 GEMV_VARIANT(gv_w8_r1_k16, 8, 1, 16)
@@ -1346,6 +1517,70 @@ GEMV_VARIANT_F(gv_w8_r1_k10, 8, 1, 10)
 GEMV_VARIANT_F(gv_w4_r1_k10, 4, 1, 10)
 GEMV_VARIANT_F(gv_w8_r1_k16, 8, 1, 16)
 GEMV_VARIANT_F(gv_w4_r1_k16, 4, 1, 16)
+// Any K % 256 == 0, read at runtime (KC = K / 256). Same element-to-lane mapping and the same per-lane accumulation order as `gemv`
+// (chunks j ascending, elements e ascending), so the output is bit-identical. Weights are loaded and consumed in groups of G chunks
+// and x is read per chunk, so KC uint4 chunks never have to be live at once; the last group may be partial (KC % G chunks).
+template <int WARPS, int RPW, int G, bool F32 = false>
+__device__ __forceinline__ void gemv_g(const bf16* __restrict__ x, const bf16* __restrict__ W, void* __restrict__ y, int N, int K) {
+    const int KC = K >> 8;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row0 = (blockIdx.x * WARPS + warp) * RPW;
+    if (row0 >= N) return;
+    float acc[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; r++) acc[r] = 0.f;
+#pragma unroll
+    for (int g0 = 0; g0 < KC; g0 += G) {
+        uint4 wv[RPW][G];
+#pragma unroll
+        for (int r = 0; r < RPW; r++)
+#pragma unroll
+            for (int j = 0; j < G; j++) {
+                int n = min(row0 + r, N - 1);
+                if (g0 + j < KC) wv[r][j] = __ldcs((const uint4*)(W + (size_t)n * K) + (g0 + j) * 32 + lane);
+            }
+#pragma unroll
+        for (int j = 0; j < G; j++) {
+            if (g0 + j >= KC) break;
+            uint4 xc = ((const uint4*)x)[(g0 + j) * 32 + lane];
+            const bf16* xe = (const bf16*)&xc;
+            float xf[8];
+#pragma unroll
+            for (int e = 0; e < 8; e++) xf[e] = f(xe[e]);
+#pragma unroll
+            for (int r = 0; r < RPW; r++) {
+                const bf16* we = (const bf16*)&wv[r][j];
+#pragma unroll
+                for (int e = 0; e < 8; e++) acc[r] += f(we[e]) * xf[e];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; r++) {
+        float a = warp_sum(acc[r]);
+        if (lane == 0 && row0 + r < N) {
+            if constexpr (F32) ((float*)y)[row0 + r] = a; else ((bf16*)y)[row0 + r] = b(a);
+        }
+    }
+}
+// Instances over (WARPS, RPW, G) only; the fp32-output twin (name + "_f") keeps the same loop and order and does not round to bf16.
+#define GEMV_VARIANT_G(NAME, WARPS, RPW, G)                                                                           \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+                                                                 bf16* __restrict__ y, int N, int K) {               \
+        gemv_g<WARPS, RPW, G>(x, W, y, N, K);                                                                        \
+    }                                                                                                                 \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+                                                                     float* __restrict__ y, int N, int K) {          \
+        gemv_g<WARPS, RPW, G, true>(x, W, y, N, K);                                                                  \
+    }
+GEMV_VARIANT_G(gvk_w8_r1_g8, 8, 1, 8)
+GEMV_VARIANT_G(gvk_w8_r1_g12, 8, 1, 12)
+GEMV_VARIANT_G(gvk_w8_r2_g8, 8, 2, 8)
+GEMV_VARIANT_G(gvk_w8_r2_g12, 8, 2, 12)
+GEMV_VARIANT_G(gvk_w4_r1_g8, 4, 1, 8)
+GEMV_VARIANT_G(gvk_w4_r1_g12, 4, 1, 12)
+GEMV_VARIANT_G(gvk_w4_r2_g8, 4, 2, 8)
+GEMV_VARIANT_G(gvk_w16_r1_g8, 16, 1, 8)
 
 // Fused residual add + RMSNorm (#41): h = bf16(h + x), then y = rmsnorm(h) with the same rounding and summation order as
 // `add` followed by `rmsnorm` (one block per row, 256 threads), so the result is bit-identical to the two-kernel path.

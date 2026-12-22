@@ -90,12 +90,62 @@ pub const TC_VARIANTS: &[TcVariant] = &[
     tcv!("tc_16x64x32_s8", 16, 64, 32, 8, 1, 2),
     tcv!("tc_16x32x64_s8", 16, 32, 64, 8, 1, 1),
     tcv!("tc_16x128x64_s4", 16, 128, 64, 4, 1, 4),
+    tcv!("tc_128x64x32_s2", 128, 64, 32, 2, 2, 2),
+    tcv!("tc_64x128x32_s2", 64, 128, 32, 2, 2, 2),
+    tcv!("tc_64x64x32_s2", 64, 64, 32, 2, 2, 2),
+    tcv!("tc_128x128x32_s2", 128, 128, 32, 2, 2, 4),
+    tcv!("tc_128x128x32_s2w4", 128, 128, 32, 2, 2, 2),
+    tcv!("tc_128x128x32_s3w4", 128, 128, 32, 3, 2, 2),
+    tcv!("tc_128x64x32_s2w4m", 128, 64, 32, 2, 4, 1),
+    tcv!("tc_64x128x32_s2w4n", 64, 128, 32, 2, 1, 4),
+    tcv!("tc_64x32x32_s6", 64, 32, 32, 6, 2, 2),
+    tcv!("tc_64x128x32_s5", 64, 128, 32, 5, 2, 2),
+    tcv!("tc_64x128x32_s6", 64, 128, 32, 6, 2, 2),
+    tcv!("tc_64x128x32_s6w8", 64, 128, 32, 6, 2, 4),
+    tcv!("tc_64x128x64_s3", 64, 128, 64, 3, 2, 2),
+    tcv!("tc_64x64x32_s4_h", 64, 64, 32, 4, 2, 2),
+    tcv!("tc_64x128x32_s6_h", 64, 128, 32, 6, 2, 2),
+    tcv!("tc_64x64x32_s6", 64, 64, 32, 6, 2, 2),
+    tcv!("tc_64x64x32_s8", 64, 64, 32, 8, 2, 2),
+    tcv!("tc_64x64x64_s4", 64, 64, 64, 4, 2, 2),
+    tcv!("tc_64x128x64_s3w8", 64, 128, 64, 3, 2, 4),
+    tcv!("tc_64x64x32_s6_h", 64, 64, 32, 6, 2, 2),
+    tcv!("tc_64x128x64_s3_h", 64, 128, 64, 3, 2, 2),
+    tcv!("tc_64x128x64_s3w16", 64, 128, 64, 3, 4, 4),
+    tcv!("tc_64x256x64_s2w8", 64, 256, 64, 2, 2, 4),
+    tcv!("tc_64x32x64_s4", 64, 32, 64, 4, 2, 2),
+    tcv!("tc_64x64x64_s3w8", 64, 64, 64, 3, 2, 4),
 ];
 
-/// Decode GEMV variants: kernel name, warps per block, rows per warp, K / 256 (the kernel needs K == kc * 256).
+/// Fused gate+up GEMM with SwiGLU epilogue (kernels `dual_*`, prefill MLP): block tile bm x bn of the intermediate, bk-deep stages.
+#[derive(Clone, Copy, Debug)]
+pub struct DualVariant { pub name: &'static str, pub bm: usize, pub bn: usize, pub bk: usize, pub stages: usize, pub wm: usize, pub wn: usize }
+impl DualVariant {
+    pub fn threads(&self) -> usize { 32 * self.wm * self.wn }
+    /// dynamic shared memory: the A tile plus the gate and up B tiles, per stage
+    pub fn smem(&self) -> usize { self.stages * (self.bm + 2 * self.bn) * (self.bk + 8) * 2 }
+}
+pub const DUAL_VARIANTS: &[DualVariant] = &[
+    DualVariant { name: "dual_128x64x32_s2", bm: 128, bn: 64, bk: 32, stages: 2, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x64x32_s2", bm: 64, bn: 64, bk: 32, stages: 2, wm: 2, wn: 2 },
+    DualVariant { name: "dual_128x32x32_s2", bm: 128, bn: 32, bk: 32, stages: 2, wm: 2, wn: 1 },
+    DualVariant { name: "dual_128x64x32_s3", bm: 128, bn: 64, bk: 32, stages: 3, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x64x32_s4", bm: 64, bn: 64, bk: 32, stages: 4, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x64x32_s6", bm: 64, bn: 64, bk: 32, stages: 6, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x128x32_s3", bm: 64, bn: 128, bk: 32, stages: 3, wm: 2, wn: 4 },
+    DualVariant { name: "dual_64x64x32_s3", bm: 64, bn: 64, bk: 32, stages: 3, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x64x64_s3", bm: 64, bn: 64, bk: 64, stages: 3, wm: 2, wn: 2 },
+    DualVariant { name: "dual_64x128x64_s2", bm: 64, bn: 128, bk: 64, stages: 2, wm: 2, wn: 4 },
+    DualVariant { name: "dual_64x128x64_s2w16", bm: 64, bn: 128, bk: 64, stages: 2, wm: 4, wn: 4 },
+];
+
+/// Decode GEMV variants: kernel name, warps per block, rows per warp, K / 256 or 0. 0 means any K % 256 == 0 (K is a kernel
+/// argument); a nonzero kc means the kernel needs K == kc * 256 (the fixed-K `gv_*` candidates, fastest where they fit).
 /// The shared-memory `gemv` kernel (any K % 256 == 0) is variant 0 and the bit-exact reference for the others.
 pub const GEMV_VARIANTS: &[(&str, usize, usize, usize)] = &[
     ("gemv", 8, 1, 0),
+    ("gvk_w8_r1_g8", 8, 1, 0), ("gvk_w8_r1_g12", 8, 1, 0), ("gvk_w8_r2_g8", 8, 2, 0), ("gvk_w8_r2_g12", 8, 2, 0),
+    ("gvk_w4_r1_g8", 4, 1, 0), ("gvk_w4_r1_g12", 4, 1, 0), ("gvk_w4_r2_g8", 4, 2, 0), ("gvk_w16_r1_g8", 16, 1, 0),
     ("gv_w8_r1_k4", 8, 1, 4), ("gv_w8_r2_k4", 8, 2, 4), ("gv_w4_r1_k4", 4, 1, 4), ("gv_w16_r1_k4", 16, 1, 4),
     ("gv_w8_r1_k8", 8, 1, 8), ("gv_w8_r2_k8", 8, 2, 8), ("gv_w4_r1_k8", 4, 1, 8),
     ("gv_w8_r1_k14", 8, 1, 14), ("gv_w4_r1_k14", 4, 1, 14),
@@ -217,6 +267,33 @@ impl Gpu {
                 Ok(Some(f))
             })
             .collect()
+    }
+
+    /// Load every fused gate+up variant that fits this GPU's shared memory (opt-in limit), raising each kernel's dynamic smem cap.
+    pub fn load_dual_variants(&self) -> R<Vec<Option<CudaFunction>>> {
+        let optin = self.ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
+        DUAL_VARIANTS
+            .iter()
+            .map(|v| -> R<Option<CudaFunction>> {
+                if !self.tc_capable() || v.smem() > optin { return Ok(None); }
+                let f = self.func(v.name)?;
+                f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v.smem() as i32)?;
+                Ok(Some(f))
+            })
+            .collect()
+    }
+
+    /// Launch fused gate+up variant `v`: Y[m,n] = silu(X Wg^T) * (X Wu^T) with n = intermediate size and k = hidden size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dual(&self, f: &CudaFunction, v: &DualVariant, x: &cudarc::driver::CudaSlice<u16>, wg: &cudarc::driver::CudaSlice<u8>,
+                       wu: &cudarc::driver::CudaSlice<u8>, y: &mut cudarc::driver::CudaSlice<u16>, m: usize, n: usize, k: usize) -> R<()> {
+        use cudarc::driver::PushKernelArg;
+        let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (n.div_ceil(v.bn) as u32, m.div_ceil(v.bm) as u32, 1), block_dim: (v.threads() as u32, 1, 1), shared_mem_bytes: v.smem() as u32 };
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(x).arg(wg).arg(wu).arg(&mut *y).arg(&mi).arg(&ni).arg(&ki);
+        unsafe { lb.launch(cfg)?; }
+        Ok(())
     }
 
     /// Launch tile variant `v` for Y[m,n] = X[m,k] W[n,k]^T; split-K variants add the fixed-order reduction. `ws` is the

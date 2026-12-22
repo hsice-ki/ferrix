@@ -1,5 +1,5 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
-use crate::gpu::{Agg, Gpu, Prof, GEMV_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
+use crate::gpu::{Agg, Gpu, Prof, DUAL_VARIANTS, GEMV_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
 use crate::weights::{Dtype, Safetensors};
 use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
 use serde_json::Value;
@@ -16,6 +16,8 @@ pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024];
 /// Prefill chunk candidates (tokens per forward call), timed at load on a CHUNK_PROBE-token prompt (issue #81). Multiples of 64 only:
 /// the DeltaNet chunk blocks then start at the same absolute positions for every candidate, so the bits cannot depend on the chunk.
 pub const CHUNK_CANDIDATES: &[usize] = &[256, 512, 768, 1024];
+/// Fused gate+up+SwiGLU variant (index into DUAL_VARIANTS) for prefill buckets the autotune has no pick for.
+pub const DUAL_DEFAULT: usize = 0;
 /// Chunk used before the autotune, and its reference: a candidate is eligible only if its final logits match CHUNK_REF bit for bit.
 pub const CHUNK_REF: usize = 512;
 /// Length of the chunk autotune's probe prompt (two chunks of the largest candidate).
@@ -131,9 +133,28 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg) -> Option<std::path::P
 }
 
 /// Fingerprint stored in a tuning cache file's first row (issue #36 guard), if present.
-fn cache_fingerprint(p: &Path) -> Option<String> {
+fn cache_fingerprint(p: &Path) -> Option<String> { cache_field(p, "fingerprint") }
+
+/// A string field of a tuning cache file's first row (the prefill "fingerprint", the "decode_fingerprint").
+fn cache_field(p: &Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(p).ok()?;
-    serde_json::from_str::<Value>(text.lines().next()?).ok()?["fingerprint"].as_str().map(String::from)
+    serde_json::from_str::<Value>(text.lines().next()?).ok()?[key].as_str().map(String::from)
+}
+
+/// Timed repeats per candidate in the tuners; the median of these is compared, candidates interleaved so clock drift hits all alike.
+const TUNE_REPS: usize = 7;
+/// A candidate replaces the default only if its median is at least 2% faster: run-to-run noise on one shape is about that size.
+const TUNE_MARGIN: f64 = 0.02;
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// Index of the fastest median, unless the default (an index into `meds`) is within TUNE_MARGIN of it: then the default stays.
+fn pick_stable(meds: &[f64], default: Option<usize>) -> usize {
+    let best = (0..meds.len()).min_by(|&x, &y| meds[x].total_cmp(&meds[y])).unwrap();
+    match default { Some(d) if d != best && meds[best] >= meds[d] * (1.0 - TUNE_MARGIN) => d, _ => best }
 }
 
 /// bf16 weight matrix [n, k] row-major, raw bits on device.
@@ -144,7 +165,7 @@ pub struct W {
 }
 
 enum Mixer {
-    Linear { qkv: W, z: W, b: W, a: W, conv_w: CudaSlice<f32>, a_log: CudaSlice<f32>, dt_bias: CudaSlice<f32>, norm_w: CudaSlice<f32>, out: W },
+    Linear { qkv: W, z: W, b: W, a: W, ab: W, conv_w: CudaSlice<f32>, a_log: CudaSlice<f32>, dt_bias: CudaSlice<f32>, norm_w: CudaSlice<f32>, out: W },
     Attn { q: W, k: W, v: W, o: W, q_norm: CudaSlice<f32>, k_norm: CudaSlice<f32> },
 }
 
@@ -169,10 +190,12 @@ struct Kern {
     conv_silu: CudaFunction, conv_state: CudaFunction, deltanet: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
     tcv: Vec<Option<CudaFunction>>,
+    /// fused gate+up+SwiGLU variants (index = position in DUAL_VARIANTS; None if it does not fit this GPU)
+    dual: Vec<Option<CudaFunction>>,
     reduce: CudaFunction,
     /// decode GEMV variants, index = position in GEMV_VARIANTS (0 = shared-memory reference kernel `gemv`)
     gemv_v: Vec<CudaFunction>,
-    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction, gemv_f: Vec<CudaFunction>, rmsnorm_f: CudaFunction,
+    dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction, gemv_f: Vec<CudaFunction>, rmsnorm_f: CudaFunction, split_cols: CudaFunction,
 }
 
 struct Bufs {
@@ -181,6 +204,8 @@ struct Bufs {
     dn: CudaSlice<u16>, gn: CudaSlice<u16>,
     qg: CudaSlice<u16>, q: CudaSlice<u16>, kp: CudaSlice<u16>, vp: CudaSlice<u16>, att: CudaSlice<u16>, att2: CudaSlice<u16>,
     mg: CudaSlice<u16>, mu: CudaSlice<u16>, ma: CudaSlice<u16>,
+    /// prefill only: in_a | in_b in one GEMM output [T][2 * lh], split into a and bb after it
+    ab: CudaSlice<u16>,
     // chunked DeltaNet scratch (fp32): q, k, v, u, w [H][TMAX][128]; g, beta, cum [H][TMAX]; Aq [H][chunks][64][64]; clast [H][chunks]
     dq: CudaSlice<f32>, dk: CudaSlice<f32>, dv: CudaSlice<f32>, du: CudaSlice<f32>, dw: CudaSlice<f32>,
     dg: CudaSlice<f32>, dbeta: CudaSlice<f32>, dcum: CudaSlice<f32>, daq: CudaSlice<f32>, dcl: CudaSlice<f32>,
@@ -213,6 +238,9 @@ pub struct Core {
     pub scan_pick: HashMap<usize, usize>,
     /// autotuned decode GEMV kernel per (N, K) (index into GEMV_VARIANTS; unlisted = 0)
     pub gemv_pick: HashMap<(usize, usize), usize>,
+    /// autotuned gate+up+SwiGLU path per prompt-length bucket: Some(index into DUAL_VARIANTS) for the fused tile, None for the
+    /// unfused kernels; unlisted buckets use DUAL_DEFAULT
+    pub dual_pick: HashMap<usize, Option<usize>>,
     pub gemv_detail: Vec<GemvRec>,
     pub scan_detail: Vec<ScanRec>,
     pub tune_detail: Vec<TuneRec>,
@@ -313,6 +341,11 @@ impl Engine {
             Ok(W { buf: gpu.upload_verified(name, st.bytes(name).unwrap())?, n, k })
         };
         let f = |name: &str| -> R<CudaSlice<f32>> { Ok(gpu.upload_verified(name, &f32s(&st, name)?)?) };
+        // in_a then in_b stacked along N ([2 * lh, hd]) for the prefill GEMM. Not counted in weight_bytes: decode reads the separate tensors.
+        let cat = |a: &str, b: &str, n: usize, k: usize| -> R<W> {
+            let v: Vec<u8> = st.bytes(a).unwrap().iter().chain(st.bytes(b).unwrap().iter()).copied().collect();
+            Ok(W { buf: gpu.upload_verified(a, &v)?, n: 2 * n, k })
+        };
         let (hd, it, lh) = (cfg.hidden, cfg.inter, cfg.lin_heads);
         let embed = w(&format!("{p}embed_tokens.weight"), cfg.vocab, hd)?;
         let mut layers = Vec::new();
@@ -326,6 +359,7 @@ impl Engine {
                     z: w(&format!("{l}linear_attn.in_proj_z.weight"), vd, hd)?,
                     b: w(&format!("{l}linear_attn.in_proj_b.weight"), lh, hd)?,
                     a: w(&format!("{l}linear_attn.in_proj_a.weight"), lh, hd)?,
+                    ab: cat(&format!("{l}linear_attn.in_proj_a.weight"), &format!("{l}linear_attn.in_proj_b.weight"), lh, hd)?,
                     conv_w: f(&format!("{l}linear_attn.conv1d.weight"))?,
                     a_log: f(&format!("{l}linear_attn.A_log"))?,
                     dt_bias: f(&format!("{l}linear_attn.dt_bias"))?,
@@ -360,11 +394,11 @@ impl Engine {
 
         let g = &gpu;
         let k = Kern {
-            embed: g.func("embed_f32")?, rmsnorm: g.func("rmsnorm")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
+            embed: g.func("embed_f32")?, rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?,
-            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, reduce: g.func("splitk_reduce")?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
+            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
         };
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
@@ -381,7 +415,7 @@ impl Engine {
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
         let b = Bufs {
             tok: s.alloc_zeros::<i32>(TMAX)?, h: s.alloc_zeros::<f32>(TMAX * hd)?, xn: z(TMAX * hd)?, tmp: z(TMAX * hd)?,
-            qkv: z(TMAX * cd)?, conv: z(TMAX * cd)?, z: z(TMAX * lh * LIN_DK)?, a: z(TMAX * lh)?, bb: z(TMAX * lh)?,
+            qkv: z(TMAX * cd)?, conv: z(TMAX * cd)?, z: z(TMAX * lh * LIN_DK)?, a: z(TMAX * lh)?, bb: z(TMAX * lh)?, ab: z(TMAX * 2 * lh)?,
             dn: z(TMAX * lh * LIN_DK)?, gn: z(TMAX * lh * LIN_DK)?,
             qg: z(TMAX * hv * 2)?, q: z(TMAX * hv)?, kp: z(TMAX * cfg.kv_heads * D_HEAD)?, vp: z(TMAX * cfg.kv_heads * D_HEAD)?,
             att: z(TMAX * hv)?, att2: z(TMAX * hv)?,
@@ -407,7 +441,7 @@ impl Engine {
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         let dec_len = dec_part_len(cfg.kv_heads);
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunk: CHUNK_REF, chunk_detail: Vec::new() };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunk: CHUNK_REF, chunk_detail: Vec::new() };
         let mut e = Self { core, b, st: sts };
         e.tune_at_load(chunk)?;
         Ok(e)
@@ -432,18 +466,21 @@ impl Engine {
         // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
         if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
             let stored = cache_fingerprint(p);
+            let stored_dec = cache_field(p, "decode_fingerprint");
             let chunk_in_file = self.load_tuning(&p.to_string_lossy())?;
             let now = format!("{:016x}", self.fingerprint()?);
+            let now_dec = format!("{:016x}", self.guard_decode_fingerprint()?);
             // a table without a chunk choice is stale: the chunk is replayed with the rest (unless pinned)
-            if stored.as_deref() == Some(now.as_str()) && (chunk_in_file || chunk.is_some()) {
+            if stored.as_deref() == Some(now.as_str()) && stored_dec.as_deref() == Some(now_dec.as_str()) && (chunk_in_file || chunk.is_some()) {
                 self.core.chunk = chunk.unwrap_or(self.core.chunk);
-                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} matches; delete it to re-tune)", p.display());
+                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} and decode fingerprint {now_dec} match; delete it to re-tune)", p.display());
                 return Ok(());
             }
-            eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}, chunk choice in file: {chunk_in_file}); re-tuning", p.display());
+            eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}; decode stored {stored_dec:?}, now {now_dec}; chunk choice in file: {chunk_in_file}); re-tuning", p.display());
             self.clear_tuning();
         }
         self.autotune()?;
+        self.autotune_dual()?;
         if self.core.use_chunked { self.autotune_scan()?; }
         self.autotune_gemv()?;
         self.core.chunk = match chunk { Some(c) => c, None => self.autotune_chunk()? };
@@ -452,8 +489,12 @@ impl Engine {
             let mut row = crate::metrics::header("cache", "autotune", &self.core.gpu.info, &self.core.gpu.module_kind);
             row["gemm_tuning"] = crate::tuning_json(self);
             row["fingerprint"] = Value::from(format!("{:016x}", self.fingerprint()?));
+            row["decode_fingerprint"] = Value::from(format!("{:016x}", self.guard_decode_fingerprint()?));
             if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
-            std::fs::write(&p, format!("{row}\n"))?;
+            // temp file in the same folder, then rename: a crash mid-write never leaves a truncated table at the cache path
+            let tmp = p.with_extension(format!("json.tmp{}", std::process::id()));
+            std::fs::write(&tmp, format!("{row}\n"))?;
+            if let Err(e) = std::fs::rename(&tmp, &p) { let _ = std::fs::remove_file(&tmp); return Err(e.into()); }
         }
         eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", self.core.tune.len(), self.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), self.core.tune_ms);
         Ok(())
@@ -493,6 +534,15 @@ impl Engine {
         Ok(h.finish())
     }
 
+    /// Decode fingerprint for the cache guard; 0 when the context is too short to run the four decode steps (autotune_gemv skips them too).
+    fn guard_decode_fingerprint(&mut self) -> R<u64> {
+        if self.core.max_ctx < 20 {
+            eprintln!("ferrix: max_ctx {} < 20: decode fingerprint skipped, the cache guard checks the prefill fingerprint only", self.core.max_ctx);
+            return Ok(0);
+        }
+        self.decode_fingerprint()
+    }
+
     /// Hash of the logits of a 16-token prefill and four decode steps (issue #52). The decode steps run the GEMV picks.
     fn decode_fingerprint(&mut self) -> R<u64> {
         use std::hash::Hasher;
@@ -512,7 +562,7 @@ impl Engine {
     fn clear_tuning(&mut self) {
         let c = &mut self.core;
         c.tune.clear(); c.tune_log.clear(); c.tune_detail.clear(); c.scan_pick.clear(); c.scan_detail.clear();
-        c.gemv_pick.clear(); c.gemv_detail.clear(); c.tune_ms = 0.0;
+        c.gemv_pick.clear(); c.gemv_detail.clear(); c.dual_pick.clear(); c.tune_ms = 0.0;
     }
 
     /// Replay a recorded tuning table (a `kind: autotune` row of results/autotune.jsonl for this GPU) instead of timing anything.
@@ -555,6 +605,13 @@ impl Engine {
         self.core.tune_log = log;
         self.core.tune_detail = detail;
         self.core.scan_pick = scan;
+        let mut dual = HashMap::new();
+        for c in row["gemm_tuning"]["dual_choices"].as_array().into_iter().flatten() {
+            let name = c["chosen"].as_str().unwrap_or("");
+            let bucket = c["m_bucket"].as_u64().unwrap_or(0) as usize;
+            if name == "unfused" { dual.insert(bucket, None); } else if let Some(vi) = DUAL_VARIANTS.iter().position(|v| v.name == name) { dual.insert(bucket, Some(vi)); }
+        }
+        self.core.dual_pick = dual;
         let chunk = row["gemm_tuning"]["prefill_chunk"]["chosen"].as_u64().map(|c| c as usize);
         if let Some(c) = chunk {
             if c == 0 || c % 64 != 0 || c > TMAX { return Err(format!("{path}: prefill chunk {c} is not a multiple of 64 up to {TMAX}").into()); }
@@ -594,28 +651,33 @@ impl Engine {
         for &(n, k) in &shapes {
             let w = ws.iter().find(|w| w.n == n && w.k == k).unwrap();
             for &bucket in TUNE_BUCKETS {
-                let mut best: Option<(usize, f64)> = None;
-                let mut cands: Vec<(&'static str, f64)> = Vec::new();
+                let run = |vi: usize, y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(c.k.tcv[vi].as_ref().unwrap(), &c.k.reduce, &TC_VARIANTS[vi], &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
+                let mut live: Vec<usize> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
-                    let Some(f) = &c.k.tcv[vi] else { continue };
-                    if !kpart_allowed(v) { continue; }
-                    let run = |y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(f, &c.k.reduce, v, &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
-                    if !run(&mut y)? { continue; } // warm-up; also skips shapes a tile cannot run
-                    let mut tmin = f64::MAX;
-                    for _ in 0..3 {
+                    if c.k.tcv[vi].is_none() || !kpart_allowed(v) { continue; }
+                    if run(vi, &mut y)? { live.push(vi); } // warm-up; also skips shapes a tile cannot run
+                }
+                // interleaved: each round times every candidate once; the median over rounds is compared
+                let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
+                for _ in 0..TUNE_REPS {
+                    for (ci, &vi) in live.iter().enumerate() {
                         let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                        run(&mut y)?;
+                        run(vi, &mut y)?;
                         let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                         b.synchronize()?;
-                        tmin = tmin.min(a.elapsed_ms(&b)? as f64);
+                        times[ci].push(a.elapsed_ms(&b)? as f64);
                     }
-                    cands.push((v.name, tmin));
-                    if best.map(|b| tmin < b.1).unwrap_or(true) { best = Some((vi, tmin)); }
                 }
-                let Some((mut vi, mut t)) = best else {
+                let meds: Vec<f64> = times.iter_mut().map(|t| median(t)).collect();
+                let cands: Vec<(&'static str, f64)> = live.iter().zip(&meds).map(|(&vi, &m)| (TC_VARIANTS[vi].name, m)).collect();
+                if live.is_empty() {
+                    eprintln!("autotune: no GEMM tile runs {n}x{k}@M{bucket}; using the reference tile {}", TC_VARIANTS[ridx].name);
                     tune.insert((n, k, bucket), ridx); // no candidate runs here: the reference tile does
                     continue;
-                };
+                }
+                // the reference tile is the default; another tile must beat it by TUNE_MARGIN
+                let bi = pick_stable(&meds, live.iter().position(|&vi| vi == ridx));
+                let (mut vi, t) = (live[bi], meds[bi]);
                 let mut fell_back = false;
                 if vi != ridx {
                     // The winner must give the reference's bits on the full output. Plain tiles do, and a split tile must match the
@@ -644,6 +706,77 @@ impl Engine {
         Ok(())
     }
 
+    /// Gate+up+SwiGLU path per prompt-length bucket (t >= 16): a fused dual tile, or the unfused gate, up and swiglu kernels (None).
+    /// The fused epilogue rounds like the unfused path, so every candidate gives the same bits; the pick only changes speed. The
+    /// unfused path is the reference: a fused tile must beat it by TUNE_MARGIN and match its bits to be kept.
+    fn autotune_dual(&mut self) -> R {
+        let t0 = Instant::now();
+        let b = &mut self.b;
+        let c = &self.core;
+        let s = c.gpu.stream.clone();
+        let (n, k) = (c.cfg.inter, c.cfg.hidden);
+        let (gate, up) = (&c.layers[0].gate, &c.layers[0].up);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        // uniform [-1, 1) as bf16 bits (f32 bits >> 16), as in autotune
+        let xs: Vec<u16> = (0..TMAX * k).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
+        let x = s.clone_htod(&xs)?;
+        let mut y = s.alloc_zeros::<u16>(TMAX * n)?;
+        let mut yref = s.alloc_zeros::<u16>(TMAX * n)?;
+        // candidates: each fused tile that fits this GPU, then the unfused path (None, the reference)
+        let mut live: Vec<Option<usize>> = (0..DUAL_VARIANTS.len()).filter(|&vi| c.k.dual[vi].is_some()).map(Some).collect();
+        live.push(None);
+        let rpos = live.len() - 1;
+        let run = |cand: Option<usize>, bucket: usize, y: &mut CudaSlice<u16>, b: &mut Bufs| -> R<()> {
+            match cand {
+                Some(vi) => c.gpu.launch_dual(c.k.dual[vi].as_ref().unwrap(), &DUAL_VARIANTS[vi], &x, &gate.buf, &up.buf, y, bucket, n, k),
+                None => {
+                    c.gemm("mlp.gate", &x, gate, &mut b.mg, bucket)?;
+                    c.gemm("mlp.up", &x, up, &mut b.mu, bucket)?;
+                    let nn = (bucket * n) as i64;
+                    launch!(c.gpu, c.k.swiglu, (div_ceil(bucket * n, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, y, &nn)?;
+                    Ok(())
+                }
+            }
+        };
+        let mut pick = HashMap::new();
+        let mut log = Vec::new();
+        for &bucket in TUNE_BUCKETS.iter().filter(|&&bk| bk >= 16) {
+            for &cand in &live { run(cand, bucket, &mut y, &mut *b)?; } // warm-up
+            // interleaved: each round times every candidate once; the median over rounds is compared
+            let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
+            for _ in 0..TUNE_REPS {
+                for (ci, &cand) in live.iter().enumerate() {
+                    let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    run(cand, bucket, &mut y, &mut *b)?;
+                    let e = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                    e.synchronize()?;
+                    times[ci].push(a.elapsed_ms(&e)? as f64);
+                }
+            }
+            let meds: Vec<f64> = times.iter_mut().map(|t| median(t)).collect();
+            let bi = pick_stable(&meds, Some(rpos));
+            let mut chosen = live[bi];
+            if chosen.is_some() {
+                // the fused output must equal the unfused bits on the full bucket, or the unfused path is kept
+                run(None, bucket, &mut yref, &mut *b)?;
+                run(chosen, bucket, &mut y, &mut *b)?;
+                s.synchronize()?;
+                let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
+                if a[..bucket * n] != r[..bucket * n] {
+                    eprintln!("autotune: fused {} is not bit-identical to the unfused path on {n}x{k}@{bucket}; using the unfused path", DUAL_VARIANTS[chosen.unwrap()].name);
+                    chosen = None;
+                }
+            }
+            let name = chosen.map(|vi| DUAL_VARIANTS[vi].name).unwrap_or("unfused");
+            pick.insert(bucket, chosen);
+            log.push((format!("gate+up {n}x{k}@M{bucket}"), format!("{name} ({:.3} ms)", meds[bi])));
+        }
+        self.core.dual_pick = pick;
+        self.core.tune_log.extend(log);
+        self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
     /// Prefill `toks` in chunks of `chunk` tokens; logits are computed after the last chunk only.
     pub fn prefill_chunks(&mut self, toks: &[u32], chunk: usize) -> R {
         let n = toks.len().div_ceil(chunk);
@@ -657,22 +790,28 @@ impl Engine {
         let t0 = Instant::now();
         let s = self.core.gpu.stream.clone();
         let probe: Vec<u32> = (0..CHUNK_PROBE as u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        let mut runs: Vec<(usize, f64, Vec<u32>)> = Vec::new();
-        for &c in CHUNK_CANDIDATES {
-            let mut best = f64::MAX;
-            for rep in 0..4 {
+        // round 0 is the warm-up (and the run whose logits are compared); rounds 1..=TUNE_REPS are timed, candidates interleaved
+        let mut times: Vec<Vec<f64>> = vec![Vec::new(); CHUNK_CANDIDATES.len()];
+        let mut bitsv: Vec<Vec<u32>> = vec![Vec::new(); CHUNK_CANDIDATES.len()];
+        for rep in 0..=TUNE_REPS {
+            for (ci, &c) in CHUNK_CANDIDATES.iter().enumerate() {
                 self.reset()?;
                 let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                 self.prefill_chunks(&probe, c)?;
                 let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                 b.synchronize()?;
-                if rep > 0 { best = best.min(a.elapsed_ms(&b)? as f64); }
+                if rep == 0 { bitsv[ci] = self.read_logits()?.iter().map(|x| x.to_bits()).collect(); } else { times[ci].push(a.elapsed_ms(&b)? as f64); }
             }
-            let bits: Vec<u32> = self.read_logits()?.iter().map(|x| x.to_bits()).collect();
-            runs.push((c, best, bits));
         }
+        let runs: Vec<(usize, f64, Vec<u32>)> = CHUNK_CANDIDATES.iter().zip(times.iter_mut().zip(bitsv)).map(|(&c, (t, bits))| (c, median(t), bits)).collect();
         let Some(reference) = runs.iter().find(|r| r.0 == CHUNK_REF).map(|r| r.2.clone()) else { return Err("CHUNK_REF is not a chunk candidate".into()); };
-        let chosen = runs.iter().filter(|r| r.2 == reference).min_by(|x, y| x.1.total_cmp(&y.1)).map(|r| r.0).unwrap_or(CHUNK_REF);
+        // CHUNK_REF is the default; another chunk must beat it by TUNE_MARGIN
+        let ok: Vec<&(usize, f64, Vec<u32>)> = runs.iter().filter(|r| r.2 == reference).collect();
+        let meds: Vec<f64> = ok.iter().map(|r| r.1).collect();
+        let chosen = if ok.is_empty() {
+            eprintln!("ferrix: no prefill chunk candidate reproduces the reference logits; using CHUNK_REF {CHUNK_REF}");
+            CHUNK_REF
+        } else { ok[pick_stable(&meds, ok.iter().position(|r| r.0 == CHUNK_REF))].0 };
         self.reset()?;
         self.core.chunk_detail = runs.iter().map(|r| (r.0, r.1, r.2 == reference)).collect();
         self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -708,23 +847,28 @@ impl Engine {
             let ti = bucket as i32;
             let mut cands: Vec<(&'static str, f64)> = Vec::new();
             let mut outs: Vec<Vec<u16>> = Vec::new();
-            for (vi, &(name, ns, thr)) in SCAN_VARIANTS.iter().enumerate() {
-                let mut run = |st: &mut CudaSlice<f32>, dn: &mut CudaSlice<u16>| -> R { launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, st, dn, &ti, &hi) };
+            let mut run = |vi: usize, st: &mut CudaSlice<f32>, dn: &mut CudaSlice<u16>| -> R { let (_, ns, thr) = SCAN_VARIANTS[vi]; launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, st, dn, &ti, &hi) };
+            for vi in 0..SCAN_VARIANTS.len() {
                 s.memset_zeros(&mut st)?;
-                run(&mut st, &mut b.dn)?; // warm-up, from zero state: this output is the one compared
+                run(vi, &mut st, &mut b.dn)?; // warm-up, from zero state: this output is the one compared
                 s.synchronize()?;
                 outs.push(s.clone_dtoh(&b.dn)?[..bucket * lh * LIN_DK].to_vec());
-                let mut tmin = f64::MAX;
-                for _ in 0..3 {
+            }
+            // interleaved: each round times every variant once; the median over rounds is compared
+            let mut times: Vec<Vec<f64>> = vec![Vec::new(); SCAN_VARIANTS.len()];
+            for _ in 0..TUNE_REPS {
+                for vi in 0..SCAN_VARIANTS.len() {
                     let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                    run(&mut st, &mut b.dn)?;
+                    run(vi, &mut st, &mut b.dn)?;
                     let e = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                     e.synchronize()?;
-                    tmin = tmin.min(a.elapsed_ms(&e)? as f64);
+                    times[vi].push(a.elapsed_ms(&e)? as f64);
                 }
-                cands.push((name, tmin));
             }
-            let mut vi = (0..cands.len()).min_by(|&x, &y| cands[x].1.partial_cmp(&cands[y].1).unwrap()).unwrap();
+            let meds: Vec<f64> = times.iter_mut().map(|t| median(t)).collect();
+            for (vi, &(name, _, _)) in SCAN_VARIANTS.iter().enumerate() { cands.push((name, meds[vi])); }
+            // the baseline slicing (variant 0) is the default; another must beat it by TUNE_MARGIN
+            let mut vi = pick_stable(&meds, Some(0));
             let mut fell_back = false;
             if outs[vi] != outs[0] { eprintln!("autotune: {} output differs from the baseline slicing at T={bucket}; using the baseline", cands[vi].0); vi = 0; fell_back = true; }
             pick.insert(bucket, vi);
@@ -792,7 +936,10 @@ impl Engine {
                 idx.push(vi);
             }
             for o in outs.iter().skip(1) { pairs += 1; differ += usize::from(o != &outs[0]); }
-            let Some(bi) = (0..cands.len()).min_by(|&p, &q| cands[p].1.partial_cmp(&cands[q].1).unwrap()) else { continue };
+            let Some(bi) = (0..cands.len()).min_by(|&p, &q| cands[p].1.partial_cmp(&cands[q].1).unwrap()) else {
+                eprintln!("autotune: gemv {n}x{k}: no variant fits (K % 256 != 0); using the reference kernel");
+                continue;
+            };
             let mut vi = idx[bi];
             if outs[bi] != outs[0] { eprintln!("autotune: gemv {} differs from the reference kernel on {n}x{k}; using the reference", cands[bi].0); vi = 0; }
             pick.insert((*n, *k), vi);
@@ -854,12 +1001,18 @@ impl Engine {
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
             if li == 0 { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &l.in_norm, t, hd)?; }
             match (&l.mixer, ls) {
-                (Mixer::Linear { qkv, z, b: wb, a: wa, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
+                (Mixer::Linear { qkv, z, b: wb, a: wa, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
                     let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
                     c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
                     c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
-                    c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
-                    c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
+                    if t == 1 {
+                        c.gemm("lin.in_b", &b.xn, wb, &mut b.bb, t)?;
+                        c.gemm("lin.in_a", &b.xn, wa, &mut b.a, t)?;
+                    } else {
+                        // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts), then split
+                        c.gemm("lin.in_ab", &b.xn, ab, &mut b.ab, t)?;
+                        c.split_ab(&b.ab, &mut b.a, &mut b.bb, t, lh)?;
+                    }
                     let (ti, ci, hi, hki) = (t as i32, cd as i32, lh as i32, c.cfg.lin_k_heads as i32);
                     let chunked = t > 1 && c.use_chunked;
                     if chunked {
@@ -922,10 +1075,12 @@ impl Engine {
                 _ => return Err("layer kind / state mismatch".into()),
             }
             c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, t, hd)?;
-            c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
-            c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
-            let n = (t * c.cfg.inter) as i64;
-            c.prof.timed(&c.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(c.gpu, c.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))?;
+            if !c.gate_up_fused(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
+                c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
+                c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
+                let n = (t * c.cfg.inter) as i64;
+                c.prof.timed(&c.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(c.gpu, c.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))?;
+            }
             c.gemm("mlp.down", &b.ma, &l.down, &mut b.tmp, t)?;
             if li + 1 < c.cfg.layers {
                 c.add_rms("add.mlp+norm.input", &mut b.h, &b.tmp, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;
@@ -957,6 +1112,28 @@ impl Engine {
 }
 
 impl Core {
+    /// Split the merged in_a | in_b output (`ab`, rows of 2 * lh) into `a` and `bb`: one exact strided copy per matrix.
+    fn split_ab(&self, ab: &CudaSlice<u16>, a: &mut CudaSlice<u16>, bb: &mut CudaSlice<u16>, t: usize, lh: usize) -> R {
+        let (ti, ld, lhi, zero) = (t as i32, (2 * lh) as i32, lh as i32, 0i32);
+        let blocks = div_ceil(t * lh, 256).min(4096);
+        self.prof.timed(&self.gpu, "lin.split_ab", (t * 2 * lh * 2) as u64, 0, || {
+            launch!(self.gpu, self.k.split_cols, (blocks, 1), 256, 0; ab, &mut *a, &ti, &ld, &zero, &lhi)?;
+            launch!(self.gpu, self.k.split_cols, (blocks, 1), 256, 0; ab, &mut *bb, &ti, &ld, &lhi, &lhi)
+        })
+    }
+
+    /// Fused gate+up+SwiGLU for a prefill chunk (t >= 16 on tensor cores). Returns false when the caller must run the unfused
+    /// gate, up and swiglu kernels (decode, short chunks, no tensor cores, or no fused variant fits this GPU).
+    fn gate_up_fused(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
+        if !self.use_tc || t < 16 || gate.k % 32 != 0 || gate.n % 2 != 0 { return Ok(false); }
+        let vi = match self.dual_pick.get(&m_bucket(t)).copied().unwrap_or(Some(DUAL_DEFAULT)) { Some(vi) => vi, None => return Ok(false) };
+        let Some(f) = self.k.dual.get(vi).and_then(|f| f.as_ref()) else { return Ok(false) };
+        let bytes = (2 * gate.n * gate.k * 2 + t * gate.k * 2 + t * gate.n * 2) as u64;
+        let flops = (4 * t * gate.n * gate.k) as u64;
+        self.prof.timed(&self.gpu, "mlp.gate_up_swiglu", bytes, flops, || self.gpu.launch_dual(f, &DUAL_VARIANTS[vi], x, &gate.buf, &up.buf, y, t, gate.n, gate.k))?;
+        Ok(true)
+    }
+
     fn gemm(&self, name: &'static str, x: &CudaSlice<u16>, w: &W, y: &mut CudaSlice<u16>, t: usize) -> R {
         let (m, n, k) = (t as i32, w.n as i32, w.k as i32);
         let bytes = (w.n * w.k * 2 + t * w.k * 2 + t * w.n * 2) as u64;
