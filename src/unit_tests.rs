@@ -21,7 +21,7 @@ fn parse_tile(name: &str, prefix: &str) -> (usize, usize, usize, usize, Option<u
     let d: Vec<usize> = dims.split('x').map(|p| p.parse().unwrap_or_else(|_| panic!("{name}: dim {p}"))).collect();
     assert_eq!(d.len(), 3, "{name}");
     let (stages, warps) = match st.split_once('w') {
-        Some((s, w)) => (s.parse().unwrap(), Some(w.parse().unwrap())),
+        Some((s, w)) => (s.parse().unwrap(), Some(w.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap())), // trailing m/n = warp layout
         None => (st.parse().unwrap(), None),
     };
     (d[0], d[1], d[2], stages, warps)
