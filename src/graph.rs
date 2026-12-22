@@ -59,7 +59,7 @@ impl DecodeGraph {
             ck(unsafe { sys::cuGraphNodeGetType(node, &mut ty) }, "cuGraphNodeGetType")?;
             if ty != sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL { continue; }
             let mut p: sys::CUDA_KERNEL_NODE_PARAMS = unsafe { std::mem::zeroed() };
-            ck(unsafe { sys::cuGraphKernelNodeGetParams(node, &mut p) }, "cuGraphKernelNodeGetParams")?;
+            ck(unsafe { sys::cuGraphKernelNodeGetParams_v2(node, &mut p) }, "cuGraphKernelNodeGetParams")?;
             let Some(&(kind, _)) = funcs.iter().find(|(_, f)| *f == p.func) else { continue };
             let args = (0..nargs(kind)).map(|i| unsafe { *p.kernelParams.add(i) }).collect();
             nodes.push(Node { node, kind, params: p, args });
@@ -87,7 +87,7 @@ impl DecodeGraph {
                 Kind::DecMerge => args[2] = &mut sp as *mut i32 as *mut c_void,
             }
             p.kernelParams = args.as_mut_ptr();
-            ck(unsafe { sys::cuGraphExecKernelNodeSetParams(exec, n.node, &p) }, "cuGraphExecKernelNodeSetParams")?;
+            ck(unsafe { sys::cuGraphExecKernelNodeSetParams_v2(exec, n.node, &p) }, "cuGraphExecKernelNodeSetParams")?;
         }
         self.graph.launch()?;
         Ok(())
