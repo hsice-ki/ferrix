@@ -1073,6 +1073,7 @@ impl Engine {
                     if chunked {
                         // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
                         c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
+                        c.conv_state(&b.qkv, conv, t)?;
                     } else {
                         c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
                     }
@@ -1212,6 +1213,13 @@ impl Core {
         }
         let blocks = div_ceil(t * cd, 256).min(4096);
         self.prof.timed(&self.gpu, "lin.conv", (t * cd * 4 + cd * 8) as u64, (t * cd * 8) as u64, || launch!(self.gpu, self.k.conv_silu, (blocks, 1), 256, 0; qkv, &*conv, conv_w, &mut *out, &ti, &ci))?;
+        self.conv_state(qkv, conv, t)
+    }
+
+    /// Roll the conv state by the `t` new tokens (the chunked path calls this after `dn_conv_prep`, which reads the old state).
+    fn conv_state(&self, qkv: &CudaSlice<u16>, conv: &mut CudaSlice<u16>, t: usize) -> R {
+        let (ti, ci) = (t as i32, self.cfg.conv_dim() as i32);
+        let cd = self.cfg.conv_dim();
         self.prof.timed(&self.gpu, "lin.conv_state", (cd * 12) as u64, 0, || launch!(self.gpu, self.k.conv_state, (div_ceil(cd, 128), 1), 128, 0; qkv, &mut *conv, &ti, &ci))
     }
 
