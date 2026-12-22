@@ -572,7 +572,8 @@ pub fn gemv_var_test(reps: usize) -> R {
             launch!(g, sw, (n.div_ceil(256), 1), 256, 0; &yg, &yu, &mut ya, &nl)?;
             let reference = g.stream.clone_dtoh(&ya)?;
             let mut y = g.stream.alloc_zeros::<u16>(n)?;
-            launch!(g, g.func(name)?, (n.div_ceil(8), 1), 256, 0; &dx, &dw, &dwu, &mut y, &ni)?;
+            let fused = g.func(name)?;
+            launch!(g, fused, (n.div_ceil(8), 1), 256, 0; &dx, &dw, &dwu, &mut y, &ni)?;
             let diff = g.stream.clone_dtoh(&y)?.iter().zip(&reference).filter(|(a, b)| a != b).count();
             let flag = if diff > 0 { bad += 1; "<-- MISMATCH" } else { "" };
             println!("N={n:<5} K={k:<5} {name:<14} elems differing from gemv, gemv, swiglu: {diff} {flag}");
