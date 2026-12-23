@@ -875,6 +875,8 @@ impl Engine {
     /// Prefill `toks` from position 0, in chunks of `chunk` tokens or, for None, of the tuned size for each depth. Logits are computed after
     /// the last chunk only.
     pub fn prefill(&mut self, toks: &[u32], chunk: Option<usize>) -> R {
+        let ctx = self.core.max_ctx;
+        if toks.len() > ctx { return Err(format!("the prompt has {} tokens, longer than this context of {ctx} tokens", toks.len()).into()); }
         let mut pos = 0;
         while pos < toks.len() {
             let end = toks.len().min(pos + chunk.unwrap_or_else(|| self.core.chunk_at(pos)));

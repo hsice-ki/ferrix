@@ -71,7 +71,7 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
     let mut out = vec![tok];
     on_tok(tok);
     let (mut decode_ms, mut decode_enq_ms, mut decode_span_ms) = (Vec::new(), Vec::new(), Vec::new());
-    while out.len() < n && !(stop_eos && tok == e.core.cfg.eos) {
+    while out.len() < n && pos < e.core.max_ctx && !(stop_eos && tok == e.core.cfg.eos) {
         let t = Instant::now();
         let (s0, ) = (ev(e)?, );
         e.forward_decode(tok, pos)?;
