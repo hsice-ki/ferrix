@@ -4,7 +4,7 @@ Ferrix picks the tensor-core GEMM tile shape for each prefill matrix multiplicat
 
 ## What it does
 
-When a model loads for the first time on a card (about 24 s for the 0.8B model and 57 s for 2B on the RTX 3050, 23 s and 43 s on the RTX 3060; later loads replay the result from the cache) Ferrix finds every distinct weight shape used by the prefill GEMMs (N x K, N >= 256) and, for each, 23 prompt-size buckets (`TUNE_BUCKETS` in `src/model.rs`: M = 16 to 512 in steps of 16 or 32, then 640, 768, 896, 960 and 1024; a call with t rows uses the smallest bucket >= t). Prefill runs in chunks of the prefill chunk, chosen at load (see "Prefill chunk" below); a 2048-token prompt at chunk 1024 is two 1024-row calls. For every bucket it times each tile variant that fits the GPU's shared memory, using the real weights and random activations:
+When a model loads for the first time on a card (about 24 s for the 0.8B model and 57 s for 2B on the RTX 3050; 23 s, 43 s and, for 4B, 100 s on the RTX 3060; later loads replay the result from the cache) Ferrix finds every distinct weight shape used by the prefill GEMMs (N x K, N >= 256) and, for each, 23 prompt-size buckets (`TUNE_BUCKETS` in `src/model.rs`: M = 16 to 512 in steps of 16 or 32, then 640, 768, 896, 960 and 1024; a call with t rows uses the smallest bucket >= t). Prefill runs in chunks of the prefill chunk, chosen at load (see "Prefill chunk" below); a 2048-token prompt at chunk 1024 is two 1024-row calls. For every bucket it times each tile variant that fits the GPU's shared memory, using the real weights and random activations:
 
 1. one warm-up launch, then the fastest of 3 timed launches (CUDA events);
 2. only plain tiles are candidates (`kpart_allowed`), at every M. A split-K tile sums K in another order, so it would change the bits of every prompt that picked it, and the K order would depend on the chunk size (#61).
@@ -37,7 +37,7 @@ Why the choice cannot change the output: every tile is plain (K order fixed, #77
 | `--chunk N` | pins the chunk (multiple of 64, at most 1024) for `generate`, `verify`, `bench`, the profiler; no timing, no cache write |
 | `FERRIX_TUNE_FILE=<table>` | replays the chunk stored in the table (chunk 512 if the table has none) |
 
-Chosen on 2026-12-22 for the 0.8B and 2B models, at every depth: 640 tokens on the RTX 3050 and 896 on the RTX 3060. The estimate behind the schedule holds up: for 2B on the RTX 3050 it is within 3% of the measured prefill speed from 32,768 to 262,016 tokens. The bench rows are in `docs/PERF_LOG.md`.
+Chosen on 2026-12-22 for the 0.8B and 2B models, at every depth: 640 tokens on the RTX 3050 and 896 on the RTX 3060. The 4B model on the RTX 3060 gets 1024, and 896 from token 99,328 on. The estimate behind the schedule holds up: for 2B on the RTX 3050 it is within 3% of the measured prefill speed from 32,768 to 262,016 tokens. The bench rows are in `docs/PERF_LOG.md`.
 
 ## Where to see it
 
