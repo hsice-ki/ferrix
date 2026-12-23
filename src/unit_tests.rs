@@ -1,7 +1,7 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
-use crate::model::{chunk_schedule, m_bucket, pick_ctx, tc_ref_index, ChunkRec, ATTN_SIMPLE_KEYS, ATTN_STATIC_SMEM, FA_SMEM, TMAX, TUNE_BUCKETS};
+use crate::model::{chunk_end, chunk_schedule, m_bucket, pick_ctx, tc_ref_index, ChunkRec, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TUNE_BUCKETS};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -138,8 +138,24 @@ fn context_is_the_models_or_what_fits() {
 
 #[test]
 fn attention_fits_sm86_shared_memory() {
-    assert_eq!(4 * ATTN_SIMPLE_KEYS + ATTN_STATIC_SMEM, SMEM_SM86);
     assert!(FA_SMEM <= SMEM_SM86);
+    assert!(4 * DEC_SPLIT_KEYS + ATTN_STATIC_SMEM <= 48 * 1024, "the simple kernel needs no opt-in next to the flash kernel");
+}
+
+#[test]
+fn a_prompt_never_ends_in_a_short_chunk() {
+    for chunk in (64..=TMAX).step_by(64) {
+        for len in (1..3000).chain([262_081, 262_143, 262_144]) {
+            let (mut pos, mut last) = (0, 0);
+            while pos < len {
+                assert_eq!(pos % 64, 0, "the DeltaNet blocks start at multiples of 64");
+                let end = chunk_end(pos, len, chunk);
+                assert!(end > pos && end <= len && end - pos <= TMAX, "chunk {chunk}, prompt {len}: {pos}..{end}");
+                (last, pos) = (end - pos, end);
+            }
+            assert!(last >= 64 || last == len, "chunk {chunk}, prompt {len}: ends in {last} tokens");
+        }
+    }
 }
 
 /// GPU: every tile variant gives the same bits as the plain reference tile at every M bucket.

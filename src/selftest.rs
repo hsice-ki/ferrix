@@ -2,7 +2,9 @@
 //! gemm-test: fp32 CUDA-core GEMM and tensor-core GEMM vs an f64 host reference on sampled outputs,
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
-use crate::model::{Engine, ATTN_SIMPLE_KEYS, CHUNK_CANDIDATES, CHUNK_PROBE, CHUNK_REF};
+use crate::model::{Engine, CHUNK_CANDIDATES, CHUNK_PROBE, CHUNK_REF};
+/// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
+const SIMPLE_KEYS: usize = 25_056;
 use crate::metrics;
 use cudarc::driver::{sys::CUevent_flags, PushKernelArg};
 use serde_json::{json, Value};
@@ -306,7 +308,7 @@ pub fn deltanet_test(label: &str) -> R {
     if pass_all { Ok(()) } else { Err("deltanet-test failed".into()) }
 }
 
-/// attn-test: flash-style tensor-core attention vs the simple fp32 kernel vs an f64 host reference on sampled rows. Past ATTN_SIMPLE_KEYS the
+/// attn-test: flash-style tensor-core attention vs the simple fp32 kernel vs an f64 host reference on sampled rows. Past SIMPLE_KEYS the
 /// simple kernel cannot run (its columns read NaN) and the f64 reference alone decides.
 pub fn attn_test(label: &str) -> R {
     let g = Gpu::select()?;
@@ -327,7 +329,7 @@ pub fn attn_test(label: &str) -> R {
     println!("{:<12} {:>11} {:>11} | {:>9} {:>9} {:>7} | {:>9} {:>9}", "T (pos0)", "relL2 fa", "relL2 simple", "fa ms", "simple ms", "speedup", "fa GF/s", "simple GF/s");
     for &(t, pos0, peaked) in &cases {
         let ctx = pos0 + t;
-        let (maxlen, has_simple) = (ctx.next_multiple_of(1024), ctx <= ATTN_SIMPLE_KEYS);
+        let (maxlen, has_simple) = (ctx.next_multiple_of(1024), ctx <= SIMPLE_KEYS);
         let mut q: Vec<u16> = (0..t * heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
         let kc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
         let vc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng) * if peaked { 0.01 } else { 1.0 })).collect();
@@ -384,7 +386,7 @@ pub fn attn_test(label: &str) -> R {
     // decode (one token, #31): split-KV kernels vs the simple decode kernel and an f64 reference on every head
     let (dec_part, dec_merge) = (g.func("attn_dec_part")?, g.func("attn_dec_merge")?);
     let maxd = 65_600usize;
-    simple.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (4 * ATTN_SIMPLE_KEYS) as i32)?;
+    simple.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (4 * SIMPLE_KEYS) as i32)?;
     let qd: Vec<u16> = (0..heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
     let kcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
     let vcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
@@ -394,8 +396,8 @@ pub fn attn_test(label: &str) -> R {
     let mut part = g.stream.alloc_zeros::<f32>(crate::model::dec_part_len(kvh))?;
     println!("\n{:<12} {:>11} {:>11} | {:>9} {:>7}", "ctx (decode)", "relL2 dec", "relL2 simple", "repeats", "splits");
     let mut dec_pass = true;
-    for &ctx in &[1usize, 2, 37, 256, 257, 1025, 4097, 8193, 16385, ATTN_SIMPLE_KEYS, 65_537] {
-        let has_simple = ctx <= ATTN_SIMPLE_KEYS;
+    for &ctx in &[1usize, 2, 37, 256, 257, 1025, 4097, 8193, 16385, SIMPLE_KEYS, 65_537] {
+        let has_simple = ctx <= SIMPLE_KEYS;
         let (p0, ml, hi, ki, lc) = ((ctx - 1) as i32, maxd as i32, heads as i32, kvh as i32, ctx as i32);
         let splits = crate::model::dec_splits(ctx) as i32;
         let run_new = |part: &mut cudarc::driver::CudaSlice<f32>, o: &mut cudarc::driver::CudaSlice<u16>| -> R {
@@ -678,13 +680,14 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
 }
 
 /// chunk-test <model>: the prefill chunk must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
-/// CHUNK_PROBE-token prompt, a 1000-token prompt (a partial last chunk for most candidates), an 8192-token prompt (long context) and a
-/// 32773-token prompt (past ATTN_SIMPLE_KEYS, short last chunks), every candidate's final logits must match CHUNK_REF's bit for bit, and so
-/// must those of a schedule that changes the chunk on the way. Fails with the list of candidates that differ.
+/// CHUNK_PROBE-token prompt, prompts 1 and 9 tokens longer (what is left after some chunks would run the kernels of very short calls, see
+/// chunk_end), a 1000-token prompt (a partial last chunk for most candidates) and long prompts of 8192 and 32773 tokens, every candidate's final
+/// logits must match CHUNK_REF's bit for bit, and so must those of a schedule that changes the chunk on the way. Fails with the list of
+/// candidates that differ.
 pub fn chunk_test(dir: &std::path::Path) -> R {
     let mut e = Engine::load(dir, Some(32_773), Some(CHUNK_REF))?;
     let mut bad = Vec::new();
-    for n in [CHUNK_PROBE, 1000, 8192, 32_773] {
+    for n in [CHUNK_PROBE, CHUNK_PROBE + 1, CHUNK_PROBE + 9, 1000, 8192, 32_773] {
         let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         e.reset()?;
         e.prefill(&toks, Some(CHUNK_REF))?;

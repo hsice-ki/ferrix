@@ -94,7 +94,7 @@ __global__ void kv_store(const bf16* k, const bf16* v, half* kc, half* vc, int p
 }
 
 // Causal attention, one block (256 threads) per (token, head). Scores live in dynamic smem [pos0+T] floats.
-// The scores in smem cap the context it can serve; longer ones run attn_fa or the split-KV pair (ATTN_SIMPLE_KEYS, model.rs).
+// The scores in smem cap the context it can serve; past DEC_SPLIT_KEYS (model.rs) attn_fa and the split-KV pair take over on sm_80+.
 __global__ void attn(const bf16* q, const half* kc, const half* vc, bf16* out, int pos0, int maxlen,
                      int heads, int kvheads, float scale) {
     extern __shared__ float sm[];

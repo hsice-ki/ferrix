@@ -53,6 +53,13 @@ pub fn chunk_schedule(cands: &[ChunkRec], max_pos: usize) -> Vec<(usize, usize)>
     }
     out
 }
+/// End of the prefill chunk that starts at `pos` in a prompt of `len` tokens: `pos + chunk`, moved so that the prompt never ends in a chunk of under
+/// 64 tokens. Calls of under 16 tokens run other kernels, whose bits differ, and which prompts end in one would depend on the chunk, so on the card.
+pub fn chunk_end(pos: usize, len: usize, chunk: usize) -> usize {
+    let left = len - pos;
+    if left <= chunk || left >= chunk + 64 { return pos + chunk.min(left); }
+    if left <= TMAX { len } else { pos + chunk - 64 }
+}
 /// Bucket of a forward call of t rows: the smallest tuned bucket >= t.
 pub fn m_bucket(t: usize) -> usize { TUNE_BUCKETS.iter().copied().find(|&b| t <= b).unwrap_or(TMAX) }
 /// K order (#61, #55). Every plain tile sums K in the same order, so all plain tiles give the same bits. A split-K tile sums its partials
@@ -76,9 +83,6 @@ pub const DEC_MAX_SPLITS: usize = 64;
 pub const DEC_PART: usize = 258;
 /// Static shared memory of the simple attention kernel (red[32] + qs[256] floats), on top of its per-key scores.
 pub const ATTN_STATIC_SMEM: usize = 1152;
-/// Most keys the simple attention kernel scores when the flash kernel is there to take over: 4 bytes per key plus ATTN_STATIC_SMEM fill the
-/// 99 KB of shared memory a block may use on sm_86. One number for every card, so a prompt gives the same bits everywhere (#31).
-pub const ATTN_SIMPLE_KEYS: usize = 25_056;
 /// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
 const VRAM_RESERVE: usize = 256 << 20;
 /// Tokens of context to allocate: `want`, or for None the model's full context cut to what `free` bytes hold with VRAM_RESERVE kept back.
@@ -486,9 +490,8 @@ impl Engine {
         let kv_bytes = cfg.linear.iter().filter(|x| !**x).count() * 2 * cfg.kv_heads * D_HEAD * 2; // fp16 K and V, all full-attention layers
         // the chunk autotune times a CHUNK_PROBE-token prompt, so the context must hold one
         let max_ctx = pick_ctx(max_ctx, cfg.max_pos, kv_bytes, gpu.vram_free()?, smem_keys)?.max(CHUNK_PROBE);
-        let simple_smem = 4 * if flash { max_ctx.min(ATTN_SIMPLE_KEYS) } else { max_ctx };
-        if simple_smem + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the kernel must opt in
-            k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, simple_smem as i32)?;
+        if !flash && 4 * max_ctx + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the simple kernel must opt in
+            k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 4 * max_ctx as i32)?;
         }
         let sts = (0..cfg.layers)
             .map(|i| -> R<LState> {
@@ -880,7 +883,7 @@ impl Engine {
         if toks.len() > ctx { return Err(format!("the prompt has {} tokens, longer than this context of {ctx} tokens", toks.len()).into()); }
         let mut pos = 0;
         while pos < toks.len() {
-            let end = toks.len().min(pos + chunk.unwrap_or_else(|| self.core.chunk_at(pos)));
+            let end = chunk_end(pos, toks.len(), chunk.unwrap_or_else(|| self.core.chunk_at(pos)));
             self.forward(&toks[pos..end], pos, end == toks.len(), None)?;
             pos = end;
         }
@@ -1199,8 +1202,8 @@ impl Engine {
                     let ctxlen = pos0 + t;
                     // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
                     let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
-                    // t of 2 to 15 (a prompt's last tokens) runs the simple kernel while its shared memory can hold one score per key, the flash kernel past that (#31)
-                    if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > ATTN_SIMPLE_KEYS)) {
+                    // the simple kernel holds one score per key in shared memory, so next to the flash kernel it only gets short contexts (#31)
+                    if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > DEC_SPLIT_KEYS)) {
                         c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * nh * D_HEAD * (t * pos0 + t * (t + 1) / 2)) as u64, || c.attn_flash(&b.q, kc, vc, &mut b.att, pos0, c.max_ctx, t))?;
                     } else if c.use_fa && t == 1 && nh == 4 * kvh && ctxlen > DEC_SPLIT_KEYS {
                         // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
