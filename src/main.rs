@@ -10,7 +10,7 @@ mod unit_tests;
 mod weights;
 
 use gpu::R;
-use model::{Engine, CHUNK_PROBE, TMAX};
+use model::Engine;
 use serde_json::{json, Value};
 use std::{io::Write, path::PathBuf, time::Instant};
 
@@ -26,7 +26,7 @@ fn ctx_pin(a: &[String]) -> R<Option<usize>> {
         Some(v) => Ok(Some(v.parse().map_err(|_| format!("--ctx {v}: expected a number or auto"))?)),
     }
 }
-/// `--chunk N` pins the prefill chunk (a multiple of 64, at most TMAX); `auto` or no flag times it at load (issue #81).
+/// `--chunk N` pins the prefill chunk (a multiple of 64, at most TMAX_CAP); `auto` or no flag times it at load (issue #81).
 fn chunk_pin(a: &[String]) -> R<Option<usize>> {
     match opt(a, "--chunk") {
         None | Some("auto") => Ok(None),
@@ -122,7 +122,7 @@ fn verify(a: &[String]) -> R {
     let hd = e.core.cfg.hidden;
     e.reset()?;
     let mut cap = Vec::new();
-    if t <= TMAX {
+    if t <= e.core.tmax {
         e.forward(&ids, 0, true, Some(&mut cap))?;
     } else {
         // longer than one chunk: exercises chunk boundaries; no per-layer capture
@@ -209,9 +209,12 @@ fn bench(a: &[String]) -> R {
     let t_load = Instant::now();
     let mut e = Engine::load(&dir, Some(ctx), chunk_pin(a)?)?;
     let load_s = t_load.elapsed().as_secs_f64();
-    let info = e.core.gpu.info.clone();
+    let mut info = e.core.gpu.info.clone();
+    // some cards read memory faster than their clock and bus width say (issue #92): what the tuner measured is the roof then
+    info.peak_bw_gbs = info.peak_bw_gbs.max(e.core.read_gbs);
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
-    run(&mut e, &prompt[..p.min(CHUNK_PROBE)], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
+    let warm = p.min(2 * e.core.tmax);
+    run(&mut e, &prompt[..warm], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
     let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
         let r = run(&mut e, &prompt, n, false, |_| {})?;
@@ -243,7 +246,7 @@ fn bench(a: &[String]) -> R {
         pos = end;
     }
     let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
-    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "chunk": chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
+    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": e.core.tmax, "chunk": chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
     row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
         "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
         "wall_minus_gpu_span_ms": mean(&pre) - mean(&pre_span), "kernel_ms_sum_event_inflated": gpu_pre});

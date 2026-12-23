@@ -1,7 +1,7 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
-use crate::model::{chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TUNE_BUCKETS};
+use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
@@ -100,12 +100,30 @@ fn gemv_names_match_fields() {
 #[test]
 fn m_buckets_cover_every_prompt_length() {
     assert!(TUNE_BUCKETS.windows(2).all(|w| w[0] < w[1]), "buckets must be strictly ascending");
-    assert_eq!(*TUNE_BUCKETS.last().unwrap(), TMAX);
-    for t in 1..=TMAX {
+    assert_eq!((*TUNE_BUCKETS.last().unwrap(), *SCAN_BUCKETS.last().unwrap()), (TMAX_CAP, TMAX_CAP));
+    for t in 1..=TMAX_CAP {
         let b = m_bucket(t);
         assert!(b >= t && TUNE_BUCKETS.contains(&b), "t={t} -> bucket {b}");
     }
-    assert_eq!(m_bucket(TMAX + 1), TMAX, "longer prompts run in TMAX chunks");
+}
+
+/// Cards of any SM count (issue #92): the call capacity is one of the tuned buckets, so every call of a card runs a kernel that was timed on it, and
+/// the wave costs of that card lead to a valid cut.
+#[test]
+fn every_sm_count_gets_a_valid_cut() {
+    assert_eq!([20, 28, 46, 82, 108, 110, 122, 126, 128, 132].map(call_cap), [1024, 1024, 2048, 3072, 4096, 4096, 4096, 4096, 4096, 4096]);
+    for sms in 1..=300usize {
+        let cap = call_cap(sms);
+        assert!(TUNE_BUCKETS.contains(&cap) && SCAN_BUCKETS.contains(&cap), "{sms} SMs: {cap}");
+        // attention blocks (2 per 32 tokens) run in waves of one block per SM; each wave takes the same time
+        let c: Vec<CallRec> = (1..=cap / CHUNK_STEP).map(|i| i * CHUNK_STEP).map(|tokens| CallRec { tokens, ms: (tokens / 16).div_ceil(sms) as f64, ms_per_ki: 0.01 }).collect();
+        for len in [1, 63, 64, 1000, 4097, 40_000] {
+            let s = cut(len, &c);
+            assert_eq!(s.iter().sum::<usize>(), len);
+            let (last, rest) = s.split_last().unwrap();
+            assert!(rest.iter().all(|n| n % 64 == 0 && *n <= cap) && *last <= cap && (*last >= 64 || s.len() == 1), "{sms} SMs, prompt {len}: {s:?}");
+        }
+    }
 }
 
 /// Calls of every size: 8 ms fixed, 0.08 ms per token and `extra` for sizes that fill the card badly.

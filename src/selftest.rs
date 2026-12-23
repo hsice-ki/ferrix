@@ -2,7 +2,7 @@
 //! gemm-test: fp32 CUDA-core GEMM and tensor-core GEMM vs an f64 host reference on sampled outputs,
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
-use crate::model::{Engine, CHUNK_PROBE, CHUNK_REF, CHUNK_STEP, TMAX};
+use crate::model::{Engine, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
 use crate::metrics;
@@ -607,12 +607,13 @@ pub fn gemm_var_test() -> R {
     let (mut bad, mut checks, mut faults, mut split_diff) = (0usize, 0usize, 0usize, 0usize);
     let mut rng = Rng(0x55_0002);
     for &(n, k) in &shapes {
-        let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| f16_bits(rng.f())).collect();
+        let x: Vec<u16> = (0..TMAX_CAP * k).map(|_| f16_bits(rng.f())).collect();
         let wb: Vec<u8> = (0..n * k).flat_map(|_| f16_bits(rng.f() * 0.05).to_le_bytes()).collect();
         let dx = g.stream.clone_htod(&x)?;
         let dw = g.stream.clone_htod(&wb)?;
         let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
-        for &bucket in crate::model::TUNE_BUCKETS {
+        // above TMAX (cards with more SMs) every second bucket: the blocks do not depend on M, only their number does
+        for &bucket in crate::model::TUNE_BUCKETS.iter().filter(|&&b| b <= TMAX || b.is_power_of_two()) {
             for kp in [1usize, 2, 3, 4] {
                 if bucket > 128 && kp > 1 { continue; } // split-K tiles are checked up to M 128, where they were ever candidates
                 let r = crate::model::tc_ref_index(kp);
@@ -668,15 +669,15 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
     Err("readback: three reads of one device buffer all differ".into())
 }
 
-/// chunk-test <model>: how a prompt is cut into prefill calls must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
-/// CHUNK_PROBE-token prompt, prompts 1 and 9 tokens longer (what is left after some chunks would run the kernels of very short calls, see
-/// chunk_end), a 1000-token prompt (a partial last chunk for most sizes) and long prompts of 8192 and 32773 tokens, the final logits of every chunk
-/// (the longest prompt: from 512 tokens on) must match CHUNK_REF's bit for bit, and so must those of a cut that uses every size in turn. Fails with
-/// the list of chunks that differ.
+/// chunk-test <model>: how a prompt is cut into prefill calls must not change the bits (issue #81). One engine with buffers for the longest calls of
+/// any card (TMAX_CAP). For prompts of 2048 and 8192 tokens, prompts 1 and 9 tokens longer (what is left after some chunks would run the kernels of
+/// very short calls, see chunk_end), a 1000-token prompt (a partial last chunk for most sizes) and one of 32773 tokens, the final logits of every
+/// chunk (the longest prompt: from 512 tokens on) must match CHUNK_REF's bit for bit, and so must those of a cut that uses every size in turn.
+/// Above TMAX every seventh multiple of 64 and the longest call are checked. Fails with the list of chunks that differ.
 pub fn chunk_test(dir: &std::path::Path) -> R {
-    let mut e = Engine::load(dir, Some(32_773), Some(CHUNK_REF))?;
+    let mut e = Engine::load(dir, Some(32_773), Some(TMAX_CAP))?;
     let mut bad = Vec::new();
-    for n in [CHUNK_PROBE, CHUNK_PROBE + 1, CHUNK_PROBE + 9, 1000, 8192, 32_773] {
+    for n in [2048, 2049, 2057, 1000, 8192, 8201, 32_773] {
         let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         let mut run = |ends: &[usize]| -> R<Vec<u32>> {
             e.reset()?;
@@ -689,9 +690,9 @@ pub fn chunk_test(dir: &std::path::Path) -> R {
             v
         };
         let reference = run(&ends(&|_| CHUNK_REF))?;
-        let sizes = TMAX / CHUNK_STEP;
+        let sizes = TMAX_CAP / CHUNK_STEP;
         let first = if n > 8192 { CHUNK_REF } else { CHUNK_STEP };
-        let cuts = (first..=TMAX).step_by(CHUNK_STEP).map(|c| (c.to_string(), ends(&|_| c)))
+        let cuts = (first..=TMAX_CAP).step_by(CHUNK_STEP).filter(|c| *c <= TMAX || c % (7 * CHUNK_STEP) == 0 || *c == TMAX_CAP).map(|c| (c.to_string(), ends(&|_| c)))
             .chain([("mixed".to_string(), ends(&|i| CHUNK_STEP * (i * 7 % sizes + 1)))]);
         for (name, cut) in cuts {
             let same = run(&cut)? == reference;
