@@ -19,7 +19,7 @@ pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256
     1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096];
 /// Version of the tuner's rules: the K order (kpart_allowed, tc_ref_index), which shapes and which prefill calls are timed. Part of the tune-cache
 /// key, so a table tuned under other rules is never replayed.
-const TUNE_RULES: u32 = 5;
+const TUNE_RULES: u32 = 6;
 /// dn_scan slicing buckets (by forward-call length).
 pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024, 2048, 4096];
 /// Prefill chunks are multiples of this: the DeltaNet chunk blocks then start at the same absolute positions for every way to cut a prompt, so the
@@ -31,7 +31,7 @@ pub const DUAL_DEFAULT: usize = 0;
 pub const CHUNK_REF: usize = 512;
 /// Context at which the tuner times the attention kernel, to know what depth costs a call.
 const CHUNK_DEEP: usize = 8192;
-/// Call sizes whose attention time per token is within this factor of the best are timed again for CHUNK_BUSY_MS without a pause.
+/// Call sizes whose attention time per token grows with depth by at most this factor of the best are timed again for CHUNK_BUSY_MS without a pause.
 const CHUNK_GOOD: f64 = 1.05;
 const CHUNK_BUSY_MS: f64 = 200.0;
 /// What one prefill call of `tokens` tokens costs, measured at load.
@@ -1011,9 +1011,9 @@ impl Engine {
             // reaches its power limit, and the sizes that keep it busiest lose the most clock. Twice, in opposite order, so that a card that warms up
             // favours none of them.
             let deep: Vec<f64> = attn.iter_mut().map(|a| median(&mut a[1])).collect();
-            let per_token = |i: usize| deep[i] / sizes[i] as f64;
-            let best = (0..sizes.len()).map(per_token).fold(f64::INFINITY, f64::min);
-            let good: Vec<usize> = (0..sizes.len()).filter(|&i| per_token(i) <= best * CHUNK_GOOD).collect();
+            let growth: Vec<f64> = (0..sizes.len()).map(|i| (deep[i] - median(&mut attn[i][0])) / sizes[i] as f64).collect();
+            let best = growth.iter().copied().fold(f64::INFINITY, f64::min);
+            let good: Vec<usize> = (0..sizes.len()).filter(|&i| growth[i] <= best * CHUNK_GOOD).collect();
             for &i in &good { attn[i][1] = vec![0.0]; } // the mean of the two
             for &i in good.iter().chain(good.iter().rev()) {
                 let runs = (CHUNK_BUSY_MS / deep[i]).ceil() as usize;
