@@ -1,7 +1,7 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
-use crate::model::{chunk_schedule, m_bucket, pick_ctx, tc_ref_index, ChunkRec, ATTN_SIMPLE_KEYS, ATTN_STATIC_SMEM, TMAX, TUNE_BUCKETS};
+use crate::model::{chunk_schedule, m_bucket, pick_ctx, tc_ref_index, ChunkRec, ATTN_SIMPLE_KEYS, ATTN_STATIC_SMEM, FA_SMEM, TMAX, TUNE_BUCKETS};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -137,8 +137,9 @@ fn context_is_the_models_or_what_fits() {
 }
 
 #[test]
-fn simple_attention_scores_fit_sm86_shared_memory() {
+fn attention_fits_sm86_shared_memory() {
     assert_eq!(4 * ATTN_SIMPLE_KEYS + ATTN_STATIC_SMEM, SMEM_SM86);
+    assert!(FA_SMEM <= SMEM_SM86);
 }
 
 /// GPU: every tile variant gives the same bits as the plain reference tile at every M bucket.

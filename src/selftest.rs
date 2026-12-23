@@ -23,6 +23,13 @@ fn to_bf16(x: f32) -> u16 {
     (b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16
 }
 fn from_bf16(u: u16) -> f64 { f32::from_bits((u as u32) << 16) as f64 }
+/// A bf16 value divided by `div` (a power of two) in fp16, as the KV cache holds K (div 1) and V (div 16). |x / div| must be under 32768.
+fn bf16_to_f16(u: u16, div: f64) -> u16 {
+    let x = (from_bf16(u) / div).abs();
+    let e = (x.log2().floor() as i32).max(-14); // 2^-14 is the smallest normal fp16 value; below it the step stays 2^-24
+    let steps = (x / 2f64.powi(e - 10)).round_ties_even() as u16; // 1024..2048 for a normal value
+    (u & 0x8000) | (((e + 14) as u16) << 10).wrapping_add(steps)
+}
 
 pub fn gemm_test(label: &str) -> R {
     let g = Gpu::select()?;
@@ -305,25 +312,36 @@ pub fn attn_test(label: &str) -> R {
     let g = Gpu::select()?;
     if !g.tc_capable() { println!("tensor-core path not available on this GPU/module: nothing to test"); return Ok(()); }
     let (simple, fa) = (g.func("attn")?, g.func("attn_fa")?);
+    fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
+    // the device cache is fp16 (V / 16); the f64 reference uses the bf16 values it was made from
+    let cache = |v: &[u16], div: f64| -> Vec<u16> { v.iter().map(|&u| bf16_to_f16(u, div)).collect() };
     let (heads, kvh) = (8usize, 2usize);
     let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
     // the last four: short tails (t < 16), then the same past the simple kernel's reach (#31)
     let cases: [(usize, usize); 11] = [(16, 0), (100, 0), (512, 0), (37, 100), (128, 300), (64, 0), (200, 512), (2, 300), (15, 1000), (13, 25_050), (5, 65_000)];
+    // then one dominant key in front of 65,000 faint ones, with small V: the fp16 partial sums of P V are smallest there
+    let cases: Vec<(usize, usize, bool)> = cases.iter().map(|&(t, pos0)| (t, pos0, false)).chain([(5, 65_000, true)]).collect();
     let scale = 1.0f32 / 16.0;
     let mut rows = Vec::new();
     let mut pass_all = true;
     println!("{:<12} {:>11} {:>11} | {:>9} {:>9} {:>7} | {:>9} {:>9}", "T (pos0)", "relL2 fa", "relL2 simple", "fa ms", "simple ms", "speedup", "fa GF/s", "simple GF/s");
-    for &(t, pos0) in &cases {
+    for &(t, pos0, peaked) in &cases {
         let ctx = pos0 + t;
         let (maxlen, has_simple) = (ctx.next_multiple_of(1024), ctx <= ATTN_SIMPLE_KEYS);
-        let q: Vec<u16> = (0..t * heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let mut q: Vec<u16> = (0..t * heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
         let kc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-        let vc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-        let (dq, dk, dv) = (g.stream.clone_htod(&q)?, g.stream.clone_htod(&kc)?, g.stream.clone_htod(&vc)?);
+        let vc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng) * if peaked { 0.01 } else { 1.0 })).collect();
+        if peaked { // every query leans towards key 5 of its KV head
+            for (i, x) in q.iter_mut().enumerate() {
+                let kvhh = (i / 256) % heads / (heads / kvh);
+                *x = to_bf16((from_bf16(*x) + 0.7 * from_bf16(kc[(kvhh * maxlen + 5) * 256 + i % 256])) as f32);
+            }
+        }
+        let (dq, dk, dv) = (g.stream.clone_htod(&q)?, g.stream.clone_htod(&cache(&kc, 1.0))?, g.stream.clone_htod(&cache(&vc, 16.0))?);
         let mut o_fa = g.stream.alloc_zeros::<u16>(t * heads * 256)?;
         let mut o_si = g.stream.alloc_zeros::<u16>(t * heads * 256)?;
         let (p0, ml, ti, hi, ki) = (pos0 as i32, maxlen as i32, t as i32, heads as i32, kvh as i32);
-        let run_fa = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, fa, (t.div_ceil(64), heads), 128, crate::model::FA_SMEM; &dq, &dk, &dv, o, &p0, &ml, &ti, &hi, &ki, &scale) };
+        let run_fa = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, fa, (t.div_ceil(crate::model::FA_ROWS), kvh), 256, crate::model::FA_SMEM; &dq, &dk, &dv, o, &p0, &ml, &ti, &hi, &scale) };
         let run_si = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, simple, (t, heads), 256, ctx * 4; &dq, &dk, &dv, o, &p0, &ml, &hi, &ki, &scale) };
         run_fa(&mut o_fa)?;
         if has_simple { run_si(&mut o_si)?; }
@@ -358,10 +376,10 @@ pub fn attn_test(label: &str) -> R {
         };
         let (t_fa, t_si) = (time(&run_fa, &mut o_fa)?, if has_simple { time(&run_si, &mut o_si)? } else { f64::NAN });
         let fl = (4 * heads * 256) as f64 * (t * ctx) as f64 - (4 * heads * 256) as f64 * (t * (t - 1) / 2) as f64; // causal pairs
-        let pass = rel_fa.is_finite() && rel_fa <= 0.01 && (!has_simple || rel_fa <= rel_si * 4.0 + 1e-3);
+        let pass = rel_fa <= 0.0022; // rounding the output to bf16 alone costs 0.0017 (a NaN fails too)
         pass_all &= pass;
-        println!("{:<12} {:>11.5} {:>11.5} | {:>9.4} {:>9.4} {:>6.1}x | {:>9.0} {:>9.0} {}", format!("{t} ({pos0})"), rel_fa, rel_si, t_fa, t_si, t_si / t_fa, fl / t_fa / 1e6, fl / t_si / 1e6, if pass { "" } else { "FAIL" });
-        rows.push(json!({"tokens": t, "pos0": pos0, "rel_l2": {"fa": rel_fa, "simple": rel_si}, "ms": {"fa": t_fa, "simple": t_si}, "sampled_rows": pts.len(), "pass": pass}));
+        println!("{:<12} {:>11.5} {:>11.5} | {:>9.4} {:>9.4} {:>6.1}x | {:>9.0} {:>9.0} {}", format!("{t} ({pos0}){}", if peaked { "p" } else { "" }), rel_fa, rel_si, t_fa, t_si, t_si / t_fa, fl / t_fa / 1e6, fl / t_si / 1e6, if pass { "" } else { "FAIL" });
+        rows.push(json!({"tokens": t, "pos0": pos0, "peaked": peaked, "rel_l2": {"fa": rel_fa, "simple": rel_si}, "ms": {"fa": t_fa, "simple": t_si}, "sampled_rows": pts.len(), "pass": pass}));
     }
     // decode (one token, #31): split-KV kernels vs the simple decode kernel and an f64 reference on every head
     let (dec_part, dec_merge) = (g.func("attn_dec_part")?, g.func("attn_dec_merge")?);
@@ -370,7 +388,7 @@ pub fn attn_test(label: &str) -> R {
     let qd: Vec<u16> = (0..heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
     let kcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
     let vcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-    let (dq, dk, dv) = (g.stream.clone_htod(&qd)?, g.stream.clone_htod(&kcd)?, g.stream.clone_htod(&vcd)?);
+    let (dq, dk, dv) = (g.stream.clone_htod(&qd)?, g.stream.clone_htod(&cache(&kcd, 1.0))?, g.stream.clone_htod(&cache(&vcd, 16.0))?);
     let mut o_new = g.stream.alloc_zeros::<u16>(heads * 256)?;
     let mut o_si = g.stream.alloc_zeros::<u16>(heads * 256)?;
     let mut part = g.stream.alloc_zeros::<f32>(crate::model::dec_part_len(kvh))?;
@@ -503,7 +521,7 @@ pub fn kernel_info(label: &str) -> R {
     // (kernel, threads per block, dynamic smem bytes)
     let mut list: Vec<(String, u32, u32)> = vec![
         ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0), ("dn_scan_s5".into(), 112, 0), ("dn_scan_s7".into(), 80, 0), ("dn_scan_s8".into(), 64, 0),
-        ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 128, crate::model::FA_SMEM as u32), ("attn_dec_part".into(), 256, 0), ("attn_dec_merge".into(), 256, 0),
+        ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 256, crate::model::FA_SMEM as u32), ("attn_dec_part".into(), 256, 0), ("attn_dec_merge".into(), 256, 0),
     ];
     for v in crate::gpu::TC_VARIANTS { list.push((v.name.into(), v.threads() as u32, v.smem() as u32)); }
     println!("{:<20} {:>5} {:>6} {:>7} {:>9} {:>8} | blocks/SM", "kernel", "regs", "spill", "smem(s)", "smem(dyn)", "threads");

@@ -16,7 +16,7 @@ pub const KPART_POLICY: u32 = 3;
 pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024];
 /// Prefill chunk candidates (tokens per forward call), timed at load on a CHUNK_PROBE-token prompt (issue #81) and, for the attention kernel,
 /// with CHUNK_DEEP tokens of context. Multiples of 64 only: the DeltaNet chunk blocks then start at the same absolute positions for every
-/// candidate, so the bits cannot depend on the chunk. Attention runs ceil(chunk / 64) x heads blocks, so which chunk fills this card's SMs
+/// candidate, so the bits cannot depend on the chunk. Attention runs ceil(chunk / FA_ROWS) x KV heads blocks, so which chunk fills this card's SMs
 /// evenly (896 on 28 SMs, 960 on 20) decides its speed deep in a prompt.
 pub const CHUNK_CANDIDATES: &[usize] = &[512, 640, 768, 896, 960, 1024];
 /// Fused gate+up+SwiGLU variant (index into DUAL_VARIANTS) for prefill buckets the autotune has no pick for.
@@ -97,8 +97,10 @@ pub fn pick_ctx(want: Option<usize>, max_pos: usize, kv_bytes: usize, free: usiz
 pub fn dec_splits(ctx: usize) -> usize { ctx.div_ceil(DEC_SPLIT_KEYS).min(DEC_MAX_SPLITS) }
 /// Floats in the split-KV partial buffer: one {m, l, acc[DEC_PART - 2]} per split and query head, for `kv_heads` KV heads.
 pub fn dec_part_len(kv_heads: usize) -> usize { kv_heads * DEC_MAX_SPLITS * 4 * DEC_PART }
-/// dynamic smem of attn_fa: (32 k + 32 v) x 264 x 2 bytes, under the 48 KB a kernel may use without opting in
-pub const FA_SMEM: usize = (32 + 32) * 264 * 2;
+/// dynamic smem of attn_fa: 3 pairs of a K and a V tile of 32 x 264 fp16 values
+pub const FA_SMEM: usize = 3 * 2 * 32 * 264 * 2;
+/// query rows per attn_fa block (one block per KV head and FA_ROWS positions)
+pub const FA_ROWS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct Cfg {
@@ -364,7 +366,7 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
 
 impl Core {
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
-    pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_bf16_q64k32" } else { "simple_fp32" } }
+    pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_fp16_q32k32" } else { "simple_fp32" } }
     pub fn gemm_name(&self) -> &'static str {
         if !self.use_tc { "fp32_tiled_64x64x16" } else if self.tune.is_empty() { "mma_bf16_64x64x32_s3" } else { "mma_bf16_autotuned" }
     }
@@ -456,6 +458,9 @@ impl Engine {
             gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
             deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gvs: [(4, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().map(|&(kc, n)| g.func(n).map(|f| (kc, f))).collect::<R<Vec<_>>>()?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
         };
+        if gpu.tc_capable() {
+            k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
+        }
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
         let b = Bufs {
@@ -478,7 +483,7 @@ impl Engine {
         s.synchronize()?;
         let flash = use_tc && use_fa;
         let smem_keys = if flash { usize::MAX } else { (gpu.smem_optin()? - ATTN_STATIC_SMEM) / 4 };
-        let kv_bytes = cfg.linear.iter().filter(|x| !**x).count() * 2 * cfg.kv_heads * D_HEAD * 2; // bf16 K and V, all full-attention layers
+        let kv_bytes = cfg.linear.iter().filter(|x| !**x).count() * 2 * cfg.kv_heads * D_HEAD * 2; // fp16 K and V, all full-attention layers
         // the chunk autotune times a CHUNK_PROBE-token prompt, so the context must hold one
         let max_ctx = pick_ctx(max_ctx, cfg.max_pos, kv_bytes, gpu.vram_free()?, smem_keys)?.max(CHUNK_PROBE);
         let simple_smem = 4 * if flash { max_ctx.min(ATTN_SIMPLE_KEYS) } else { max_ctx };
@@ -1339,9 +1344,8 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     /// Flash attention (sm_80+) of the `t` queries at positions pos0.. over a KV cache with room for `maxlen` tokens.
     fn attn_flash(&self, q: &CudaSlice<u16>, kc: &CudaSlice<u16>, vc: &CudaSlice<u16>, out: &mut CudaSlice<u16>, pos0: usize, maxlen: usize, t: usize) -> R {
-        let (nh, p0, mc, ti) = (self.cfg.heads, pos0 as i32, maxlen as i32, t as i32);
-        let (nhi, kvhi) = (nh as i32, self.cfg.kv_heads as i32);
-        launch!(self.gpu, self.k.attn_fa, (div_ceil(t, 64), nh), 128, FA_SMEM; q, kc, vc, &mut *out, &p0, &mc, &ti, &nhi, &kvhi, &ATTN_SCALE)
+        let (p0, mc, ti, nhi) = (pos0 as i32, maxlen as i32, t as i32, self.cfg.heads as i32);
+        launch!(self.gpu, self.k.attn_fa, (div_ceil(t, FA_ROWS), self.cfg.kv_heads), 256, FA_SMEM; q, kc, vc, &mut *out, &p0, &mc, &ti, &nhi, &ATTN_SCALE)
     }
 
     fn rmsnorm(&self, name: &'static str, x: &CudaSlice<u16>, xs: usize, y: &mut CudaSlice<u16>, ys: usize, w: &CudaSlice<f32>, rows: usize, d: usize) -> R {
