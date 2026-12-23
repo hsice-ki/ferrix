@@ -1202,25 +1202,29 @@ extern "C" __global__ void splitk_reduce(const float* __restrict__ ws, half* __r
 // v3 used 4 slices of 32 columns: 64 blocks, 3 resident per SM, so 8 SMs held 3 blocks and 20 held 2 and the busiest SM
 // ran 21% longer than the average (Nsight, docs/PROFILES.md). NS = 5 (28,28,24,24,24) gives 80 blocks, NS = 7
 // (20 x4, 16 x3) gives 112 = 4 per SM on a 28-SM GPU. Columns of S are independent, so every NS gives bit-identical output.
-// Threads = 16 row groups x (width/4) column groups, sized for the widest slice; narrower slices idle the extra threads.
+// Threads = 64/RT row groups x (width/4) column groups, sized for the widest slice; narrower slices idle the extra threads.
+// NS = 3 and 6 and the RT = 2 kernel (2 rows per thread instead of 4) are for cards with an SM for every block. There a chunk takes as long as one
+// block needs for it, so the count of blocks has to stay under the SM count: 48 and 96 blocks for 16 heads, 96 and 192 for 32 (FINDINGS F43).
 // Shared memory is Ss[128][MW] + Vn[64][MW] + 8 KB A tile + 256 B; the A tile is register-prefetched one step ahead.
 #define SC_NT 14  // tiles per chunk: 4 (w) + 4 (q) + 2 (Aq) + 4 (k, 16 tokens each)
-constexpr __host__ __device__ int scan_mw(int ns) { return ns == 4 ? 32 : ns == 5 ? 28 : ns == 7 ? 20 : 16; }
-constexpr __host__ __device__ int scan_w(int ns, int s) { return ns == 4 ? 32 : ns == 5 ? (s < 2 ? 28 : 24) : ns == 7 ? (s < 4 ? 20 : 16) : 16; }
+constexpr __host__ __device__ int scan_mw(int ns) { return ns == 3 ? 44 : ns == 4 ? 32 : ns == 5 ? 28 : ns == 6 ? 24 : ns == 7 ? 20 : 16; }
+constexpr __host__ __device__ int scan_w(int ns, int s) {
+    return ns == 3 ? (s < 2 ? 44 : 40) : ns == 4 ? 32 : ns == 5 ? (s < 2 ? 28 : 24) : ns == 6 ? (s < 2 ? 24 : 20) : ns == 7 ? (s < 4 ? 20 : 16) : 16;
+}
 
-template <int NS>
+template <int NS, int RT>
 __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const float* __restrict__ kn,
                                              const float* __restrict__ u, const float* __restrict__ w,
                                              const float* __restrict__ Aq, const float* __restrict__ cumo,
                                              const float* __restrict__ clast, float* __restrict__ S,
                                              half* __restrict__ out, int T, int H) {
-    constexpr int MW = scan_mw(NS), NT = 4 * MW, NJ = (512 + NT - 1) / NT;
+    constexpr int MW = scan_mw(NS), RG = 64 / RT, NT = RG * MW / 4, NJ = (512 + NT - 1) / NT;
     int h = blockIdx.x, sl = blockIdx.y, tid = threadIdx.x;
     int W = scan_w(NS, sl), col0 = 0;
     for (int j = 0; j < sl; j++) col0 += scan_w(NS, j);
     int NCG = W >> 2;
-    bool act = tid < 16 * NCG;
-    int cg = act ? tid % NCG : 0, rg = act ? tid / NCG : 0;  // column group (4 cols), row group (rows rg + 16 r)
+    bool act = tid < RG * NCG;
+    int cg = act ? tid % NCG : 0, rg = act ? tid / NCG : 0;  // column group (4 cols), row group (rows rg + RG r)
     int nch = (T + 63) / 64;
     __shared__ __align__(16) float Ss[128][MW];
     __shared__ __align__(16) float Vn[64][MW];
@@ -1269,31 +1273,31 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
     gload(0);
     gstore(0);
     __syncthreads();
-    float acc[4][4], o[4][4], sa[8][4];
+    float acc[RT][4], o[RT][4], sa[2 * RT][4];
     for (int tg = 0; tg < total; tg++) {
         int ch = tg / SC_NT, m = tg % SC_NT, t0 = ch * 64, n = min(64, T - t0);
         if (tg + 1 < total) gload(tg + 1);
         if (m == 0) {
             if (tid < 64) cs[tid] = tid < n ? cumo[(size_t)h * T + t0 + tid] : 0.f;
 #pragma unroll
-            for (int r = 0; r < 4; r++)
+            for (int r = 0; r < RT; r++)
 #pragma unroll
                 for (int c = 0; c < 4; c++) { acc[r][c] = 0.f; o[r][c] = 0.f; }
         }
         if (act) {
             if (m < 8) {  // P1 (w S -> acc) for m < 4, P2 (q S -> o) for 4 <= m < 8
                 int kb = (m & 3) * 32;
-                auto mm = [&](float (&cc)[4][4]) {
+                auto mm = [&](float (&cc)[RT][4]) {
 #pragma unroll
                     for (int k4 = 0; k4 < 8; k4++) {
-                        float4 av[4];
+                        float4 av[RT];
 #pragma unroll
-                        for (int r = 0; r < 4; r++) av[r] = *(const float4*)&Tl[(rg + 16 * r) * 32 + ((k4 ^ (rg & 7)) << 2)];
+                        for (int r = 0; r < RT; r++) av[r] = *(const float4*)&Tl[(rg + RG * r) * 32 + ((k4 ^ (rg & 7)) << 2)];
 #pragma unroll
                         for (int q = 0; q < 4; q++) {
                             float4 bq = *(const float4*)&Ss[kb + k4 * 4 + q][cg * 4];
 #pragma unroll
-                            for (int r = 0; r < 4; r++) {
+                            for (int r = 0; r < RT; r++) {
                                 float a = q == 0 ? av[r].x : q == 1 ? av[r].y : q == 2 ? av[r].z : av[r].w;
                                 cc[r][0] += a * bq.x; cc[r][1] += a * bq.y; cc[r][2] += a * bq.z; cc[r][3] += a * bq.w;
                             }
@@ -1303,8 +1307,8 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                 if (m < 4) mm(acc); else mm(o);
                 if (m == 3) {  // v_new = u - w S
 #pragma unroll
-                    for (int r = 0; r < 4; r++) {
-                        int row = rg + 16 * r;
+                    for (int r = 0; r < RT; r++) {
+                        int row = rg + RG * r;
                         float4 uu = make_float4(0.f, 0.f, 0.f, 0.f);
                         if (row < n) uu = *(const float4*)&u[((size_t)h * T + t0 + row) * DK + col0 + cg * 4];
                         *(float4*)&Vn[row][cg * 4] = make_float4(uu.x - acc[r][0], uu.y - acc[r][1], uu.z - acc[r][2], uu.w - acc[r][3]);
@@ -1312,8 +1316,8 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                 }
                 if (m == 7) {  // rows of q carry e^cum: scale the product
 #pragma unroll
-                    for (int r = 0; r < 4; r++) {
-                        int row = rg + 16 * r;
+                    for (int r = 0; r < RT; r++) {
+                        int row = rg + RG * r;
                         float sc = row < n ? expf(cs[row]) : 0.f;
                         o[r][0] *= sc; o[r][1] *= sc; o[r][2] *= sc; o[r][3] *= sc;
                     }
@@ -1322,14 +1326,14 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                 int jb = (m - 8) * 32;
 #pragma unroll
                 for (int k4 = 0; k4 < 8; k4++) {
-                    float4 av[4];
+                    float4 av[RT];
 #pragma unroll
-                    for (int r = 0; r < 4; r++) av[r] = *(const float4*)&Tl[(rg + 16 * r) * 32 + ((k4 ^ (rg & 7)) << 2)];
+                    for (int r = 0; r < RT; r++) av[r] = *(const float4*)&Tl[(rg + RG * r) * 32 + ((k4 ^ (rg & 7)) << 2)];
 #pragma unroll
                     for (int q = 0; q < 4; q++) {
                         float4 bq = *(const float4*)&Vn[jb + k4 * 4 + q][cg * 4];
 #pragma unroll
-                        for (int r = 0; r < 4; r++) {
+                        for (int r = 0; r < RT; r++) {
                             float a = q == 0 ? av[r].x : q == 1 ? av[r].y : q == 2 ? av[r].z : av[r].w;
                             o[r][0] += a * bq.x; o[r][1] += a * bq.y; o[r][2] += a * bq.z; o[r][3] += a * bq.w;
                         }
@@ -1337,21 +1341,21 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                 }
                 if (m == 9) {
 #pragma unroll
-                    for (int r = 0; r < 4; r++) {
-                        int row = rg + 16 * r;
+                    for (int r = 0; r < RT; r++) {
+                        int row = rg + RG * r;
                         if (row < n) {
                             half* dst = out + (size_t)(t0 + row) * H * DK + h * DK + col0 + cg * 4;
                             dst[0] = f2h(o[r][0]); dst[1] = f2h(o[r][1]); dst[2] = f2h(o[r][2]); dst[3] = f2h(o[r][3]);
                         }
                     }
                 }
-            } else {  // P4: S = e^cum_last S + kdec^T v_new, thread tile 8 rows (k) x 4 cols, 16 tokens per tile
+            } else {  // P4: S = e^cum_last S + kdec^T v_new, thread tile 2 RT rows (k) x 4 cols, 16 tokens per tile
                 float cl = clast[(size_t)h * nch + ch];
                 if (m == 10) {
                     float ecl = expf(cl);
 #pragma unroll
-                    for (int r = 0; r < 8; r++) {
-                        float4 sv = *(const float4*)&Ss[rg * 8 + r][cg * 4];
+                    for (int r = 0; r < 2 * RT; r++) {
+                        float4 sv = *(const float4*)&Ss[rg * 2 * RT + r][cg * 4];
                         sa[r][0] = sv.x * ecl; sa[r][1] = sv.y * ecl; sa[r][2] = sv.z * ecl; sa[r][3] = sv.w * ecl;
                     }
                 }
@@ -1361,17 +1365,17 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                     float sc = expf(cl - cs[tb + ii]);  // kdec rows carry e^(cum_last - cum): fold into v_new (rows >= n have k = 0)
                     float4 bq = *(const float4*)&Vn[tb + ii][cg * 4];
                     bq.x *= sc; bq.y *= sc; bq.z *= sc; bq.w *= sc;
-                    float4 a0 = *(const float4*)&Tl[ii * 128 + rg * 8];
-                    float4 a1 = *(const float4*)&Tl[ii * 128 + rg * 8 + 4];
+                    float4 a0 = *(const float4*)&Tl[ii * 128 + rg * 2 * RT];
+                    float4 a1 = RT == 4 ? *(const float4*)&Tl[ii * 128 + rg * 2 * RT + 4] : a0;
                     float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
 #pragma unroll
-                    for (int r = 0; r < 8; r++) {
+                    for (int r = 0; r < 2 * RT; r++) {
                         sa[r][0] += av[r] * bq.x; sa[r][1] += av[r] * bq.y; sa[r][2] += av[r] * bq.z; sa[r][3] += av[r] * bq.w;
                     }
                 }
                 if (m == SC_NT - 1) {
 #pragma unroll
-                    for (int r = 0; r < 8; r++) *(float4*)&Ss[rg * 8 + r][cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
+                    for (int r = 0; r < 2 * RT; r++) *(float4*)&Ss[rg * 2 * RT + r][cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
                 }
             }
         }
@@ -1382,17 +1386,20 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
     for (int e = tid; e < 128 * W; e += NT) Sg[(size_t)(e / W) * DK + col0 + (e % W)] = Ss[e / W][e % W];
 }
 
-#define SCAN_VARIANT(NAME, NS)                                                                                       \
-    extern "C" __global__ void __launch_bounds__(4 * scan_mw(NS)) NAME(                                               \
+#define SCAN_VARIANT(NAME, NS, RT)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(64 / RT * scan_mw(NS) / 4) NAME(                                     \
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ u,                    \
         const float* __restrict__ w, const float* __restrict__ Aq, const float* __restrict__ cumo,                  \
         const float* __restrict__ clast, float* __restrict__ S, half* __restrict__ out, int T, int H) {            \
-        dn_scan_body<NS>(qn, kn, u, w, Aq, cumo, clast, S, out, T, H);                                               \
+        dn_scan_body<NS, RT>(qn, kn, u, w, Aq, cumo, clast, S, out, T, H);                                           \
     }
-SCAN_VARIANT(dn_scan, 4)
-SCAN_VARIANT(dn_scan_s5, 5)
-SCAN_VARIANT(dn_scan_s7, 7)
-SCAN_VARIANT(dn_scan_s8, 8)
+SCAN_VARIANT(dn_scan, 4, 4)
+SCAN_VARIANT(dn_scan_s5, 5, 4)
+SCAN_VARIANT(dn_scan_s7, 7, 4)
+SCAN_VARIANT(dn_scan_s8, 8, 4)
+SCAN_VARIANT(dn_scan_s3, 3, 4)
+SCAN_VARIANT(dn_scan_s6, 6, 4)
+SCAN_VARIANT(dn_scan_s8r2, 8, 2)
 
 // ---- GEMV family for decode (t = 1): y[N] = W[N,K] x[K], fp16 in, fp32 accumulate ----
 // The v0 kernel (`gemv`) stages x in shared memory and syncs before streaming W, and each launch pays about 6.5 us of ramp,
