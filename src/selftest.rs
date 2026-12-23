@@ -212,8 +212,7 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
             "ms": {"chunked": t_c, "recurrent": t_r, "prep": t_prep, "chunk": t_chunk, "scan": t_scan}, "pass": pass}));
     }
     // every dn_scan slicing must give bit-identical output and state to the 4-slice kernel (columns are independent)
-    {
-        let t = 333usize;
+    for t in [333usize, 735, 2048] {
         let qkv: Vec<u16> = (0..t * rowlen).map(|_| f16_bits(gauss(&mut rng))).collect();
         let a: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng) * 2.0)).collect();
         let bt: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng))).collect();
@@ -243,7 +242,7 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
                 e1.synchronize()?;
                 e0.elapsed_ms(&e1)? as f64 / 20.0
             };
-            println!("dn_scan variant {name:<11} ({} blocks): {ms:.4} ms, bit-identical to dn_scan: {same}", h * ns);
+            println!("dn_scan variant {name:<11} ({} blocks, {t} tokens): {ms:.4} ms, bit-identical to dn_scan: {same}", h * ns);
             if !same { pass_all = false; }
             rows.push(json!({"scan_variant": name, "blocks": h * ns, "t": t, "ms": ms, "bit_identical_to_s4": same}));
         }
