@@ -457,3 +457,149 @@ The stored 9-prompt references came from an older software stack. This environme
 The HF dumps were pinned to NUMA node 0 (the GPU's node). The one flipped word is the bit-10 fault class of #64. The host diagnosis is in #64 and #87; it does not change the verify rows above, which repeat exactly.
 
 **Not run:** other GPUs and models (the probe ran only on the RTX 3060 and Qwen3.5-0.8B). The default `--table base` of the suite (`chunk-test` covers every chunk regardless of the table). The 9001-token check compares generated text, not logits.
+
+## 2026-12-22 full context, and prefill at depth (#100; issues #31, #33, #39, #57)
+
+**Change.** Five steps on top of the decode work:
+
+1. The KV cache is sized at load for the model's full context (262,144 tokens) or for what fits in free VRAM. Before, one attention kernel limited every context to 25,056 tokens.
+2. The prefill attention kernel keeps Q in registers. Same output bits, half the shared memory (F37). The prefill chunk is chosen for each depth at the first launch on a card (`AUTOTUNE.md`).
+3. Prefill attention multiplies in fp16 with fp32 totals, and the KV cache is stored in fp16 (F38). This changes output bits.
+4. A prompt longer than the context is refused before the prefill starts.
+5. A prompt never ends in a chunk of under 64 tokens (F39), so the tuned chunk cannot change output any more.
+
+**Protocol.** Ferrix and llama.cpp (b13562, unmodified, flash attention on) on the same card with the same bf16 weights, one prompt at a time. Prefill: 5 timed runs up to 512 tokens, 3 up to 16,384 and 1 above, after a warm-up; every grid ran twice and the tables hold the means. llama.cpp gets its best ubatch of 512 (up to 512 tokens) or 1024, 2048 and 4096. Decode: 128 tokens after the prompt. In brackets: difference to llama.cpp. "Before" is main with PR #98, which refused prompts over 25,056 tokens. The fan of the RTX 3060 did not turn in these runs. Every Ferrix row from 32,768 tokens on started with that card below 50 C and ended below 85 C; llama.cpp's rows at those lengths were measured with the card hot, and its two repeats differ by up to 7%.
+
+### 0.8B, RTX 3060
+
+| prompt tokens | llama.cpp | before | this change |
+|---|---|---|---|
+| 64 | 5903 | 6852 (+16.1%) | 6916 (+17.2%) |
+| 128 | 8570 | - | 10292 (+20.1%) |
+| 256 | 7423 | - | 12526 (+68.7%) |
+| 512 | 8864 | 13849 (+56.2%) | 13897 (+56.8%) |
+| 1024 | 10324 | - | 14798 (+43.3%) |
+| 2048 | 10353 | 14624 (+41.3%) | 15164 (+46.5%) |
+| 4096 | 10909 | 14072 (+29.0%) | 15006 (+37.5%) |
+| 8192 | 10985 | 13021 (+18.5%) | 14510 (+32.1%) |
+| 16384 | 10296 | 11316 (+9.9%) | 13404 (+30.2%) |
+| 32768 | 8825 | - | 11599 (+31.4%) |
+| 65536 | 6876 | - | 9128 (+32.7%) |
+| 131072 | 4791 | - | 6382 (+33.2%) |
+| 262016 | 2885 | - | 3939 (+36.5%) |
+
+| decode at depth | llama.cpp | before | this change |
+|---|---|---|---|
+| 0 | 149.5 | 191.5 (+28.1%) | 191.1 (+27.8%) |
+| 512 | 148.9 | - | 189.2 (+27.1%) |
+| 4096 | 145.1 | - | 184.0 (+26.8%) |
+| 16384 | 135.8 | - | 168.1 (+23.8%) |
+| 65536 | 108.9 | - | 128.0 (+17.5%) |
+| 262016 | 58.7 | - | 64.8 (+10.5%) |
+
+### 0.8B, RTX 3050
+
+| prompt tokens | llama.cpp | before | this change |
+|---|---|---|---|
+| 64 | 3781 | 5223 (+38.1%) | 5218 (+38.0%) |
+| 128 | 6293 | - | 7574 (+20.4%) |
+| 256 | 5521 | - | 9124 (+65.2%) |
+| 512 | 6606 | 9985 (+51.2%) | 10104 (+53.0%) |
+| 1024 | 7686 | - | 10626 (+38.2%) |
+| 2048 | 7890 | 10638 (+34.8%) | 10940 (+38.7%) |
+| 4096 | 8123 | 10288 (+26.7%) | 10900 (+34.2%) |
+| 8192 | 8015 | 9560 (+19.3%) | 10498 (+31.0%) |
+| 16384 | 7548 | 8328 (+10.3%) | 9722 (+28.8%) |
+| 32768 | 6602 | - | 8478 (+28.4%) |
+| 65536 | 5229 | - | 6748 (+29.1%) |
+| 131072 | 3667 | - | 4728 (+28.9%) |
+| 262016 | 2291 | - | 2982 (+30.1%) |
+
+| decode at depth | llama.cpp | before | this change |
+|---|---|---|---|
+| 0 | 107.0 | 125.4 (+17.2%) | 125.4 (+17.2%) |
+| 512 | 106.8 | 124.8 (+16.8%) | 124.7 (+16.7%) |
+| 4096 | 104.3 | 122.1 (+17.1%) | 121.7 (+16.7%) |
+| 16384 | 96.6 | 111.2 (+15.1%) | 110.7 (+14.6%) |
+| 65536 | 75.0 | - | 82.9 (+10.5%) |
+| 262016 | 39.4 | - | 41.7 (+5.7%) |
+
+### 2B, RTX 3060
+
+| prompt tokens | llama.cpp | before | this change |
+|---|---|---|---|
+| 64 | 3288 | 3496 (+6.3%) | 3495 (+6.3%) |
+| 128 | 3317 | - | 4947 (+49.1%) |
+| 256 | 4183 | - | 5552 (+32.7%) |
+| 512 | 5009 | 6478 (+29.3%) | 6472 (+29.2%) |
+| 1024 | 5712 | - | 6820 (+19.4%) |
+| 2048 | 5834 | 6684 (+14.6%) | 6924 (+18.7%) |
+| 4096 | 6034 | 6545 (+8.5%) | 6988 (+15.8%) |
+| 8192 | 6025 | 6271 (+4.1%) | 6838 (+13.5%) |
+| 16384 | 5825 | 5793 (-0.5%) | 6545 (+12.4%) |
+| 32768 | 5288 | - | 6306 (+19.2%) |
+| 65536 | 4505 | - | 5473 (+21.5%) |
+| 131072 | 3426 | - | 4350 (+27.0%) |
+| 262016 | 2226 | - | 3065 (+37.7%) |
+
+| decode at depth | llama.cpp | before | this change |
+|---|---|---|---|
+| 0 | 82.2 | 83.4 (+1.5%) | 83.4 (+1.5%) |
+| 512 | 82.3 | 83.1 (+1.0%) | 83.0 (+0.9%) |
+| 4096 | 81.0 | 82.1 (+1.4%) | 81.8 (+1.0%) |
+| 16384 | 77.9 | 78.6 (+0.9%) | 78.7 (+1.0%) |
+| 65536 | 67.8 | - | 68.6 (+1.2%) |
+| 262016 | 44.2 | - | 45.2 (+2.1%) |
+
+### 2B, RTX 3050
+
+| prompt tokens | llama.cpp | before | this change |
+|---|---|---|---|
+| 64 | 2278 | 2655 (+16.6%) | 2665 (+17.0%) |
+| 128 | 2829 | - | 3768 (+33.2%) |
+| 256 | 3103 | - | 4426 (+42.7%) |
+| 512 | 3605 | 4818 (+33.7%) | 4804 (+33.3%) |
+| 1024 | 4177 | - | 5142 (+23.1%) |
+| 2048 | 4255 | 5128 (+20.5%) | 5258 (+23.6%) |
+| 4096 | 4327 | 5051 (+16.7%) | 5316 (+22.9%) |
+| 8192 | 4309 | 4863 (+12.8%) | 5220 (+21.1%) |
+| 16384 | 4171 | 4513 (+8.2%) | 5033 (+20.7%) |
+| 32768 | 3884 | - | 4682 (+20.5%) |
+| 65536 | 3356 | - | 4108 (+22.4%) |
+| 131072 | 2631 | - | 3254 (+23.7%) |
+| 262016 | does not fit | - | 2326 |
+
+| decode at depth | llama.cpp | before | this change |
+|---|---|---|---|
+| 0 | 52.7 | 53.5 (+1.5%) | 53.5 (+1.6%) |
+| 512 | 52.6 | 53.4 (+1.5%) | 53.3 (+1.4%) |
+| 4096 | 52.0 | 52.9 (+1.8%) | 52.8 (+1.6%) |
+| 16384 | 50.0 | 50.7 (+1.4%) | 50.6 (+1.2%) |
+| 65536 | 43.5 | - | 43.8 (+0.9%) |
+| 262016 | does not fit | - | 28.8 |
+
+**Accuracy.** Relative L2 error of the last token's logits against Hugging Face fp32 on the same prompt (0.8B):
+
+| prompt tokens | without fp16 (step 2) | this change | HF bf16 |
+|---|---|---|---|
+| 64 | 0.0055 | 0.0054 | 0.0107 |
+| 128 | 0.0059 | 0.0063 | 0.0089 |
+| 256 | 0.0053 | 0.0079 | 0.0095 |
+| 512 | 0.0057 | 0.0060 | 0.0075 |
+| 1024 | 0.0064 | 0.0055 | 0.0082 |
+| 2048 | 0.0065 | 0.0058 | 0.0082 |
+| 4096 | 0.0044 | 0.0047 | 0.0068 |
+| 8192 | 0.0064 | 0.0075 | 0.0102 |
+| 32773 | - | 0.0073 | 0.0107 |
+| 49157 | - | 0.0056 | 0.0070 |
+| mean of 8 | 0.0058 | 0.0061 | 0.0087 |
+
+Over 37 prompts (the eight lengths up to 8,192 tokens, the 2B at 4,096 and 8,192 tokens, and the nine suite prompts on the 0.8B, 2B and 4B) the mean is 0.0080 with fp16 attention and 0.0082 without (paired difference -0.0002 +- 0.0003). Hugging Face's bf16 model has 0.0117. On the nine suite prompts greedy output agrees with fp32 on 225 of 288 tokens for the 0.8B (240 before), 232 for the 2B (255 before) and all 288 for the 4B (258 before): together 745 of 864, and 753 before. The two prompts that lost tokens split where the fp32 model's two best logits are 0.07 and 0.09 apart.
+
+**Long-prompt check.** A fact planted near the start of prompts of 30,053, 120,054 and 240,053 tokens is answered correctly by all three models wherever the prompt fits, and by llama.cpp (checked with the 0.8B). The 4B's context on the RTX 3060 is 103,606 tokens: it was asked at 30,053 tokens, and the two longer prompts were refused.
+
+**First launch.** Timing the kernels takes 31 s for the 0.8B and 57 s for the 2B on the RTX 3050, and 23 s, 42 s and 100 s (4B) on the RTX 3060; later launches replay the table.
+
+**Verdict.** Keep. Prefill beats llama.cpp at every length on both cards: by 17 to 65% on the RTX 3050 and by 6 to 69% on the RTX 3060. Decode leads by 1 to 17% and by 1 to 28%. The error against the fp32 model is unchanged within the noise and a third below Hugging Face's bf16 model. Output bits change.
+
+**Not run.** 4B on the RTX 3050 (its weights do not fit). 4B speed against llama.cpp. HF fp32 references past 49,157 tokens (they do not fit 12 GB), so accuracy deeper than that rests on the planted fact. Interleaved A-B-A runs: Ferrix and llama.cpp grids ran one after the other, each twice. Other GPUs.
