@@ -305,7 +305,6 @@ pub fn attn_test(label: &str) -> R {
     let g = Gpu::select()?;
     if !g.tc_capable() { println!("tensor-core path not available on this GPU/module: nothing to test"); return Ok(()); }
     let (simple, fa) = (g.func("attn")?, g.func("attn_fa")?);
-    fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
     let (heads, kvh) = (8usize, 2usize);
     let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
     // the last four: short tails (t < 16), then the same past the simple kernel's reach (#31)
@@ -662,22 +661,24 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
 
 /// chunk-test <model>: the prefill chunk must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
 /// CHUNK_PROBE-token prompt, a 1000-token prompt (a partial last chunk for most candidates), an 8192-token prompt (long context) and a
-/// 32773-token prompt (past ATTN_SIMPLE_KEYS; its last 5 tokens are a chunk of their own for every candidate but 768), every candidate's
-/// final logits must match CHUNK_REF's bit for bit. Fails with the list of candidates that differ.
+/// 32773-token prompt (past ATTN_SIMPLE_KEYS, short last chunks), every candidate's final logits must match CHUNK_REF's bit for bit, and so
+/// must those of a schedule that changes the chunk on the way. Fails with the list of candidates that differ.
 pub fn chunk_test(dir: &std::path::Path) -> R {
     let mut e = Engine::load(dir, Some(32_773), Some(CHUNK_REF))?;
     let mut bad = Vec::new();
     for n in [CHUNK_PROBE, 1000, 8192, 32_773] {
         let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         e.reset()?;
-        e.prefill_chunks(&toks, CHUNK_REF)?;
+        e.prefill(&toks, Some(CHUNK_REF))?;
         let reference: Vec<u32> = e.read_logits()?.iter().map(|x| x.to_bits()).collect();
-        for &c in CHUNK_CANDIDATES {
+        e.core.chunks = vec![(0, 1024), (1024, 640), (2000, 896), (16_384, 960)];
+        for c in CHUNK_CANDIDATES.iter().copied().map(Some).chain([None]) {
             e.reset()?;
-            e.prefill_chunks(&toks, c)?;
+            e.prefill(&toks, c)?;
             let same = e.read_logits()?.iter().map(|x| x.to_bits()).eq(reference.iter().copied());
-            println!("chunk {c:>5} on {n:>5} tokens: last-token logits {} the chunk {CHUNK_REF} bits", if same { "match" } else { "DIFFER from" });
-            if !same { bad.push(format!("chunk {c} on {n} tokens")); }
+            let name = c.map_or("mixed".to_string(), |c| c.to_string());
+            println!("chunk {name:>5} on {n:>5} tokens: last-token logits {} the chunk {CHUNK_REF} bits", if same { "match" } else { "DIFFER from" });
+            if !same { bad.push(format!("chunk {name} on {n} tokens")); }
         }
     }
     if bad.is_empty() { println!("PASS chunk invariance: every candidate reproduces the chunk {CHUNK_REF} bits"); return Ok(()); }

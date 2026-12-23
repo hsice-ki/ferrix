@@ -57,14 +57,10 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
     e.reset()?;
     let l0 = e.core.prof.launches.get();
     let t0 = Instant::now();
-    let mut pos = 0;
-    let nchunks = prompt.len().div_ceil(e.core.chunk);
     let ev = |e: &Engine| e.core.gpu.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
     let span0 = ev(e)?;
-    for (i, ch) in prompt.chunks(e.core.chunk).enumerate() {
-        e.forward(ch, pos, i + 1 == nchunks, None)?;
-        pos += ch.len();
-    }
+    e.prefill(prompt, None)?;
+    let mut pos = prompt.len();
     let span1 = ev(e)?;
     let prefill_enq_ms = t0.elapsed().as_secs_f64() * 1e3;
     let mut tok = e.read_token()?; // blocks until the GPU finishes: time to first token
@@ -126,12 +122,11 @@ fn verify(a: &[String]) -> R {
     let hd = e.core.cfg.hidden;
     e.reset()?;
     let mut cap = Vec::new();
-    let chunk = e.core.chunk;
-    if t <= chunk {
+    if t <= e.core.chunk_at(0) {
         e.forward(&ids, 0, true, Some(&mut cap))?;
     } else {
         // longer than one chunk: exercises chunk boundaries; no per-layer capture
-        e.prefill_chunks(&ids, chunk)?;
+        e.prefill(&ids, None)?;
     }
     let mut layers = Vec::new();
     println!("{:<6} {:>14} {:>14} {:>14}", "layer", "ours_vs_fp32", "hfbf16_vs_fp32", "ours_vs_hfbf16");
@@ -241,7 +236,7 @@ fn bench(a: &[String]) -> R {
     let dms = mean(&dec);
     let gbs = dbytes as f64 / (dms / 1e3) / 1e9;
     let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
-    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "chunk": e.core.chunk, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
+    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "chunk": e.core.chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
     row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
         "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
         "wall_minus_gpu_span_ms": mean(&pre) - mean(&pre_span), "kernel_ms_sum_event_inflated": gpu_pre});
@@ -283,7 +278,7 @@ pub fn tuning_json(e: &Engine) -> Value {
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "gemv_choices": e.core.gemv_detail.iter().map(|r| json!({"n": r.n, "k": r.k, "instances_rotated": r.instances.min(8), "chosen": r.chosen, "gb_s": r.gb_s,
             "candidate_us": r.cands.iter().map(|(n, t)| json!({"kernel": n, "us": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-        "prefill_chunk": {"chosen": e.core.chunk, "probe_tokens": CHUNK_PROBE, "candidates": e.core.chunk_detail.iter().map(|(c, ms, same)| json!({"chunk": c, "ms": ms, "bits_equal_ref": same})).collect::<Vec<_>>()},
+        "prefill_chunk": {"schedule": e.core.chunks, "probe_tokens": CHUNK_PROBE, "candidates": e.core.chunk_detail.iter().map(|r| json!({"chunk": r.chunk, "ms": r.ms, "bits_equal_ref": r.same, "us_per_token_per_1024_depth": r.us_per_ki})).collect::<Vec<_>>()},
         "scan_choices": e.core.scan_detail.iter().map(|r| json!({"t_bucket": r.bucket, "chosen": r.chosen, "fell_back_to_baseline": r.fell_back,
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"kernel": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
 }
@@ -331,22 +326,17 @@ fn census(a: &[String]) -> R {
     let mut e = Engine::load(&dir, Some(p + nd + 8), chunk_pin(a)?)?;
     run(&mut e, &prompt, 4, false, |_| {})?; // warm-up outside the profiled region
     e.reset()?;
-    let prefill = |e: &mut Engine| -> R {
-        let (mut pos, n) = (0, prompt.len().div_ceil(e.core.chunk));
-        for (i, ch) in prompt.chunks(e.core.chunk).enumerate() { e.forward(ch, pos, i + 1 == n, None)?; pos += ch.len(); }
-        Ok(())
-    };
     if phase == "prefill" {
         e.core.gpu.stream.synchronize()?;
         cudarc::driver::profiler_start()?;
         let t = Instant::now();
-        prefill(&mut e)?;
+        e.prefill(&prompt, None)?;
         let tok = e.read_token()?;
         let ms = t.elapsed().as_secs_f64() * 1e3;
         cudarc::driver::profiler_stop()?;
         println!("census prefill: {p} tokens, {ms:.2} ms wall under the profiler, first token {tok}, {} launches", e.core.prof.launches.get());
     } else {
-        prefill(&mut e)?;
+        e.prefill(&prompt, None)?;
         let mut tok = e.read_token()?;
         let mut pos = p;
         cudarc::driver::profiler_start()?;

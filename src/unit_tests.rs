@@ -1,7 +1,7 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
-use crate::model::{m_bucket, pick_ctx, tc_ref_index, ATTN_SIMPLE_KEYS, ATTN_STATIC_SMEM, TMAX, TUNE_BUCKETS};
+use crate::model::{chunk_schedule, m_bucket, pick_ctx, tc_ref_index, ChunkRec, ATTN_SIMPLE_KEYS, ATTN_STATIC_SMEM, TMAX, TUNE_BUCKETS};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -105,6 +105,20 @@ fn m_buckets_cover_every_prompt_length() {
         assert!(b >= t && TUNE_BUCKETS.contains(&b), "t={t} -> bucket {b}");
     }
     assert_eq!(m_bucket(TMAX + 1), TMAX, "longer prompts run in TMAX chunks");
+}
+
+#[test]
+fn chunk_schedule_follows_the_cost_at_each_depth() {
+    let c = |chunk, ms, us_per_ki, same| ChunkRec { chunk, ms, same, us_per_ki };
+    // 1024 wins the probe, 896 costs less per key: from about 25K tokens on it is 2% cheaper in total
+    let deep = [c(512, 330.0, 2.3, true), c(896, 302.0, 2.0, true), c(1024, 300.0, 2.2, true)];
+    let s = chunk_schedule(&deep, 262_144);
+    assert_eq!((s.len(), s[0], s[1].1), (2, (0, 1024), 896), "{s:?}");
+    assert!((16_384..40_000).contains(&s[1].0), "{s:?}");
+    assert_eq!(chunk_schedule(&deep, 2048), [(0, 1024)], "a short context never gets deep enough");
+    // differences under the margin keep the reference chunk; a candidate with other bits is never used
+    assert_eq!(chunk_schedule(&[c(512, 300.0, 2.0, true), c(1024, 297.0, 1.99, true)], 262_144), [(0, 512)]);
+    assert_eq!(chunk_schedule(&[c(512, 300.0, 2.0, true), c(1024, 100.0, 0.1, false)], 262_144), [(0, 512)]);
 }
 
 #[test]
