@@ -10,7 +10,7 @@ use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Ins
 pub const TMAX: usize = 1024;
 /// Most tokens per prefill call on any card.
 pub const TMAX_CAP: usize = 4096;
-/// Most tokens of one prefill call on a card with `sms` SMs: capacity of the prefill buffers (Core::tmax). The kernels split a call into blocks by
+/// Most tokens of one prefill call on a card with `sms` SMs: the kernels are tuned up to this (Core::cap). The kernels split a call into blocks by
 /// tokens, so a card with more SMs needs longer calls to fill them. This keeps the tokens per SM of 1024 on 28 SMs; which of the sizes up to it are
 /// used is measured (CallRec).
 pub fn call_cap(sms: usize) -> usize { sms.div_ceil(28).clamp(1, TMAX_CAP / TMAX) * TMAX }
@@ -23,7 +23,7 @@ const TUNE_RULES: u32 = 4;
 /// dn_scan slicing buckets (by forward-call length).
 pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024, 2048, 3072, 4096];
 /// Prefill chunks are multiples of this: the DeltaNet chunk blocks then start at the same absolute positions for every way to cut a prompt, so the
-/// bits cannot depend on the cut. A prefill call of every such size up to Core::tmax is timed at load (CallRec).
+/// bits cannot depend on the cut. A prefill call of every such size up to Core::cap is timed at load (CallRec).
 pub const CHUNK_STEP: usize = 64;
 /// Fused gate+up+SwiGLU variant (index into DUAL_VARIANTS) for prefill buckets the autotune has no pick for.
 pub const DUAL_DEFAULT: usize = 0;
@@ -184,7 +184,7 @@ impl Cfg {
 /// Tuning cache file for this GPU, this model and this kernel build (issues #36, #24). FERRIX_CACHE_DIR overrides the folder.
 /// The key is GPU name, SM count, compute capability, the model's shape and a hash of all embedded cubins, so a new card,
 /// a new model or a kernel change gets its own table and re-tunes automatically.
-fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, tmax: usize) -> Option<std::path::PathBuf> {
+fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, cap: usize) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
     let base = std::env::var_os("FERRIX_CACHE_DIR").map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ferrix")))
@@ -193,7 +193,7 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, tmax: usize) -> Option
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); bytes.hash(&mut h); }
     // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
-    TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); TUNE_RULES.hash(&mut h); tmax.hash(&mut h);
+    TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); TUNE_RULES.hash(&mut h); cap.hash(&mut h);
     cfg.hidden.hash(&mut h); cfg.inter.hash(&mut h); cfg.layers.hash(&mut h); cfg.heads.hash(&mut h); cfg.kv_heads.hash(&mut h);
     cfg.vocab.hash(&mut h); cfg.lin_k_heads.hash(&mut h); cfg.lin_heads.hash(&mut h); cfg.conv_k.hash(&mut h); cfg.rot_dim.hash(&mut h); cfg.linear.hash(&mut h);
     let model = format!("h{}-i{}-l{}-q{}kv{}-lk{}lv{}", cfg.hidden, cfg.inter, cfg.layers, cfg.heads, cfg.kv_heads, cfg.lin_k_heads, cfg.lin_heads);
@@ -293,7 +293,9 @@ pub struct Core {
     inv_freq: CudaSlice<f32>,
     layers: Vec<Layer>,
     pub max_ctx: usize,
-    /// most tokens per forward call: capacity of the prefill buffers (call_cap, or more when --chunk asks for it)
+    /// most tokens of a prefill call on this card (call_cap); the kernels are tuned up to this
+    pub cap: usize,
+    /// capacity of the prefill buffers: `cap`, or more when --chunk asks for longer calls. Those run the kernels picked for `cap`
     pub tmax: usize,
     /// prefill GEMM variant: tensor-core mma (sm_80+ cubin only) or the fp32 CUDA-core fallback
     pub use_tc: bool,
@@ -324,7 +326,7 @@ pub struct Core {
     pub weight_bytes: u64,
     /// prefill chunk pinned by --chunk
     pin: Option<usize>,
-    /// measured prefill calls, every multiple of CHUNK_STEP up to `tmax`; empty until tuned
+    /// measured prefill calls, every multiple of CHUNK_STEP up to `cap`; empty until tuned
     pub calls: Vec<CallRec>,
 }
 
@@ -421,7 +423,8 @@ impl Engine {
         }
         let cfg = Cfg::load(dir)?;
         let gpu = Gpu::select()?;
-        let tmax = call_cap(gpu.info.sms as usize).max(chunk.unwrap_or(0).next_multiple_of(TMAX));
+        let cap = call_cap(gpu.info.sms as usize);
+        let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
         let st = Safetensors::open_model_dir(dir)?;
         let s = gpu.stream.clone();
         let p = "model.language_model.";
@@ -540,7 +543,7 @@ impl Engine {
             .collect::<R<Vec<_>>>()?;
         s.synchronize()?;
         let dec_len = dec_part_len(cfg.kv_heads);
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let mut e = Self { core, b, st: sts, graphs: [None, None], use_graph };
         e.tune_at_load(chunk)?;
@@ -560,7 +563,7 @@ impl Engine {
             return Ok(());
         }
         // Per-GPU cache (issue #36): a card + kernel build seen before replays its table, no timing.
-        let cache = tune_cache_path(&self.core.gpu.info, &self.core.cfg, self.core.tmax);
+        let cache = tune_cache_path(&self.core.gpu.info, &self.core.cfg, self.core.cap);
         // Guard: a cached table is replayed only if a fixed forward reproduces the fingerprint stored with it.
         // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
         if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
@@ -746,8 +749,8 @@ impl Engine {
         let calls = row["gemm_tuning"]["prefill_calls"].as_array().into_iter().flatten()
             .map(|c| Ok(CallRec { tokens: num(&c["tokens"])? as usize, ms: num(&c["ms"])?, ms_per_ki: num(&c["ms_per_1024_depth"])? }))
             .collect::<Result<Vec<_>, String>>()?;
-        if !calls.is_empty() && !calls.iter().map(|c| c.tokens).eq((1..=self.core.tmax / CHUNK_STEP).map(|i| i * CHUNK_STEP)) {
-            return Err(format!("{path}: prefill_calls must hold every multiple of {CHUNK_STEP} up to {}", self.core.tmax).into());
+        if !calls.is_empty() && !calls.iter().map(|c| c.tokens).eq((1..=self.core.cap / CHUNK_STEP).map(|i| i * CHUNK_STEP)) {
+            return Err(format!("{path}: prefill_calls must hold every multiple of {CHUNK_STEP} up to {}", self.core.cap).into());
         }
         self.core.calls = calls;
         Ok(row["gemm_tuning"]["prefill_calls"].is_array())
@@ -771,9 +774,9 @@ impl Engine {
         for w in &ws { if w.n != c.cfg.vocab && !shapes.contains(&(w.n, w.k)) { shapes.push((w.n, w.k)); } }
         let (maxk, maxn) = (shapes.iter().map(|x| x.1).max().unwrap_or(0), shapes.iter().map(|x| x.0).max().unwrap_or(0));
         let mut seed = 0x2545F4914F6CDD1Du64;
-        let x = s.clone_htod(&noise_f16(&mut seed, c.tmax * maxk))?;
-        let mut y = s.alloc_zeros::<u16>(c.tmax * maxn)?;
-        let mut yref = s.alloc_zeros::<u16>(c.tmax * maxn)?;
+        let x = s.clone_htod(&noise_f16(&mut seed, c.cap * maxk))?;
+        let mut y = s.alloc_zeros::<u16>(c.cap * maxn)?;
+        let mut yref = s.alloc_zeros::<u16>(c.cap * maxn)?;
         let mut tune = HashMap::new();
         let mut log = Vec::new();
         let mut detail: Vec<TuneRec> = Vec::new();
@@ -781,7 +784,7 @@ impl Engine {
         let ridx = tc_ref_index(1);
         for &(n, k) in &shapes {
             let w = ws.iter().find(|w| w.n == n && w.k == k).unwrap();
-            for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b <= c.tmax) {
+            for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b <= c.cap) {
                 let run = |vi: usize, y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(c.k.tcv[vi].as_ref().unwrap(), &c.k.reduce, &TC_VARIANTS[vi], &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
                 let mut live: Vec<usize> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
@@ -848,9 +851,9 @@ impl Engine {
         let (n, k) = (c.cfg.inter, c.cfg.hidden);
         let (gate, up) = (&c.layers[0].gate, &c.layers[0].up);
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-        let x = s.clone_htod(&noise_f16(&mut seed, c.tmax * k))?;
-        let mut y = s.alloc_zeros::<u16>(c.tmax * n)?;
-        let mut yref = s.alloc_zeros::<u16>(c.tmax * n)?;
+        let x = s.clone_htod(&noise_f16(&mut seed, c.cap * k))?;
+        let mut y = s.alloc_zeros::<u16>(c.cap * n)?;
+        let mut yref = s.alloc_zeros::<u16>(c.cap * n)?;
         // candidates: each fused tile that fits this GPU, then the unfused path (None, the reference)
         let mut live: Vec<Option<usize>> = (0..DUAL_VARIANTS.len()).filter(|&vi| c.k.dual[vi].is_some()).map(Some).collect();
         live.push(None);
@@ -869,7 +872,7 @@ impl Engine {
         };
         let mut pick = HashMap::new();
         let mut log = Vec::new();
-        for &bucket in TUNE_BUCKETS.iter().filter(|&&bk| bk <= c.tmax) {
+        for &bucket in TUNE_BUCKETS.iter().filter(|&&bk| bk <= c.cap) {
             for &cand in &live { run(cand, bucket, &mut y, &mut *b)?; } // warm-up
             // interleaved: each round times every candidate once; the median over rounds is compared
             let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
@@ -930,20 +933,20 @@ impl Engine {
     fn autotune_calls(&mut self) -> R {
         let t0 = Instant::now();
         let s = self.core.gpu.stream.clone();
-        let tmax = self.core.tmax;
-        let sizes: Vec<usize> = (1..=tmax / CHUNK_STEP).map(|i| i * CHUNK_STEP).collect();
-        let probe: Vec<u32> = (0..2 * tmax as u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        let cap = self.core.cap;
+        let sizes: Vec<usize> = (1..=cap / CHUNK_STEP).map(|i| i * CHUNK_STEP).collect();
+        let probe: Vec<u32> = (0..2 * cap as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         let logits = |e: &mut Self, ends: &[usize]| -> R<Vec<u32>> {
             e.reset()?;
             e.prefill_calls(&probe, ends)?;
             Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
         };
-        // prompts cut as n | tmax - n | tmax run every size
-        let ends = self.core.prefill_ends(2 * tmax, Some(CHUNK_REF));
+        // prompts cut as n | cap - n | cap run every size
+        let ends = self.core.prefill_ends(2 * cap, Some(CHUNK_REF));
         let reference = logits(self, &ends)?;
-        for n in (CHUNK_STEP..=tmax / 2).step_by(CHUNK_STEP) {
-            if logits(self, &[n, tmax, 2 * tmax])? != reference {
-                eprintln!("autotune: prefill calls of {n} and {} tokens change the logits; using chunks of {CHUNK_REF}", tmax - n);
+        for n in (CHUNK_STEP..=cap / 2).step_by(CHUNK_STEP) {
+            if logits(self, &[n, cap, 2 * cap])? != reference {
+                eprintln!("autotune: prefill calls of {n} and {} tokens change the logits; using chunks of {CHUNK_REF}", cap - n);
                 return Ok(());
             }
         }
@@ -965,7 +968,7 @@ impl Engine {
         let c = &self.core;
         let mut attn: Vec<[Vec<f64>; 2]> = vec![[Vec::new(), Vec::new()]; sizes.len()];
         if c.use_fa {
-            let keys = CHUNK_DEEP + tmax;
+            let keys = CHUNK_DEEP + cap;
             let (kc, vc) = (s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?, s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?);
             for rep in 0..=TUNE_REPS {
                 for (i, &n) in sizes.iter().enumerate() {
@@ -1016,7 +1019,7 @@ impl Engine {
         let mut st = s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)?;
         let mut pick = HashMap::new();
         let mut detail = Vec::new();
-        for &bucket in SCAN_BUCKETS.iter().filter(|&&b| b <= c.tmax) {
+        for &bucket in SCAN_BUCKETS.iter().filter(|&&b| b <= c.cap) {
             let ti = bucket as i32;
             let mut cands: Vec<(&'static str, f64)> = Vec::new();
             let mut outs: Vec<Vec<u16>> = Vec::new();
@@ -1225,7 +1228,7 @@ impl Engine {
                         let nch = div_ceil(t, 64);
                         let (tf, hf) = (t * lh * LIN_DK, lh);
                         c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
-                        let vi = c.scan_pick.get(&scan_bucket(t)).copied().unwrap_or(0);
+                        let vi = c.scan_pick.get(&scan_bucket(t.min(c.cap))).copied().unwrap_or(0);
                         let (_, ns, thr) = SCAN_VARIANTS[vi];
                         c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
                     } else {
@@ -1322,7 +1325,7 @@ impl Core {
     /// gate, up and swiglu kernels (decode, short chunks, no tensor cores, or no fused variant fits this GPU).
     fn gate_up_fused(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
         if !self.use_tc || t < 16 || gate.k % 32 != 0 || gate.n % 2 != 0 { return Ok(false); }
-        let vi = match self.dual_pick.get(&m_bucket(t)).copied().unwrap_or(Some(DUAL_DEFAULT)) { Some(vi) => vi, None => return Ok(false) };
+        let vi = match self.dual_pick.get(&m_bucket(t.min(self.cap))).copied().unwrap_or(Some(DUAL_DEFAULT)) { Some(vi) => vi, None => return Ok(false) };
         let Some(f) = self.k.dual.get(vi).and_then(|f| f.as_ref()) else { return Ok(false) };
         let bytes = (2 * gate.n * gate.k * 2 + t * gate.k * 2 + t * gate.n * 2) as u64;
         let flops = (4 * t * gate.n * gate.k) as u64;
@@ -1385,7 +1388,7 @@ impl Core {
                 let (_, warps, rpw, _) = GEMV_VARIANTS[vi];
                 launch!(self.gpu, self.k.gemv_v[vi], (div_ceil(w.n, warps * rpw), 1), 32 * warps, if vi == 0 { w.k * 4 } else { 0 }; x, &w.buf, y, &n, &k)
             } else if self.use_tc && w.k % 32 == 0 && w.n % 2 == 0 {
-                let bucket = m_bucket(t);
+                let bucket = m_bucket(t.min(self.cap));
                 let vi = self.tune.get(&(w.n, w.k, bucket)).copied().unwrap_or(0);
                 let (v, f) = (&TC_VARIANTS[vi], self.k.tcv[vi].as_ref().unwrap());
                 let ok = self.gpu.launch_tc(f, &self.k.reduce, v, x, &w.buf, y, &mut self.ws.borrow_mut(), t, w.n, w.k)?;
