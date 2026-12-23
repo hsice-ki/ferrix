@@ -19,7 +19,7 @@ pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256
     1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096];
 /// Version of the tuner's rules: the K order (kpart_allowed, tc_ref_index), which shapes and which prefill calls are timed. Part of the tune-cache
 /// key, so a table tuned under other rules is never replayed.
-const TUNE_RULES: u32 = 4;
+const TUNE_RULES: u32 = 5;
 /// dn_scan slicing buckets (by forward-call length).
 pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024, 2048, 4096];
 /// Prefill chunks are multiples of this: the DeltaNet chunk blocks then start at the same absolute positions for every way to cut a prompt, so the
@@ -31,6 +31,9 @@ pub const DUAL_DEFAULT: usize = 0;
 pub const CHUNK_REF: usize = 512;
 /// Context at which the tuner times the attention kernel, to know what depth costs a call.
 const CHUNK_DEEP: usize = 8192;
+/// Call sizes whose attention time per token is within this factor of the best are timed again for CHUNK_BUSY_MS without a pause.
+const CHUNK_GOOD: f64 = 1.05;
+const CHUNK_BUSY_MS: f64 = 200.0;
 /// What one prefill call of `tokens` tokens costs, measured at load.
 #[derive(Clone, Debug)]
 pub struct CallRec {
@@ -979,12 +982,20 @@ impl Engine {
             }
         }
         self.reset()?;
-        // attention kernel alone: [no context, CHUNK_DEEP tokens of it], on a scratch KV cache (its values do not affect the time)
+        // attention kernel alone: [no context, CHUNK_DEEP tokens of it], on a scratch KV cache. It holds copies of the probe's own keys and values:
+        // at its power limit a card clocks by what the numbers draw, and zeros draw less (F44).
         let c = &self.core;
         let mut attn: Vec<[Vec<f64>; 2]> = vec![[Vec::new(), Vec::new()]; sizes.len()];
-        if c.use_fa {
+        let kv = self.st.iter().find_map(|l| if let LState::Attn { k, v } = l { Some((k, v)) } else { None });
+        if let (true, Some((k, v))) = (c.use_fa, kv) {
             let keys = CHUNK_DEEP + cap;
-            let (kc, vc) = (s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?, s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?);
+            let (mut kc, mut vc) = (s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?, s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?);
+            for (from, to) in [(k, &mut kc), (v, &mut vc)] {
+                for (h, at) in (0..c.cfg.kv_heads).flat_map(|h| (0..keys).step_by(cap).map(move |at| (h, at))) {
+                    let (n, src, dst) = (cap.min(keys - at) * D_HEAD, h * c.max_ctx * D_HEAD, (h * keys + at) * D_HEAD);
+                    s.memcpy_dtod(&from.slice(src..src + n), &mut to.slice_mut(dst..dst + n))?;
+                }
+            }
             for rep in 0..=TUNE_REPS {
                 for (i, &n) in sizes.iter().enumerate().filter(|(_, n)| rep <= 3 || **n <= TMAX) {
                     for (di, pos0) in [0, CHUNK_DEEP].into_iter().enumerate() {
@@ -995,6 +1006,22 @@ impl Engine {
                         if rep > 0 { attn[i][di].push(a.elapsed_ms(&b)? as f64); }
                     }
                 }
+            }
+            // The best of these sizes decide how a long prompt is cut. They are timed again as such a prompt runs them, back to back: the card then
+            // reaches its power limit, and the sizes that keep it busiest lose the most clock. Twice, in opposite order, so that a card that warms up
+            // favours none of them.
+            let deep: Vec<f64> = attn.iter_mut().map(|a| median(&mut a[1])).collect();
+            let per_token = |i: usize| deep[i] / sizes[i] as f64;
+            let best = (0..sizes.len()).map(per_token).fold(f64::INFINITY, f64::min);
+            let good: Vec<usize> = (0..sizes.len()).filter(|&i| per_token(i) <= best * CHUNK_GOOD).collect();
+            for &i in &good { attn[i][1] = vec![0.0]; } // the mean of the two
+            for &i in good.iter().chain(good.iter().rev()) {
+                let runs = (CHUNK_BUSY_MS / deep[i]).ceil() as usize;
+                let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                for _ in 0..runs { c.attn_flash(&self.b.q, &kc, &vc, &mut self.b.att, CHUNK_DEEP, keys, sizes[i])?; }
+                let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                b.synchronize()?;
+                attn[i][1][0] += a.elapsed_ms(&b)? as f64 / (2 * runs) as f64;
             }
         }
         let layers = c.cfg.linear.iter().filter(|x| !**x).count() as f64;
