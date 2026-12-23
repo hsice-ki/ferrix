@@ -21,7 +21,7 @@ Ferrix is an LLM inference engine written in Rust and CUDA, with no Python in th
 1. Model: Qwen3.5-0.8B first (bf16 safetensors), then other Qwen3.5 sizes (see issue #24).
 2. Qwen3.5 architecture: 24 layers, a 3:1 mix of linear-attention (Gated DeltaNet, conv kernel 4) and full-attention layers (gated output, head_dim 256, 8 heads, 2 KV heads), partial RoPE (0.25) with interleaved mrope, tied embeddings, vocab 248320. Text path only.
 3. Weights: safetensors. GGUF is planned.
-4. Precision: bf16 as stored. No quantized kernels yet.
+4. Precision: weights are read as bf16 and run as fp16 (exact except for values below 2^-17). Activations and the KV cache are fp16; the residual stream, every total and the final logits are fp32. No quantized kernels yet.
 5. Tokenizer in Rust, matching the model's `tokenizer.json`.
 6. Custom CUDA kernels called from Rust through `cudarc`.
 7. KV cache for the full-attention layers and recurrent state for the linear-attention layers.

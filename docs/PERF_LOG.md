@@ -603,3 +603,66 @@ Over 37 prompts (the eight lengths up to 8,192 tokens, the 2B at 4,096 and 8,192
 **Verdict.** Keep. Prefill beats llama.cpp at every length on both cards: by 17 to 65% on the RTX 3050 and by 6 to 69% on the RTX 3060. Decode leads by 1 to 17% and by 1 to 28%. The error against the fp32 model is unchanged within the noise and a third below Hugging Face's bf16 model. Output bits change.
 
 **Not run.** 4B on the RTX 3050 (its weights do not fit). 4B speed against llama.cpp. HF fp32 references past 49,157 tokens (they do not fit 12 GB), so accuracy deeper than that rests on the planted fact. Interleaved A-B-A runs: Ferrix and llama.cpp grids ran one after the other, each twice. Other GPUs.
+
+## 2026-12-23 fp16 matrix multiplies and activations (#39)
+
+**Change.** Two steps on top of the full-context work:
+
+1. The prefill GEMMs multiply fp16 by fp16 and sum 64 products in fp16 before each addition to an fp32 total (F40). Weights are converted from bf16 to fp16 when the model loads. Four tiles were added for the new rate; in a 2B prefill the GEMMs run at 22 to 24 TFLOP/s on the RTX 3050 (17.5 to 18.6 before) and 31 to 34 on the RTX 3060 (23 to 24 before).
+2. Every activation is stored in fp16 instead of bf16, and the roundings that only copied torch bf16 are gone (F41). Memory use does not change.
+
+Both change output bits.
+
+**Protocol.** As in the entry above: every grid ran twice, the tables hold the means, llama.cpp is b13562. "Before" is main with full context. Each cell: before to after (change), and after against llama.cpp.
+
+| Prefill, prompt tokens | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
+|---|---|---|---|---|---|
+| 64 | 6,916 to 7,502 (+8%), +27% | 5,218 to 5,490 (+5%), +45% | 3,495 to 3,874 (+11%), +18% | 2,665 to 2,761 (+4%), +21% | 1,638 to 1,862 (+14%), +15% |
+| 128 | 10,292 to 11,151 (+8%), +30% | 7,574 to 8,664 (+14%), +38% | 4,947 to 5,733 (+16%), +73% | 3,768 to 4,490 (+19%), +59% | 2,202 to 2,745 (+25%), +36% |
+| 256 | 12,526 to 14,021 (+12%), +89% | 9,124 to 10,497 (+15%), +90% | 5,552 to 7,420 (+34%), +77% | 4,426 to 5,538 (+25%), +79% | 2,498 to 3,296 (+32%), +43% |
+| 512 | 13,897 to 16,504 (+19%), +86% | 10,104 to 12,080 (+20%), +83% | 6,472 to 8,029 (+24%), +60% | 4,804 to 6,090 (+27%), +69% | 2,635 to 3,456 (+31%), +41% |
+| 1,024 | 14,798 to 17,293 (+17%), +68% | 10,626 to 12,759 (+20%), +66% | 6,820 to 8,576 (+26%), +50% | 5,142 to 6,282 (+22%), +50% | 2,840 to 3,584 (+26%), +35% |
+| 2,048 | 15,164 to 17,698 (+17%), +71% | 10,940 to 12,749 (+17%), +62% | 6,924 to 8,920 (+29%), +53% | 5,258 to 6,455 (+23%), +52% | 2,832 to 3,570 (+26%), +34% |
+| 4,096 | 15,006 to 17,534 (+17%), +61% | 10,900 to 12,460 (+14%), +53% | 6,988 to 8,896 (+27%), +47% | 5,316 to 6,444 (+21%), +49% | 2,795 to 3,500 (+25%), +33% |
+| 8,192 | 14,510 to 16,760 (+16%), +53% | 10,498 to 11,779 (+12%), +47% | 6,838 to 8,754 (+28%), +45% | 5,220 to 6,276 (+20%), +46% | 2,728 to 3,392 (+24%), +31% |
+| 16,384 | 13,404 to 15,256 (+14%), +48% | 9,722 to 10,879 (+12%), +44% | 6,545 to 8,375 (+28%), +44% | 5,033 to 6,011 (+19%), +44% | 2,600 to 3,194 (+23%), +29% |
+| 32,768 | 11,599 to 13,008 (+12%), +47% | 8,478 to 9,360 (+10%), +42% | 6,306 to 7,615 (+21%), +44% | 4,682 to 5,454 (+16%), +40% | 2,404 to 2,898 (+21%), +28% |
+| 65,536 | 9,128 to 9,912 (+9%), +44% | 6,748 to 7,254 (+7%), +39% | 5,473 to 6,440 (+18%), +43% | 4,108 to 4,674 (+14%), +39% | 2,059 to 2,408 (+17%), +27% |
+| 131,072 | 6,382 to 6,746 (+6%), +41% | 4,728 to 4,982 (+5%), +36% | 4,350 to 4,921 (+13%), +44% | 3,254 to 3,614 (+11%), +37% | does not fit |
+| 262,016 | 3,939 to 4,082 (+4%), +41% | 2,982 to 3,049 (+2%), +33% | 3,065 to 3,332 (+9%), +50% | 2,326 to 2,482 (+7%), llama.cpp does not fit | does not fit |
+
+| Decode, tokens in front | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
+|---|---|---|---|---|---|
+| 0 | 191.1 to 192.1 (+0.5%), +28.4% | 125.4 to 125.7 (+0.2%), +17.5% | 83.4 to 83.5 (+0.1%), +1.5% | 53.5 to 53.4 (-0.3%), +1.3% | 38.3 to 38.2 (-0.1%), -0.4% |
+| 512 | 189.2 to 190.2 (+0.5%), +27.7% | 124.7 to 125.0 (+0.3%), +17.0% | 83.0 to 83.2 (+0.2%), +1.2% | 53.3 to 53.3 (-0.1%), +1.3% | 38.2 to 38.1 (-0.3%), -0.6% |
+| 4,096 | 184.0 to 185.6 (+0.8%), +27.9% | 121.7 to 122.0 (+0.3%), +17.0% | 81.8 to 82.5 (+0.8%), +1.8% | 52.8 to 52.7 (-0.3%), +1.3% | 37.5 to 37.6 (+0.1%), -0.5% |
+| 16,384 | 168.1 to 169.8 (+1.0%), +25.1% | 110.7 to 111.1 (+0.4%), +15.0% | 78.7 to 78.7 (+0.1%), +1.0% | 50.6 to 50.5 (-0.3%), +0.9% | 35.7 to 35.9 (+0.6%), -0.7% |
+| 65,536 | 128.0 to 128.8 (+0.6%), +18.2% | 82.9 to 83.5 (+0.7%), +11.3% | 68.6 to 68.7 (+0.1%), +1.3% | 43.8 to 44.1 (+0.6%), +1.5% | 30.2 to 30.7 (+1.7%), -0.2% |
+| 262,016 | 64.8 to 65.1 (+0.4%), +11.0% | 41.7 to 41.8 (+0.1%), +5.9% | 45.2 to 45.2 (+0.2%), +2.4% | 28.8 to 28.9 (+0.2%), llama.cpp does not fit | does not fit |
+
+**Accuracy.** Mean relative L2 error of the last token's logits against Hugging Face fp32:
+
+| prompts | bf16 multiplies (before) | fp16 multiplies, bf16 activations | all fp16 (this change) | HF bf16 |
+|---|---|---|---|---|
+| 0.8B, 64 to 2,048 tokens | 0.0061 | 0.0046 | 0.0011 | 0.0088 |
+| 0.8B, 4,096 tokens | 0.0047 | - | 0.0008 | 0.0068 |
+| 0.8B, 8,192 tokens | 0.0075 | - | 0.0016 | 0.0102 |
+| 0.8B, 32,773 and 49,157 tokens | 0.0065 | - | 0.0011 | 0.0088 |
+| 0.8B, nine suite prompts | 0.0089 | - | 0.0023 | 0.0137 |
+| 2B, nine suite prompts | 0.0100 | 0.0069 | 0.0016 | 0.0130 |
+| 2B, 4,096 and 8,192 tokens | 0.0081 | - | 0.0010 | 0.0092 |
+| 4B, nine suite prompts | 0.0069 | - | 0.0011 | 0.0115 |
+
+Greedy tokens equal to the fp32 model: 225 to 278 of 288 on the nine suite prompts with the 0.8B, 232 to 288 with the 2B, and all 288 before and after with the 4B.
+
+**Range.** The largest value any multiply read or wrote on real prompts was 198 (an input of the 4B's MLP down projection; 121 for the 2B and 77.5 for the 0.8B). fp16 holds up to 65,504.
+
+**Long-prompt check.** The fact planted near the start of prompts of 30,053, 120,054 and 240,053 tokens is still answered correctly by the 0.8B and the 2B on both cards, and by the 4B at 30,053 tokens (its context on the RTX 3060 is about 103,000 tokens, so the longer prompts are refused). Both cards give the same output.
+
+**First launch.** 31 s for the 0.8B and 51 s for the 2B on the RTX 3050 (31 s and 57 s before), and 23 s, 38 s and 88 s (4B) on the RTX 3060 (23 s, 42 s and 100 s before).
+
+**4B decode against llama.cpp.** Decode is 0.2 to 0.7% slower than llama.cpp on the 4B (0.3 to 1.9% before this change). Kernel traces of both engines (nsys, RTX 3060, short context, two runs each, GPU time per token) show where the time goes. The matrix-vector products are faster here, 25.09 ms against 25.28 ms. All other kernels together take 1.11 ms against 0.80 ms. Most of that is `add_rmsnorm_f32`, which adds a layer's output to the residual stream and normalises it: 6.2 us per call against 2.9 us in llama.cpp, 64 times per token. It is one block of 256 threads that each loop over the row; llama.cpp uses 1,024 threads. The DeltaNet step (14.2 against 12.0 us) and attention (16.9 against 12.1 us) add the rest. A wider `add_rmsnorm_f32` is the next thing to try; it also runs on the 0.8B and 2B.
+
+**Verdict.** Keep. Prefill is faster than before at every length on both cards: by 2 to 20% on the 0.8B and 4 to 27% on the 2B on the RTX 3050, and by 4 to 19%, 9 to 34% and 14 to 32% (4B) on the RTX 3060. It leads llama.cpp at every length, by 15 to 90%. Decode does not change; it leads llama.cpp on the 0.8B and 2B and is just behind it on the 4B. The error against the fp32 model falls to between a quarter and an eighth.
+
+**Not run.** 4B on the RTX 3050 (its weights do not fit) and past 65,536 tokens on the RTX 3060 (its context there is about 103,000 tokens). Interleaved A-B-A runs: the grids of both builds ran one after the other, each twice, and the repeats agree within 1.3%. Other GPUs.

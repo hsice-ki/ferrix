@@ -35,7 +35,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 
 | field | meaning |
 |---|---|
-| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (largest prefill chunk), `chunk` (the chunk schedule, a list of [first position, chunk]), precision, `gemm` (`mma_bf16_autotuned`, `mma_bf16_64x64x32_s3` when pinned, or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_fp16_q32k32` or `simple_fp32`) |
+| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (largest prefill chunk), `chunk` (the chunk schedule, a list of [first position, chunk]), precision, `gemm` (`mma_fp16_autotuned`, `mma_fp16_64x64x32_s3` when pinned; `mma_bf16_*` in rows before 2026-12-23, or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_fp16_q32k32` or `simple_fp32`) |
 | `prefill.ms`, `prefill.tok_s` | wall time from first token in to first generated token out, over R runs (n, mean, min, p50, p90, p99, max). Includes the first argmax and its host sync, i.e. time to first token |
 | `prefill.launches` | kernel launches for the whole prefill |
 | `prefill.host_enqueue_ms`, `decode.host_enqueue_ms` | host time to enqueue the forward pass (launch/scheduling cost on the CPU side), before blocking on the result |
@@ -59,12 +59,12 @@ Per-op `bytes` and `flops` are estimates from tensor shapes. Treat `bw_pct_peak`
 
 ## Accuracy row (`verify`)
 
-For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf16 (the precision Ferrix runs at).
+For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf16 (the precision of the weights).
 
 | field | meaning |
 |---|---|
-| `layers[].ours_vs_fp32_rel_l2` | relative L2 error of the hidden state after each layer, Ferrix vs HF fp32 |
-| `layers[].hfbf16_vs_fp32_rel_l2` | the same for HF bf16 vs HF fp32. This is the noise floor of bf16 itself. Ferrix is good when its error is about this size |
+| `layers[].ours_vs_fp32_rel_l2` | relative L2 error of the hidden state after each layer, Ferrix vs HF fp32. `verify` copies the state in bf16, which alone costs 0.0017, so an engine error below that does not show here; the logits are copied in fp32 |
+| `layers[].hfbf16_vs_fp32_rel_l2` | the same for HF bf16 vs HF fp32. This is the noise floor of bf16 itself; Ferrix rounds activations to fp16 and stays well below it |
 | `layers[].ours_vs_hfbf16_rel_l2` | Ferrix vs HF bf16 directly |
 | `*_max_abs` | max absolute difference |
 | `logits.*` | last-token logits: rel L2, max abs, cosine, top-1 match, top-5 sets |
@@ -72,11 +72,11 @@ For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf1
 
 Layer capture runs only when the prompt fits one chunk (512 tokens). Longer prompts (the 1060-token `long` set) check chunk boundaries through logits and greedy only.
 
-Precision and what counts as accurate. Weights are bf16. The residual stream, the final logits and every accumulator are fp32; nothing is rounded to bf16 only to imitate Hugging Face's bf16 model. Accuracy is judged against HF fp32: mean logit error (`rel_l2`) over the nine suite prompts and greedy tokens that match fp32. HF bf16 is a rounded copy of the same math and can disagree with itself (4B prompt p2: its incremental decode and its full forward pick different tokens at an exact logit tie), so agreement with it is reported but does not gate. `eval/suite.sh` fails when greedy agreement with fp32 falls or the mean logit error rises more than 3% against the base build. Mean logit error against fp32, engine against HF bf16 (2026-12-22): 0.8B 0.0089 against 0.0137, 2B 0.0100 against 0.0130, 4B 0.0069 against 0.0115.
+Precision and what counts as accurate. Weights are read as bf16 and multiplied in fp16, and activations are stored in fp16. The residual stream, the final logits and every total are fp32; nothing is rounded to bf16. Accuracy is judged against HF fp32: mean logit error (`rel_l2`) over the nine suite prompts and greedy tokens that match fp32. HF bf16 is a rounded copy of the same math and can disagree with itself (4B prompt p2: its incremental decode and its full forward pick different tokens at an exact logit tie), so agreement with it is reported but does not gate. `eval/suite.sh` fails when greedy agreement with fp32 falls or the mean logit error rises more than 3% against the base build. Mean logit error against fp32, engine against HF bf16: 0.8B 0.0023 against 0.0137, 2B 0.0016 against 0.0130, 4B 0.0011 against 0.0115.
 
 ## Kernel rows (`gemm-test`, `deltanet-test`, `attn-test`)
 
-Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 host reference on sampled outputs, the max difference between the two kernels in units of output RMS, time in ms, GFLOP/s, and `pass` (tensor-core error <= 1.5 x fp32 error + 1e-4). Errors near 0.0016 are the bf16 output rounding limit; anything near it is as good as the format allows. `deltanet-test` compares the chunked kernels with the recurrent kernel and the f64 reference on outputs and on the final state, including a state carried across two calls; `attn-test` compares the flash kernel with the simple kernel and the f64 reference on sampled rows, including nonzero `pos0`, short tails up to 65,000 keys deep, and one dominant key in front of 65,000 faint ones with small V (the row marked `p`). Its error limit is 0.0022; rounding the output to bf16 alone costs 0.0017.
+Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 host reference on sampled outputs, the max difference between the two kernels in units of output RMS, time in ms, GFLOP/s, and `pass` (tensor-core error <= 0.0007). Rounding the output to fp16 costs about 0.0002, summing 64 products in fp16 about 0.0005. `deltanet-test` compares the chunked kernels with the recurrent kernel and the f64 reference on outputs and on the final state, including a state carried across two calls; `attn-test` compares the flash kernel with the simple kernel and the f64 reference on sampled rows, including nonzero `pos0`, short tails up to 65,000 keys deep, and one dominant key in front of 65,000 faint ones with small V (the row marked `p`). Its error limit is 0.0009; the fp16 sums cost up to 0.0007 and rounding the output 0.0002.
 
 ## Reading a change
 
