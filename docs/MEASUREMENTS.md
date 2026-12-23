@@ -24,7 +24,7 @@ autotune <model_dir> [--label L]           run the load-time tuner, print and re
 census <model_dir> --phase prefill|decode  run one phase inside the profiler region (for ncu / nsys capture; see COMPUTE.md)
 # dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32 (CUDA-core kernel) or =tc64 (pin the 64x64x32 tile, no autotune), FERRIX_DELTANET=seq, FERRIX_ATTN=simple
 verify   <model_dir> <ref_dir> [--label L]
-generate <model_dir> --prompt "..." [-n N] [--ctx N] [--profile]
+generate <model_dir> --prompt "..." | --prompt-file F [-n N] [--ctx N|auto] [--profile]   # auto: the full model context, or what fits
 ```
 
 Speed protocol (from the `gpu-bench` rules): take the per-GPU lock (`flock /tmp/gpu-<uuid>.lock`), pin `CUDA_VISIBLE_DEVICES=<uuid>`, check the GPU is idle, wrap in `timeout`. `bench` does 1 warm-up run, then R timed runs (screening R=2, final R=5, A-B-A against the baseline), then one extra profiled run that is not part of the timings.
@@ -35,7 +35,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 
 | field | meaning |
 |---|---|
-| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (prefill chunk), precision, `gemm` (`mma_bf16_autotuned`, `mma_bf16_64x64x32_s3` when pinned, or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_bf16_q64k32` or `simple_fp32`) |
+| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (largest prefill chunk), `chunk` (the chunk schedule, a list of [first position, chunk]), precision, `gemm` (`mma_bf16_autotuned`, `mma_bf16_64x64x32_s3` when pinned, or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_fp16_q32k32` or `simple_fp32`) |
 | `prefill.ms`, `prefill.tok_s` | wall time from first token in to first generated token out, over R runs (n, mean, min, p50, p90, p99, max). Includes the first argmax and its host sync, i.e. time to first token |
 | `prefill.launches` | kernel launches for the whole prefill |
 | `prefill.host_enqueue_ms`, `decode.host_enqueue_ms` | host time to enqueue the forward pass (launch/scheduling cost on the CPU side), before blocking on the result |
@@ -72,11 +72,11 @@ For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf1
 
 Layer capture runs only when the prompt fits one chunk (512 tokens). Longer prompts (the 1060-token `long` set) check chunk boundaries through logits and greedy only.
 
-Precision and what counts as accurate. Weights are bf16. The residual stream, the final logits and every accumulator are fp32; nothing is rounded to bf16 only to imitate Hugging Face's bf16 model. Accuracy is judged against HF fp32: mean logit error (`rel_l2`) over the nine suite prompts and greedy tokens that match fp32. HF bf16 is a rounded copy of the same math and can disagree with itself (4B prompt p2: its incremental decode and its full forward pick different tokens at an exact logit tie), so agreement with it is reported but does not gate. `eval/suite.sh` fails when greedy agreement with fp32 falls or the mean logit error rises more than 3% against the base build. Mean logit error against fp32, engine against HF bf16: 0.8B 0.0098 (HF bf16 not measured in this pass), 2B 0.0094 against 0.0130, 4B 0.0078 against 0.0115.
+Precision and what counts as accurate. Weights are bf16. The residual stream, the final logits and every accumulator are fp32; nothing is rounded to bf16 only to imitate Hugging Face's bf16 model. Accuracy is judged against HF fp32: mean logit error (`rel_l2`) over the nine suite prompts and greedy tokens that match fp32. HF bf16 is a rounded copy of the same math and can disagree with itself (4B prompt p2: its incremental decode and its full forward pick different tokens at an exact logit tie), so agreement with it is reported but does not gate. `eval/suite.sh` fails when greedy agreement with fp32 falls or the mean logit error rises more than 3% against the base build. Mean logit error against fp32, engine against HF bf16 (2026-12-22): 0.8B 0.0089 against 0.0137, 2B 0.0100 against 0.0130, 4B 0.0069 against 0.0115.
 
 ## Kernel rows (`gemm-test`, `deltanet-test`, `attn-test`)
 
-Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 host reference on sampled outputs, the max difference between the two kernels in units of output RMS, time in ms, GFLOP/s, and `pass` (tensor-core error <= 1.5 x fp32 error + 1e-4). Errors near 0.0016 are the bf16 output rounding limit; anything near it is as good as the format allows. `deltanet-test` compares the chunked kernels with the recurrent kernel and the f64 reference on outputs and on the final state, including a state carried across two calls; `attn-test` compares the flash kernel with the simple kernel and the f64 reference on sampled rows, including nonzero `pos0`.
+Per shape (M,N,K): relative L2 error of the fp32 and tensor-core GEMM vs an f64 host reference on sampled outputs, the max difference between the two kernels in units of output RMS, time in ms, GFLOP/s, and `pass` (tensor-core error <= 1.5 x fp32 error + 1e-4). Errors near 0.0016 are the bf16 output rounding limit; anything near it is as good as the format allows. `deltanet-test` compares the chunked kernels with the recurrent kernel and the f64 reference on outputs and on the final state, including a state carried across two calls; `attn-test` compares the flash kernel with the simple kernel and the f64 reference on sampled rows, including nonzero `pos0`, short tails up to 65,000 keys deep, and one dominant key in front of 65,000 faint ones with small V (the row marked `p`). Its error limit is 0.0022; rounding the output to bf16 alone costs 0.0017.
 
 ## Reading a change
 

@@ -9,20 +9,57 @@ use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Ins
 /// Max tokens per forward call: capacity of the prefill buffers. A prefill chunk is at most this (CHUNK_CANDIDATES, issue #81).
 pub const TMAX: usize = 1024;
 /// Prefill GEMM M buckets: each tile is autotuned at exactly its M, and a forward call of t rows uses the smallest bucket >= t.
-pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 640, 768, 896, 1024];
+pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 640, 768, 896, 960, 1024];
 /// Version of the K-order rules (kpart_allowed, tc_ref_index). Part of the tune-cache key, so a table tuned under other rules is never replayed.
 pub const KPART_POLICY: u32 = 3;
 /// dn_scan slicing buckets (by forward-call length).
 pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024];
-/// Prefill chunk candidates (tokens per forward call), timed at load on a CHUNK_PROBE-token prompt (issue #81). Multiples of 64 only:
-/// the DeltaNet chunk blocks then start at the same absolute positions for every candidate, so the bits cannot depend on the chunk.
-pub const CHUNK_CANDIDATES: &[usize] = &[256, 512, 768, 1024];
+/// Prefill chunk candidates (tokens per forward call), timed at load on a CHUNK_PROBE-token prompt (issue #81) and, for the attention kernel,
+/// with CHUNK_DEEP tokens of context. Multiples of 64 only: the DeltaNet chunk blocks then start at the same absolute positions for every
+/// candidate, so the bits cannot depend on the chunk. Attention runs ceil(chunk / FA_ROWS) x KV heads blocks, so which chunk fills this card's SMs
+/// evenly (896 on 28 SMs, 960 on 20) decides its speed deep in a prompt.
+pub const CHUNK_CANDIDATES: &[usize] = &[512, 640, 768, 896, 960, 1024];
 /// Fused gate+up+SwiGLU variant (index into DUAL_VARIANTS) for prefill buckets the autotune has no pick for.
 pub const DUAL_DEFAULT: usize = 0;
 /// Chunk used before the autotune, and its reference: a candidate is eligible only if its final logits match CHUNK_REF bit for bit.
 pub const CHUNK_REF: usize = 512;
 /// Length of the chunk autotune's probe prompt (two chunks of the largest candidate).
 pub const CHUNK_PROBE: usize = 2048;
+/// Context at which the chunk autotune times the attention kernel, to know what each candidate costs per key of depth.
+pub const CHUNK_DEEP: usize = 8192;
+/// What one prefill chunk candidate costs, measured at load.
+#[derive(Clone, Debug)]
+pub struct ChunkRec {
+    pub chunk: usize,
+    /// prefill of the CHUNK_PROBE-token prompt, in ms (median)
+    pub ms: f64,
+    /// final logits match CHUNK_REF's bit for bit; a candidate that differs is never used
+    pub same: bool,
+    /// attention time one prompt token gains for every 1024 more tokens in front of it, in microseconds
+    pub us_per_ki: f64,
+}
+/// The chunk to use from each position on, as (first position, chunk): the cheapest candidate at that depth, where the one in use stays
+/// until another is TUNE_MARGIN cheaper.
+pub fn chunk_schedule(cands: &[ChunkRec], max_pos: usize) -> Vec<(usize, usize)> {
+    let ok: Vec<&ChunkRec> = cands.iter().filter(|c| c.same).collect();
+    let mut cur = ok.iter().position(|c| c.chunk == CHUNK_REF);
+    let mut out = Vec::new();
+    for pos in (0..max_pos).step_by(1024) {
+        let deeper = pos.saturating_sub(CHUNK_PROBE / 2) as f64 / 1024.0; // than the probe's average token
+        let us: Vec<f64> = ok.iter().map(|c| c.ms * 1e3 / CHUNK_PROBE as f64 + c.us_per_ki * deeper).collect();
+        let pick = pick_stable(&us, cur);
+        if out.is_empty() || cur != Some(pick) { out.push((pos, ok[pick].chunk)); }
+        cur = Some(pick);
+    }
+    out
+}
+/// End of the prefill chunk that starts at `pos` in a prompt of `len` tokens: `pos + chunk`, moved so that the prompt never ends in a chunk of under
+/// 64 tokens. Calls of under 16 tokens run other kernels, whose bits differ, and which prompts end in one would depend on the chunk, so on the card.
+pub fn chunk_end(pos: usize, len: usize, chunk: usize) -> usize {
+    let left = len - pos;
+    if left <= chunk || left >= chunk + 64 { return pos + chunk.min(left); }
+    if left <= TMAX { len } else { pos + chunk - 64 }
+}
 /// Bucket of a forward call of t rows: the smallest tuned bucket >= t.
 pub fn m_bucket(t: usize) -> usize { TUNE_BUCKETS.iter().copied().find(|&b| t <= b).unwrap_or(TMAX) }
 /// K order (#61, #55). Every plain tile sums K in the same order, so all plain tiles give the same bits. A split-K tile sums its partials
@@ -37,6 +74,8 @@ pub fn tc_ref_index(kp: usize) -> usize {
     crate::gpu::TC_VARIANTS.iter().position(|v| v.name == name).expect("reference tile of the K partition")
 }
 const D_HEAD: usize = 256;
+/// attention score scale, 1 / sqrt(D_HEAD)
+const ATTN_SCALE: f32 = 1.0 / 16.0;
 const LIN_DK: usize = 128;
 /// split-KV decode attention (#31): keys per split, max splits (partial buffer per kv head), fp32 words per partial
 pub const DEC_SPLIT_KEYS: usize = 256;
@@ -44,12 +83,28 @@ pub const DEC_MAX_SPLITS: usize = 64;
 pub const DEC_PART: usize = 258;
 /// Static shared memory of the simple attention kernel (red[32] + qs[256] floats), on top of its per-key scores.
 pub const ATTN_STATIC_SMEM: usize = 1152;
+/// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
+const VRAM_RESERVE: usize = 256 << 20;
+/// Tokens of context to allocate: `want`, or for None the model's full context cut to what `free` bytes hold with VRAM_RESERVE kept back.
+/// `kv_bytes` is the KV cache of one token; `smem_keys` bounds the context where the flash attention kernel is not used.
+pub fn pick_ctx(want: Option<usize>, max_pos: usize, kv_bytes: usize, free: usize, smem_keys: usize) -> Result<usize, String> {
+    let fit = free.saturating_sub(VRAM_RESERVE) / kv_bytes;
+    match want {
+        None => Ok(max_pos.min(fit).min(smem_keys)),
+        Some(n) if n > max_pos => Err(format!("context {n}: this model supports at most {max_pos} tokens")),
+        Some(n) if n > smem_keys => Err(format!("context {n}: without the flash attention kernel this card can score at most {smem_keys} keys (#31)")),
+        Some(n) if n > fit => Err(format!("context {n} needs {} MiB of KV cache; {fit} tokens fit in this card's free memory", (n * kv_bytes) >> 20)),
+        Some(n) => Ok(n),
+    }
+}
 /// Split-KV decode: splits for a context of `ctx` keys (one per DEC_SPLIT_KEYS, at most DEC_MAX_SPLITS).
 pub fn dec_splits(ctx: usize) -> usize { ctx.div_ceil(DEC_SPLIT_KEYS).min(DEC_MAX_SPLITS) }
 /// Floats in the split-KV partial buffer: one {m, l, acc[DEC_PART - 2]} per split and query head, for `kv_heads` KV heads.
 pub fn dec_part_len(kv_heads: usize) -> usize { kv_heads * DEC_MAX_SPLITS * 4 * DEC_PART }
-/// dynamic smem of attn_fa: (64 q rows + 32 k + 32 v) x 264 x 2 bytes
-pub const FA_SMEM: usize = (64 + 32 + 32) * 264 * 2;
+/// dynamic smem of attn_fa: 3 pairs of a K and a V tile of 32 x 264 fp16 values
+pub const FA_SMEM: usize = 3 * 2 * 32 * 264 * 2;
+/// query rows per attn_fa block (one block per KV head and FA_ROWS positions)
+pub const FA_ROWS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct Cfg {
@@ -67,6 +122,8 @@ pub struct Cfg {
     pub lin_k_heads: usize,
     pub conv_k: usize,
     pub eos: u32,
+    /// longest context the model was trained for (config.json, max_position_embeddings)
+    pub max_pos: usize,
     pub linear: Vec<bool>,
 }
 
@@ -91,6 +148,7 @@ impl Cfg {
             lin_k_heads: u("linear_num_key_heads")? as usize,
             conv_k: u("linear_conv_kernel_dim")? as usize,
             eos: u("eos_token_id")? as u32,
+            max_pos: u("max_position_embeddings")? as usize,
             linear: t["layer_types"].as_array().ok_or("layer_types")?.iter().map(|x| x == "linear_attention").collect(),
         };
         // Shape family the kernels cover: 4:1 GQA attention, DeltaNet value heads a whole multiple of the key heads (0.8B and 2B: equal; 4B: 2x).
@@ -125,7 +183,7 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg) -> Option<std::path::P
     for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); bytes.hash(&mut h); }
     // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
     TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); KPART_POLICY.hash(&mut h);
-    CHUNK_CANDIDATES.hash(&mut h); CHUNK_REF.hash(&mut h); CHUNK_PROBE.hash(&mut h);
+    CHUNK_CANDIDATES.hash(&mut h); CHUNK_REF.hash(&mut h); CHUNK_PROBE.hash(&mut h); CHUNK_DEEP.hash(&mut h);
     cfg.hidden.hash(&mut h); cfg.inter.hash(&mut h); cfg.layers.hash(&mut h); cfg.heads.hash(&mut h); cfg.kv_heads.hash(&mut h);
     cfg.vocab.hash(&mut h); cfg.lin_k_heads.hash(&mut h); cfg.lin_heads.hash(&mut h); cfg.conv_k.hash(&mut h); cfg.rot_dim.hash(&mut h); cfg.linear.hash(&mut h);
     let model = format!("h{}-i{}-l{}-q{}kv{}-lk{}lv{}", cfg.hidden, cfg.inter, cfg.layers, cfg.heads, cfg.kv_heads, cfg.lin_k_heads, cfg.lin_heads);
@@ -250,10 +308,9 @@ pub struct Core {
     pub tune_ms: f64,
     /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
     pub weight_bytes: u64,
-    /// prefill chunk: tokens per forward call (CHUNK_REF until tuned, or pinned by --chunk)
-    pub chunk: usize,
-    /// chunk autotune record per candidate: (chunk, best ms over 3 timed probes, logits bit-identical to CHUNK_REF)
-    pub chunk_detail: Vec<(usize, f64, bool)>,
+    /// prefill chunk (tokens per forward call) by depth: (first position, chunk). One entry until tuned (CHUNK_REF) or when --chunk pins it
+    pub chunks: Vec<(usize, usize)>,
+    pub chunk_detail: Vec<ChunkRec>,
 }
 
 /// One autotune decision: the shape, every candidate's time, and the winner (also written to results/autotune.jsonl).
@@ -313,10 +370,12 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
 
 impl Core {
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
-    pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_bf16_q64k32" } else { "simple_fp32" } }
+    pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_fp16_q32k32" } else { "simple_fp32" } }
     pub fn gemm_name(&self) -> &'static str {
         if !self.use_tc { "fp32_tiled_64x64x16" } else if self.tune.is_empty() { "mma_bf16_64x64x32_s3" } else { "mma_bf16_autotuned" }
     }
+    /// Prefill chunk for the forward call that starts at `pos`.
+    pub fn chunk_at(&self, pos: usize) -> usize { self.chunks.iter().rev().find(|c| c.0 <= pos).map_or(CHUNK_REF, |c| c.1) }
 }
 
 /// Prompt-length bucket for the dn_scan choice.
@@ -325,13 +384,12 @@ pub fn scan_bucket(t: usize) -> usize { SCAN_BUCKETS.iter().copied().find(|&b| t
 pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 
 impl Engine {
-    /// Load and tune. `chunk` pins the prefill chunk (a multiple of 64, at most TMAX); None times it at load (issue #81).
-    pub fn load(dir: &Path, max_ctx: usize, chunk: Option<usize>) -> R<Self> {
+    /// Load and tune. `max_ctx` is the context to allocate; None takes the model's full context, or as much of it as this card's memory holds.
+    /// `chunk` pins the prefill chunk (a multiple of 64, at most TMAX); None times it at load (issue #81).
+    pub fn load(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>) -> R<Self> {
         if let Some(c) = chunk {
             if c == 0 || c % 64 != 0 || c > TMAX { return Err(format!("--chunk {c}: must be a multiple of 64 and at most {TMAX}").into()); }
         }
-        // the chunk autotune times a CHUNK_PROBE-token prompt, so the context must hold one
-        let max_ctx = max_ctx.max(CHUNK_PROBE);
         let cfg = Cfg::load(dir)?;
         let gpu = Gpu::select()?;
         let st = Safetensors::open_model_dir(dir)?;
@@ -407,14 +465,6 @@ impl Engine {
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
         }
-        // The simple attention kernel holds one fp32 score per key in dynamic smem (plus ATTN_STATIC_SMEM bytes), so past 12000 keys it needs the
-        // opt-in. Refuse at load when this card cannot hold max_ctx, instead of failing partway through a decode (#31).
-        let attn_smem = 4 * max_ctx;
-        if attn_smem + ATTN_STATIC_SMEM > 48 * 1024 {
-            let optin = gpu.smem_optin()?;
-            if attn_smem + ATTN_STATIC_SMEM > optin { return Err(format!("context {max_ctx} needs {} KiB shared memory for the simple attention kernel (prefill, decode up to 256 keys); this GPU allows {} KiB (#31)", (attn_smem + ATTN_STATIC_SMEM) >> 10, optin >> 10).into()); }
-            k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, attn_smem as i32)?;
-        }
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
         let b = Bufs {
@@ -430,6 +480,19 @@ impl Engine {
             daq: s.alloc_zeros::<f32>(lh * TMAX * 64)?, dcl: s.alloc_zeros::<f32>(lh * (TMAX / 64))?,
             last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
         };
+        // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
+        let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
+        let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
+        let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
+        s.synchronize()?;
+        let flash = use_tc && use_fa;
+        let smem_keys = if flash { usize::MAX } else { (gpu.smem_optin()? - ATTN_STATIC_SMEM) / 4 };
+        let kv_bytes = cfg.linear.iter().filter(|x| !**x).count() * 2 * cfg.kv_heads * D_HEAD * 2; // fp16 K and V, all full-attention layers
+        // the chunk autotune times a CHUNK_PROBE-token prompt, so the context must hold one
+        let max_ctx = pick_ctx(max_ctx, cfg.max_pos, kv_bytes, gpu.vram_free()?, smem_keys)?.max(CHUNK_PROBE);
+        if !flash && 4 * max_ctx + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the simple kernel must opt in
+            k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 4 * max_ctx as i32)?;
+        }
         let sts = (0..cfg.layers)
             .map(|i| -> R<LState> {
                 Ok(if cfg.linear[i] {
@@ -440,12 +503,8 @@ impl Engine {
             })
             .collect::<R<Vec<_>>>()?;
         s.synchronize()?;
-        // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
-        let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
-        let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
-        let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         let dec_len = dec_part_len(cfg.kv_heads);
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunk: CHUNK_REF, chunk_detail: Vec::new() };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, chunks: vec![(0, CHUNK_REF)], chunk_detail: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let mut e = Self { core, b, st: sts, graphs: [None, None], use_graph };
         e.tune_at_load(chunk)?;
@@ -456,13 +515,14 @@ impl Engine {
     /// Tuning at load: replay a table (FERRIX_TUNE_FILE, or the per-GPU cache when its fingerprint matches), or time everything and
     /// cache it (issue #36). The prefill chunk comes from the table, or is timed here unless `chunk` pins it (issue #81).
     fn tune_at_load(&mut self, chunk: Option<usize>) -> R {
+        let pin = |c: &mut Core| if let Some(n) = chunk { c.chunks = vec![(0, n)]; };
         if !(self.core.use_tc && std::env::var("FERRIX_GEMM").map(|v| v == "tc" || v.is_empty()).unwrap_or(true)) {
-            self.core.chunk = chunk.unwrap_or(CHUNK_REF);
+            pin(&mut self.core);
             return Ok(());
         }
         if let Ok(path) = std::env::var("FERRIX_TUNE_FILE") {
             self.load_tuning(&path)?;
-            self.core.chunk = chunk.unwrap_or(self.core.chunk);
+            pin(&mut self.core);
             eprintln!("ferrix: GEMM/scan tuning replayed from {path} ({} tile choices, no timing)", self.core.tune.len());
             return Ok(());
         }
@@ -478,18 +538,19 @@ impl Engine {
             let now_dec = format!("{:016x}", self.guard_decode_fingerprint()?);
             // a table without a chunk choice is stale: the chunk is replayed with the rest (unless pinned)
             if stored.as_deref() == Some(now.as_str()) && stored_dec.as_deref() == Some(now_dec.as_str()) && (chunk_in_file || chunk.is_some()) {
-                self.core.chunk = chunk.unwrap_or(self.core.chunk);
+                pin(&mut self.core);
                 eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} and decode fingerprint {now_dec} match; delete it to re-tune)", p.display());
                 return Ok(());
             }
             eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}; decode stored {stored_dec:?}, now {now_dec}; chunk choice in file: {chunk_in_file}); re-tuning", p.display());
             self.clear_tuning();
         }
+        eprintln!("ferrix: timing the kernels for this model and card; this takes a while on the first launch");
         self.autotune()?;
         self.autotune_dual()?;
         if self.core.use_chunked { self.autotune_scan()?; }
         self.autotune_gemv()?;
-        self.core.chunk = match chunk { Some(c) => c, None => self.autotune_chunk()? };
+        if chunk.is_some() { pin(&mut self.core); } else { self.autotune_chunk()?; }
         // a pinned run writes no cache: a cache file always holds a chunk that was timed
         if let Some(p) = cache.filter(|_| chunk.is_none()) {
             let mut row = crate::metrics::header("cache", "autotune", &self.core.gpu.info, &self.core.gpu.module_kind);
@@ -506,13 +567,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Zero all recurrent / conv / KV state for a new sequence.
+    /// Zero the recurrent and conv state for a new sequence. The KV cache is not cleared: attention never reads past the tokens stored so far,
+    /// and clearing a full-context cache would add milliseconds to every prompt.
     pub fn reset(&mut self) -> R {
         let s = self.core.gpu.stream.clone();
         for l in self.st.iter_mut() {
             match l {
                 LState::Lin { conv, s: st } => { s.memset_zeros(conv)?; s.memset_zeros(st)?; }
-                LState::Attn { k, v } => { s.memset_zeros(k)?; s.memset_zeros(v)?; }
+                LState::Attn { .. } => {}
             }
         }
         Ok(())
@@ -645,12 +707,16 @@ impl Engine {
             if name == "unfused" { dual.insert(bucket, None); } else if let Some(vi) = DUAL_VARIANTS.iter().position(|v| v.name == name) { dual.insert(bucket, Some(vi)); }
         }
         self.core.dual_pick = dual;
-        let chunk = row["gemm_tuning"]["prefill_chunk"]["chosen"].as_u64().map(|c| c as usize);
-        if let Some(c) = chunk {
-            if c == 0 || c % 64 != 0 || c > TMAX { return Err(format!("{path}: prefill chunk {c} is not a multiple of 64 up to {TMAX}").into()); }
+        // tables written before the chunk depended on depth hold one number, `chosen`
+        let pc = &row["gemm_tuning"]["prefill_chunk"];
+        let one = || pc["chosen"].as_u64().map(|c| vec![(0, c as usize)]);
+        let chunks = serde_json::from_value::<Vec<(usize, usize)>>(pc["schedule"].clone()).ok().or_else(one).unwrap_or_default();
+        if let Some(&(_, c)) = chunks.iter().find(|&&(_, c)| c == 0 || c % 64 != 0 || c > TMAX) {
+            return Err(format!("{path}: prefill chunk {c} is not a multiple of 64 up to {TMAX}").into());
         }
-        self.core.chunk = chunk.unwrap_or(CHUNK_REF);
-        Ok(chunk.is_some())
+        let found = !chunks.is_empty();
+        self.core.chunks = if found { chunks } else { vec![(0, CHUNK_REF)] };
+        Ok(found)
     }
 
     /// Time every tile variant on each distinct prefill GEMM shape (real weights, random activations) and keep the fastest.
@@ -810,16 +876,24 @@ impl Engine {
         Ok(())
     }
 
-    /// Prefill `toks` in chunks of `chunk` tokens; logits are computed after the last chunk only.
-    pub fn prefill_chunks(&mut self, toks: &[u32], chunk: usize) -> R {
-        let n = toks.len().div_ceil(chunk);
-        for (i, ch) in toks.chunks(chunk).enumerate() { self.forward(ch, i * chunk, i + 1 == n, None)?; }
+    /// Prefill `toks` from position 0, in chunks of `chunk` tokens or, for None, of the tuned size for each depth. Logits are computed after
+    /// the last chunk only.
+    pub fn prefill(&mut self, toks: &[u32], chunk: Option<usize>) -> R {
+        let ctx = self.core.max_ctx;
+        if toks.len() > ctx { return Err(format!("the prompt has {} tokens, longer than this context of {ctx} tokens", toks.len()).into()); }
+        let mut pos = 0;
+        while pos < toks.len() {
+            let end = chunk_end(pos, toks.len(), chunk.unwrap_or_else(|| self.core.chunk_at(pos)));
+            self.forward(&toks[pos..end], pos, end == toks.len(), None)?;
+            pos = end;
+        }
         Ok(())
     }
 
-    /// Prefill chunk (issue #81): prefill a CHUNK_PROBE-token prompt at every candidate chunk, time the fastest of 3 runs after a warm-up
-    /// (CUDA events), and keep the fastest candidate whose final logits match CHUNK_REF's bit for bit. Returns the chosen chunk.
-    fn autotune_chunk(&mut self) -> R<usize> {
+    /// Prefill chunk by depth (issues #81, #31). Every candidate prefills a CHUNK_PROBE-token prompt; one whose final logits differ from
+    /// CHUNK_REF's in any bit is excluded. Deeper in a prompt only attention gets slower, so its kernel is timed alone at two depths and
+    /// chunk_schedule combines both.
+    fn autotune_chunk(&mut self) -> R {
         let t0 = Instant::now();
         let s = self.core.gpu.stream.clone();
         let probe: Vec<u32> = (0..CHUNK_PROBE as u32).map(|i| (i * 7919 + 1) % 4096).collect();
@@ -830,27 +904,46 @@ impl Engine {
             for (ci, &c) in CHUNK_CANDIDATES.iter().enumerate() {
                 self.reset()?;
                 let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                self.prefill_chunks(&probe, c)?;
+                self.prefill(&probe, Some(c))?;
                 let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                 b.synchronize()?;
                 if rep == 0 { bitsv[ci] = self.read_logits()?.iter().map(|x| x.to_bits()).collect(); } else { times[ci].push(a.elapsed_ms(&b)? as f64); }
             }
         }
-        let runs: Vec<(usize, f64, Vec<u32>)> = CHUNK_CANDIDATES.iter().zip(times.iter_mut().zip(bitsv)).map(|(&c, (t, bits))| (c, median(t), bits)).collect();
-        let Some(reference) = runs.iter().find(|r| r.0 == CHUNK_REF).map(|r| r.2.clone()) else { return Err("CHUNK_REF is not a chunk candidate".into()); };
-        // CHUNK_REF is the default; another chunk must beat it by TUNE_MARGIN
-        let ok: Vec<&(usize, f64, Vec<u32>)> = runs.iter().filter(|r| r.2 == reference).collect();
-        let meds: Vec<f64> = ok.iter().map(|r| r.1).collect();
-        let chosen = if ok.is_empty() {
-            eprintln!("ferrix: no prefill chunk candidate reproduces the reference logits; using CHUNK_REF {CHUNK_REF}");
-            CHUNK_REF
-        } else { ok[pick_stable(&meds, ok.iter().position(|r| r.0 == CHUNK_REF))].0 };
         self.reset()?;
-        self.core.chunk_detail = runs.iter().map(|r| (r.0, r.1, r.2 == reference)).collect();
-        self.core.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
-        let list: Vec<String> = self.core.chunk_detail.iter().map(|(c, ms, same)| format!("{c}: {ms:.2} ms{}", if *same { "" } else { " (bits differ, excluded)" })).collect();
-        eprintln!("ferrix: prefill chunk {chosen} (probe {CHUNK_PROBE} tokens; {})", list.join(", "));
-        Ok(chosen)
+        // attention kernel alone: [no context, CHUNK_DEEP tokens of it], on a scratch KV cache (its values do not affect the time)
+        let c = &self.core;
+        let mut attn: Vec<[Vec<f64>; 2]> = vec![[Vec::new(), Vec::new()]; CHUNK_CANDIDATES.len()];
+        if c.use_fa {
+            let keys = CHUNK_DEEP + TMAX;
+            let (kc, vc) = (s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?, s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?);
+            for rep in 0..=TUNE_REPS {
+                for (ci, &t) in CHUNK_CANDIDATES.iter().enumerate() {
+                    for (di, pos0) in [0, CHUNK_DEEP].into_iter().enumerate() {
+                        let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                        c.attn_flash(&self.b.q, &kc, &vc, &mut self.b.att, pos0, keys, t)?;
+                        let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                        b.synchronize()?;
+                        if rep > 0 { attn[ci][di].push(a.elapsed_ms(&b)? as f64); }
+                    }
+                }
+            }
+        }
+        let layers = c.cfg.linear.iter().filter(|x| !**x).count() as f64;
+        let ref_i = CHUNK_CANDIDATES.iter().position(|&c| c == CHUNK_REF).ok_or("CHUNK_REF is not a chunk candidate")?;
+        let detail: Vec<ChunkRec> = CHUNK_CANDIDATES.iter().enumerate().map(|(i, &t)| {
+            let [near, deep] = &mut attn[i];
+            let us_per_ki = if near.is_empty() { 0.0 } else { layers * (median(deep) - median(near)) * 1e3 / t as f64 / (CHUNK_DEEP / 1024) as f64 };
+            ChunkRec { chunk: t, ms: median(&mut times[i]), same: bitsv[i] == bitsv[ref_i], us_per_ki }
+        }).collect();
+        let c = &mut self.core;
+        c.chunks = chunk_schedule(&detail, c.cfg.max_pos);
+        c.tune_ms += t0.elapsed().as_secs_f64() * 1e3;
+        let list: Vec<String> = detail.iter().map(|r| format!("{}: {:.2} ms, +{:.2} us/token per 1024 of depth{}", r.chunk, r.ms, r.us_per_ki, if r.same { "" } else { " (bits differ, excluded)" })).collect();
+        let steps: Vec<String> = c.chunks.iter().map(|(p, n)| if *p == 0 { n.to_string() } else { format!("{n} from token {p}") }).collect();
+        eprintln!("ferrix: prefill chunk {} (probe {CHUNK_PROBE} tokens; {})", steps.join(", "), list.join("; "));
+        c.chunk_detail = detail;
+        Ok(())
     }
 
     /// Pick the dn_scan column-slice count per prompt-length bucket by timing every variant on synthetic data, and require the
@@ -1106,22 +1199,21 @@ impl Engine {
                     c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut b.q, &nhi, &p0, &c.inv_freq, &rot))?;
                     c.prof.timed(&c.gpu, "attn.rope_k", (t * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * kvh, 1), 32, 0; &mut b.att2, &kvhi, &p0, &c.inv_freq, &rot))?;
                     c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &b.att2, &b.vp, &mut *kc, &mut *vc, &p0, &mc, &kvhi))?;
-                    let scale = 1.0f32 / (D_HEAD as f32).sqrt();
                     let ctxlen = pos0 + t;
                     // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
                     let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
-                    if t >= 16 && c.use_tc && c.use_fa {
-                        let ti = t as i32;
-                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * t * nh * ctxlen * D_HEAD / 2) as u64, || launch!(c.gpu, c.k.attn_fa, (div_ceil(t, 64), nh), 128, FA_SMEM; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &ti, &nhi, &kvhi, &scale))?;
+                    // the simple kernel holds one score per key in shared memory, so next to the flash kernel it only gets short contexts (#31)
+                    if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > DEC_SPLIT_KEYS)) {
+                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * nh * D_HEAD * (t * pos0 + t * (t + 1) / 2)) as u64, || c.attn_flash(&b.q, kc, vc, &mut b.att, pos0, c.max_ctx, t))?;
                     } else if c.use_fa && t == 1 && nh == 4 * kvh && ctxlen > DEC_SPLIT_KEYS {
                         // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
                         let splits = dec_splits(ctxlen) as i32;
                         let ctxi = ctxlen as i32;
                         let mut part = c.dec_partials.borrow_mut();
-                        c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, kvhi), 256, 0; &b.q, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &scale))?;
+                        c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, kvhi), 256, 0; &b.q, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &ATTN_SCALE))?;
                         c.prof.timed(&c.gpu, "attn.dec_merge", (nh * splits as usize * DEC_PART * 4) as u64, 0, || launch!(c.gpu, c.k.attn_dec_merge, (nh, 1), 256, 0; &*part, &mut b.att, &splits))?;
                     } else {
-                        c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &scale))?;
+                        c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
                     }
                     c.prof.timed(&c.gpu, "attn.gate", (t * nh * D_HEAD * 6) as u64, 0, || launch!(c.gpu, c.k.sigmoid_gate, (t, 1), 256, 0; &b.att, &b.qg, &mut b.att2, &nhi))?;
                     c.gemm("attn.o_proj", &b.att2, o, &mut b.tmp, t)?;
@@ -1256,6 +1348,12 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Flash attention (sm_80+) of the `t` queries at positions pos0.. over a KV cache with room for `maxlen` tokens.
+    fn attn_flash(&self, q: &CudaSlice<u16>, kc: &CudaSlice<u16>, vc: &CudaSlice<u16>, out: &mut CudaSlice<u16>, pos0: usize, maxlen: usize, t: usize) -> R {
+        let (p0, mc, ti, nhi) = (pos0 as i32, maxlen as i32, t as i32, self.cfg.heads as i32);
+        launch!(self.gpu, self.k.attn_fa, (div_ceil(t, FA_ROWS), self.cfg.kv_heads), 256, FA_SMEM; q, kc, vc, &mut *out, &p0, &mc, &ti, &nhi, &ATTN_SCALE)
+    }
+
     fn rmsnorm(&self, name: &'static str, x: &CudaSlice<u16>, xs: usize, y: &mut CudaSlice<u16>, ys: usize, w: &CudaSlice<f32>, rows: usize, d: usize) -> R {
         let (xs, ys, di, eps) = (xs as i64, ys as i64, d as i32, self.cfg.eps);
         self.prof.timed(&self.gpu, name, (rows * d * 4) as u64, 0, || launch!(self.gpu, self.k.rmsnorm, (rows, 1), 256, 0; x, &xs, y, &ys, w, &di, &eps))

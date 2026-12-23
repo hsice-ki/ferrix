@@ -3,6 +3,8 @@
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
 use crate::model::{Engine, CHUNK_CANDIDATES, CHUNK_PROBE, CHUNK_REF};
+/// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
+const SIMPLE_KEYS: usize = 25_056;
 use crate::metrics;
 use cudarc::driver::{sys::CUevent_flags, PushKernelArg};
 use serde_json::{json, Value};
@@ -23,6 +25,13 @@ fn to_bf16(x: f32) -> u16 {
     (b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16
 }
 fn from_bf16(u: u16) -> f64 { f32::from_bits((u as u32) << 16) as f64 }
+/// A bf16 value divided by `div` (a power of two) in fp16, as the KV cache holds K (div 1) and V (div 16). |x / div| must be under 32768.
+fn bf16_to_f16(u: u16, div: f64) -> u16 {
+    let x = (from_bf16(u) / div).abs();
+    let e = (x.log2().floor() as i32).max(-14); // 2^-14 is the smallest normal fp16 value; below it the step stays 2^-24
+    let steps = (x / 2f64.powi(e - 10)).round_ties_even() as u16; // 1024..2048 for a normal value
+    (u & 0x8000) | (((e + 14) as u16) << 10).wrapping_add(steps)
+}
 
 pub fn gemm_test(label: &str) -> R {
     let g = Gpu::select()?;
@@ -299,32 +308,45 @@ pub fn deltanet_test(label: &str) -> R {
     if pass_all { Ok(()) } else { Err("deltanet-test failed".into()) }
 }
 
-/// attn-test: flash-style tensor-core attention vs the simple fp32 kernel vs an f64 host reference on sampled rows.
+/// attn-test: flash-style tensor-core attention vs the simple fp32 kernel vs an f64 host reference on sampled rows. Past SIMPLE_KEYS the
+/// simple kernel cannot run (its columns read NaN) and the f64 reference alone decides.
 pub fn attn_test(label: &str) -> R {
     let g = Gpu::select()?;
     if !g.tc_capable() { println!("tensor-core path not available on this GPU/module: nothing to test"); return Ok(()); }
     let (simple, fa) = (g.func("attn")?, g.func("attn_fa")?);
     fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
-    let (heads, kvh, maxlen) = (8usize, 2usize, 1024usize);
+    // the device cache is fp16 (V / 16); the f64 reference uses the bf16 values it was made from
+    let cache = |v: &[u16], div: f64| -> Vec<u16> { v.iter().map(|&u| bf16_to_f16(u, div)).collect() };
+    let (heads, kvh) = (8usize, 2usize);
     let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
-    let cases: [(usize, usize); 7] = [(16, 0), (100, 0), (512, 0), (37, 100), (128, 300), (64, 0), (200, 512)];
+    // the last four: short tails (t < 16), then the same past the simple kernel's reach (#31)
+    let cases: [(usize, usize); 11] = [(16, 0), (100, 0), (512, 0), (37, 100), (128, 300), (64, 0), (200, 512), (2, 300), (15, 1000), (13, 25_050), (5, 65_000)];
+    // then one dominant key in front of 65,000 faint ones, with small V: the fp16 partial sums of P V are smallest there
+    let cases: Vec<(usize, usize, bool)> = cases.iter().map(|&(t, pos0)| (t, pos0, false)).chain([(5, 65_000, true)]).collect();
     let scale = 1.0f32 / 16.0;
     let mut rows = Vec::new();
     let mut pass_all = true;
     println!("{:<12} {:>11} {:>11} | {:>9} {:>9} {:>7} | {:>9} {:>9}", "T (pos0)", "relL2 fa", "relL2 simple", "fa ms", "simple ms", "speedup", "fa GF/s", "simple GF/s");
-    for &(t, pos0) in &cases {
+    for &(t, pos0, peaked) in &cases {
         let ctx = pos0 + t;
-        let q: Vec<u16> = (0..t * heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let (maxlen, has_simple) = (ctx.next_multiple_of(1024), ctx <= SIMPLE_KEYS);
+        let mut q: Vec<u16> = (0..t * heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
         let kc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-        let vc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-        let (dq, dk, dv) = (g.stream.clone_htod(&q)?, g.stream.clone_htod(&kc)?, g.stream.clone_htod(&vc)?);
+        let vc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng) * if peaked { 0.01 } else { 1.0 })).collect();
+        if peaked { // every query leans towards key 5 of its KV head
+            for (i, x) in q.iter_mut().enumerate() {
+                let kvhh = (i / 256) % heads / (heads / kvh);
+                *x = to_bf16((from_bf16(*x) + 0.7 * from_bf16(kc[(kvhh * maxlen + 5) * 256 + i % 256])) as f32);
+            }
+        }
+        let (dq, dk, dv) = (g.stream.clone_htod(&q)?, g.stream.clone_htod(&cache(&kc, 1.0))?, g.stream.clone_htod(&cache(&vc, 16.0))?);
         let mut o_fa = g.stream.alloc_zeros::<u16>(t * heads * 256)?;
         let mut o_si = g.stream.alloc_zeros::<u16>(t * heads * 256)?;
         let (p0, ml, ti, hi, ki) = (pos0 as i32, maxlen as i32, t as i32, heads as i32, kvh as i32);
-        let run_fa = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, fa, (t.div_ceil(64), heads), 128, crate::model::FA_SMEM; &dq, &dk, &dv, o, &p0, &ml, &ti, &hi, &ki, &scale) };
+        let run_fa = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, fa, (t.div_ceil(crate::model::FA_ROWS), kvh), 256, crate::model::FA_SMEM; &dq, &dk, &dv, o, &p0, &ml, &ti, &hi, &scale) };
         let run_si = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, simple, (t, heads), 256, ctx * 4; &dq, &dk, &dv, o, &p0, &ml, &hi, &ki, &scale) };
         run_fa(&mut o_fa)?;
-        run_si(&mut o_si)?;
+        if has_simple { run_si(&mut o_si)?; }
         g.stream.synchronize()?;
         let (h_fa, h_si) = (g.stream.clone_dtoh(&o_fa)?, g.stream.clone_dtoh(&o_si)?);
         let mut pts: Vec<(usize, usize)> = vec![(0, 0), (t - 1, heads - 1), (t / 2, 3)];
@@ -345,7 +367,7 @@ pub fn attn_test(label: &str) -> R {
                 nr += r * r;
             }
         }
-        let (rel_fa, rel_si) = ((e1 / nr).sqrt(), (e2 / nr).sqrt());
+        let (rel_fa, rel_si) = ((e1 / nr).sqrt(), if has_simple { (e2 / nr).sqrt() } else { f64::NAN });
         let time = |f: &dyn Fn(&mut cudarc::driver::CudaSlice<u16>) -> R, o: &mut cudarc::driver::CudaSlice<u16>| -> R<f64> {
             for _ in 0..10 { f(o)?; }
             let a = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -354,27 +376,28 @@ pub fn attn_test(label: &str) -> R {
             b.synchronize()?;
             Ok(a.elapsed_ms(&b)? as f64 / 20.0)
         };
-        let (t_fa, t_si) = (time(&run_fa, &mut o_fa)?, time(&run_si, &mut o_si)?);
+        let (t_fa, t_si) = (time(&run_fa, &mut o_fa)?, if has_simple { time(&run_si, &mut o_si)? } else { f64::NAN });
         let fl = (4 * heads * 256) as f64 * (t * ctx) as f64 - (4 * heads * 256) as f64 * (t * (t - 1) / 2) as f64; // causal pairs
-        let pass = rel_fa.is_finite() && rel_fa <= 0.01 && rel_fa <= rel_si * 4.0 + 1e-3;
+        let pass = rel_fa <= 0.0022; // rounding the output to bf16 alone costs 0.0017 (a NaN fails too)
         pass_all &= pass;
-        println!("{:<12} {:>11.5} {:>11.5} | {:>9.4} {:>9.4} {:>6.1}x | {:>9.0} {:>9.0} {}", format!("{t} ({pos0})"), rel_fa, rel_si, t_fa, t_si, t_si / t_fa, fl / t_fa / 1e6, fl / t_si / 1e6, if pass { "" } else { "FAIL" });
-        rows.push(json!({"tokens": t, "pos0": pos0, "rel_l2": {"fa": rel_fa, "simple": rel_si}, "ms": {"fa": t_fa, "simple": t_si}, "sampled_rows": pts.len(), "pass": pass}));
+        println!("{:<12} {:>11.5} {:>11.5} | {:>9.4} {:>9.4} {:>6.1}x | {:>9.0} {:>9.0} {}", format!("{t} ({pos0}){}", if peaked { "p" } else { "" }), rel_fa, rel_si, t_fa, t_si, t_si / t_fa, fl / t_fa / 1e6, fl / t_si / 1e6, if pass { "" } else { "FAIL" });
+        rows.push(json!({"tokens": t, "pos0": pos0, "peaked": peaked, "rel_l2": {"fa": rel_fa, "simple": rel_si}, "ms": {"fa": t_fa, "simple": t_si}, "sampled_rows": pts.len(), "pass": pass}));
     }
     // decode (one token, #31): split-KV kernels vs the simple decode kernel and an f64 reference on every head
     let (dec_part, dec_merge) = (g.func("attn_dec_part")?, g.func("attn_dec_merge")?);
-    let maxd = 16448usize;
-    simple.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (4 * maxd) as i32)?;
+    let maxd = 65_600usize;
+    simple.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (4 * SIMPLE_KEYS) as i32)?;
     let qd: Vec<u16> = (0..heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
     let kcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
     let vcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-    let (dq, dk, dv) = (g.stream.clone_htod(&qd)?, g.stream.clone_htod(&kcd)?, g.stream.clone_htod(&vcd)?);
+    let (dq, dk, dv) = (g.stream.clone_htod(&qd)?, g.stream.clone_htod(&cache(&kcd, 1.0))?, g.stream.clone_htod(&cache(&vcd, 16.0))?);
     let mut o_new = g.stream.alloc_zeros::<u16>(heads * 256)?;
     let mut o_si = g.stream.alloc_zeros::<u16>(heads * 256)?;
     let mut part = g.stream.alloc_zeros::<f32>(crate::model::dec_part_len(kvh))?;
     println!("\n{:<12} {:>11} {:>11} | {:>9} {:>7}", "ctx (decode)", "relL2 dec", "relL2 simple", "repeats", "splits");
     let mut dec_pass = true;
-    for &ctx in &[1usize, 2, 37, 256, 257, 1025, 4097, 8193, 16385] {
+    for &ctx in &[1usize, 2, 37, 256, 257, 1025, 4097, 8193, 16385, SIMPLE_KEYS, 65_537] {
+        let has_simple = ctx <= SIMPLE_KEYS;
         let (p0, ml, hi, ki, lc) = ((ctx - 1) as i32, maxd as i32, heads as i32, kvh as i32, ctx as i32);
         let splits = crate::model::dec_splits(ctx) as i32;
         let run_new = |part: &mut cudarc::driver::CudaSlice<f32>, o: &mut cudarc::driver::CudaSlice<u16>| -> R {
@@ -382,7 +405,7 @@ pub fn attn_test(label: &str) -> R {
             launch!(g, dec_merge, (heads, 1), 256, 0; &*part, o, &splits)
         };
         run_new(&mut part, &mut o_new)?;
-        launch!(g, simple, (1, heads), 256, ctx * 4; &dq, &dk, &dv, &mut o_si, &p0, &ml, &hi, &ki, &scale)?;
+        if has_simple { launch!(g, simple, (1, heads), 256, ctx * 4; &dq, &dk, &dv, &mut o_si, &p0, &ml, &hi, &ki, &scale)?; }
         g.stream.synchronize()?;
         let (h_new, h_si) = (g.stream.clone_dtoh(&o_new)?, g.stream.clone_dtoh(&o_si)?);
         let (mut e_new, mut e_si, mut nr) = (0f64, 0f64, 0f64);
@@ -400,14 +423,14 @@ pub fn attn_test(label: &str) -> R {
                 nr += r * r;
             }
         }
-        let (rel_new, rel_si) = ((e_new / nr).sqrt(), (e_si / nr).sqrt());
+        let (rel_new, rel_si) = ((e_new / nr).sqrt(), if has_simple { (e_si / nr).sqrt() } else { f64::NAN });
         let mut diff = 0usize;
         for _ in 0..20 {
             run_new(&mut part, &mut o_new)?;
             g.stream.synchronize()?;
             if g.stream.clone_dtoh(&o_new)? != h_new { diff += 1; }
         }
-        let pass = rel_new.is_finite() && rel_new <= 0.01 && rel_new <= rel_si * 4.0 + 1e-3 && diff == 0;
+        let pass = rel_new.is_finite() && rel_new <= 0.01 && (!has_simple || rel_new <= rel_si * 4.0 + 1e-3) && diff == 0;
         dec_pass &= pass;
         println!("{:<12} {:>11.5} {:>11.5} | {:>9} {:>7} {}", ctx, rel_new, rel_si, if diff == 0 { "identical".to_string() } else { format!("{diff} differ") }, splits, if pass { "" } else { "FAIL" });
         rows.push(json!({"decode_ctx": ctx, "rel_l2": {"dec": rel_new, "simple": rel_si}, "repeats": 20, "differ": diff, "splits": splits, "pass": pass}));
@@ -500,7 +523,7 @@ pub fn kernel_info(label: &str) -> R {
     // (kernel, threads per block, dynamic smem bytes)
     let mut list: Vec<(String, u32, u32)> = vec![
         ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0), ("dn_scan_s5".into(), 112, 0), ("dn_scan_s7".into(), 80, 0), ("dn_scan_s8".into(), 64, 0),
-        ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 128, crate::model::FA_SMEM as u32), ("attn_dec_part".into(), 256, 0), ("attn_dec_merge".into(), 256, 0),
+        ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 256, crate::model::FA_SMEM as u32), ("attn_dec_part".into(), 256, 0), ("attn_dec_merge".into(), 256, 0),
     ];
     for v in crate::gpu::TC_VARIANTS { list.push((v.name.into(), v.threads() as u32, v.smem() as u32)); }
     println!("{:<20} {:>5} {:>6} {:>7} {:>9} {:>8} | blocks/SM", "kernel", "regs", "spill", "smem(s)", "smem(dyn)", "threads");
@@ -657,22 +680,26 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
 }
 
 /// chunk-test <model>: the prefill chunk must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
-/// CHUNK_PROBE-token prompt, a 1000-token prompt (a partial last chunk for most candidates) and an 8192-token prompt (long context),
-/// every candidate's final logits must match CHUNK_REF's bit for bit. Fails with the list of candidates that differ.
+/// CHUNK_PROBE-token prompt, prompts 1 and 9 tokens longer (what is left after some chunks would run the kernels of very short calls, see
+/// chunk_end), a 1000-token prompt (a partial last chunk for most candidates) and long prompts of 8192 and 32773 tokens, every candidate's final
+/// logits must match CHUNK_REF's bit for bit, and so must those of a schedule that changes the chunk on the way. Fails with the list of
+/// candidates that differ.
 pub fn chunk_test(dir: &std::path::Path) -> R {
-    let mut e = Engine::load(dir, 8192, Some(CHUNK_REF))?;
+    let mut e = Engine::load(dir, Some(32_773), Some(CHUNK_REF))?;
     let mut bad = Vec::new();
-    for n in [CHUNK_PROBE, 1000, 8192] {
+    for n in [CHUNK_PROBE, CHUNK_PROBE + 1, CHUNK_PROBE + 9, 1000, 8192, 32_773] {
         let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         e.reset()?;
-        e.prefill_chunks(&toks, CHUNK_REF)?;
+        e.prefill(&toks, Some(CHUNK_REF))?;
         let reference: Vec<u32> = e.read_logits()?.iter().map(|x| x.to_bits()).collect();
-        for &c in CHUNK_CANDIDATES {
+        e.core.chunks = vec![(0, 1024), (1024, 640), (2000, 896), (16_384, 960)];
+        for c in CHUNK_CANDIDATES.iter().copied().map(Some).chain([None]) {
             e.reset()?;
-            e.prefill_chunks(&toks, c)?;
+            e.prefill(&toks, c)?;
             let same = e.read_logits()?.iter().map(|x| x.to_bits()).eq(reference.iter().copied());
-            println!("chunk {c:>5} on {n:>5} tokens: last-token logits {} the chunk {CHUNK_REF} bits", if same { "match" } else { "DIFFER from" });
-            if !same { bad.push(format!("chunk {c} on {n} tokens")); }
+            let name = c.map_or("mixed".to_string(), |c| c.to_string());
+            println!("chunk {name:>5} on {n:>5} tokens: last-token logits {} the chunk {CHUNK_REF} bits", if same { "match" } else { "DIFFER from" });
+            if !same { bad.push(format!("chunk {name} on {n} tokens")); }
         }
     }
     if bad.is_empty() { println!("PASS chunk invariance: every candidate reproduces the chunk {CHUNK_REF} bits"); return Ok(()); }

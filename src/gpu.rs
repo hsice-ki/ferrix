@@ -381,6 +381,8 @@ impl Gpu {
         let (free, total) = self.ctx.mem_get_info()?;
         Ok(total - free)
     }
+
+    pub fn vram_free(&self) -> R<usize> { Ok(self.ctx.mem_get_info()?.0) }
 }
 
 #[derive(Default, Clone, Debug)]
