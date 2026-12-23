@@ -111,17 +111,18 @@ fn m_buckets_cover_every_prompt_length() {
 /// the wave costs of that card lead to a valid cut.
 #[test]
 fn every_sm_count_gets_a_valid_cut() {
-    assert_eq!([20, 28, 46, 82, 108, 110, 122, 126, 128, 132].map(call_cap), [1024, 1024, 2048, 3072, 4096, 4096, 4096, 4096, 4096, 4096]);
+    assert_eq!([20, 28, 46, 82, 108, 110, 122, 126, 128, 132].map(call_cap), [2048, 2048, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]);
     for sms in 1..=300usize {
-        let cap = call_cap(sms);
-        assert!(TUNE_BUCKETS.contains(&cap) && SCAN_BUCKETS.contains(&cap), "{sms} SMs: {cap}");
-        // attention blocks (2 per 32 tokens) run in waves of one block per SM; each wave takes the same time
-        let c: Vec<CallRec> = (1..=cap / CHUNK_STEP).map(|i| i * CHUNK_STEP).map(|tokens| CallRec { tokens, ms: (tokens / 16).div_ceil(sms) as f64, ms_per_ki: 0.01 }).collect();
-        for len in [1, 63, 64, 1000, 4097, 40_000] {
-            let s = cut(len, &c);
-            assert_eq!(s.iter().sum::<usize>(), len);
-            let (last, rest) = s.split_last().unwrap();
-            assert!(rest.iter().all(|n| n % 64 == 0 && *n <= cap) && *last <= cap && (*last >= 64 || s.len() == 1), "{sms} SMs, prompt {len}: {s:?}");
+        for cap in [call_cap(sms), call_cap(sms) / 2, TMAX] { // halved where memory is short
+            assert!(TUNE_BUCKETS.contains(&cap) && SCAN_BUCKETS.contains(&cap), "{sms} SMs: {cap}");
+            // attention blocks (2 per 32 tokens) run in waves of one block per SM; each wave takes the same time
+            let c: Vec<CallRec> = (1..=cap / CHUNK_STEP).map(|i| i * CHUNK_STEP).map(|tokens| CallRec { tokens, ms: (tokens / 16).div_ceil(sms) as f64, ms_per_ki: 0.01 }).collect();
+            for len in [1, 63, 64, 1000, 4097, 40_000] {
+                let s = cut(len, &c);
+                assert_eq!(s.iter().sum::<usize>(), len);
+                let (last, rest) = s.split_last().unwrap();
+                assert!(rest.iter().all(|n| n % 64 == 0 && *n <= cap) && *last <= cap && (*last >= 64 || s.len() == 1), "{sms} SMs, prompt {len}: {s:?}");
+            }
         }
     }
 }

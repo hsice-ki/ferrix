@@ -6,14 +6,14 @@ use cudarc::driver::{CudaFunction, CudaSlice, CudaView, PushKernelArg};
 use serde_json::Value;
 use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
 
-/// Most tokens per prefill call on a card with up to 28 SMs, and the step in which larger cards get more (call_cap).
+/// Tokens that the prefill buffers hold on every card.
 pub const TMAX: usize = 1024;
 /// Most tokens per prefill call on any card.
 pub const TMAX_CAP: usize = 4096;
-/// Most tokens of one prefill call on a card with `sms` SMs: the kernels are tuned up to this (Core::cap). The kernels split a call into blocks by
-/// tokens, so a card with more SMs needs longer calls to fill them. This keeps the tokens per SM of 1024 on 28 SMs; which of the sizes up to it are
-/// used is measured (CallRec).
-pub fn call_cap(sms: usize) -> usize { sms.div_ceil(28).clamp(1, TMAX_CAP / TMAX) * TMAX }
+/// Most tokens of one prefill call on a card with `sms` SMs, if its memory allows (Core::cap). The kernels split a call into blocks by tokens, so a
+/// card with more SMs needs longer calls to fill them: 28 SMs gain 2 to 3% from calls of up to 2048 tokens and nothing more from longer ones. Which
+/// of the sizes up to this are used is measured (CallRec).
+pub fn call_cap(sms: usize) -> usize { if sms <= 28 { TMAX_CAP / 2 } else { TMAX_CAP } }
 /// Prefill GEMM M buckets: each tile is autotuned at exactly its M, and a forward call of t rows uses the smallest bucket >= t.
 pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 640, 768, 896, 960, 1024,
     1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096];
@@ -21,7 +21,7 @@ pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256
 /// key, so a table tuned under other rules is never replayed.
 const TUNE_RULES: u32 = 4;
 /// dn_scan slicing buckets (by forward-call length).
-pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024, 2048, 3072, 4096];
+pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024, 2048, 4096];
 /// Prefill chunks are multiples of this: the DeltaNet chunk blocks then start at the same absolute positions for every way to cut a prompt, so the
 /// bits cannot depend on the cut. A prefill call of every such size up to Core::cap is timed at load (CallRec).
 pub const CHUNK_STEP: usize = 64;
@@ -214,6 +214,8 @@ fn cache_field(p: &Path, key: &str) -> Option<String> {
 const TUNE_REPS: usize = 7;
 /// A candidate replaces the default only if its median is at least 2% faster: run-to-run noise on one shape is about that size.
 const TUNE_MARGIN: f64 = 0.02;
+/// A tile whose first two times are both over this multiple of the fastest one is not timed again.
+const TUNE_DROP: f64 = 1.25;
 
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
@@ -293,7 +295,8 @@ pub struct Core {
     inv_freq: CudaSlice<f32>,
     layers: Vec<Layer>,
     pub max_ctx: usize,
-    /// most tokens of a prefill call on this card (call_cap); the kernels are tuned up to this
+    /// most tokens of a prefill call here: call_cap, halved while the buffers would leave no room for the model's full context. The kernels are tuned
+    /// up to this
     pub cap: usize,
     /// capacity of the prefill buffers: `cap`, or more when --chunk asks for longer calls. Those run the kernels picked for `cap`
     pub tmax: usize,
@@ -423,8 +426,6 @@ impl Engine {
         }
         let cfg = Cfg::load(dir)?;
         let gpu = Gpu::select()?;
-        let cap = call_cap(gpu.info.sms as usize);
-        let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
         let st = Safetensors::open_model_dir(dir)?;
         let s = gpu.stream.clone();
         let p = "model.language_model.";
@@ -506,7 +507,7 @@ impl Engine {
         }
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
         let (hv, cd) = (cfg.heads * D_HEAD, cfg.conv_dim());
-        let b = Bufs {
+        let bufs = |tmax: usize| -> R<Bufs> { Ok(Bufs {
             tok: s.alloc_zeros::<i32>(tmax)?, h: s.alloc_zeros::<f32>(tmax * hd)?, xn: z(tmax * hd)?, tmp: z(tmax * hd)?,
             qkv: z(tmax * cd)?, conv: z(tmax * cd)?, z: z(tmax * lh * LIN_DK)?, a: z(tmax * lh)?, bb: z(tmax * lh)?, ab: z(tmax * 2 * lh)?,
             dn: z(tmax * lh * LIN_DK)?, gn: z(tmax * lh * LIN_DK)?,
@@ -518,7 +519,7 @@ impl Engine {
             dg: s.alloc_zeros::<f32>(lh * tmax)?, dbeta: s.alloc_zeros::<f32>(lh * tmax)?, dcum: s.alloc_zeros::<f32>(lh * tmax)?,
             daq: s.alloc_zeros::<f32>(lh * tmax * 64)?, dcl: s.alloc_zeros::<f32>(lh * (tmax / 64))?,
             last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
-        };
+        }) };
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
@@ -527,8 +528,17 @@ impl Engine {
         let flash = use_tc && use_fa;
         let smem_keys = if flash { usize::MAX } else { (gpu.smem_optin()? - ATTN_STATIC_SMEM) / 4 };
         let kv_bytes = cfg.linear.iter().filter(|x| !**x).count() * 2 * cfg.kv_heads * D_HEAD * 2; // fp16 K and V, all full-attention layers
-        // the tuner prefills prompts of two of the longest calls, so the context must hold one
-        let max_ctx = pick_ctx(max_ctx, cfg.max_pos, kv_bytes, gpu.vram_free()?, smem_keys)?.max(2 * tmax);
+        // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
+        // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
+        let mut cap = if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
+        let (b, tmax) = loop {
+            let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
+            let b = bufs(tmax);
+            if cap == TMAX || (b.is_ok() && pick_ctx(None, cfg.max_pos, kv_bytes, gpu.vram_free()?, usize::MAX)? == cfg.max_pos) { break (b?, tmax); }
+            cap /= 2;
+        };
+        // the tuner prefills prompts of one of the longest calls, so the context must hold one
+        let max_ctx = pick_ctx(max_ctx, cfg.max_pos, kv_bytes, gpu.vram_free()?, smem_keys)?.max(tmax);
         if !flash && 4 * max_ctx + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the simple kernel must opt in
             k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 4 * max_ctx as i32)?;
         }
@@ -791,10 +801,13 @@ impl Engine {
                     if c.k.tcv[vi].is_none() || !kpart_allowed(v) { continue; }
                     if run(vi, &mut y)? { live.push(vi); } // warm-up; also skips shapes a tile cannot run
                 }
-                // interleaved: each round times every candidate once; the median over rounds is compared
+                // interleaved: each round times every candidate once; the median over rounds is compared. Tiles that are far behind after two rounds
+                // are not timed again; the reference tile always is.
                 let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
-                for _ in 0..TUNE_REPS {
+                for rep in 0..TUNE_REPS {
+                    let best = times.iter().map(|t| t.iter().copied().fold(f64::MAX, f64::min)).fold(f64::MAX, f64::min);
                     for (ci, &vi) in live.iter().enumerate() {
+                        if rep >= 2 && vi != ridx && times[ci].iter().all(|&t| t > TUNE_DROP * best) { continue; }
                         let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                         run(vi, &mut y)?;
                         let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -935,26 +948,26 @@ impl Engine {
         let s = self.core.gpu.stream.clone();
         let cap = self.core.cap;
         let sizes: Vec<usize> = (1..=cap / CHUNK_STEP).map(|i| i * CHUNK_STEP).collect();
-        let probe: Vec<u32> = (0..2 * cap as u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        let probe: Vec<u32> = (0..cap as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         let logits = |e: &mut Self, ends: &[usize]| -> R<Vec<u32>> {
             e.reset()?;
             e.prefill_calls(&probe, ends)?;
             Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
         };
-        // prompts cut as n | cap - n | cap run every size
-        let ends = self.core.prefill_ends(2 * cap, Some(CHUNK_REF));
+        // one prompt, cut as n | cap - n and as one call, runs every size
+        let ends = self.core.prefill_ends(cap, Some(CHUNK_REF));
         let reference = logits(self, &ends)?;
-        for n in (CHUNK_STEP..=cap / 2).step_by(CHUNK_STEP) {
-            if logits(self, &[n, cap, 2 * cap])? != reference {
-                eprintln!("autotune: prefill calls of {n} and {} tokens change the logits; using chunks of {CHUNK_REF}", cap - n);
+        for n in (0..=cap / 2).step_by(CHUNK_STEP) {
+            if logits(self, &[n, cap][usize::from(n == 0)..])? != reference {
+                eprintln!("autotune: a prompt of {n} + {} tokens has other logits than one of {CHUNK_REF}-token calls; using those", cap - n);
                 return Ok(());
             }
         }
-        // interleaved: each round times every size once, after a warm-up round. A call waits for the one before it (the token upload is checked),
+        // interleaved: each round times every size once, after a warm-up round. Sizes above TMAX take long enough for 3 rounds to be exact. A call waits for the one before it (the token upload is checked),
         // so its wall time is what it adds to a prompt.
         let mut times: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
         for rep in 0..=TUNE_REPS {
-            for (i, &n) in sizes.iter().enumerate() {
+            for (i, &n) in sizes.iter().enumerate().filter(|(_, n)| rep <= 3 || **n <= TMAX) {
                 self.reset()?;
                 s.synchronize()?;
                 let a = Instant::now();
@@ -971,7 +984,7 @@ impl Engine {
             let keys = CHUNK_DEEP + cap;
             let (kc, vc) = (s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?, s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?);
             for rep in 0..=TUNE_REPS {
-                for (i, &n) in sizes.iter().enumerate() {
+                for (i, &n) in sizes.iter().enumerate().filter(|(_, n)| rep <= 3 || **n <= TMAX) {
                     for (di, pos0) in [0, CHUNK_DEEP].into_iter().enumerate() {
                         let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                         c.attn_flash(&self.b.q, &kc, &vc, &mut self.b.att, pos0, keys, n)?;

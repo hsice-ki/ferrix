@@ -612,8 +612,7 @@ pub fn gemm_var_test() -> R {
         let dx = g.stream.clone_htod(&x)?;
         let dw = g.stream.clone_htod(&wb)?;
         let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
-        // above TMAX (cards with more SMs) every second bucket: the blocks do not depend on M, only their number does
-        for &bucket in crate::model::TUNE_BUCKETS.iter().filter(|&&b| b <= TMAX || b.is_power_of_two()) {
+        for &bucket in crate::model::TUNE_BUCKETS.iter().filter(|&&b| b <= TMAX_CAP / 2 || b == TMAX_CAP) {
             for kp in [1usize, 2, 3, 4] {
                 if bucket > 128 && kp > 1 { continue; } // split-K tiles are checked up to M 128, where they were ever candidates
                 let r = crate::model::tc_ref_index(kp);
