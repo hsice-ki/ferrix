@@ -2,7 +2,7 @@
 //! gemm-test: fp32 CUDA-core GEMM and tensor-core GEMM vs an f64 host reference on sampled outputs,
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
-use crate::model::{Engine, CHUNK_CANDIDATES, CHUNK_PROBE, CHUNK_REF};
+use crate::model::{Engine, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
 use crate::metrics;
@@ -212,8 +212,7 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
             "ms": {"chunked": t_c, "recurrent": t_r, "prep": t_prep, "chunk": t_chunk, "scan": t_scan}, "pass": pass}));
     }
     // every dn_scan slicing must give bit-identical output and state to the 4-slice kernel (columns are independent)
-    {
-        let t = 333usize;
+    for t in [333usize, 735, 2048] {
         let qkv: Vec<u16> = (0..t * rowlen).map(|_| f16_bits(gauss(&mut rng))).collect();
         let a: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng) * 2.0)).collect();
         let bt: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng))).collect();
@@ -243,7 +242,7 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
                 e1.synchronize()?;
                 e0.elapsed_ms(&e1)? as f64 / 20.0
             };
-            println!("dn_scan variant {name:<11} ({} blocks): {ms:.4} ms, bit-identical to dn_scan: {same}", h * ns);
+            println!("dn_scan variant {name:<11} ({} blocks, {t} tokens): {ms:.4} ms, bit-identical to dn_scan: {same}", h * ns);
             if !same { pass_all = false; }
             rows.push(json!({"scan_variant": name, "blocks": h * ns, "t": t, "ms": ms, "bit_identical_to_s4": same}));
         }
@@ -603,16 +602,16 @@ pub fn gemm_var_test() -> R {
     let g = Gpu::select()?;
     let fs = g.load_tc_variants()?;
     let reduce = g.func("splitk_reduce")?;
-    let shapes = [(6144usize, 1024usize), (2048, 1024), (1024, 2048), (3584, 1024), (1024, 3584), (4096, 1024), (512, 1024)];
+    let shapes = [(6144usize, 1024usize), (2048, 1024), (1024, 2048), (3584, 1024), (1024, 3584), (4096, 1024), (512, 1024), (32, 1024), (64, 2560)];
     let (mut bad, mut checks, mut faults, mut split_diff) = (0usize, 0usize, 0usize, 0usize);
     let mut rng = Rng(0x55_0002);
     for &(n, k) in &shapes {
-        let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| f16_bits(rng.f())).collect();
+        let x: Vec<u16> = (0..TMAX_CAP * k).map(|_| f16_bits(rng.f())).collect();
         let wb: Vec<u8> = (0..n * k).flat_map(|_| f16_bits(rng.f() * 0.05).to_le_bytes()).collect();
         let dx = g.stream.clone_htod(&x)?;
         let dw = g.stream.clone_htod(&wb)?;
         let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
-        for &bucket in crate::model::TUNE_BUCKETS {
+        for &bucket in crate::model::TUNE_BUCKETS.iter().filter(|&&b| b <= TMAX_CAP / 2 || b == TMAX_CAP) {
             for kp in [1usize, 2, 3, 4] {
                 if bucket > 128 && kp > 1 { continue; } // split-K tiles are checked up to M 128, where they were ever candidates
                 let r = crate::model::tc_ref_index(kp);
@@ -668,29 +667,37 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
     Err("readback: three reads of one device buffer all differ".into())
 }
 
-/// chunk-test <model>: the prefill chunk must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
-/// CHUNK_PROBE-token prompt, prompts 1 and 9 tokens longer (what is left after some chunks would run the kernels of very short calls, see
-/// chunk_end), a 1000-token prompt (a partial last chunk for most candidates) and long prompts of 8192 and 32773 tokens, every candidate's final
-/// logits must match CHUNK_REF's bit for bit, and so must those of a schedule that changes the chunk on the way. Fails with the list of
-/// candidates that differ.
+/// chunk-test <model>: how a prompt is cut into prefill calls must not change the bits (issue #81). One engine with buffers for the longest calls of
+/// any card (TMAX_CAP). For prompts of 2048 and 8192 tokens, prompts 1 and 9 tokens longer (what is left after some chunks would run the kernels of
+/// very short calls, see chunk_end), a 1000-token prompt (a partial last chunk for most sizes) and one of 32773 tokens, the final logits of every
+/// chunk (the longest prompt: from 512 tokens on) must match CHUNK_REF's bit for bit, and so must those of a cut that uses every size in turn.
+/// Above TMAX every seventh multiple of 64 and the longest call are checked. Fails with the list of chunks that differ.
 pub fn chunk_test(dir: &std::path::Path) -> R {
-    let mut e = Engine::load(dir, Some(32_773), Some(CHUNK_REF))?;
+    let mut e = Engine::load(dir, Some(32_773), Some(TMAX_CAP))?;
     let mut bad = Vec::new();
-    for n in [CHUNK_PROBE, CHUNK_PROBE + 1, CHUNK_PROBE + 9, 1000, 8192, 32_773] {
+    for n in [2048, 2049, 2057, 1000, 8192, 8201, 32_773] {
         let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        e.reset()?;
-        e.prefill(&toks, Some(CHUNK_REF))?;
-        let reference: Vec<u32> = e.read_logits()?.iter().map(|x| x.to_bits()).collect();
-        e.core.chunks = vec![(0, 1024), (1024, 640), (2000, 896), (16_384, 960)];
-        for c in CHUNK_CANDIDATES.iter().copied().map(Some).chain([None]) {
+        let mut run = |ends: &[usize]| -> R<Vec<u32>> {
             e.reset()?;
-            e.prefill(&toks, c)?;
-            let same = e.read_logits()?.iter().map(|x| x.to_bits()).eq(reference.iter().copied());
-            let name = c.map_or("mixed".to_string(), |c| c.to_string());
+            e.prefill_calls(&toks, ends)?;
+            Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
+        };
+        let ends = |chunk: &dyn Fn(usize) -> usize| -> Vec<usize> {
+            let (mut v, mut pos) = (Vec::new(), 0);
+            while pos < n { pos = crate::model::chunk_end(pos, n, chunk(v.len())); v.push(pos); }
+            v
+        };
+        let reference = run(&ends(&|_| CHUNK_REF))?;
+        let sizes = TMAX_CAP / CHUNK_STEP;
+        let first = if n > 8192 { CHUNK_REF } else { CHUNK_STEP };
+        let cuts = (first..=TMAX_CAP).step_by(CHUNK_STEP).filter(|c| *c <= TMAX || c % (7 * CHUNK_STEP) == 0 || *c == TMAX_CAP).map(|c| (c.to_string(), ends(&|_| c)))
+            .chain([("mixed".to_string(), ends(&|i| CHUNK_STEP * (i * 7 % sizes + 1)))]);
+        for (name, cut) in cuts {
+            let same = run(&cut)? == reference;
             println!("chunk {name:>5} on {n:>5} tokens: last-token logits {} the chunk {CHUNK_REF} bits", if same { "match" } else { "DIFFER from" });
             if !same { bad.push(format!("chunk {name} on {n} tokens")); }
         }
     }
-    if bad.is_empty() { println!("PASS chunk invariance: every candidate reproduces the chunk {CHUNK_REF} bits"); return Ok(()); }
+    if bad.is_empty() { println!("PASS chunk invariance: every chunk reproduces the chunk {CHUNK_REF} bits"); return Ok(()); }
     Err(format!("FAIL chunk invariance: {}", bad.join(", ")).into())
 }

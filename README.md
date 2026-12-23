@@ -7,27 +7,27 @@ Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. Weigh
 
 ## Speed
 
-Tokens per second at batch 1 with bf16 weights, and in brackets the difference to llama.cpp b13562 (unmodified, the same weights as a bf16 GGUF, flash attention on, its best ubatch) on the same card. Measured with the code of [#102](https://github.com/hsice-ki/ferrix/pull/102); method and history are in [docs/PERF_LOG.md](docs/PERF_LOG.md).
+Tokens per second at batch 1 with bf16 weights, and in brackets the difference to llama.cpp b13562 (unmodified, the same weights as a bf16 GGUF, flash attention on, its best ubatch) on the same card. Measured with the code of [#103](https://github.com/hsice-ki/ferrix/pull/103); method and history are in [docs/PERF_LOG.md](docs/PERF_LOG.md).
 
 | Prefill, prompt tokens | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
 |---|---|---|---|---|---|
-| 64 | 7,502 (+27%) | 5,490 (+45%) | 3,874 (+18%) | 2,761 (+21%) | 1,862 (+15%) |
-| 512 | 16,504 (+86%) | 12,080 (+83%) | 8,029 (+60%) | 6,090 (+69%) | 3,456 (+41%) |
-| 4,096 | 17,534 (+61%) | 12,460 (+53%) | 8,896 (+47%) | 6,444 (+49%) | 3,500 (+33%) |
-| 16,384 | 15,256 (+48%) | 10,879 (+44%) | 8,375 (+44%) | 6,011 (+44%) | 3,194 (+29%) |
-| 32,768 | 13,008 (+47%) | 9,360 (+42%) | 7,615 (+44%) | 5,454 (+40%) | 2,898 (+28%) |
-| 65,536 | 9,912 (+44%) | 7,254 (+39%) | 6,440 (+43%) | 4,674 (+39%) | 2,408 (+27%) |
-| 131,072 | 6,746 (+41%) | 4,982 (+36%) | 4,921 (+44%) | 3,614 (+37%) | does not fit |
-| 262,016 | 4,082 (+41%) | 3,049 (+33%) | 3,332 (+50%) | 2,482 (llama.cpp does not fit) | does not fit |
+| 64 | 7,625 (+29%) | 5,526 (+46%) | 3,920 (+19%) | 2,790 (+23%) | 1,882 (+16%) |
+| 512 | 16,610 (+87%) | 12,040 (+82%) | 8,078 (+61%) | 6,102 (+69%) | 3,462 (+41%) |
+| 4,096 | 18,227 (+67%) | 12,950 (+59%) | 9,078 (+50%) | 6,596 (+52%) | 3,499 (+33%) |
+| 16,384 | 15,665 (+52%) | 11,309 (+50%) | 8,432 (+45%) | 6,150 (+47%) | 3,200 (+29%) |
+| 32,768 | 13,230 (+50%) | 9,563 (+45%) | 7,668 (+45%) | 5,584 (+44%) | 2,914 (+29%) |
+| 65,536 | 10,040 (+46%) | 7,334 (+40%) | 6,488 (+44%) | 4,754 (+42%) | 2,415 (+27%) |
+| 131,072 | 6,764 (+41%) | 4,998 (+36%) | 4,940 (+44%) | 3,642 (+38%) | does not fit |
+| 262,016 | 4,089 (+42%) | 3,051 (+33%) | 3,336 (+50%) | 2,491 (llama.cpp does not fit) | does not fit |
 
 | Decode, tokens in front | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
 |---|---|---|---|---|---|
-| 0 | 192.1 (+28.4%) | 125.7 (+17.5%) | 83.5 (+1.5%) | 53.4 (+1.3%) | 38.2 (-0.4%) |
-| 4,096 | 185.6 (+27.9%) | 122.0 (+17.0%) | 82.5 (+1.8%) | 52.7 (+1.3%) | 37.6 (-0.5%) |
-| 65,536 | 128.8 (+18.2%) | 83.5 (+11.3%) | 68.7 (+1.3%) | 44.1 (+1.5%) | 30.7 (-0.2%) |
-| 262,016 | 65.1 (+11.0%) | 41.8 (+5.9%) | 45.2 (+2.4%) | 28.9 (llama.cpp does not fit) | does not fit |
+| 0 | 192.1 (+28.5%) | 125.8 (+17.6%) | 83.5 (+1.6%) | 53.6 (+1.7%) | 38.2 (-0.5%) |
+| 4,096 | 186.2 (+28.4%) | 122.3 (+17.3%) | 82.4 (+1.7%) | 52.9 (+1.8%) | 37.6 (-0.5%) |
+| 65,536 | 128.8 (+18.2%) | 83.6 (+11.4%) | 68.8 (+1.5%) | 44.1 (+1.5%) | 30.7 (-0.2%) |
+| 262,016 | 65.1 (+11.0%) | 41.8 (+6.0%) | 45.3 (+2.5%) | 28.9 (llama.cpp does not fit) | does not fit |
 
-The first launch of a model on a card times the kernels (31 s for the 0.8B and 51 s for the 2B on the RTX 3050; 23 s, 38 s and, for the 4B, 88 s on the RTX 3060); later launches replay the result.
+The first launch of a model on a card times the kernels (45 s for the 0.8B and 74 s for the 2B on the RTX 3050; 34 s, 55 s and, for the 4B, 54 s on the RTX 3060); later launches replay the result.
 
 ## Requirements
 

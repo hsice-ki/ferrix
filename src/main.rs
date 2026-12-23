@@ -10,7 +10,7 @@ mod unit_tests;
 mod weights;
 
 use gpu::R;
-use model::{Engine, CHUNK_PROBE, TMAX};
+use model::Engine;
 use serde_json::{json, Value};
 use std::{io::Write, path::PathBuf, time::Instant};
 
@@ -26,7 +26,7 @@ fn ctx_pin(a: &[String]) -> R<Option<usize>> {
         Some(v) => Ok(Some(v.parse().map_err(|_| format!("--ctx {v}: expected a number or auto"))?)),
     }
 }
-/// `--chunk N` pins the prefill chunk (a multiple of 64, at most TMAX); `auto` or no flag times it at load (issue #81).
+/// `--chunk N` pins the prefill chunk (a multiple of 64, at most TMAX_CAP); `auto` or no flag times it at load (issue #81).
 fn chunk_pin(a: &[String]) -> R<Option<usize>> {
     match opt(a, "--chunk") {
         None | Some("auto") => Ok(None),
@@ -122,7 +122,7 @@ fn verify(a: &[String]) -> R {
     let hd = e.core.cfg.hidden;
     e.reset()?;
     let mut cap = Vec::new();
-    if t <= e.core.chunk_at(0) {
+    if t <= e.core.tmax {
         e.forward(&ids, 0, true, Some(&mut cap))?;
     } else {
         // longer than one chunk: exercises chunk boundaries; no per-layer capture
@@ -209,9 +209,12 @@ fn bench(a: &[String]) -> R {
     let t_load = Instant::now();
     let mut e = Engine::load(&dir, Some(ctx), chunk_pin(a)?)?;
     let load_s = t_load.elapsed().as_secs_f64();
-    let info = e.core.gpu.info.clone();
+    let mut info = e.core.gpu.info.clone();
+    // some cards read memory faster than their clock and bus width say (issue #92): what the tuner measured is the roof then
+    info.peak_bw_gbs = info.peak_bw_gbs.max(e.core.read_gbs);
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
-    run(&mut e, &prompt[..p.min(CHUNK_PROBE)], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
+    let warm = p.min(2 * e.core.tmax);
+    run(&mut e, &prompt[..warm], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
     let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
         let r = run(&mut e, &prompt, n, false, |_| {})?;
@@ -235,8 +238,15 @@ fn bench(a: &[String]) -> R {
     let dbytes = e.decode_bytes(p + n / 2);
     let dms = mean(&dec);
     let gbs = dbytes as f64 / (dms / 1e3) / 1e9;
+    // the prefill calls of this prompt as runs of (calls, tokens)
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    for end in e.core.prefill_ends(p, None) {
+        match chunks.last_mut() { Some(c) if c.1 == end - pos => c.0 += 1, _ => chunks.push((1, end - pos)) }
+        pos = end;
+    }
     let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
-    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": TMAX, "chunk": e.core.chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
+    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": e.core.tmax, "chunk": chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
     row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
         "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
         "wall_minus_gpu_span_ms": mean(&pre) - mean(&pre_span), "kernel_ms_sum_event_inflated": gpu_pre});
@@ -252,7 +262,8 @@ fn bench(a: &[String]) -> R {
     let warns = metrics::sanity(&row, &info);
     row["sanity_warnings"] = json!(warns);
     metrics::append("results/bench.jsonl", &row)?;
-    println!("[{label}] {} | {} | gemm {} | deltanet {} | attn {}", info.name, e.core.gpu.module_kind, e.core.gemm_name(), e.core.deltanet_name(), e.core.attn_name());
+    let cut: Vec<String> = chunks.iter().map(|(n, t)| format!("{n}x{t}")).collect();
+    println!("[{label}] {} | {} | gemm {} | deltanet {} | attn {} | chunks {}", info.name, e.core.gpu.module_kind, e.core.gemm_name(), e.core.deltanet_name(), e.core.attn_name(), cut.join(" "));
     println!("prefill {p} tok: {:.2} ms mean (p50 {:.2}) = {:.0} tok/s | {pl} launches | host enqueue {:.2} ms | gpu span {:.2} ms | wall-span {:.2} ms", mean(&pre), row["prefill"]["ms"]["p50"].as_f64().unwrap_or(0.0), p as f64 / mean(&pre) * 1e3, mean(&pre_enq), mean(&pre_span), mean(&pre) - mean(&pre_span));
     println!("decode: {dms:.3} ms/tok (p50 {:.3}, p90 {:.3}) = {:.1} tok/s | {dl} launches/tok | host enqueue {:.3} ms | gpu span {:.3} ms | wall-span {:.3} ms", row["decode"]["ms_per_tok"]["p50"].as_f64().unwrap_or(0.0), row["decode"]["ms_per_tok"]["p90"].as_f64().unwrap_or(0.0), 1e3 / dms, mean(&dec_enq), mean(&dec_span), dms - mean(&dec_span));
     println!("decode bw: {gbs:.1} GB/s = {:.1}% of {:.0} GB/s peak | roofline {:.3} ms/tok", 100.0 * gbs / info.peak_bw_gbs, info.peak_bw_gbs, row["decode"]["roofline_ms_per_tok"].as_f64().unwrap());
@@ -278,7 +289,7 @@ pub fn tuning_json(e: &Engine) -> Value {
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "gemv_choices": e.core.gemv_detail.iter().map(|r| json!({"n": r.n, "k": r.k, "instances_rotated": r.instances.min(8), "chosen": r.chosen, "gb_s": r.gb_s,
             "candidate_us": r.cands.iter().map(|(n, t)| json!({"kernel": n, "us": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-        "prefill_chunk": {"schedule": e.core.chunks, "probe_tokens": CHUNK_PROBE, "candidates": e.core.chunk_detail.iter().map(|r| json!({"chunk": r.chunk, "ms": r.ms, "bits_equal_ref": r.same, "us_per_token_per_1024_depth": r.us_per_ki})).collect::<Vec<_>>()},
+        "prefill_calls": e.core.calls.iter().map(|c| json!({"tokens": c.tokens, "ms": c.ms, "ms_per_1024_depth": c.ms_per_ki})).collect::<Vec<_>>(),
         "scan_choices": e.core.scan_detail.iter().map(|r| json!({"t_bucket": r.bucket, "chosen": r.chosen, "fell_back_to_baseline": r.fell_back,
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"kernel": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
 }
