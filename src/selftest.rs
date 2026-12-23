@@ -2,7 +2,7 @@
 //! gemm-test: fp32 CUDA-core GEMM and tensor-core GEMM vs an f64 host reference on sampled outputs,
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
-use crate::model::{Engine, CHUNK_CANDIDATES, CHUNK_PROBE, CHUNK_REF};
+use crate::model::{Engine, CHUNK_PROBE, CHUNK_REF, CHUNK_STEP, TMAX};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
 use crate::metrics;
@@ -603,7 +603,7 @@ pub fn gemm_var_test() -> R {
     let g = Gpu::select()?;
     let fs = g.load_tc_variants()?;
     let reduce = g.func("splitk_reduce")?;
-    let shapes = [(6144usize, 1024usize), (2048, 1024), (1024, 2048), (3584, 1024), (1024, 3584), (4096, 1024), (512, 1024)];
+    let shapes = [(6144usize, 1024usize), (2048, 1024), (1024, 2048), (3584, 1024), (1024, 3584), (4096, 1024), (512, 1024), (32, 1024), (64, 2560)];
     let (mut bad, mut checks, mut faults, mut split_diff) = (0usize, 0usize, 0usize, 0usize);
     let mut rng = Rng(0x55_0002);
     for &(n, k) in &shapes {
@@ -668,29 +668,37 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
     Err("readback: three reads of one device buffer all differ".into())
 }
 
-/// chunk-test <model>: the prefill chunk must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
+/// chunk-test <model>: how a prompt is cut into prefill calls must not change the bits (issue #81). One engine, pinned to CHUNK_REF for loading. For a
 /// CHUNK_PROBE-token prompt, prompts 1 and 9 tokens longer (what is left after some chunks would run the kernels of very short calls, see
-/// chunk_end), a 1000-token prompt (a partial last chunk for most candidates) and long prompts of 8192 and 32773 tokens, every candidate's final
-/// logits must match CHUNK_REF's bit for bit, and so must those of a schedule that changes the chunk on the way. Fails with the list of
-/// candidates that differ.
+/// chunk_end), a 1000-token prompt (a partial last chunk for most sizes) and long prompts of 8192 and 32773 tokens, the final logits of every chunk
+/// (the longest prompt: from 512 tokens on) must match CHUNK_REF's bit for bit, and so must those of a cut that uses every size in turn. Fails with
+/// the list of chunks that differ.
 pub fn chunk_test(dir: &std::path::Path) -> R {
     let mut e = Engine::load(dir, Some(32_773), Some(CHUNK_REF))?;
     let mut bad = Vec::new();
     for n in [CHUNK_PROBE, CHUNK_PROBE + 1, CHUNK_PROBE + 9, 1000, 8192, 32_773] {
         let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        e.reset()?;
-        e.prefill(&toks, Some(CHUNK_REF))?;
-        let reference: Vec<u32> = e.read_logits()?.iter().map(|x| x.to_bits()).collect();
-        e.core.chunks = vec![(0, 1024), (1024, 640), (2000, 896), (16_384, 960)];
-        for c in CHUNK_CANDIDATES.iter().copied().map(Some).chain([None]) {
+        let mut run = |ends: &[usize]| -> R<Vec<u32>> {
             e.reset()?;
-            e.prefill(&toks, c)?;
-            let same = e.read_logits()?.iter().map(|x| x.to_bits()).eq(reference.iter().copied());
-            let name = c.map_or("mixed".to_string(), |c| c.to_string());
+            e.prefill_calls(&toks, ends)?;
+            Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
+        };
+        let ends = |chunk: &dyn Fn(usize) -> usize| -> Vec<usize> {
+            let (mut v, mut pos) = (Vec::new(), 0);
+            while pos < n { pos = crate::model::chunk_end(pos, n, chunk(v.len())); v.push(pos); }
+            v
+        };
+        let reference = run(&ends(&|_| CHUNK_REF))?;
+        let sizes = TMAX / CHUNK_STEP;
+        let first = if n > 8192 { CHUNK_REF } else { CHUNK_STEP };
+        let cuts = (first..=TMAX).step_by(CHUNK_STEP).map(|c| (c.to_string(), ends(&|_| c)))
+            .chain([("mixed".to_string(), ends(&|i| CHUNK_STEP * (i * 7 % sizes + 1)))]);
+        for (name, cut) in cuts {
+            let same = run(&cut)? == reference;
             println!("chunk {name:>5} on {n:>5} tokens: last-token logits {} the chunk {CHUNK_REF} bits", if same { "match" } else { "DIFFER from" });
             if !same { bad.push(format!("chunk {name} on {n} tokens")); }
         }
     }
-    if bad.is_empty() { println!("PASS chunk invariance: every candidate reproduces the chunk {CHUNK_REF} bits"); return Ok(()); }
+    if bad.is_empty() { println!("PASS chunk invariance: every chunk reproduces the chunk {CHUNK_REF} bits"); return Ok(()); }
     Err(format!("FAIL chunk invariance: {}", bad.join(", ")).into())
 }

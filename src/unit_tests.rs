@@ -1,7 +1,7 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
-use crate::model::{chunk_end, chunk_schedule, m_bucket, pick_ctx, tc_ref_index, ChunkRec, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TUNE_BUCKETS};
+use crate::model::{chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
@@ -108,18 +108,50 @@ fn m_buckets_cover_every_prompt_length() {
     assert_eq!(m_bucket(TMAX + 1), TMAX, "longer prompts run in TMAX chunks");
 }
 
+/// Calls of every size: 8 ms fixed, 0.08 ms per token and `extra` for sizes that fill the card badly.
+fn calls(extra: impl Fn(usize) -> f64, ms_per_ki: impl Fn(usize) -> f64) -> Vec<CallRec> {
+    (1..=TMAX / CHUNK_STEP).map(|i| i * CHUNK_STEP).map(|t| CallRec { tokens: t, ms: 8.0 + 0.08 * t as f64 + extra(t), ms_per_ki: ms_per_ki(t) }).collect()
+}
+
+/// Sizes of the calls that plan_calls cuts a prompt into.
+fn cut(len: usize, c: &[CallRec]) -> Vec<usize> {
+    let mut pos = 0;
+    plan_calls(len, c).into_iter().map(|e| { let n = e - pos; pos = e; n }).collect()
+}
+
 #[test]
-fn chunk_schedule_follows_the_cost_at_each_depth() {
-    let c = |chunk, ms, us_per_ki, same| ChunkRec { chunk, ms, same, us_per_ki };
-    // 1024 wins the probe, 896 costs less per key: from about 25K tokens on it is 2% cheaper in total
-    let deep = [c(512, 330.0, 2.3, true), c(896, 302.0, 2.0, true), c(1024, 300.0, 2.2, true)];
-    let s = chunk_schedule(&deep, 262_144);
-    assert_eq!((s.len(), s[0], s[1].1), (2, (0, 1024), 896), "{s:?}");
-    assert!((16_384..40_000).contains(&s[1].0), "{s:?}");
-    assert_eq!(chunk_schedule(&deep, 2048), [(0, 1024)], "a short context never gets deep enough");
-    // differences under the margin keep the reference chunk; a candidate with other bits is never used
-    assert_eq!(chunk_schedule(&[c(512, 300.0, 2.0, true), c(1024, 297.0, 1.99, true)], 262_144), [(0, 512)]);
-    assert_eq!(chunk_schedule(&[c(512, 300.0, 2.0, true), c(1024, 100.0, 0.1, false)], 262_144), [(0, 512)]);
+fn a_prompt_is_cut_into_the_fastest_calls() {
+    // 640 is the fastest size per token, 1024 the next (as on the RTX 3050)
+    let c = calls(|t| if t % 640 == 0 { 0.0 } else { 6.0 }, |_| 0.0);
+    assert_eq!(cut(1024, &c), [1024], "one call beats 640 + 384");
+    assert_eq!(cut(6400, &c), [640; 10]);
+    let long = cut(262_144, &c);
+    assert!(long.iter().filter(|&&n| n == 640).count() > 400, "{} calls", long.len());
+    // deeper in the prompt the size with the cheaper attention takes over
+    let c = calls(|_| 0.0, |t| if t == 896 { 0.5 } else { 0.001 * t as f64 });
+    let deep = cut(200_000, &c);
+    assert_eq!((deep[0], deep[deep.len() - 2]), (1024, 896), "{deep:?}");
+}
+
+#[test]
+fn a_cut_covers_the_prompt_and_is_the_cheapest() {
+    let c = calls(|t| (t * 37 % 11) as f64, |t| (t * 13 % 7) as f64 * 0.1);
+    let cost = |sizes: &[usize]| {
+        let mut pos = 0;
+        sizes.iter().map(|&n| { let r = c.iter().find(|r| r.tokens >= n).unwrap(); let t = r.ms + r.ms_per_ki * pos as f64 / 1024.0; pos += n; t }).sum::<f64>()
+    };
+    for len in (1..2200).chain([32_773, 262_081, 262_144]) {
+        let s = cut(len, &c);
+        assert_eq!(s.iter().sum::<usize>(), len);
+        let (last, rest) = s.split_last().unwrap();
+        assert!(rest.iter().all(|n| n % 64 == 0 && *n <= TMAX) && *last <= TMAX, "prompt {len}: {s:?}");
+        assert!(*last >= 64 || s.len() == 1, "prompt {len} ends in {last} tokens");
+        for chunk in (64..=TMAX).step_by(64) { // no fixed chunk is faster
+            let (mut pos, mut fixed) = (0, Vec::new());
+            while pos < len { let e = chunk_end(pos, len, chunk); fixed.push(e - pos); pos = e; }
+            assert!(cost(&s) <= cost(&fixed) + 1e-6, "prompt {len}: {s:?} against chunks of {chunk}");
+        }
+    }
 }
 
 #[test]
