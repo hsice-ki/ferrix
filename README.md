@@ -3,31 +3,31 @@
 An LLM inference engine written in Rust and CUDA, with no Python in the engine. NVIDIA GPUs only, CUDA 12.x.
 Ferrix measures your GPU when a model loads and picks its kernel variants (GEMM tiles, DeltaNet scan slicing, decode GEMV) from those measurements instead of from hard-coded values for one card.
 
-Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. Weights are bf16; the residual stream and the final logits run in fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0089 for the 0.8B, 0.0100 for the 2B and 0.0069 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
+Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
 
 ## Speed
 
-Tokens per second at batch 1 with bf16 weights, and in brackets the difference to llama.cpp b13562 (unmodified, the same weights as a bf16 GGUF, flash attention on, its best ubatch) on the same card. Measured with the code of [#100](https://github.com/hsice-ki/ferrix/pull/100); method and history are in [docs/PERF_LOG.md](docs/PERF_LOG.md).
+Tokens per second at batch 1 with bf16 weights, and in brackets the difference to llama.cpp b13562 (unmodified, the same weights as a bf16 GGUF, flash attention on, its best ubatch) on the same card. Measured with the code of [#102](https://github.com/hsice-ki/ferrix/pull/102); method and history are in [docs/PERF_LOG.md](docs/PERF_LOG.md).
 
-| Prefill, prompt tokens | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 |
-|---|---|---|---|---|
-| 64 | 6,916 (+17%) | 5,218 (+38%) | 3,495 (+6%) | 2,665 (+17%) |
-| 512 | 13,897 (+57%) | 10,104 (+53%) | 6,472 (+29%) | 4,804 (+33%) |
-| 4,096 | 15,006 (+38%) | 10,900 (+34%) | 6,988 (+16%) | 5,316 (+23%) |
-| 16,384 | 13,404 (+30%) | 9,722 (+29%) | 6,545 (+12%) | 5,033 (+21%) |
-| 32,768 | 11,599 (+31%) | 8,478 (+28%) | 6,306 (+19%) | 4,682 (+21%) |
-| 65,536 | 9,128 (+33%) | 6,748 (+29%) | 5,473 (+21%) | 4,108 (+22%) |
-| 131,072 | 6,382 (+33%) | 4,728 (+29%) | 4,350 (+27%) | 3,254 (+24%) |
-| 262,016 | 3,939 (+37%) | 2,982 (+30%) | 3,065 (+38%) | 2,326 (llama.cpp does not fit) |
+| Prefill, prompt tokens | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
+|---|---|---|---|---|---|
+| 64 | 7,502 (+27%) | 5,490 (+45%) | 3,874 (+18%) | 2,761 (+21%) | 1,862 (+15%) |
+| 512 | 16,504 (+86%) | 12,080 (+83%) | 8,029 (+60%) | 6,090 (+69%) | 3,456 (+41%) |
+| 4,096 | 17,534 (+61%) | 12,460 (+53%) | 8,896 (+47%) | 6,444 (+49%) | 3,500 (+33%) |
+| 16,384 | 15,256 (+48%) | 10,879 (+44%) | 8,375 (+44%) | 6,011 (+44%) | 3,194 (+29%) |
+| 32,768 | 13,008 (+47%) | 9,360 (+42%) | 7,615 (+44%) | 5,454 (+40%) | 2,898 (+28%) |
+| 65,536 | 9,912 (+44%) | 7,254 (+39%) | 6,440 (+43%) | 4,674 (+39%) | 2,408 (+27%) |
+| 131,072 | 6,746 (+41%) | 4,982 (+36%) | 4,921 (+44%) | 3,614 (+37%) | does not fit |
+| 262,016 | 4,082 (+41%) | 3,049 (+33%) | 3,332 (+50%) | 2,482 (llama.cpp does not fit) | does not fit |
 
-| Decode, tokens in front | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 |
-|---|---|---|---|---|
-| 0 | 191.1 (+28%) | 125.4 (+17%) | 83.4 (+1%) | 53.5 (+2%) |
-| 4,096 | 184.0 (+27%) | 121.7 (+17%) | 81.8 (+1%) | 52.8 (+2%) |
-| 65,536 | 128.0 (+17%) | 82.9 (+11%) | 68.6 (+1%) | 43.8 (+1%) |
-| 262,016 | 64.8 (+11%) | 41.7 (+6%) | 45.2 (+2%) | 28.8 (llama.cpp does not fit) |
+| Decode, tokens in front | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
+|---|---|---|---|---|---|
+| 0 | 192.1 (+28.4%) | 125.7 (+17.5%) | 83.5 (+1.5%) | 53.4 (+1.3%) | 38.2 (-0.4%) |
+| 4,096 | 185.6 (+27.9%) | 122.0 (+17.0%) | 82.5 (+1.8%) | 52.7 (+1.3%) | 37.6 (-0.5%) |
+| 65,536 | 128.8 (+18.2%) | 83.5 (+11.3%) | 68.7 (+1.3%) | 44.1 (+1.5%) | 30.7 (-0.2%) |
+| 262,016 | 65.1 (+11.0%) | 41.8 (+5.9%) | 45.2 (+2.4%) | 28.9 (llama.cpp does not fit) | does not fit |
 
-The first launch of a model on a card times the kernels (31 s for the 0.8B and 57 s for the 2B on the RTX 3050; 23 s, 42 s and, for the 4B, 100 s on the RTX 3060); later launches replay the result.
+The first launch of a model on a card times the kernels (31 s for the 0.8B and 51 s for the 2B on the RTX 3050; 23 s, 38 s and, for the 4B, 88 s on the RTX 3060); later launches replay the result.
 
 ## Requirements
 

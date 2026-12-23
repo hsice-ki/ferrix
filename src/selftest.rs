@@ -6,6 +6,7 @@ use crate::model::{Engine, CHUNK_CANDIDATES, CHUNK_PROBE, CHUNK_REF};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
 use crate::metrics;
+use crate::weights::{f16_bits, f16_value};
 use cudarc::driver::{sys::CUevent_flags, PushKernelArg};
 use serde_json::{json, Value};
 
@@ -20,22 +21,11 @@ impl Rng {
     fn f(&mut self) -> f32 { (self.next() >> 40) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0 }
     fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
 }
-fn to_bf16(x: f32) -> u16 {
-    let b = x.to_bits();
-    (b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16
-}
-fn from_bf16(u: u16) -> f64 { f32::from_bits((u as u32) << 16) as f64 }
-/// A bf16 value divided by `div` (a power of two) in fp16, as the KV cache holds K (div 1) and V (div 16). |x / div| must be under 32768.
-fn bf16_to_f16(u: u16, div: f64) -> u16 {
-    let x = (from_bf16(u) / div).abs();
-    let e = (x.log2().floor() as i32).max(-14); // 2^-14 is the smallest normal fp16 value; below it the step stays 2^-24
-    let steps = (x / 2f64.powi(e - 10)).round_ties_even() as u16; // 1024..2048 for a normal value
-    (u & 0x8000) | (((e + 14) as u16) << 10).wrapping_add(steps)
-}
 
 pub fn gemm_test(label: &str) -> R {
     let g = Gpu::select()?;
-    let (f32k, tck) = (g.func("gemm")?, g.func("gemm_tc")?);
+    let v = &crate::gpu::TC_VARIANTS[crate::model::tc_ref_index(1)];
+    let (f32k, tck, ws) = (g.func("gemm")?, g.func(v.name)?, g.stream.alloc_zeros::<f32>(1)?);
     let tc = g.tc_capable();
     println!("gpu {} | module {} | tensor-core path {}", g.info.name, g.module_kind, if tc { "ON" } else { "OFF (arch/module)" });
     let shapes: [(usize, usize, usize); 9] = [
@@ -47,14 +37,14 @@ pub fn gemm_test(label: &str) -> R {
     let mut all_pass = true;
     println!("{:<18} {:>10} {:>10} {:>10} | {:>9} {:>9} {:>7} | {:>9} {:>9}", "M,N,K", "relL2 fp32", "relL2 tc", "tc-vs-fp32", "fp32 ms", "tc ms", "speedup", "fp32 GF/s", "tc GF/s");
     for &(m, n, k) in &shapes {
-        let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
-        let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
+        let x: Vec<u16> = (0..m * k).map(|_| f16_bits(rng.f())).collect();
+        let w: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.f())).collect();
         let (dx, dw) = (g.stream.clone_htod(&x)?, g.stream.clone_htod(&w)?);
         let mut y1 = g.stream.alloc_zeros::<u16>(m * n)?;
         let mut y2 = g.stream.alloc_zeros::<u16>(m * n)?;
         let (mi, ni, ki) = (m as i32, n as i32, k as i32);
         let run32 = |y: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, f32k, (n.div_ceil(64), m.div_ceil(64)), 256, 0; &dx, &dw, y, &mi, &ni, &ki) };
-        let runtc = |y: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, tck, (n.div_ceil(64), m.div_ceil(64)), 128, 0; &dx, &dw, y, &mi, &ni, &ki) };
+        let runtc = |y: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, tck, (n.div_ceil(v.bn), m.div_ceil(v.bm)), v.threads(), v.smem(); &dx, &dw, y, &ws, &mi, &ni, &ki) };
         run32(&mut y1)?;
         if tc { runtc(&mut y2)?; }
         g.stream.synchronize()?;
@@ -65,13 +55,13 @@ pub fn gemm_test(label: &str) -> R {
         for _ in 0..512 { pts.push((rng.below(m), rng.below(n))); }
         let (mut e1, mut e2, mut nr) = (0f64, 0f64, 0f64);
         for &(r, c) in &pts {
-            let refv: f64 = (0..k).map(|i| from_bf16(x[r * k + i]) * from_bf16(w[c * k + i])).sum();
-            e1 += (from_bf16(h1[r * n + c]) - refv).powi(2);
-            e2 += (from_bf16(h2[r * n + c]) - refv).powi(2);
+            let refv: f64 = (0..k).map(|i| f16_value(x[r * k + i]) * f16_value(w[c * k + i])).sum();
+            e1 += (f16_value(h1[r * n + c]) - refv).powi(2);
+            e2 += (f16_value(h2[r * n + c]) - refv).powi(2);
             nr += refv * refv;
         }
         let (rel1, rel2) = ((e1 / nr).sqrt(), (e2 / nr).sqrt());
-        let maxdiff = if tc { h1.iter().zip(&h2).map(|(a, b)| (from_bf16(*a) - from_bf16(*b)).abs()).fold(0.0, f64::max) } else { 0.0 };
+        let maxdiff = if tc { h1.iter().zip(&h2).map(|(a, b)| (f16_value(*a) - f16_value(*b)).abs()).fold(0.0, f64::max) } else { 0.0 };
         let scale = (nr / pts.len() as f64).sqrt();
         // time: warm-up then 20 launches between one event pair
         let time = |f: &dyn Fn(&mut cudarc::driver::CudaSlice<u16>) -> R, y: &mut cudarc::driver::CudaSlice<u16>| -> R<f64> {
@@ -85,8 +75,7 @@ pub fn gemm_test(label: &str) -> R {
         let t1 = time(&run32, &mut y1)?;
         let t2 = if tc { time(&runtc, &mut y2)? } else { f64::NAN };
         let fl = 2.0 * (m * n * k) as f64;
-        // pass: tensor-core error must be about the fp32 kernel's error (both are bf16-output limited), and finite
-        let pass = !tc || (rel2.is_finite() && rel2 <= rel1 * 1.5 + 1e-4);
+        let pass = !tc || rel2 <= 0.0007; // sums of 64 products in fp16 cost 0.0005, rounding the output to fp16 0.0002 (a NaN fails too)
         all_pass &= pass;
         println!("{:<18} {:>10.5} {:>10.5} {:>10.5} | {:>9.4} {:>9.4} {:>6.1}x | {:>9.0} {:>9.0} {}", format!("{m},{n},{k}"), rel1, rel2, maxdiff / scale.max(1e-30), t1, t2, t1 / t2, fl / t1 / 1e6, fl / t2 / 1e6, if pass { "" } else { "FAIL" });
         rows.push(json!({"m": m, "n": n, "k": k, "fp32": {"rel_l2": rel1, "ms": t1, "gflop_s": fl / t1 / 1e6},
@@ -118,15 +107,15 @@ fn ref_deltanet(qkv: &[u16], a: &[u16], bt: &[u16], a_log: &[f32], dt: &[f32], t
         let s = &mut sall[hh * 128 * 128..(hh + 1) * 128 * 128];
         for tt in 0..t {
             let r = &qkv[tt * rowlen..(tt + 1) * rowlen];
-            let q: Vec<f64> = (0..128).map(|d| from_bf16(r[kh * 128 + d])).collect();
-            let k: Vec<f64> = (0..128).map(|d| from_bf16(r[hk * 128 + kh * 128 + d])).collect();
-            let v: Vec<f64> = (0..128).map(|d| from_bf16(r[2 * hk * 128 + hh * 128 + d])).collect();
+            let q: Vec<f64> = (0..128).map(|d| f16_value(r[kh * 128 + d])).collect();
+            let k: Vec<f64> = (0..128).map(|d| f16_value(r[hk * 128 + kh * 128 + d])).collect();
+            let v: Vec<f64> = (0..128).map(|d| f16_value(r[2 * hk * 128 + hh * 128 + d])).collect();
             let qs = 1.0 / (q.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt() / (128f64).sqrt();
             let ks = 1.0 / (k.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
-            let x = from_bf16(a[tt * h + hh]) + dt[hh] as f64;
+            let x = f16_value(a[tt * h + hh]) + dt[hh] as f64;
             let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
             let decay = (-(a_log[hh] as f64).exp() * sp).exp();
-            let beta = from_bf16(to_bf16((1.0 / (1.0 + (-from_bf16(bt[tt * h + hh])).exp())) as f32));
+            let beta = 1.0 / (1.0 + (-f16_value(bt[tt * h + hh])).exp());
             for x in s.iter_mut() { *x *= decay; }
             for c in 0..128 {
                 let kv: f64 = (0..128).map(|i| s[i * 128 + c] * k[i] * ks).sum();
@@ -154,9 +143,9 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
     let mut pass_all = true;
     println!("{:<12} {:>12} {:>12} | {:>11} {:>11} | {:>9} {:>9} {:>7}", "T (split)", "out chunk", "out recur", "state chunk", "state recur", "chunk ms", "recur ms", "speedup");
     for &(t, split) in &cases {
-        let qkv: Vec<u16> = (0..t * rowlen).map(|_| to_bf16(gauss(&mut rng))).collect();
-        let a: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
-        let bt: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let qkv: Vec<u16> = (0..t * rowlen).map(|_| f16_bits(gauss(&mut rng))).collect();
+        let a: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng) * 2.0)).collect();
+        let bt: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng))).collect();
         let (dqkv, da, db) = (g.stream.clone_htod(&qkv)?, g.stream.clone_htod(&a)?, g.stream.clone_htod(&bt)?);
         let mk = |n: usize| g.stream.alloc_zeros::<f32>(n);
         let (mut dq, mut dk, mut dv, mut du, mut dw) = (mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?);
@@ -186,7 +175,7 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
         let (ro, rs) = ref_deltanet(&qkv, &a, &bt, &a_log, &dt, t, h, hk);
         let rel = |x: f64, y: f64, acc: &mut (f64, f64)| { acc.0 += (x - y).powi(2); acc.1 += y * y; };
         let (mut oc, mut or_, mut s_c, mut s_r) = ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0));
-        for i in 0..ro.len() { rel(from_bf16(hc[i]), ro[i], &mut oc); rel(from_bf16(hr[i]), ro[i], &mut or_); }
+        for i in 0..ro.len() { rel(f16_value(hc[i]), ro[i], &mut oc); rel(f16_value(hr[i]), ro[i], &mut or_); }
         for i in 0..rs.len() { rel(sc[i] as f64, rs[i], &mut s_c); rel(sr[i] as f64, rs[i], &mut s_r); }
         let f = |a: (f64, f64)| (a.0 / a.1.max(1e-30)).sqrt();
         let (e_oc, e_or, e_sc, e_sr) = (f(oc), f(or_), f(s_c), f(s_r));
@@ -214,7 +203,7 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
         let t_chunk = time_ev(&mut || launch!(g, chunk, (h, n.div_ceil(64)), 128, 0; &dq, &dk, &dv, &dg, &dbeta, &mut du, &mut dw, &mut daq, &mut dcum, &mut dcl, &ni, &hi))?;
         let t_scan = time_ev(&mut || launch!(g, scan, (h, 4), 128, 0; &dq, &dk, &du, &dw, &daq, &dcum, &dcl, &mut s_chunk, &mut o_chunk, &ni, &hi))?;
         let t_r = time_ev(&mut || launch!(g, rec, (h, 4), 32, 0; &dqkv, &da, &db, &d_alog, &d_dt, &mut s_rec, &mut o_rec, &ni, &hi, &hki))?;
-        // pass: chunked is as close to the f64 reference as the recurrent kernel (both are bf16-output limited), finite
+        // pass: chunked is as close to the f64 reference as the recurrent kernel (both are limited by the fp16 output), finite
         let pass = e_oc.is_finite() && e_oc <= e_or * 1.5 + 1e-4 && e_sc <= e_sr * 3.0 + 1e-5;
         pass_all &= pass;
         let name = if split == 0 { format!("{t}") } else { format!("{t} ({split})") };
@@ -225,9 +214,9 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
     // every dn_scan slicing must give bit-identical output and state to the 4-slice kernel (columns are independent)
     {
         let t = 333usize;
-        let qkv: Vec<u16> = (0..t * rowlen).map(|_| to_bf16(gauss(&mut rng))).collect();
-        let a: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
-        let bt: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let qkv: Vec<u16> = (0..t * rowlen).map(|_| f16_bits(gauss(&mut rng))).collect();
+        let a: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng) * 2.0)).collect();
+        let bt: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng))).collect();
         let (dqkv, da, db) = (g.stream.clone_htod(&qkv)?, g.stream.clone_htod(&a)?, g.stream.clone_htod(&bt)?);
         let mk = |n: usize| g.stream.alloc_zeros::<f32>(n);
         let (mut dq, mut dk, mut dv, mut du, mut dw) = (mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?, mk(h * t * 128)?);
@@ -262,11 +251,11 @@ fn deltanet_case(g: &Gpu, mut rng: Rng, h: usize, hk: usize, rows: &mut Vec<Valu
     // fused conv+prep must be bit-identical to conv_silu followed by dn_prep_qkv, with a nonzero conv state
     {
         let (t, cdim) = (200usize, rowlen);
-        let raw: Vec<u16> = (0..t * cdim).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
-        let stv: Vec<u16> = (0..cdim * 3).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
+        let raw: Vec<u16> = (0..t * cdim).map(|_| f16_bits(gauss(&mut rng) * 2.0)).collect();
+        let stv: Vec<u16> = (0..cdim * 3).map(|_| f16_bits(gauss(&mut rng) * 2.0)).collect();
         let cw: Vec<f32> = (0..cdim * 4).map(|_| gauss(&mut rng) * 0.5).collect();
-        let a: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng) * 2.0)).collect();
-        let bt: Vec<u16> = (0..t * h).map(|_| to_bf16(gauss(&mut rng))).collect();
+        let a: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng) * 2.0)).collect();
+        let bt: Vec<u16> = (0..t * h).map(|_| f16_bits(gauss(&mut rng))).collect();
         let (draw, dst, dcw, da, db) = (g.stream.clone_htod(&raw)?, g.stream.clone_htod(&stv)?, g.stream.clone_htod(&cw)?, g.stream.clone_htod(&a)?, g.stream.clone_htod(&bt)?);
         let mk = |n: usize| g.stream.alloc_zeros::<f32>(n);
         let mut conv_out = g.stream.alloc_zeros::<u16>(t * cdim)?;
@@ -315,8 +304,8 @@ pub fn attn_test(label: &str) -> R {
     if !g.tc_capable() { println!("tensor-core path not available on this GPU/module: nothing to test"); return Ok(()); }
     let (simple, fa) = (g.func("attn")?, g.func("attn_fa")?);
     fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
-    // the device cache is fp16 (V / 16); the f64 reference uses the bf16 values it was made from
-    let cache = |v: &[u16], div: f64| -> Vec<u16> { v.iter().map(|&u| bf16_to_f16(u, div)).collect() };
+    // the device cache holds V / 16; the f64 reference uses V itself
+    let cache = |v: &[u16], div: f64| -> Vec<u16> { v.iter().map(|&u| f16_bits((f16_value(u) / div) as f32)).collect() };
     let (heads, kvh) = (8usize, 2usize);
     let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
     // the last four: short tails (t < 16), then the same past the simple kernel's reach (#31)
@@ -330,13 +319,13 @@ pub fn attn_test(label: &str) -> R {
     for &(t, pos0, peaked) in &cases {
         let ctx = pos0 + t;
         let (maxlen, has_simple) = (ctx.next_multiple_of(1024), ctx <= SIMPLE_KEYS);
-        let mut q: Vec<u16> = (0..t * heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-        let kc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-        let vc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| to_bf16(gauss(&mut rng) * if peaked { 0.01 } else { 1.0 })).collect();
+        let mut q: Vec<u16> = (0..t * heads * 256).map(|_| f16_bits(gauss(&mut rng))).collect();
+        let kc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| f16_bits(gauss(&mut rng))).collect();
+        let vc: Vec<u16> = (0..kvh * maxlen * 256).map(|_| f16_bits(gauss(&mut rng) * if peaked { 0.01 } else { 1.0 })).collect();
         if peaked { // every query leans towards key 5 of its KV head
             for (i, x) in q.iter_mut().enumerate() {
                 let kvhh = (i / 256) % heads / (heads / kvh);
-                *x = to_bf16((from_bf16(*x) + 0.7 * from_bf16(kc[(kvhh * maxlen + 5) * 256 + i % 256])) as f32);
+                *x = f16_bits((f16_value(*x) + 0.7 * f16_value(kc[(kvhh * maxlen + 5) * 256 + i % 256])) as f32);
             }
         }
         let (dq, dk, dv) = (g.stream.clone_htod(&q)?, g.stream.clone_htod(&cache(&kc, 1.0))?, g.stream.clone_htod(&cache(&vc, 16.0))?);
@@ -355,15 +344,15 @@ pub fn attn_test(label: &str) -> R {
         for &(tt, hh) in &pts {
             let kvhh = hh / (heads / kvh);
             let pos = pos0 + tt;
-            let qrow: Vec<f64> = (0..256).map(|d| from_bf16(q[(tt * heads + hh) * 256 + d])).collect();
-            let sc: Vec<f64> = (0..=pos).map(|j| (0..256).map(|d| qrow[d] * from_bf16(kc[(kvhh * maxlen + j) * 256 + d])).sum::<f64>() * scale as f64).collect();
+            let qrow: Vec<f64> = (0..256).map(|d| f16_value(q[(tt * heads + hh) * 256 + d])).collect();
+            let sc: Vec<f64> = (0..=pos).map(|j| (0..256).map(|d| qrow[d] * f16_value(kc[(kvhh * maxlen + j) * 256 + d])).sum::<f64>() * scale as f64).collect();
             let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
             let ex: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
             let z: f64 = ex.iter().sum();
             for d in 0..256 {
-                let r: f64 = (0..=pos).map(|j| ex[j] * from_bf16(vc[(kvhh * maxlen + j) * 256 + d])).sum::<f64>() / z;
-                e1 += (from_bf16(h_fa[(tt * heads + hh) * 256 + d]) - r).powi(2);
-                e2 += (from_bf16(h_si[(tt * heads + hh) * 256 + d]) - r).powi(2);
+                let r: f64 = (0..=pos).map(|j| ex[j] * f16_value(vc[(kvhh * maxlen + j) * 256 + d])).sum::<f64>() / z;
+                e1 += (f16_value(h_fa[(tt * heads + hh) * 256 + d]) - r).powi(2);
+                e2 += (f16_value(h_si[(tt * heads + hh) * 256 + d]) - r).powi(2);
                 nr += r * r;
             }
         }
@@ -378,7 +367,7 @@ pub fn attn_test(label: &str) -> R {
         };
         let (t_fa, t_si) = (time(&run_fa, &mut o_fa)?, if has_simple { time(&run_si, &mut o_si)? } else { f64::NAN });
         let fl = (4 * heads * 256) as f64 * (t * ctx) as f64 - (4 * heads * 256) as f64 * (t * (t - 1) / 2) as f64; // causal pairs
-        let pass = rel_fa <= 0.0022; // rounding the output to bf16 alone costs 0.0017 (a NaN fails too)
+        let pass = rel_fa <= 0.0009; // the fp16 sums cost up to 0.0007, rounding the output 0.0002 (a NaN fails too)
         pass_all &= pass;
         println!("{:<12} {:>11.5} {:>11.5} | {:>9.4} {:>9.4} {:>6.1}x | {:>9.0} {:>9.0} {}", format!("{t} ({pos0}){}", if peaked { "p" } else { "" }), rel_fa, rel_si, t_fa, t_si, t_si / t_fa, fl / t_fa / 1e6, fl / t_si / 1e6, if pass { "" } else { "FAIL" });
         rows.push(json!({"tokens": t, "pos0": pos0, "peaked": peaked, "rel_l2": {"fa": rel_fa, "simple": rel_si}, "ms": {"fa": t_fa, "simple": t_si}, "sampled_rows": pts.len(), "pass": pass}));
@@ -387,9 +376,9 @@ pub fn attn_test(label: &str) -> R {
     let (dec_part, dec_merge) = (g.func("attn_dec_part")?, g.func("attn_dec_merge")?);
     let maxd = 65_600usize;
     simple.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (4 * SIMPLE_KEYS) as i32)?;
-    let qd: Vec<u16> = (0..heads * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-    let kcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
-    let vcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| to_bf16(gauss(&mut rng))).collect();
+    let qd: Vec<u16> = (0..heads * 256).map(|_| f16_bits(gauss(&mut rng))).collect();
+    let kcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| f16_bits(gauss(&mut rng))).collect();
+    let vcd: Vec<u16> = (0..kvh * maxd * 256).map(|_| f16_bits(gauss(&mut rng))).collect();
     let (dq, dk, dv) = (g.stream.clone_htod(&qd)?, g.stream.clone_htod(&cache(&kcd, 1.0))?, g.stream.clone_htod(&cache(&vcd, 16.0))?);
     let mut o_new = g.stream.alloc_zeros::<u16>(heads * 256)?;
     let mut o_si = g.stream.alloc_zeros::<u16>(heads * 256)?;
@@ -411,15 +400,15 @@ pub fn attn_test(label: &str) -> R {
         let (mut e_new, mut e_si, mut nr) = (0f64, 0f64, 0f64);
         for hh in 0..heads {
             let kvhh = hh / (heads / kvh);
-            let qrow: Vec<f64> = (0..256).map(|d| from_bf16(qd[hh * 256 + d])).collect();
-            let sc: Vec<f64> = (0..ctx).map(|j| (0..256).map(|d| qrow[d] * from_bf16(kcd[(kvhh * maxd + j) * 256 + d])).sum::<f64>() * scale as f64).collect();
+            let qrow: Vec<f64> = (0..256).map(|d| f16_value(qd[hh * 256 + d])).collect();
+            let sc: Vec<f64> = (0..ctx).map(|j| (0..256).map(|d| qrow[d] * f16_value(kcd[(kvhh * maxd + j) * 256 + d])).sum::<f64>() * scale as f64).collect();
             let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
             let ex: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
             let z: f64 = ex.iter().sum();
             for d in 0..256 {
-                let r: f64 = (0..ctx).map(|j| ex[j] * from_bf16(vcd[(kvhh * maxd + j) * 256 + d])).sum::<f64>() / z;
-                e_new += (from_bf16(h_new[hh * 256 + d]) - r).powi(2);
-                e_si += (from_bf16(h_si[hh * 256 + d]) - r).powi(2);
+                let r: f64 = (0..ctx).map(|j| ex[j] * f16_value(vcd[(kvhh * maxd + j) * 256 + d])).sum::<f64>() / z;
+                e_new += (f16_value(h_new[hh * 256 + d]) - r).powi(2);
+                e_si += (f16_value(h_si[hh * 256 + d]) - r).powi(2);
                 nr += r * r;
             }
         }
@@ -463,13 +452,13 @@ pub fn gemm_tune(label: &str, ms: &[usize], shapes: &[(String, usize, usize)]) -
     for (op, n, k) in &ops {
         let (n, k) = (*n, *k);
         for &m in ms {
-            let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
-            let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
+            let x: Vec<u16> = (0..m * k).map(|_| f16_bits(rng.f())).collect();
+            let w: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.f())).collect();
             let dx = g.stream.clone_htod(&x)?;
             let mut pts: Vec<(usize, usize)> = Vec::new();
             for r in [0, m - 1, m / 2] { for c in 0..96.min(n) { pts.push((r, c)); } }
             for _ in 0..256 { pts.push((rng.below(m), rng.below(n))); }
-            let refv: Vec<f64> = pts.iter().map(|&(r, c)| (0..k).map(|i| from_bf16(x[r * k + i]) * from_bf16(w[c * k + i])).sum()).collect();
+            let refv: Vec<f64> = pts.iter().map(|&(r, c)| (0..k).map(|i| f16_value(x[r * k + i]) * f16_value(w[c * k + i])).sum()).collect();
             let nr: f64 = refv.iter().map(|v| v * v).sum();
             let mut base_out: Option<Vec<u16>> = None;
             let mut res = Vec::new();
@@ -484,9 +473,9 @@ pub fn gemm_tune(label: &str, ms: &[usize], shapes: &[(String, usize, usize)]) -
                 if !run(&mut y)? { res.push(None); continue; }
                 g.stream.synchronize()?;
                 let h = g.stream.clone_dtoh(&y)?;
-                let e: f64 = pts.iter().zip(&refv).map(|(&(r, c), rv)| (from_bf16(h[r * n + c]) - rv).powi(2)).sum();
+                let e: f64 = pts.iter().zip(&refv).map(|(&(r, c), rv)| (f16_value(h[r * n + c]) - rv).powi(2)).sum();
                 let rel = (e / nr).sqrt();
-                let diff = match &base_out { None => 0.0, Some(b) => b.iter().zip(&h).map(|(a, c)| (from_bf16(*a) - from_bf16(*c)).abs()).fold(0.0, f64::max) };
+                let diff = match &base_out { None => 0.0, Some(b) => b.iter().zip(&h).map(|(a, c)| (f16_value(*a) - f16_value(*c)).abs()).fold(0.0, f64::max) };
                 if base_out.is_none() { base_out = Some(h); }
                 for _ in 0..30 { run(&mut y)?; }
                 let a = g.stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -559,8 +548,8 @@ pub fn gemv_var_test(reps: usize) -> R {
     let mut bad = 0usize;
     for &(n, k) in &shapes {
         let mut rng = Rng(0x52_0001 ^ ((n as u64) << 20) ^ k as u64);
-        let x: Vec<u16> = (0..k).map(|_| to_bf16(rng.f())).collect();
-        let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f() * 0.05)).collect();
+        let x: Vec<u16> = (0..k).map(|_| f16_bits(rng.f())).collect();
+        let w: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.f() * 0.05)).collect();
         let dx = g.stream.clone_htod(&x)?;
         let dw = g.stream.clone_htod(&w)?;
         let (ni, ki) = (n as i32, k as i32);
@@ -586,7 +575,7 @@ pub fn gemv_var_test(reps: usize) -> R {
         }
         // the decode MLP kernel (gate + up + SwiGLU in one launch) against gemv(gate), gemv(up), swiglu
         if let Some(name) = [(4usize, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().find(|(kc, _)| k == kc * 256 && n < 20000).map(|p| p.1) {
-            let wu: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f() * 0.05)).collect();
+            let wu: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.f() * 0.05)).collect();
             let dwu = g.stream.clone_htod(&wu)?;
             let (mut yg, mut yu, mut ya) = (g.stream.alloc_zeros::<u16>(n)?, g.stream.alloc_zeros::<u16>(n)?, g.stream.alloc_zeros::<u16>(n)?);
             launch!(g, refv, (n.div_ceil(8), 1), 256, k * 4; &dx, &dw, &mut yg, &ni, &ki)?;
@@ -618,8 +607,8 @@ pub fn gemm_var_test() -> R {
     let (mut bad, mut checks, mut faults, mut split_diff) = (0usize, 0usize, 0usize, 0usize);
     let mut rng = Rng(0x55_0002);
     for &(n, k) in &shapes {
-        let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| to_bf16(rng.f())).collect();
-        let wb: Vec<u8> = (0..n * k).flat_map(|_| to_bf16(rng.f() * 0.05).to_le_bytes()).collect();
+        let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| f16_bits(rng.f())).collect();
+        let wb: Vec<u8> = (0..n * k).flat_map(|_| f16_bits(rng.f() * 0.05).to_le_bytes()).collect();
         let dx = g.stream.clone_htod(&x)?;
         let dw = g.stream.clone_htod(&wb)?;
         let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;

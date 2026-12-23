@@ -18,7 +18,7 @@ Shapes the tuner does not cover (N < 256, e.g. the 16- and 512-wide projections)
 
 ## The candidates
 
-20 variants defined by one template in `kernels/ferrix.cu` (`gemm_tc_t`) and listed in `TC_VARIANTS` in `src/gpu.rs`: block tile BM x BN x BK, number of cp.async stages, warp layout, and a split-K factor (12 plain tiles and 8 split-K variants with 2-4 splits; split-K writes fp32 partials to a workspace and `splitk_reduce` adds them in fixed order). A variant is skipped on a GPU whose opt-in shared memory is smaller than `stages * (BM + BN) * (BK + 8) * 2` bytes. To add a variant: add a `TC_VARIANT(...)` line in the .cu file and a matching entry in `TC_VARIANTS`; the tuner and `gemm-tune` pick it up.
+54 variants defined by one template in `kernels/ferrix.cu` (`gemm_tc_t`) and listed in `TC_VARIANTS` in `src/gpu.rs`: block tile BM x BN x BK, number of cp.async stages, warp layout, and a split-K factor (46 plain tiles and 8 split-K variants with 2-4 splits; split-K writes fp32 partials to a workspace and `splitk_reduce` adds them in fixed order). A variant is skipped on a GPU whose opt-in shared memory is smaller than `stages * (BM + BN) * (BK + 8) * 2` bytes. To add a variant: add a `TC_VARIANT(...)` line in the .cu file and a matching entry in `TC_VARIANTS`; the tuner and `gemm-tune` pick it up.
 
 ## Prefill chunk (issues #81, #31)
 
@@ -45,7 +45,7 @@ Chosen on 2026-12-22 for the 0.8B and 2B models, at every depth: 640 tokens on t
 |---|---|
 | stderr when the kernels are timed (first launch on a card) | `ferrix: prefill chunk 896 (probe 2048 tokens; 512: 149.83 ms, +2.43 us/token per 1024 of depth; 640: 144.83 ms, +1.95 us/token per 1024 of depth; ...)` and `ferrix: GEMM autotune picked 161 tile choices for 7 shapes in 22828 ms` |
 | `ferrix autotune <model>` | prints the whole table (shape, M bucket, chosen tile, TFLOP/s, the four fastest candidates) and records it in `results/autotune.jsonl`, keyed by `<GPU>-<model>` |
-| every `results/bench.jsonl` row | `gemm_tuning`: autotune time and, per shape and bucket, the chosen tile and the time of every candidate; `config.gemm` is `mma_bf16_autotuned` |
+| every `results/bench.jsonl` row | `gemm_tuning`: autotune time and, per shape and bucket, the chosen tile and the time of every candidate; `config.gemm` is `mma_fp16_autotuned` |
 | `scan_choices` in the same rows / `autotune` output | the dn_scan slicing per prompt-length bucket with every candidate's time |
 | `ferrix gemm-tune --m 64,128,300,512,1024` | offline sweep of all variants on the model's shapes at the M values given, with accuracy vs an f64 reference (`results/kernels.jsonl`) |
 | `ferrix bench <model> --prompt-tokens P --chunk N\|auto` | one model load and one row per run (`--label`), with 1 warm-up and `--reps` timed runs; run once per prompt length |
@@ -53,18 +53,19 @@ Chosen on 2026-12-22 for the 0.8B and 2B models, at every depth: 640 tokens on t
 
 Dev overrides for A-B-A and profiling runs (not user settings): `FERRIX_GEMM=tc64` pins the baseline tile and skips tuning, `FERRIX_GEMM=fp32` uses the CUDA-core kernel, `FERRIX_TUNE_FILE=results/autotune.jsonl` replays the last recorded table for this GPU instead of timing (use it under Nsight, which changes what the tuner would pick, FINDINGS F31).
 
-## Choices on the RTX 3060 (M = 512; `results/autotune.jsonl` has the rest)
+## Choices for the 0.8B at M = 1024 (fp16 GEMMs)
 
-| GEMM | N x K | tile | TFLOP/s |
-|---|---|---|---|
-| `lin.in_qkv` | 6144 x 1024 | 128x64x32_s3 | 22.1 |
-| MLP gate / up | 3584 x 1024 | 128x64x32_s3 | 22.4 |
-| `attn.q_proj` | 4096 x 1024 | 128x64x32_s3 | 20.9 |
-| `lin.in_z` | 2048 x 1024 | 64x64x32_s3 | 18.9 |
-| MLP down | 1024 x 3584 | 64x64x32_s4 | 18.1 |
-| `lin.out_proj` / `attn.o_proj` | 1024 x 2048 | 64x64x32_s4 | 17.8 |
+| GEMM | N x K | RTX 3050 | TFLOP/s | RTX 3060 | TFLOP/s |
+|---|---|---|---|---|---|
+| `lin.out_proj` / `attn.o_proj` | 1024 x 2048 | 128x128x32_s2w4 | 21.6 | 128x192x64_s2w16 | 25.1 |
+| MLP down | 1024 x 3584 | 128x128x32_s2w4 | 22.2 | 128x192x64_s2w16 | 26.3 |
+| `lin.in_z` | 2048 x 1024 | 128x128x32_s2w4 | 20.6 | 128x128x32_s2w4 | 28.5 |
+| MLP gate / up, unfused | 3584 x 1024 | 128x128x32_s2w4 | 21.5 | 128x128x32_s2w4 | 33.2 |
+| `attn.q_proj` | 4096 x 1024 | 128x128x32_s2w4 | 21.0 | 128x128x32_s2w4 | 30.5 |
+| `lin.in_qkv` | 6144 x 1024 | 128x128x32_s2w4 | 20.8 | 128x192x64_s2w16 | 28.7 |
+| MLP gate + up, fused | 3584 x 1024, twice | 128x96x64_s2w12 | - | 128x96x64_s2w12 | - |
 
-At M = 128 the MLP-down shape picks a 3-way split-K variant (9% faster than the best plain tile there). The narrow GEMMs are L2-bandwidth bound (FINDINGS F25, `PROFILES.md`).
+The tune table of a card (`~/.cache/ferrix/tune`) holds the choice and every time for all buckets.
 
 ## Limits and open questions
 
