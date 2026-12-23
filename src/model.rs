@@ -1252,10 +1252,10 @@ impl Engine {
         }
         if logits {
             c.rmsnorm_f("norm.final", &b.h.slice((t - 1) * hd..t * hd), &mut b.last_n, &c.final_norm, 1, hd)?;
-            // fp32 logits (not rounded to bf16): the tied embedding read once, one warp per vocab row.
+            // fp32 logits (not rounded): the tied embedding read once, one warp per vocab row.
             let (nv, kv) = (c.cfg.vocab as i32, c.embed.k as i32);
             c.prof.timed(&c.gpu, "lm_head", (c.embed.n * c.embed.k * 2) as u64, (2 * c.embed.n * c.embed.k) as u64, || {
-                // same autotuned variant as the bf16 GEMV would use for this shape, fp32 output (index 0 = reference kernel)
+                // same autotuned variant as the GEMV would use for this shape, fp32 output (index 0 = reference kernel)
                 let vi = c.gemv_pick.get(&(c.embed.n, c.embed.k)).copied().unwrap_or(0);
                 let (_, warps, rpw, _) = GEMV_VARIANTS[vi];
                 launch!(c.gpu, c.k.gemv_f[vi], (div_ceil(c.embed.n, warps * rpw), 1), 32 * warps, if vi == 0 { c.embed.k * 4 } else { 0 }; &b.last_n, &c.embed.buf, &mut b.logits, &nv, &kv)
