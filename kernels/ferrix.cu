@@ -606,6 +606,22 @@ __global__ void conv_state(const bf16* x, bf16* st, int T, int C) {
     for (int i = 0; i < 3; i++) st[c * 3 + i] = nw[i];
 }
 
+// Decode (T = 1): conv_silu and conv_state in one launch. Each thread owns one channel: it reads that channel's state, writes its
+// output and then the rolled state, with the same arithmetic order as the two kernels, so the result is bit-identical.
+__global__ void conv_step(const bf16* x, bf16* st, const float* w, bf16* out, int C) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    bf16 s0 = st[c * 3], s1 = st[c * 3 + 1], s2 = st[c * 3 + 2], xv = x[c];
+    float acc = 0.f;
+    acc += w[c * 4] * f(s0);
+    acc += w[c * 4 + 1] * f(s1);
+    acc += w[c * 4 + 2] * f(s2);
+    acc += w[c * 4 + 3] * f(xv);
+    float o = rb(acc);
+    out[c] = b(o / (1.f + expf(-o)));
+    st[c * 3] = s1; st[c * 3 + 1] = s2; st[c * 3 + 2] = xv;
+}
+
 // Gated delta rule, recurrent form, sequential over T. grid (H, 128/VB), block VB=32 (one warp).
 // Each thread owns one value column of the 128x128 fp32 state in registers. S layout [H][k][v].
 // qkv row layout [q: Hk x 128][k: Hk x 128][v: H x 128]. Value head h reads key head h / (H / Hk), as HF repeat_interleave does
@@ -1497,6 +1513,54 @@ GEMV_VARIANT(gv_w8_r1_k10, 8, 1, 10)
 GEMV_VARIANT(gv_w4_r1_k10, 4, 1, 10)
 GEMV_VARIANT(gv_w8_r1_k16, 8, 1, 16)
 GEMV_VARIANT(gv_w4_r1_k16, 4, 1, 16)
+
+// Decode MLP: gate and up GEMVs and SwiGLU in one launch. One warp computes row n of both matrices with the accumulation order
+// of gemv_t above, rounds each to bf16 as the separate GEMV outputs were, then applies the same SwiGLU as `swiglu`: bit-identical
+// to gemv(gate), gemv(up), swiglu.
+template <int WARPS, int KC>
+__device__ __forceinline__ void gemv_swiglu_t(const bf16* __restrict__ x, const bf16* __restrict__ Wg, const bf16* __restrict__ Wu, bf16* __restrict__ y, int N) {
+    constexpr int K = KC * 256;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row = blockIdx.x * WARPS + warp;
+    if (row >= N) return;
+    uint4 wg[KC], wu[KC];
+#pragma unroll
+    for (int j = 0; j < KC; j++) {
+        wg[j] = __ldcs((const uint4*)(Wg + (size_t)row * K) + j * 32 + lane);
+        wu[j] = __ldcs((const uint4*)(Wu + (size_t)row * K) + j * 32 + lane);
+    }
+    uint4 xv[KC];
+#pragma unroll
+    for (int j = 0; j < KC; j++) xv[j] = ((const uint4*)x)[j * 32 + lane];
+    float ag = 0.f, au = 0.f;
+#pragma unroll
+    for (int j = 0; j < KC; j++) {
+        const bf16* xe = (const bf16*)&xv[j];
+        float xf[8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) xf[e] = f(xe[e]);
+        const bf16* ge = (const bf16*)&wg[j];
+        const bf16* ue = (const bf16*)&wu[j];
+#pragma unroll
+        for (int e = 0; e < 8; e++) ag += f(ge[e]) * xf[e];
+#pragma unroll
+        for (int e = 0; e < 8; e++) au += f(ue[e]) * xf[e];
+    }
+    ag = warp_sum(ag);
+    au = warp_sum(au);
+    if (lane == 0) {
+        float gv = rb(ag);
+        y[row] = b(rb(gv / (1.f + expf(-gv))) * rb(au));
+    }
+}
+#define GEMV_SWIGLU(NAME, WARPS, KC)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const bf16* __restrict__ x, const bf16* __restrict__ Wg, \
+                                                                 const bf16* __restrict__ Wu, bf16* __restrict__ y, int N) { \
+        gemv_swiglu_t<WARPS, KC>(x, Wg, Wu, y, N);                                                                   \
+    }
+GEMV_SWIGLU(gvs_w8_k4, 8, 4)
+GEMV_SWIGLU(gvs_w8_k8, 8, 8)
+GEMV_SWIGLU(gvs_w8_k10, 8, 10)
 
 // fp32-output twins (name + "_f"): same loop and order, the final logits are not rounded to bf16.
 #define GEMV_VARIANT_F(NAME, WARPS, RPW, KC)                                                                          \

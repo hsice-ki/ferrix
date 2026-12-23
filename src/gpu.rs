@@ -243,7 +243,7 @@ impl Gpu {
             None => (Ptx::from_src(PTX), "ptx compute_60 (JIT)".to_string()),
         };
         let module = ctx.load_module(ptx)?;
-        let stream = ctx.default_stream();
+        let stream = ctx.new_stream()?; // not the default stream: CUDA cannot capture a graph on it (decode graph, graph.rs)
         Ok(Self { ctx, stream, module, info, module_kind })
     }
 

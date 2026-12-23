@@ -561,6 +561,23 @@ pub fn gemv_var_test(reps: usize) -> R {
             let flag = if diff > 0 || hs.len() > 1 { bad += 1; "<-- MISMATCH" } else { "" };
             println!("N={n:<5} K={k:<5} {name:<14} elems differing from gemv: {diff} over {reps} runs, distinct outputs: {} {flag}", hs.len());
         }
+        // the decode MLP kernel (gate + up + SwiGLU in one launch) against gemv(gate), gemv(up), swiglu
+        if let Some(name) = [(4usize, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().find(|(kc, _)| k == kc * 256 && n < 20000).map(|p| p.1) {
+            let wu: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f() * 0.05)).collect();
+            let dwu = g.stream.clone_htod(&wu)?;
+            let (mut yg, mut yu, mut ya) = (g.stream.alloc_zeros::<u16>(n)?, g.stream.alloc_zeros::<u16>(n)?, g.stream.alloc_zeros::<u16>(n)?);
+            launch!(g, refv, (n.div_ceil(8), 1), 256, k * 4; &dx, &dw, &mut yg, &ni, &ki)?;
+            launch!(g, refv, (n.div_ceil(8), 1), 256, k * 4; &dx, &dwu, &mut yu, &ni, &ki)?;
+            let (sw, nl) = (g.func("swiglu")?, n as i64);
+            launch!(g, sw, (n.div_ceil(256), 1), 256, 0; &yg, &yu, &mut ya, &nl)?;
+            let reference = g.stream.clone_dtoh(&ya)?;
+            let mut y = g.stream.alloc_zeros::<u16>(n)?;
+            let fused = g.func(name)?;
+            launch!(g, fused, (n.div_ceil(8), 1), 256, 0; &dx, &dw, &dwu, &mut y, &ni)?;
+            let diff = g.stream.clone_dtoh(&y)?.iter().zip(&reference).filter(|(a, b)| a != b).count();
+            let flag = if diff > 0 { bad += 1; "<-- MISMATCH" } else { "" };
+            println!("N={n:<5} K={k:<5} {name:<14} elems differing from gemv, gemv, swiglu: {diff} {flag}");
+        }
     }
     println!("gemv-var: {bad} variant(s) with mismatch");
     if bad > 0 { return Err(format!("gemv-var: {bad} variant(s) with mismatch").into()); }
