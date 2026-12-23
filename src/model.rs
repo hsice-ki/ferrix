@@ -535,6 +535,8 @@ impl Engine {
             let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
             let b = bufs(tmax);
             if cap == TMAX || (b.is_ok() && pick_ctx(None, cfg.max_pos, kv_bytes, gpu.vram_free()?, usize::MAX)? == cfg.max_pos) { break (b?, tmax); }
+            drop(b);
+            s.synchronize()?; // freed memory leaves the pool only here; else the smaller buffers would land in the big blocks and keep all of them
             cap /= 2;
         };
         // the tuner prefills prompts of one of the longest calls, so the context must hold one
