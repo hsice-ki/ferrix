@@ -684,7 +684,8 @@ impl Engine {
 
     /// Replay a recorded tuning table (a `kind: autotune` row of results/autotune.jsonl for this GPU) instead of timing anything.
     /// Used so profiling and A-B-A runs execute exactly the kernels a normal run chose (timing under a profiler picks differently).
-    /// Returns whether the table carries the prefill calls (`prefill_calls`); without them the chunk is CHUNK_REF.
+    /// Returns whether the table carries the prefill calls (`prefill_calls`); without them the chunk is CHUNK_REF. An empty list counts: it says that
+    /// calls of another size change the bits on this card (autotune_calls), and timing them again would not help.
     fn load_tuning(&mut self, path: &str) -> R<bool> {
         let text = std::fs::read_to_string(path)?;
         let gpu = self.core.gpu.info.name.clone();
@@ -737,7 +738,7 @@ impl Engine {
             return Err(format!("{path}: prefill_calls must hold every multiple of {CHUNK_STEP} up to {TMAX}").into());
         }
         self.core.calls = calls;
-        Ok(!self.core.calls.is_empty())
+        Ok(row["gemm_tuning"]["prefill_calls"].is_array())
     }
 
     /// Time every tile variant on each distinct prefill GEMM shape (real weights, random activations) and keep the fastest.
