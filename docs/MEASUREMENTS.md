@@ -35,7 +35,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 
 | field | meaning |
 |---|---|
-| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (largest prefill chunk), `chunk` (the chunk schedule, a list of [first position, chunk]), precision, `gemm` (`mma_fp16_autotuned`, `mma_fp16_64x64x32_s3` when pinned; `mma_bf16_*` in rows before 2026-12-23, or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_fp16_q32k32` or `simple_fp32`) |
+| `config` | model, prompt tokens P, generated tokens N, reps, ctx, `tmax` (largest prefill chunk), `chunk` (the prefill calls of the prompt in order, a list of [number of calls, tokens per call]; older rows hold the chunk schedule, a list of [first position, chunk] that starts at position 0), precision, `gemm` (`mma_fp16_autotuned`, `mma_fp16_64x64x32_s3` when pinned; `mma_bf16_*` in rows before 2026-12-23, or `fp32_tiled_64x64x16`), `deltanet` (`chunked64_fp32` or `recurrent_seq`), `attn` (`flash_mma_fp16_q32k32` or `simple_fp32`) |
 | `prefill.ms`, `prefill.tok_s` | wall time from first token in to first generated token out, over R runs (n, mean, min, p50, p90, p99, max). Includes the first argmax and its host sync, i.e. time to first token |
 | `prefill.launches` | kernel launches for the whole prefill |
 | `prefill.host_enqueue_ms`, `decode.host_enqueue_ms` | host time to enqueue the forward pass (launch/scheduling cost on the CPU side), before blocking on the result |
@@ -53,7 +53,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 | `gemm_tuning` | autotune time in ms and, for every (N x K @ M bucket), the chosen tile and every candidate's time in ms. Compare these between rows: different picks explain different speeds |
 | `memory` | VRAM used after load and after the run (whole GPU, MiB), model load seconds |
 | `profile_run.{prefill,decode}.ops[]` | per op, from CUDA events in a separate profiled pass, prefill and decode kept apart: `calls`, `gpu_ms`, `share_pct`, `avg_us`, `bytes`, `gb_s`, `bw_pct_peak`, `gflop_s`, `fp32_pct_peak` |
-| `gpu` | name, sm, SM count, clocks, bus width, smem, L2, VRAM, `peak_bw_gbs` (2 x mem clock x bus bytes), `peak_fp32_tflops` (SMs x cores/SM x 2 x clock; cuda cores only, tensor cores not counted) |
+| `gpu` | name, sm, SM count, clocks, bus width, smem, L2, VRAM, `peak_bw_gbs` (2 x mem clock x bus bytes; in bench rows the speed at which the tuner's decode kernel read the lm_head, when that is higher), `peak_fp32_tflops` (SMs x cores/SM x 2 x clock; cuda cores only, tensor cores not counted) |
 
 Per-op `bytes` and `flops` are estimates from tensor shapes. Treat `bw_pct_peak` on tiny ops as meaningless (they are launch-latency bound). The 3060's real sustained bandwidth is below the spec peak, so 100% is not reachable.
 
@@ -70,7 +70,7 @@ For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf1
 | `logits.*` | last-token logits: rel L2, max abs, cosine, top-1 match, top-5 sets |
 | `greedy` | 32 greedy tokens from Ferrix, HF fp32, HF bf16, and how many leading tokens agree. Free-running greedy diverges on near-ties even between HF bf16 and HF fp32, so a divergence is only a bug if the per-layer error is above the noise floor |
 
-Layer capture runs only when the prompt fits one chunk (512 tokens). Longer prompts (the 1060-token `long` set) check chunk boundaries through logits and greedy only.
+Layer capture runs only when the prompt fits one prefill call (`tmax` tokens). Longer prompts (the 1060-token `long` set) check the boundaries between calls through logits and greedy only.
 
 Precision and what counts as accurate. Weights are read as bf16 and multiplied in fp16, and activations are stored in fp16. The residual stream, the final logits and every total are fp32; nothing is rounded to bf16. Accuracy is judged against HF fp32: mean logit error (`rel_l2`) over the nine suite prompts and greedy tokens that match fp32. HF bf16 is a rounded copy of the same math and can disagree with itself (4B prompt p2: its incremental decode and its full forward pick different tokens at an exact logit tie), so agreement with it is reported but does not gate. `eval/suite.sh` fails when greedy agreement with fp32 falls or the mean logit error rises more than 3% against the base build. Mean logit error against fp32, engine against HF bf16: 0.8B 0.0023 against 0.0137, 2B 0.0016 against 0.0130, 4B 0.0011 against 0.0115.
 

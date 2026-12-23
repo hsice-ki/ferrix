@@ -666,3 +666,51 @@ Greedy tokens equal to the fp32 model: 225 to 278 of 288 on the nine suite promp
 **Verdict.** Keep. Prefill is faster than before at every length on both cards: by 2 to 20% on the 0.8B and 4 to 27% on the 2B on the RTX 3050, and by 4 to 19%, 9 to 34% and 14 to 32% (4B) on the RTX 3060. It leads llama.cpp at every length, by 15 to 90%. Decode does not change; it leads llama.cpp on the 0.8B and 2B and is just behind it on the 4B. The error against the fp32 model falls to between a quarter and an eighth.
 
 **Not run.** 4B on the RTX 3050 (its weights do not fit) and past 65,536 tokens on the RTX 3060 (its context there is about 103,000 tokens). Interleaved A-B-A runs: the grids of both builds ran one after the other, each twice, and the repeats agree within 1.3%. Other GPUs.
+
+## 2026-12-23 timed prefill calls, longer calls, and larger cards (#81, #92, #101)
+
+**Change.**
+
+1. The tuner timed whole prompts at six chunk sizes and chose one size per depth. It now times single prefill calls of every multiple of 64 tokens, and each prompt gets the fastest cut from those times (F42). The sizes that attention likes best are timed back to back on real keys and values, because a long prompt runs the card at its power limit (F44).
+2. `lin.in_ab`, the 32- or 64-wide multiply that computes the DeltaNet's a and b, ran on the reference tile. It is tuned like the others now; the best tile takes 24 to 45% less time for it.
+3. A call may take up to 2,048 tokens on cards with up to 28 SMs and 4,096 on larger ones (1,024 on every card before). The limit is halved where the bigger buffers would leave no room for the model's full context, so the 4B on the RTX 3060 stays at 1,024.
+4. The DeltaNet scan has three more layouts for cards with an SM for every block (F43), and `bench` takes the measured read speed as the bandwidth roof when it beats the computed peak.
+5. To pay for the longer calls, the tuner stops timing a tile that is more than 25% behind after two rounds.
+
+Output bits do not change.
+
+**Protocol.** Every grid ran twice and the tables hold the means: 5 timed runs up to 512 tokens, 3 up to 16,384 and 1 above, after a warm-up. "Before" is main with PR #102. Each cell: before to after (change).
+
+| Prefill, prompt tokens | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
+|---|---|---|---|---|---|
+| 64 | 7,502 to 7,625 (+1.6%) | 5,491 to 5,526 (+0.6%) | 3,874 to 3,920 (+1.2%) | 2,761 to 2,791 (+1.1%) | 1,863 to 1,882 (+1.0%) |
+| 128 | 11,151 to 11,294 (+1.3%) | 8,664 to 8,710 (+0.5%) | 5,733 to 5,796 (+1.1%) | 4,490 to 4,522 (+0.7%) | 2,745 to 2,776 (+1.1%) |
+| 256 | 14,021 to 14,176 (+1.1%) | 10,497 to 10,531 (+0.3%) | 7,420 to 7,468 (+0.6%) | 5,539 to 5,567 (+0.5%) | 3,297 to 3,324 (+0.8%) |
+| 512 | 16,505 to 16,611 (+0.6%) | 12,080 to 12,041 (-0.3%) | 8,029 to 8,078 (+0.6%) | 6,091 to 6,102 (+0.2%) | 3,457 to 3,462 (+0.1%) |
+| 1,024 | 17,293 to 17,724 (+2.5%) | 12,759 to 12,682 (-0.6%) | 8,576 to 8,797 (+2.6%) | 6,282 to 6,384 (+1.6%) | 3,584 to 3,582 (-0.0%) |
+| 2,048 | 17,698 to 18,335 (+3.6%) | 12,749 to 13,109 (+2.8%) | 8,921 to 9,141 (+2.5%) | 6,455 to 6,556 (+1.6%) | 3,570 to 3,578 (+0.2%) |
+| 4,096 | 17,534 to 18,227 (+4.0%) | 12,460 to 12,951 (+3.9%) | 8,896 to 9,078 (+2.0%) | 6,444 to 6,596 (+2.4%) | 3,500 to 3,499 (-0.0%) |
+| 8,192 | 16,760 to 17,250 (+2.9%) | 11,779 to 12,410 (+5.4%) | 8,755 to 8,850 (+1.1%) | 6,277 to 6,446 (+2.7%) | 3,392 to 3,397 (+0.1%) |
+| 16,384 | 15,256 to 15,665 (+2.7%) | 10,879 to 11,309 (+4.0%) | 8,375 to 8,432 (+0.7%) | 6,011 to 6,151 (+2.3%) | 3,195 to 3,200 (+0.2%) |
+| 32,768 | 13,008 to 13,231 (+1.7%) | 9,360 to 9,563 (+2.2%) | 7,615 to 7,668 (+0.7%) | 5,454 to 5,584 (+2.4%) | 2,898 to 2,914 (+0.6%) |
+| 65,536 | 9,912 to 10,040 (+1.3%) | 7,254 to 7,334 (+1.1%) | 6,440 to 6,488 (+0.7%) | 4,674 to 4,754 (+1.7%) | 2,409 to 2,415 (+0.3%) |
+| 131,072 | 6,746 to 6,765 (+0.3%) | 4,982 to 4,999 (+0.3%) | 4,921 to 4,941 (+0.4%) | 3,615 to 3,642 (+0.8%) | does not fit |
+| 262,016 | 4,082 to 4,089 (+0.2%) | 3,049 to 3,051 (+0.1%) | 3,332 to 3,337 (+0.2%) | 2,483 to 2,491 (+0.3%) | does not fit |
+
+**Where the gain comes from.** From about 1,024 tokens on, longer calls and better cuts. Below that the only change is the narrow multiply, which is 1 to 2% of a 64-token call and 0.1 to 0.3% of a 1,024-token call. The 4B keeps calls of 1,024 tokens, so the narrow multiply is all it gains. Deep in a prompt attention takes over (77% of the time at 262,016 tokens on the 0.8B). Its kernel did not change and the card runs at its power limit there, so the gain fades with length.
+
+**Four cells that are not faster in the table.** The rows of the two builds were measured half a day apart, and the temperature of the card moves a row by up to 1%. So the two builds also ran directly after each other. 0.8B on the RTX 3050 (12 runs of 40 prompts per build): 12,010 to 12,046 at 512 tokens (+0.3%), 12,682 to 12,688 at 1,024 (+0.05%). 4B on the RTX 3060 (6 runs of 20 prompts per build): 3,570 to 3,577 at 1,024 tokens (+0.2%), 3,479 to 3,483 at 4,096 (+0.1%). At 262,016 tokens on the 0.8B and the RTX 3050 main reached 3,054 and 3,058 on the same afternoon, against 3,051 twice for this build. Read 1,024 and 262,016 tokens on the 0.8B and the RTX 3050 as a tie.
+
+**Two mistakes on the way.** The first version lost 9,216 tokens of context on the 4B: buffers that were freed at load stayed in CUDA's memory pool until the next synchronize. It also cut 262,016-token prompts 0.5% slower than before, because the tuner timed attention on zeros and never met the power limit (F44).
+
+**Repeats.** The two runs of a cell differ by at most 0.8%.
+
+**First launch.** Tuning takes 45 s for the 0.8B and 74 s for the 2B on the RTX 3050 (31 and 51 s before), and 34 s, 55 s and, for the 4B, 54 s on the RTX 3060 (23, 38 and 88 s before). The 0.8B and 2B pay for the calls of up to 2,048 tokens. The 4B gets faster because slow tiles are dropped early.
+
+**Same output.** Logits and greedy tokens equal main's on both cards: the 0.8B at 64 to 8,192 tokens, the nine prompts of the 2B and 4B sets, the 2B at 4,096 and 8,192 tokens, and planted-fact prompts of 30,000 to 240,000 tokens. The mean logit error against the fp32 model stays at 0.00228 (0.8B). `chunk-test` passes with calls of up to 4,096 tokens.
+
+**Larger cards.** A build that treats an RTX card as a large one (calls of up to 4,096 tokens, the kernels compiled for sm_80) gave the same logits and output on the RTX 3050.
+
+**Verdict.** Keep. Prefill is faster than before by up to 5.4%, and nowhere slower beyond the noise. Decode does not change.
+
+**Not run.** Any card with more than 28 SMs. The 4B on the RTX 3050 (its weights do not fit) and past 65,536 tokens on the RTX 3060 (its context there is 103,134 tokens). New llama.cpp runs: the README ratios use the stored rows of its last run.
