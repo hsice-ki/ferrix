@@ -542,6 +542,7 @@ impl Engine {
             eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}; decode stored {stored_dec:?}, now {now_dec}; chunk choice in file: {chunk_in_file}); re-tuning", p.display());
             self.clear_tuning();
         }
+        eprintln!("ferrix: timing the kernels for this model and card; this takes a while on the first launch");
         self.autotune()?;
         self.autotune_dual()?;
         if self.core.use_chunked { self.autotune_scan()?; }
