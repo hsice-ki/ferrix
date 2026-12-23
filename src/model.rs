@@ -1,7 +1,7 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
 use crate::gpu::{Agg, Gpu, Prof, DUAL_VARIANTS, GEMV_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
 use crate::graph::{DecodeGraph, Kernels};
-use crate::weights::{Dtype, Safetensors};
+use crate::weights::{f16_bits, Dtype, Safetensors};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, PushKernelArg};
 use serde_json::Value;
 use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
@@ -216,7 +216,7 @@ fn pick_stable(meds: &[f64], default: Option<usize>) -> usize {
     match default { Some(d) if d != best && meds[best] >= meds[d] * (1.0 - TUNE_MARGIN) => d, _ => best }
 }
 
-/// bf16 weight matrix [n, k] row-major, raw bits on device.
+/// Weight matrix [n, k] row-major, fp16 on the device (converted once from the model's bf16).
 pub struct W {
     pub buf: CudaSlice<u8>,
     pub n: usize,
@@ -245,7 +245,7 @@ enum LState {
 struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
     attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction,
-    sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction, gemm_tc: CudaFunction, gemv: CudaFunction,
+    sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction,
     conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
     tcv: Vec<Option<CudaFunction>>,
@@ -354,6 +354,11 @@ pub struct Engine {
     use_graph: bool,
 }
 
+/// `n` values in [-1, 1) as fp16 bits: the activations the tuners multiply with.
+fn noise_f16(seed: &mut u64, n: usize) -> Vec<u16> {
+    (0..n).map(|_| { *seed ^= *seed << 13; *seed ^= *seed >> 7; *seed ^= *seed << 17; f16_bits(((*seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0) }).collect()
+}
+
 fn bf16_to_f32(bits: &[u8]) -> Vec<f32> {
     bits.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect()
 }
@@ -372,7 +377,7 @@ impl Core {
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
     pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_fp16_q32k32" } else { "simple_fp32" } }
     pub fn gemm_name(&self) -> &'static str {
-        if !self.use_tc { "fp32_tiled_64x64x16" } else if self.tune.is_empty() { "mma_bf16_64x64x32_s3" } else { "mma_bf16_autotuned" }
+        if !self.use_tc { "fp32_tiled_64x64x16" } else if self.tune.is_empty() { "mma_fp16_64x64x32_s3" } else { "mma_fp16_autotuned" }
     }
     /// Prefill chunk for the forward call that starts at `pos`.
     pub fn chunk_at(&self, pos: usize) -> usize { self.chunks.iter().rev().find(|c| c.0 <= pos).map_or(CHUNK_REF, |c| c.1) }
@@ -396,19 +401,25 @@ impl Engine {
         let s = gpu.stream.clone();
         let p = "model.language_model.";
         let mut weight_bytes = 0u64;
+        let to_half = gpu.func("to_half")?;
+        let mat = |name: &str, bytes: &[u8], n: usize, k: usize| -> R<W> {
+            let (mut buf, len) = (gpu.upload_verified(name, bytes)?, (n * k) as i64);
+            launch!(gpu, to_half, (div_ceil(n * k, 256).min(4096), 1), 256, 0; &mut buf, &len)?;
+            Ok(W { buf, n, k })
+        };
         let mut w = |name: &str, n: usize, k: usize| -> R<W> {
             let t = st.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
             if t.dtype != Dtype::Bf16 || t.shape != [n, k] {
                 return Err(format!("{name}: expected bf16 [{n},{k}], got {:?} {:?}", t.dtype, t.shape).into());
             }
             weight_bytes += (n * k * 2) as u64;
-            Ok(W { buf: gpu.upload_verified(name, st.bytes(name).unwrap())?, n, k })
+            mat(name, st.bytes(name).unwrap(), n, k)
         };
         let f = |name: &str| -> R<CudaSlice<f32>> { Ok(gpu.upload_verified(name, &f32s(&st, name)?)?) };
         // in_a then in_b stacked along N ([2 * lh, hd]) for the prefill GEMM. Not counted in weight_bytes: decode reads the separate tensors.
         let cat = |a: &str, b: &str, n: usize, k: usize| -> R<W> {
             let v: Vec<u8> = st.bytes(a).unwrap().iter().chain(st.bytes(b).unwrap().iter()).copied().collect();
-            Ok(W { buf: gpu.upload_verified(a, &v)?, n: 2 * n, k })
+            mat(a, &v, 2 * n, k)
         };
         let (hd, it, lh) = (cfg.hidden, cfg.inter, cfg.lin_heads);
         let embed = w(&format!("{p}embed_tokens.weight"), cfg.vocab, hd)?;
@@ -459,7 +470,7 @@ impl Engine {
             embed: g.func("embed_f32")?, rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
-            gemm: g.func("gemm")?, gemm_tc: g.func("gemm_tc")?, gemv: g.func("gemv")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
+            gemm: g.func("gemm")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
             deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gvs: [(4, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().map(|&(kc, n)| g.func(n).map(|f| (kc, f))).collect::<R<Vec<_>>>()?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
         };
         if gpu.tc_capable() {
@@ -737,9 +748,7 @@ impl Engine {
         for w in &ws { if w.n >= 256 && w.n != c.cfg.vocab && !shapes.contains(&(w.n, w.k)) { shapes.push((w.n, w.k)); } }
         let (maxk, maxn) = (shapes.iter().map(|x| x.1).max().unwrap_or(0), shapes.iter().map(|x| x.0).max().unwrap_or(0));
         let mut seed = 0x2545F4914F6CDD1Du64;
-        // uniform [-1, 1) as bf16 bits (f32 bits >> 16)
-        let xs: Vec<u16> = (0..TMAX * maxk).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
-        let x = s.clone_htod(&xs)?;
+        let x = s.clone_htod(&noise_f16(&mut seed, TMAX * maxk))?;
         let mut y = s.alloc_zeros::<u16>(TMAX * maxn)?;
         let mut yref = s.alloc_zeros::<u16>(TMAX * maxn)?;
         let mut tune = HashMap::new();
@@ -816,9 +825,7 @@ impl Engine {
         let (n, k) = (c.cfg.inter, c.cfg.hidden);
         let (gate, up) = (&c.layers[0].gate, &c.layers[0].up);
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-        // uniform [-1, 1) as bf16 bits (f32 bits >> 16), as in autotune
-        let xs: Vec<u16> = (0..TMAX * k).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
-        let x = s.clone_htod(&xs)?;
+        let x = s.clone_htod(&noise_f16(&mut seed, TMAX * k))?;
         let mut y = s.alloc_zeros::<u16>(TMAX * n)?;
         let mut yref = s.alloc_zeros::<u16>(TMAX * n)?;
         // candidates: each fused tile that fits this GPU, then the unfused path (None, the reference)
@@ -1031,8 +1038,7 @@ impl Engine {
         }
         let mut seed = 0xD1B54A32D192ED03u64;
         let maxk = by_shape.iter().map(|x| x.0 .1).max().unwrap_or(0);
-        let xs: Vec<u16> = (0..maxk).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; let f = ((seed >> 40) as f32 / 16777216.0 - 0.5) * 2.0; (f.to_bits() >> 16) as u16 }).collect();
-        let x = s.clone_htod(&xs)?;
+        let x = s.clone_htod(&noise_f16(&mut seed, maxk))?;
         let maxn = by_shape.iter().map(|x| x.0 .0).max().unwrap_or(0);
         let mut y = s.alloc_zeros::<u16>(maxn)?;
         let (mut pick, mut detail) = (HashMap::new(), Vec::new());
@@ -1098,7 +1104,10 @@ impl Engine {
     // The host copy must wait for the GPU: forward() only enqueues work (issue #51).
     pub fn read_token(&self) -> R<u32> {
         self.core.gpu.stream.synchronize()?;
-        Ok(self.core.gpu.read_verified("next token", &self.b.next)?[0] as u32)
+        let tok = self.core.gpu.read_verified("next token", &self.b.next)?[0] as u32;
+        // argmax finds no token when every logit is NaN: a value has left the fp16 range (65504) on the way
+        if tok as usize >= self.core.cfg.vocab { return Err("the logits are not numbers: an activation is larger than fp16 can hold".into()); }
+        Ok(tok)
     }
 
     pub fn read_logits(&self) -> R<Vec<f32>> {
@@ -1361,7 +1370,7 @@ impl Core {
 
     /// h += x, then xn = rmsnorm(h) in one kernel (bit-identical to `add` followed by `rmsnorm`).
     #[allow(clippy::too_many_arguments)]
-    /// RMSNorm of an fp32 residual rows -> bf16.
+    /// RMSNorm of fp32 residual rows -> fp16.
     fn rmsnorm_f(&self, name: &'static str, x: &cudarc::driver::CudaView<f32>, y: &mut CudaSlice<u16>, w: &CudaSlice<f32>, rows: usize, d: usize) -> R {
         let (di, eps) = (d as i32, self.cfg.eps);
         self.prof.timed(&self.gpu, name, (rows * d * 6) as u64, 0, || launch!(self.gpu, self.k.rmsnorm_f, (rows, 1), 256, 0; x, y, w, &di, &eps))

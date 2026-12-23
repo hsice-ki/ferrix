@@ -6,6 +6,7 @@ use crate::model::{Engine, CHUNK_CANDIDATES, CHUNK_PROBE, CHUNK_REF};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
 use crate::metrics;
+use crate::weights::{f16_bits, f16_value};
 use cudarc::driver::{sys::CUevent_flags, PushKernelArg};
 use serde_json::{json, Value};
 
@@ -25,17 +26,11 @@ fn to_bf16(x: f32) -> u16 {
     (b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16
 }
 fn from_bf16(u: u16) -> f64 { f32::from_bits((u as u32) << 16) as f64 }
-/// A bf16 value divided by `div` (a power of two) in fp16, as the KV cache holds K (div 1) and V (div 16). |x / div| must be under 32768.
-fn bf16_to_f16(u: u16, div: f64) -> u16 {
-    let x = (from_bf16(u) / div).abs();
-    let e = (x.log2().floor() as i32).max(-14); // 2^-14 is the smallest normal fp16 value; below it the step stays 2^-24
-    let steps = (x / 2f64.powi(e - 10)).round_ties_even() as u16; // 1024..2048 for a normal value
-    (u & 0x8000) | (((e + 14) as u16) << 10).wrapping_add(steps)
-}
 
 pub fn gemm_test(label: &str) -> R {
     let g = Gpu::select()?;
-    let (f32k, tck) = (g.func("gemm")?, g.func("gemm_tc")?);
+    let v = &crate::gpu::TC_VARIANTS[crate::model::tc_ref_index(1)];
+    let (f32k, tck, ws) = (g.func("gemm")?, g.func(v.name)?, g.stream.alloc_zeros::<f32>(1)?);
     let tc = g.tc_capable();
     println!("gpu {} | module {} | tensor-core path {}", g.info.name, g.module_kind, if tc { "ON" } else { "OFF (arch/module)" });
     let shapes: [(usize, usize, usize); 9] = [
@@ -47,14 +42,14 @@ pub fn gemm_test(label: &str) -> R {
     let mut all_pass = true;
     println!("{:<18} {:>10} {:>10} {:>10} | {:>9} {:>9} {:>7} | {:>9} {:>9}", "M,N,K", "relL2 fp32", "relL2 tc", "tc-vs-fp32", "fp32 ms", "tc ms", "speedup", "fp32 GF/s", "tc GF/s");
     for &(m, n, k) in &shapes {
-        let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
-        let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
+        let x: Vec<u16> = (0..m * k).map(|_| f16_bits(rng.f())).collect();
+        let w: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.f())).collect();
         let (dx, dw) = (g.stream.clone_htod(&x)?, g.stream.clone_htod(&w)?);
         let mut y1 = g.stream.alloc_zeros::<u16>(m * n)?;
         let mut y2 = g.stream.alloc_zeros::<u16>(m * n)?;
         let (mi, ni, ki) = (m as i32, n as i32, k as i32);
         let run32 = |y: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, f32k, (n.div_ceil(64), m.div_ceil(64)), 256, 0; &dx, &dw, y, &mi, &ni, &ki) };
-        let runtc = |y: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, tck, (n.div_ceil(64), m.div_ceil(64)), 128, 0; &dx, &dw, y, &mi, &ni, &ki) };
+        let runtc = |y: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, tck, (n.div_ceil(v.bn), m.div_ceil(v.bm)), v.threads(), v.smem(); &dx, &dw, y, &ws, &mi, &ni, &ki) };
         run32(&mut y1)?;
         if tc { runtc(&mut y2)?; }
         g.stream.synchronize()?;
@@ -65,7 +60,7 @@ pub fn gemm_test(label: &str) -> R {
         for _ in 0..512 { pts.push((rng.below(m), rng.below(n))); }
         let (mut e1, mut e2, mut nr) = (0f64, 0f64, 0f64);
         for &(r, c) in &pts {
-            let refv: f64 = (0..k).map(|i| from_bf16(x[r * k + i]) * from_bf16(w[c * k + i])).sum();
+            let refv: f64 = (0..k).map(|i| f16_value(x[r * k + i]) * f16_value(w[c * k + i])).sum();
             e1 += (from_bf16(h1[r * n + c]) - refv).powi(2);
             e2 += (from_bf16(h2[r * n + c]) - refv).powi(2);
             nr += refv * refv;
@@ -316,7 +311,7 @@ pub fn attn_test(label: &str) -> R {
     let (simple, fa) = (g.func("attn")?, g.func("attn_fa")?);
     fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
     // the device cache is fp16 (V / 16); the f64 reference uses the bf16 values it was made from
-    let cache = |v: &[u16], div: f64| -> Vec<u16> { v.iter().map(|&u| bf16_to_f16(u, div)).collect() };
+    let cache = |v: &[u16], div: f64| -> Vec<u16> { v.iter().map(|&u| f16_bits((from_bf16(u) / div) as f32)).collect() };
     let (heads, kvh) = (8usize, 2usize);
     let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
     // the last four: short tails (t < 16), then the same past the simple kernel's reach (#31)
@@ -463,13 +458,13 @@ pub fn gemm_tune(label: &str, ms: &[usize], shapes: &[(String, usize, usize)]) -
     for (op, n, k) in &ops {
         let (n, k) = (*n, *k);
         for &m in ms {
-            let x: Vec<u16> = (0..m * k).map(|_| to_bf16(rng.f())).collect();
-            let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f())).collect();
+            let x: Vec<u16> = (0..m * k).map(|_| f16_bits(rng.f())).collect();
+            let w: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.f())).collect();
             let dx = g.stream.clone_htod(&x)?;
             let mut pts: Vec<(usize, usize)> = Vec::new();
             for r in [0, m - 1, m / 2] { for c in 0..96.min(n) { pts.push((r, c)); } }
             for _ in 0..256 { pts.push((rng.below(m), rng.below(n))); }
-            let refv: Vec<f64> = pts.iter().map(|&(r, c)| (0..k).map(|i| from_bf16(x[r * k + i]) * from_bf16(w[c * k + i])).sum()).collect();
+            let refv: Vec<f64> = pts.iter().map(|&(r, c)| (0..k).map(|i| f16_value(x[r * k + i]) * f16_value(w[c * k + i])).sum()).collect();
             let nr: f64 = refv.iter().map(|v| v * v).sum();
             let mut base_out: Option<Vec<u16>> = None;
             let mut res = Vec::new();
@@ -559,8 +554,8 @@ pub fn gemv_var_test(reps: usize) -> R {
     let mut bad = 0usize;
     for &(n, k) in &shapes {
         let mut rng = Rng(0x52_0001 ^ ((n as u64) << 20) ^ k as u64);
-        let x: Vec<u16> = (0..k).map(|_| to_bf16(rng.f())).collect();
-        let w: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f() * 0.05)).collect();
+        let x: Vec<u16> = (0..k).map(|_| f16_bits(rng.f())).collect();
+        let w: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.f() * 0.05)).collect();
         let dx = g.stream.clone_htod(&x)?;
         let dw = g.stream.clone_htod(&w)?;
         let (ni, ki) = (n as i32, k as i32);
@@ -586,7 +581,7 @@ pub fn gemv_var_test(reps: usize) -> R {
         }
         // the decode MLP kernel (gate + up + SwiGLU in one launch) against gemv(gate), gemv(up), swiglu
         if let Some(name) = [(4usize, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().find(|(kc, _)| k == kc * 256 && n < 20000).map(|p| p.1) {
-            let wu: Vec<u16> = (0..n * k).map(|_| to_bf16(rng.f() * 0.05)).collect();
+            let wu: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.f() * 0.05)).collect();
             let dwu = g.stream.clone_htod(&wu)?;
             let (mut yg, mut yu, mut ya) = (g.stream.alloc_zeros::<u16>(n)?, g.stream.alloc_zeros::<u16>(n)?, g.stream.alloc_zeros::<u16>(n)?);
             launch!(g, refv, (n.div_ceil(8), 1), 256, k * 4; &dx, &dw, &mut yg, &ni, &ki)?;
@@ -618,8 +613,8 @@ pub fn gemm_var_test() -> R {
     let (mut bad, mut checks, mut faults, mut split_diff) = (0usize, 0usize, 0usize, 0usize);
     let mut rng = Rng(0x55_0002);
     for &(n, k) in &shapes {
-        let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| to_bf16(rng.f())).collect();
-        let wb: Vec<u8> = (0..n * k).flat_map(|_| to_bf16(rng.f() * 0.05).to_le_bytes()).collect();
+        let x: Vec<u16> = (0..crate::model::TMAX * k).map(|_| f16_bits(rng.f())).collect();
+        let wb: Vec<u8> = (0..n * k).flat_map(|_| f16_bits(rng.f() * 0.05).to_le_bytes()).collect();
         let dx = g.stream.clone_htod(&x)?;
         let dw = g.stream.clone_htod(&wb)?;
         let mut ws = g.stream.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;

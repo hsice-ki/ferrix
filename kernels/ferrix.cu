@@ -15,6 +15,11 @@ FD float f(bf16 x) { return __bfloat162float(x); }
 FD bf16 b(float x) { return __float2bfloat16(x); }               // round to nearest even
 FD float rb(float x) { return __bfloat162float(__float2bfloat16(x)); }  // round trip through bf16
 FD float h2f(half x) { return __half2float(x); }
+FD half f2h(float x) { return __float2half_rn(x); }
+FD float silu(float x) { return x / (1.f + expf(-x)); }
+// Weight matrices and the activations they multiply are fp16 in memory: the tensor cores of GeForce cards multiply fp16 at twice the bf16 rate, and
+// fp16 keeps 11 significant bits where bf16 keeps 8. A bf16 weight converts exactly from 2^-17 up; the few smaller ones (0.06%) become the nearest
+// multiple of 2^-24. The result of a multiply is bf16, like everything the other kernels exchange.
 // The KV cache is fp16, the format the tensor cores multiply fastest, with V stored as V / KV_V so that sums of P V stay in range. A bf16 value
 // fits fp16 exactly from 2^-17 up (V: from 2^-13 up); smaller ones are rounded to a multiple of 2^-24 (V: 2^-20). V is clamped to KV_VMAX, the
 // largest value whose 16 products with P * 16 (at most 16 each) cannot pass 65504, the fp16 maximum.
@@ -234,23 +239,24 @@ __global__ void __launch_bounds__(256) attn_dec_merge(const float* part, bf16* o
     out[(size_t)h * 256 + d] = b(O / Lsum * KV_V);
 }
 
-// out = a * sigmoid(gate); gate is the 2nd 256 of each 512 chunk of the q_proj output [T, heads, 512].
-__global__ void sigmoid_gate(const bf16* a, const bf16* qg, bf16* out, int heads) {
+// out = a * sigmoid(gate) in fp16, the input of o_proj; gate is the 2nd 256 of each 512 chunk of the q_proj output [T, heads, 512].
+__global__ void sigmoid_gate(const bf16* a, const bf16* qg, half* out, int heads) {
     size_t t = blockIdx.x;
     for (int i = threadIdx.x; i < heads * 256; i += blockDim.x) {
         int h = i >> 8, d = i & 255;
         float g = f(qg[(t * heads + h) * 512 + 256 + d]);
-        float sg = rb(1.f / (1.f + expf(-g)));
-        out[t * heads * 256 + i] = b(f(a[t * heads * 256 + i]) * sg);
+        out[t * heads * 256 + i] = f2h(f(a[t * heads * 256 + i]) / (1.f + expf(-g)));
     }
 }
 
-// act = silu(gate) * up
-__global__ void swiglu(const bf16* g, const bf16* u, bf16* o, long n) {
-    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
-        float gv = f(g[i]);
-        o[i] = b(rb(gv / (1.f + expf(-gv))) * f(u[i]));
-    }
+// act = silu(gate) * up in fp16, the input of down_proj
+__global__ void swiglu(const bf16* g, const bf16* u, half* o, long n) {
+    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) o[i] = f2h(silu(f(g[i])) * f(u[i]));
+}
+
+// Weights arrive in bf16 and are converted to fp16 once, in place, when the model loads.
+__global__ void to_half(bf16* w, long n) {
+    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) ((half*)w)[i] = f2h(f(w[i]));
 }
 
 // dst[t][j] = src[t * ld + off + j], j < cols: splits the merged in_a | in_b output into its two matrices (exact copy)
@@ -273,7 +279,7 @@ __global__ void add(bf16* h, const bf16* x, long n) {
 #define BM 64
 #define BN 64
 #define BK 16
-__global__ void gemm(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) {
+__global__ void gemm(const half* X, const half* W, bf16* Y, int M, int N, int K) {
     __shared__ float As[BK][BM + 4];
     __shared__ float Bs[BK][BN + 4];
     int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
@@ -288,8 +294,8 @@ __global__ void gemm(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K)
         int m = m0 + lr, n = n0 + lr;
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-            As[lk + i][lr] = (m < M) ? f(X[(size_t)m * K + k0 + lk + i]) : 0.f;
-            Bs[lk + i][lr] = (n < N) ? f(W[(size_t)n * K + k0 + lk + i]) : 0.f;
+            As[lk + i][lr] = (m < M) ? h2f(X[(size_t)m * K + k0 + lk + i]) : 0.f;
+            Bs[lk + i][lr] = (n < N) ? h2f(W[(size_t)n * K + k0 + lk + i]) : 0.f;
         }
         __syncthreads();
 #pragma unroll
@@ -313,15 +319,8 @@ __global__ void gemm(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K)
         }
 }
 
-// Tensor-core GEMM: Y[M,N] = X[M,K] * W[N,K]^T with mma.sync m16n8k16 (bf16 in, fp32 accumulate), sm_80+.
-// Block tile 64x64x32, 4 warps (2x2, 32x32 each), 3-stage cp.async pipeline, ldmatrix from padded smem.
-// Requires K % 32 == 0 and N even. Out-of-range rows are zero-filled and not stored.
-// On archs below sm_80 (and in the compute_60 PTX) the body is empty: the host must dispatch to `gemm` there.
-#define TBM 64
-#define TBN 64
-#define TBK 32
-#define TST 3
-#define TLD 40  // smem row stride in elements (80 B): conflict-free ldmatrix
+// Tensor-core helpers, sm_80+. Kernels that use them have an empty body on older archs (and in the compute_60 PTX): the host dispatches to `gemm`
+// and `attn` there.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 FD uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 FD void cp_async16(uint32_t dst, const void* src, bool pred) {
@@ -339,7 +338,6 @@ FD void cp_async16_ef(uint32_t dst, const void* src, bool pred, uint64_t pol) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(dst), "l"(src), "r"(sz), "l"(pol));
 }
 FD void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-FD void cp_wait_stages() { asm volatile("cp.async.wait_group 1;\n" ::); }  // TST-2 groups may stay in flight
 FD void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
 extern "C++" template <int N> FD void cp_wait_n() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }  // NST-2 groups may stay in flight (issue #55)
 FD void ldmatrix_x4_t(uint32_t* r, uint32_t addr) {
@@ -350,15 +348,15 @@ FD void ldmatrix_x4(uint32_t* r, uint32_t addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
 }
-FD void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
 // fp16 in, fp16 out, nothing accumulated: c = the sums of 16 products
 FD void mma16816h(uint32_t* c, const uint32_t* a, const uint32_t* b) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
                  : "=r"(c[0]), "=r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0), "r"(0));
+}
+// c += the sums of 16 products
+FD void mma16816h_add(uint32_t* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 FD void add_half4(float* s, const uint32_t* c) {
     __half2 u = *(const __half2*)&c[0], v = *(const __half2*)&c[1];
@@ -367,76 +365,6 @@ FD void add_half4(float* s, const uint32_t* c) {
 #define LOG2E 1.44269504088896341f
 FD float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 #endif
-
-__global__ void __launch_bounds__(128) gemm_tc(const bf16* X, const bf16* W, bf16* Y, int M, int N, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) bf16 As[TST][TBM * TLD];
-    __shared__ __align__(16) bf16 Bs[TST][TBN * TLD];
-    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    int wm = warp & 1, wn = warp >> 1;
-    int m0 = blockIdx.y * TBM, n0 = blockIdx.x * TBN;
-    float acc[2][4][4];
-#pragma unroll
-    for (int i = 0; i < 2; i++)
-#pragma unroll
-        for (int j = 0; j < 4; j++)
-#pragma unroll
-            for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
-    int KT = K / TBK;
-    auto load = [&](int stage, int kt) {
-        int k0 = kt * TBK;
-        for (int c = tid; c < TBM * 4; c += 128) {
-            int r = c >> 2, ch = c & 3;
-            int gm = m0 + r, gn = n0 + r;
-            bool pa = gm < M, pb = gn < N;
-            cp_async16(smem_u32(&As[stage][r * TLD + ch * 8]), X + (size_t)(pa ? gm : 0) * K + k0 + ch * 8, pa);
-            cp_async16(smem_u32(&Bs[stage][r * TLD + ch * 8]), W + (size_t)(pb ? gn : 0) * K + k0 + ch * 8, pb);
-        }
-    };
-#pragma unroll
-    for (int s = 0; s < TST - 1; s++) { if (s < KT) load(s, s); cp_commit(); }
-    for (int kt = 0; kt < KT; kt++) {
-        cp_wait_stages();
-        __syncthreads();
-        if (kt + TST - 1 < KT) load((kt + TST - 1) % TST, kt + TST - 1);
-        cp_commit();
-        int st = kt % TST;
-#pragma unroll
-        for (int ks = 0; ks < TBK; ks += 16) {
-            uint32_t a[2][4], b[4][2];
-#pragma unroll
-            for (int mi = 0; mi < 2; mi++) {
-                int row = wm * 32 + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                int col = ks + (lane >> 4) * 8;
-                ldmatrix_x4(a[mi], smem_u32(&As[st][row * TLD + col]));
-            }
-#pragma unroll
-            for (int nj = 0; nj < 2; nj++) {
-                int n = wn * 32 + nj * 16 + ((lane >> 4) & 1) * 8 + (lane & 7);
-                int k = ks + ((lane >> 3) & 1) * 8;
-                uint32_t r[4];
-                ldmatrix_x4(r, smem_u32(&Bs[st][n * TLD + k]));
-                b[nj * 2][0] = r[0]; b[nj * 2][1] = r[1]; b[nj * 2 + 1][0] = r[2]; b[nj * 2 + 1][1] = r[3];
-            }
-#pragma unroll
-            for (int mi = 0; mi < 2; mi++)
-#pragma unroll
-                for (int nj = 0; nj < 4; nj++) mma16816(acc[mi][nj], a[mi], b[nj]);
-        }
-    }
-#pragma unroll
-    for (int mi = 0; mi < 2; mi++)
-#pragma unroll
-        for (int nj = 0; nj < 4; nj++) {
-            int row = m0 + wm * 32 + mi * 16 + (lane >> 2);
-            int col = n0 + wn * 32 + nj * 8 + (lane & 3) * 2;
-            if (col < N) {
-                if (row < M) *(__nv_bfloat162*)(Y + (size_t)row * N + col) = __floats2bfloat162_rn(acc[mi][nj][0], acc[mi][nj][1]);
-                if (row + 8 < M) *(__nv_bfloat162*)(Y + (size_t)(row + 8) * N + col) = __floats2bfloat162_rn(acc[mi][nj][2], acc[mi][nj][3]);
-            }
-        }
-#endif
-}
 
 // Flash-style causal attention for prefill, sm_80+ (empty stub elsewhere: dispatch on tc_capable). head_dim 256, 4 query heads per KV head.
 // Block = 32 positions of the 4 query heads of one KV head: 8 warps, each 16 positions of one head with Q in registers, so 4 heads share every
@@ -591,9 +519,9 @@ __global__ void __launch_bounds__(256) attn_fa(const bf16* q, const half* kc, co
 
 // y[N] = W[N,K] * x[K] for a single token (decode). One warp per output row, 16-byte loads. K % 8 == 0.
 // Dynamic smem: K floats.
-__global__ void gemv(const bf16* x, const bf16* W, bf16* y, int N, int K) {
+__global__ void gemv(const half* x, const half* W, bf16* y, int N, int K) {
     extern __shared__ float xs[];
-    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i] = f(x[i]);
+    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i] = h2f(x[i]);
     __syncthreads();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int n = blockIdx.x * 8 + warp;
@@ -603,10 +531,10 @@ __global__ void gemv(const bf16* x, const bf16* W, bf16* y, int N, int K) {
 #pragma unroll 4
     for (int i = lane; i < K / 8; i += 32) {
         uint4 u = wr[i];
-        const bf16* e = (const bf16*)&u;
+        const half* e = (const half*)&u;
         const float* xp = xs + i * 8;
 #pragma unroll
-        for (int j = 0; j < 8; j++) acc += f(e[j]) * xp[j];
+        for (int j = 0; j < 8; j++) acc += h2f(e[j]) * xp[j];
     }
     acc = warp_sum(acc);
     if (lane == 0) y[n] = b(acc);
@@ -899,8 +827,8 @@ __global__ void __launch_bounds__(128, 3) dn_chunk(const float* __restrict__ qn,
     }
 }
 
-// out = rmsnorm(x) * w * silu(z), rows of 128, one warp per row.
-__global__ void gated_rmsnorm(const bf16* x, const bf16* z, const float* w, bf16* out, long rows, float eps) {
+// out = rmsnorm(x) * w * silu(z) in fp16, the input of out_proj; rows of 128, one warp per row.
+__global__ void gated_rmsnorm(const bf16* x, const bf16* z, const float* w, half* out, long rows, float eps) {
     long r = blockIdx.x * (long)(blockDim.x >> 5) + (threadIdx.x >> 5);
     if (r >= rows) return;
     int lane = threadIdx.x & 31;
@@ -912,18 +840,15 @@ __global__ void gated_rmsnorm(const bf16* x, const bf16* z, const float* w, bf16
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         int d = lane + 32 * i;
-        float n = rb(v[i] * inv);
-        float wn = rb(w[d] * n);
-        float g = f(z[r * 128 + d]);
-        out[r * 128 + d] = b(wn * (g / (1.f + expf(-g))));
+        out[r * 128 + d] = f2h(v[i] * inv * w[d] * silu(f(z[r * 128 + d])));
     }
 }
 
 // Final logits in fp32: y[N] = W[N,K] * x[K], same loop as `gemv` but the result is not rounded to bf16, so two close
 // logits are not forced into an exact tie. One warp per row. Dynamic smem: K floats. K % 8 == 0.
-__global__ void lm_head_f32(const bf16* x, const bf16* W, float* y, int N, int K) {
+__global__ void lm_head_f32(const half* x, const half* W, float* y, int N, int K) {
     extern __shared__ float xs[];
-    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i] = f(x[i]);
+    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i] = h2f(x[i]);
     __syncthreads();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int n = blockIdx.x * 8 + warp;
@@ -933,10 +858,10 @@ __global__ void lm_head_f32(const bf16* x, const bf16* W, float* y, int N, int K
 #pragma unroll 4
     for (int i = lane; i < K / 8; i += 32) {
         uint4 u = wr[i];
-        const bf16* e = (const bf16*)&u;
+        const half* e = (const half*)&u;
         const float* xp = xs + i * 8;
 #pragma unroll
-        for (int j = 0; j < 8; j++) acc += f(e[j]) * xp[j];
+        for (int j = 0; j < 8; j++) acc += h2f(e[j]) * xp[j];
     }
     acc = warp_sum(acc);
     if (lane == 0) y[n] = acc;
@@ -984,20 +909,22 @@ __global__ void argmax_bf16(const bf16* x, int n, int* out) {
 
 }  // extern "C"
 
-// ---- Tensor-core GEMM tile family (tuning). Y[M,N] = X[M,K] * W[N,K]^T, bf16 in, fp32 accumulate, sm_80+ ----
+// ---- Tensor-core GEMM tile family (tuning). Y[M,N] = X[M,K] * W[N,K]^T, fp16 in, fp32 totals, bf16 out, sm_80+ ----
+// 64 products are summed in fp16 from zero, and that sum is added to an fp32 total. The groups of 64 start at the same K in every plain tile, so all
+// plain tiles give the same bits.
 // Block tile TM x TN x TK, NST cp.async stages, WM x WN warps; each warp owns a (TM/WM) x (TN/WN) output tile.
 // Dynamic smem = NST * (TM + TN) * (TK + 8) * 2 bytes. Requires K % TK == 0, N even.
 // PART = split-K: gridDim.z splits the K tiles (tile i of z splits goes to split i*z/KT); each split writes its fp32
 // partial sums to ws[z][M][N] and `splitk_reduce` adds them in fixed z order (deterministic) and rounds to bf16.
 // All variants share one signature (X, W, Y, ws, M, N, K); non-split variants ignore ws.
 template <int TM, int TN, int TK, int NST, int WM, int WN, bool PART, bool HINT = false>
-__device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y, float* ws, int M, int N, int K) {
+__device__ __forceinline__ void gemm_tc_t(const half* X, const half* W, bf16* Y, float* ws, int M, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN, LD = TK + 8, MI = TM / WM / 16, NJ = TN / WN / 8, CH = TK / 8;
     static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
     extern __shared__ __align__(16) unsigned char smraw[];
-    bf16* As = (bf16*)smraw;
-    bf16* Bs = As + NST * TM * LD;
+    half* As = (half*)smraw;
+    half* Bs = As + NST * TM * LD;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int wm = warp % WM, wn = warp / WM;
     int m0 = blockIdx.y * TM, n0 = blockIdx.x * TN;
@@ -1008,6 +935,17 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
         for (int j = 0; j < NJ; j++)
 #pragma unroll
             for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
+    uint32_t part[MI][NJ][2];  // the open fp16 sums
+#pragma unroll
+    for (int i = 0; i < MI; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++) part[i][j][0] = part[i][j][1] = 0;
+    auto close = [&]() {
+#pragma unroll
+        for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int j = 0; j < NJ; j++) { add_half4(acc[i][j], part[i][j]); part[i][j][0] = part[i][j][1] = 0; }
+    };
     int KT = K / TK, kt0 = 0;
     uint64_t pol = 0;
     if (HINT) pol = ef_policy();
@@ -1018,8 +956,8 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
     }
     auto load = [&](int stage, int kt) {
         int k0 = (kt0 + kt) * TK;
-        bf16* a = As + stage * TM * LD;
-        bf16* b = Bs + stage * TN * LD;
+        half* a = As + stage * TM * LD;
+        half* b = Bs + stage * TN * LD;
         for (int c = tid; c < TM * CH; c += NT) {
             int r = c / CH, ch = c % CH, gm = m0 + r;
             bool ok = gm < M;
@@ -1040,8 +978,8 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
         __syncthreads();
         if (kt + NST - 1 < KT) load((kt + NST - 1) % NST, kt + NST - 1);
         cp_commit();
-        const bf16* a = As + (kt % NST) * TM * LD;
-        const bf16* b = Bs + (kt % NST) * TN * LD;
+        const half* a = As + (kt % NST) * TM * LD;
+        const half* b = Bs + (kt % NST) * TN * LD;
 #pragma unroll
         for (int ks = 0; ks < TK; ks += 16) {
             uint32_t af[MI][4], bfr[NJ][2];
@@ -1060,9 +998,11 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
 #pragma unroll
             for (int mi = 0; mi < MI; mi++)
 #pragma unroll
-                for (int nj = 0; nj < NJ; nj++) mma16816(acc[mi][nj], af[mi], bfr[nj]);
+                for (int nj = 0; nj < NJ; nj++) mma16816h_add(part[mi][nj], af[mi], bfr[nj]);
+            if ((((kt0 + kt) * TK + ks) & 63) == 48) close();
         }
     }
+    if (((kt0 + KT) * TK) & 63) close();  // only a K range that ends inside a group of 64
 #pragma unroll
     for (int mi = 0; mi < MI; mi++)
 #pragma unroll
@@ -1084,7 +1024,7 @@ __device__ __forceinline__ void gemm_tc_t(const bf16* X, const bf16* W, bf16* Y,
 }
 
 #define TC_VARIANT(NAME, TM, TN, TK, NST, WM, WN, PART)                                                         \
-    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* W, bf16* Y,      \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const half* W, bf16* Y,      \
                                                                     float* ws, int M, int N, int K) {            \
         gemm_tc_t<TM, TN, TK, NST, WM, WN, PART>(X, W, Y, ws, M, N, K);                                          \
     }
@@ -1136,7 +1076,7 @@ TC_VARIANT(tc_64x128x32_s6w8, 64, 128, 32, 6, 2, 4, false)
 TC_VARIANT(tc_64x128x64_s3, 64, 128, 64, 3, 2, 2, false)
 // Same tiles with evict_first weight loads (bits unchanged; only the L2 policy differs).
 #define TC_VARIANT_H(NAME, TM, TN, TK, NST, WM, WN)                                                             \
-    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* W, bf16* Y,      \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const half* W, bf16* Y,      \
                                                                     float* ws, int M, int N, int K) {            \
         gemm_tc_t<TM, TN, TK, NST, WM, WN, false, true>(X, W, Y, ws, M, N, K);                                   \
     }
@@ -1154,29 +1094,24 @@ TC_VARIANT(tc_64x128x64_s3w16, 64, 128, 64, 3, 4, 4, false)
 TC_VARIANT(tc_64x256x64_s2w8, 64, 256, 64, 2, 2, 4, false)
 TC_VARIANT(tc_64x32x64_s4, 64, 32, 64, 4, 2, 2, false)
 TC_VARIANT(tc_64x64x64_s3w8, 64, 64, 64, 3, 2, 4, false)
+TC_VARIANT(tc_128x192x64_s2w16, 128, 192, 64, 2, 4, 4, false)
 // Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
 
-// ---- Fused gate+up GEMM with SwiGLU epilogue (prefill MLP): Y[M,N] = silu(X Wg^T) * (X Wu^T), bf16 out, sm_80+ ----
-// Both products accumulate in fp32. The epilogue rounds gate, up and silu(gate) to bf16 exactly as the unfused path does
-// (gemm stores gate and up as bf16, swiglu stores silu(gate) as bf16), so both paths give the same bits and the tuner may
-// pick either. A stage loads the gate and up tiles of the same N range together.
+// ---- Fused gate+up GEMM with SwiGLU epilogue (prefill MLP): Y[M,N] = silu(X Wg^T) * (X Wu^T), fp16 in and out, sm_80+ ----
+// Both products sum like gemm_tc_t. The epilogue rounds gate and up to bf16 as the unfused path does (gemm stores them as bf16), so both paths give
+// the same bits and the tuner may pick either. A stage loads the gate and up tiles of the same N range together.
 // Block tile TM x TN of the N = intermediate outputs. Dynamic smem = NST * (TM + 2 * TN) * (TK + 8) * 2 bytes.
 // Requires K % TK == 0, N even.
-// Same roundings as gemm (gate, up to bf16) and swiglu (silu(gate) to bf16, product to bf16), so the bits match the unfused path.
-__device__ __forceinline__ float swiglu_f(float g, float u) {
-    float gv = rb(g), uv = rb(u);
-    return rb(rb(gv / (1.f + expf(-gv))) * uv);
-}
 template <int TM, int TN, int TK, int NST, int WM, int WN>
-__device__ __forceinline__ void gemm_dual_t(const bf16* X, const bf16* Wg, const bf16* Wu, bf16* Y, int M, int N, int K) {
+__device__ __forceinline__ void gemm_dual_t(const half* X, const half* Wg, const half* Wu, half* Y, int M, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN, LD = TK + 8, MI = TM / WM / 16, NJ = TN / WN / 8, CH = TK / 8;
     static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
     extern __shared__ __align__(16) unsigned char smraw[];
-    bf16* As = (bf16*)smraw;
-    bf16* Bg = As + NST * TM * LD;
-    bf16* Bu = Bg + NST * TN * LD;
+    half* As = (half*)smraw;
+    half* Bg = As + NST * TM * LD;
+    half* Bu = Bg + NST * TN * LD;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int wm = warp % WM, wn = warp / WM;
     int m0 = blockIdx.y * TM, n0 = blockIdx.x * TN;
@@ -1187,12 +1122,26 @@ __device__ __forceinline__ void gemm_dual_t(const bf16* X, const bf16* Wg, const
         for (int j = 0; j < NJ; j++)
 #pragma unroll
             for (int e = 0; e < 4; e++) accg[i][j][e] = accu[i][j][e] = 0.f;
+    uint32_t pg[MI][NJ][2], pu[MI][NJ][2];  // the open fp16 sums
+#pragma unroll
+    for (int i = 0; i < MI; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++) pg[i][j][0] = pg[i][j][1] = pu[i][j][0] = pu[i][j][1] = 0;
+    auto close = [&]() {
+#pragma unroll
+        for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int j = 0; j < NJ; j++) {
+                add_half4(accg[i][j], pg[i][j]); add_half4(accu[i][j], pu[i][j]);
+                pg[i][j][0] = pg[i][j][1] = pu[i][j][0] = pu[i][j][1] = 0;
+            }
+    };
     int KT = K / TK;
     auto load = [&](int stage, int kt) {
         int k0 = kt * TK;
-        bf16* a = As + stage * TM * LD;
-        bf16* bg = Bg + stage * TN * LD;
-        bf16* bu = Bu + stage * TN * LD;
+        half* a = As + stage * TM * LD;
+        half* bg = Bg + stage * TN * LD;
+        half* bu = Bu + stage * TN * LD;
         for (int c = tid; c < TM * CH; c += NT) {
             int r = c / CH, ch = c % CH, gm = m0 + r;
             bool ok = gm < M;
@@ -1213,9 +1162,9 @@ __device__ __forceinline__ void gemm_dual_t(const bf16* X, const bf16* Wg, const
         __syncthreads();
         if (kt + NST - 1 < KT) load((kt + NST - 1) % NST, kt + NST - 1);
         cp_commit();
-        const bf16* a = As + (kt % NST) * TM * LD;
-        const bf16* bg = Bg + (kt % NST) * TN * LD;
-        const bf16* bu = Bu + (kt % NST) * TN * LD;
+        const half* a = As + (kt % NST) * TM * LD;
+        const half* bg = Bg + (kt % NST) * TN * LD;
+        const half* bu = Bu + (kt % NST) * TN * LD;
 #pragma unroll
         for (int ks = 0; ks < TK; ks += 16) {
             uint32_t af[MI][4], gf[NJ][2], uf[NJ][2];
@@ -1236,9 +1185,12 @@ __device__ __forceinline__ void gemm_dual_t(const bf16* X, const bf16* Wg, const
 #pragma unroll
             for (int mi = 0; mi < MI; mi++)
 #pragma unroll
-                for (int nj = 0; nj < NJ; nj++) { mma16816(accg[mi][nj], af[mi], gf[nj]); mma16816(accu[mi][nj], af[mi], uf[nj]); }
+                for (int nj = 0; nj < NJ; nj++) { mma16816h_add(pg[mi][nj], af[mi], gf[nj]); mma16816h_add(pu[mi][nj], af[mi], uf[nj]); }
+            if (((kt * TK + ks) & 63) == 48) close();
         }
     }
+    if ((KT * TK) & 63) close();
+    auto act = [&](const float* g, const float* u) { return __floats2half2_rn(silu(rb(g[0])) * rb(u[0]), silu(rb(g[1])) * rb(u[1])); };
 #pragma unroll
     for (int mi = 0; mi < MI; mi++)
 #pragma unroll
@@ -1246,14 +1198,14 @@ __device__ __forceinline__ void gemm_dual_t(const bf16* X, const bf16* Wg, const
             int row = m0 + wm * (TM / WM) + mi * 16 + (lane >> 2);
             int col = n0 + wn * (TN / WN) + nj * 8 + (lane & 3) * 2;
             if (col < N) {
-                if (row < M) *(__nv_bfloat162*)(Y + (size_t)row * N + col) = __floats2bfloat162_rn(swiglu_f(accg[mi][nj][0], accu[mi][nj][0]), swiglu_f(accg[mi][nj][1], accu[mi][nj][1]));
-                if (row + 8 < M) *(__nv_bfloat162*)(Y + (size_t)(row + 8) * N + col) = __floats2bfloat162_rn(swiglu_f(accg[mi][nj][2], accu[mi][nj][2]), swiglu_f(accg[mi][nj][3], accu[mi][nj][3]));
+                if (row < M) *(__half2*)(Y + (size_t)row * N + col) = act(accg[mi][nj], accu[mi][nj]);
+                if (row + 8 < M) *(__half2*)(Y + (size_t)(row + 8) * N + col) = act(accg[mi][nj] + 2, accu[mi][nj] + 2);
             }
         }
 #endif
 }
 #define DUAL_VARIANT(NAME, TM, TN, TK, NST, WM, WN)                                                                    \
-    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const bf16* X, const bf16* Wg, const bf16* Wu, bf16* Y, \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const half* Wg, const half* Wu, half* Y, \
                                                                      int M, int N, int K) {                            \
         gemm_dual_t<TM, TN, TK, NST, WM, WN>(X, Wg, Wu, Y, M, N, K);                                                    \
     }
@@ -1269,6 +1221,9 @@ DUAL_VARIANT(dual_64x64x32_s3, 64, 64, 32, 3, 2, 2)
 DUAL_VARIANT(dual_64x64x64_s3, 64, 64, 64, 3, 2, 2)
 DUAL_VARIANT(dual_64x128x64_s2, 64, 128, 64, 2, 2, 4)
 DUAL_VARIANT(dual_64x128x64_s2w16, 64, 128, 64, 2, 4, 4)
+DUAL_VARIANT(dual_128x96x64_s2w12, 128, 96, 64, 2, 4, 3)
+DUAL_VARIANT(dual_128x64x64_s2w8, 128, 64, 64, 2, 2, 4)
+DUAL_VARIANT(dual_256x64x32_s2w8, 256, 64, 32, 2, 4, 2)
 
 // y[i] = bf16(sum_z ws[z][i]) with the splits added in z order, two elements per thread (M*N is even).
 extern "C" __global__ void splitk_reduce(const float* __restrict__ ws, bf16* __restrict__ y, int M, int N, int splits) {
@@ -1480,14 +1435,14 @@ SCAN_VARIANT(dn_scan_s5, 5)
 SCAN_VARIANT(dn_scan_s7, 7)
 SCAN_VARIANT(dn_scan_s8, 8)
 
-// ---- GEMV family for decode (t = 1): y[N] = W[N,K] x[K], bf16 in, fp32 accumulate ----
+// ---- GEMV family for decode (t = 1): y[N] = W[N,K] x[K], fp16 in, fp32 accumulate ----
 // The v0 kernel (`gemv`) stages x in shared memory and syncs before streaming W, and each launch pays about 6.5 us of ramp,
 // prologue and drain on top of the DRAM time (nsys + Nsight, docs/FINDINGS.md F28). These variants keep x in registers as raw
-// bf16 chunks, issue ALL weight loads of a row group first, then convert and accumulate. One warp handles RPW rows;
+// fp16 chunks, issue ALL weight loads of a row group first, then convert and accumulate. One warp handles RPW rows;
 // lane l owns the 8-element chunks (j * 32 + l) * 8 for j < KC (K = KC * 256). The element-to-lane mapping and the
 // per-lane accumulation order are identical to `gemv`, so every variant is bit-identical to it.
 template <int WARPS, int RPW, int KC, bool F32 = false>
-__device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* __restrict__ W, void* __restrict__ y, int N) {
+__device__ __forceinline__ void gemv_t(const half* __restrict__ x, const half* __restrict__ W, void* __restrict__ y, int N) {
     constexpr int K = KC * 256;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row0 = (blockIdx.x * WARPS + warp) * RPW;
@@ -1508,15 +1463,15 @@ __device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* _
     for (int r = 0; r < RPW; r++) acc[r] = 0.f;
 #pragma unroll
     for (int j = 0; j < KC; j++) {
-        const bf16* xe = (const bf16*)&xv[j];
+        const half* xe = (const half*)&xv[j];
         float xf[8];
 #pragma unroll
-        for (int e = 0; e < 8; e++) xf[e] = f(xe[e]);
+        for (int e = 0; e < 8; e++) xf[e] = h2f(xe[e]);
 #pragma unroll
         for (int r = 0; r < RPW; r++) {
-            const bf16* we = (const bf16*)&wv[r][j];
+            const half* we = (const half*)&wv[r][j];
 #pragma unroll
-            for (int e = 0; e < 8; e++) acc[r] += f(we[e]) * xf[e];
+            for (int e = 0; e < 8; e++) acc[r] += h2f(we[e]) * xf[e];
         }
     }
 #pragma unroll
@@ -1528,7 +1483,7 @@ __device__ __forceinline__ void gemv_t(const bf16* __restrict__ x, const bf16* _
     }
 }
 #define GEMV_VARIANT(NAME, WARPS, RPW, KC)                                                                            \
-    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const half* __restrict__ x, const half* __restrict__ W, \
                                                                  bf16* __restrict__ y, int N, int K) {               \
         gemv_t<WARPS, RPW, KC>(x, W, y, N);                                                                          \
     }
@@ -1552,7 +1507,7 @@ GEMV_VARIANT(gv_w4_r1_k16, 4, 1, 16)
 // of gemv_t above, rounds each to bf16 as the separate GEMV outputs were, then applies the same SwiGLU as `swiglu`: bit-identical
 // to gemv(gate), gemv(up), swiglu.
 template <int WARPS, int KC>
-__device__ __forceinline__ void gemv_swiglu_t(const bf16* __restrict__ x, const bf16* __restrict__ Wg, const bf16* __restrict__ Wu, bf16* __restrict__ y, int N) {
+__device__ __forceinline__ void gemv_swiglu_t(const half* __restrict__ x, const half* __restrict__ Wg, const half* __restrict__ Wu, half* __restrict__ y, int N) {
     constexpr int K = KC * 256;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row = blockIdx.x * WARPS + warp;
@@ -1569,27 +1524,24 @@ __device__ __forceinline__ void gemv_swiglu_t(const bf16* __restrict__ x, const 
     float ag = 0.f, au = 0.f;
 #pragma unroll
     for (int j = 0; j < KC; j++) {
-        const bf16* xe = (const bf16*)&xv[j];
+        const half* xe = (const half*)&xv[j];
         float xf[8];
 #pragma unroll
-        for (int e = 0; e < 8; e++) xf[e] = f(xe[e]);
-        const bf16* ge = (const bf16*)&wg[j];
-        const bf16* ue = (const bf16*)&wu[j];
+        for (int e = 0; e < 8; e++) xf[e] = h2f(xe[e]);
+        const half* ge = (const half*)&wg[j];
+        const half* ue = (const half*)&wu[j];
 #pragma unroll
-        for (int e = 0; e < 8; e++) ag += f(ge[e]) * xf[e];
+        for (int e = 0; e < 8; e++) ag += h2f(ge[e]) * xf[e];
 #pragma unroll
-        for (int e = 0; e < 8; e++) au += f(ue[e]) * xf[e];
+        for (int e = 0; e < 8; e++) au += h2f(ue[e]) * xf[e];
     }
     ag = warp_sum(ag);
     au = warp_sum(au);
-    if (lane == 0) {
-        float gv = rb(ag);
-        y[row] = b(rb(gv / (1.f + expf(-gv))) * rb(au));
-    }
+    if (lane == 0) y[row] = f2h(silu(rb(ag)) * rb(au));
 }
 #define GEMV_SWIGLU(NAME, WARPS, KC)                                                                                  \
-    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const bf16* __restrict__ x, const bf16* __restrict__ Wg, \
-                                                                 const bf16* __restrict__ Wu, bf16* __restrict__ y, int N) { \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const half* __restrict__ x, const half* __restrict__ Wg, \
+                                                                 const half* __restrict__ Wu, half* __restrict__ y, int N) { \
         gemv_swiglu_t<WARPS, KC>(x, Wg, Wu, y, N);                                                                   \
     }
 GEMV_SWIGLU(gvs_w8_k4, 8, 4)
@@ -1598,7 +1550,7 @@ GEMV_SWIGLU(gvs_w8_k10, 8, 10)
 
 // fp32-output twins (name + "_f"): same loop and order, the final logits are not rounded to bf16.
 #define GEMV_VARIANT_F(NAME, WARPS, RPW, KC)                                                                          \
-    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const half* __restrict__ x, const half* __restrict__ W, \
                                                                      float* __restrict__ y, int N, int K) {          \
         gemv_t<WARPS, RPW, KC, true>(x, W, y, N);                                                                    \
     }
@@ -1619,7 +1571,7 @@ GEMV_VARIANT_F(gv_w4_r1_k16, 4, 1, 16)
 // (chunks j ascending, elements e ascending), so the output is bit-identical. Weights are loaded and consumed in groups of G chunks
 // and x is read per chunk, so KC uint4 chunks never have to be live at once; the last group may be partial (KC % G chunks).
 template <int WARPS, int RPW, int G, bool F32 = false>
-__device__ __forceinline__ void gemv_g(const bf16* __restrict__ x, const bf16* __restrict__ W, void* __restrict__ y, int N, int K) {
+__device__ __forceinline__ void gemv_g(const half* __restrict__ x, const half* __restrict__ W, void* __restrict__ y, int N, int K) {
     const int KC = K >> 8;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row0 = (blockIdx.x * WARPS + warp) * RPW;
@@ -1641,15 +1593,15 @@ __device__ __forceinline__ void gemv_g(const bf16* __restrict__ x, const bf16* _
         for (int j = 0; j < G; j++) {
             if (g0 + j >= KC) break;
             uint4 xc = ((const uint4*)x)[(g0 + j) * 32 + lane];
-            const bf16* xe = (const bf16*)&xc;
+            const half* xe = (const half*)&xc;
             float xf[8];
 #pragma unroll
-            for (int e = 0; e < 8; e++) xf[e] = f(xe[e]);
+            for (int e = 0; e < 8; e++) xf[e] = h2f(xe[e]);
 #pragma unroll
             for (int r = 0; r < RPW; r++) {
-                const bf16* we = (const bf16*)&wv[r][j];
+                const half* we = (const half*)&wv[r][j];
 #pragma unroll
-                for (int e = 0; e < 8; e++) acc[r] += f(we[e]) * xf[e];
+                for (int e = 0; e < 8; e++) acc[r] += h2f(we[e]) * xf[e];
             }
         }
     }
@@ -1663,11 +1615,11 @@ __device__ __forceinline__ void gemv_g(const bf16* __restrict__ x, const bf16* _
 }
 // Instances over (WARPS, RPW, G) only; the fp32-output twin (name + "_f") keeps the same loop and order and does not round to bf16.
 #define GEMV_VARIANT_G(NAME, WARPS, RPW, G)                                                                           \
-    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME(const half* __restrict__ x, const half* __restrict__ W, \
                                                                  bf16* __restrict__ y, int N, int K) {               \
         gemv_g<WARPS, RPW, G>(x, W, y, N, K);                                                                        \
     }                                                                                                                 \
-    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const bf16* __restrict__ x, const bf16* __restrict__ W, \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS) NAME##_f(const half* __restrict__ x, const half* __restrict__ W, \
                                                                      float* __restrict__ y, int N, int K) {          \
         gemv_g<WARPS, RPW, G, true>(x, W, y, N, K);                                                                  \
     }
@@ -1697,22 +1649,22 @@ extern "C" __global__ void __launch_bounds__(256) add_rmsnorm(bf16* h, const bf1
     for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = b(f(h[base + i]) * inv * (1.f + w[i]));
 }
 
-// ---- fp32 residual stream: h is kept in fp32 across layers; layer outputs (x) stay bf16 like the weights ----
-extern "C" __global__ void embed_f32(const bf16* table, const int* tok, float* out, int D) {
-    const bf16* src = table + (size_t)tok[blockIdx.x] * D;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t)blockIdx.x * D + i] = f(src[i]);
+// ---- fp32 residual stream: h is kept in fp32 across layers; layer outputs (x) are bf16, the normalised rows (y) are fp16 multiply inputs ----
+extern "C" __global__ void embed_f32(const half* table, const int* tok, float* out, int D) {
+    const half* src = table + (size_t)tok[blockIdx.x] * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) out[(size_t)blockIdx.x * D + i] = h2f(src[i]);
 }
 
-// RMSNorm of fp32 rows -> bf16 (same math as `rmsnorm`, input not rounded).
-extern "C" __global__ void rmsnorm_fin(const float* x, bf16* y, const float* w, int D, float eps) {
+// RMSNorm of fp32 rows -> fp16 (same math as `rmsnorm`, input not rounded).
+extern "C" __global__ void rmsnorm_fin(const float* x, half* y, const float* w, int D, float eps) {
     __shared__ float sh[32];
     const float* xr = x + (size_t)blockIdx.x * D;
-    bf16* yr = y + (size_t)blockIdx.x * D;
+    half* yr = y + (size_t)blockIdx.x * D;
     float s = 0.f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) { float v = xr[i]; s += v * v; }
     s = block_sum(s, sh);
     float inv = 1.f / sqrtf(s / (float)D + eps);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = b(xr[i] * inv * (1.f + w[i]));
+    for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = f2h(xr[i] * inv * (1.f + w[i]));
 }
 
 extern "C" __global__ void add_f32(float* h, const bf16* x, long n) {
@@ -1720,7 +1672,7 @@ extern "C" __global__ void add_f32(float* h, const bf16* x, long n) {
         h[i] = h[i] + f(x[i]);
 }
 
-extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, const bf16* x, bf16* y, const float* w, int D, float eps) {
+extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, const bf16* x, half* y, const float* w, int D, float eps) {
     __shared__ float sh[32];
     size_t base = (size_t)blockIdx.x * D;
     float s = 0.f;
@@ -1731,6 +1683,6 @@ extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, cons
     }
     s = block_sum(s, sh);
     float inv = 1.f / sqrtf(s / (float)D + eps);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = b(h[base + i] * inv * (1.f + w[i]));
+    for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = f2h(h[base + i] * inv * (1.f + w[i]));
 }
 

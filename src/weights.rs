@@ -21,6 +21,24 @@ pub struct Safetensors { shards: Vec<(Mmap, usize)>, pub tensors: BTreeMap<Strin
 
 type Err = Box<dyn std::error::Error>;
 
+/// fp16 bits of `x`, rounded to nearest even; 65520 and more give infinity. The fp32 adder does the rounding: `base` is a power of two whose last bit is
+/// the fp16 step at `x` (2^-24 below the smallest normal value, 2^-14).
+pub fn f16_bits(x: f32) -> u16 {
+    let (a, sign) = (x.abs(), (x.to_bits() >> 16) as u16 & 0x8000);
+    if a.is_nan() { return sign | 0x7e00; }
+    if a >= 65520.0 { return sign | 0x7c00; }
+    let base = f32::from_bits((a.to_bits() & 0x7f80_0000).max(113 << 23) + (13 << 23));
+    let r = (base + a).to_bits();
+    let exp = ((r >> 13) as u16 & 0x7c00).wrapping_sub(0x7800) & 0x7c00;
+    sign | (exp + (r & 0xfff) as u16)
+}
+/// The value of fp16 bits.
+pub fn f16_value(u: u16) -> f64 {
+    let (e, m) = ((u >> 10) & 31, (u & 1023) as f64);
+    let v = match e { 0 => m * 2f64.powi(-24), 31 => if m == 0.0 { f64::INFINITY } else { f64::NAN }, _ => (1024.0 + m) * 2f64.powi(e as i32 - 25) };
+    if u & 0x8000 != 0 { -v } else { v }
+}
+
 impl Safetensors {
     /// The model's weights: `model.safetensors` when the folder has it, else every shard named in `model.safetensors.index.json`.
     pub fn open_model_dir(dir: &Path) -> Result<Self, Err> {
