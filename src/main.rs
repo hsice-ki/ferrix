@@ -14,7 +14,7 @@ mod weights;
 use gpu::R;
 use model::Engine;
 use serde_json::{json, Value};
-use std::{io::Write, path::PathBuf, time::Instant};
+use std::{io::{IsTerminal, Write}, path::PathBuf, time::Instant};
 
 fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).map(String::as_str)
@@ -249,6 +249,61 @@ fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str)
     let r = turn(&mut e, tk, &mut conv, &ids, n)?;
     eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
     profile_table(a, &mut e)
+}
+
+/// `-n` for the chat commands: absent is None, anything but a positive number is refused.
+fn count(a: &[String], k: &str) -> R<Option<usize>> {
+    if !has(a, k) { return Ok(None); }
+    let v = opt(a, k).unwrap_or("");
+    Ok(Some(v.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("{k} {v}: expected a positive number"))?))
+}
+
+/// chat <model>: one conversation on a terminal or through a pipe, with the model loaded once. Answers go to stdout; the `> ` prompt,
+/// thinking and speed go to stderr. `/clear` forgets the history; `/exit` or the end of input ends.
+fn chat_cmd(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let tk = tok::Tok::load(&dir)?;
+    let template = chat::Template::load(&dir)?;
+    let think = think_flag(a)?;
+    let n = count(a, "-n")?.unwrap_or(usize::MAX); // no -n: a reply ends by itself or with the context
+    let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    let model = chat::Model::new(template, |t| tk.id(t), e.core.cfg.eos)?;
+    let fresh = || {
+        let mut c = chat::Conversation::new(&model, think);
+        c.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
+        c
+    };
+    let mut conv = fresh();
+    let terminal = std::io::stdin().is_terminal();
+    let mut line = String::new();
+    loop {
+        if terminal { eprint!("> "); }
+        line.clear();
+        if std::io::stdin().read_line(&mut line)? == 0 { return Ok(()); }
+        match line.trim_end_matches(['\r', '\n']) {
+            "/exit" => return Ok(()),
+            "/clear" => conv = fresh(),
+            "" => {}
+            text => {
+                conv.messages.push(chat::message("user", text));
+                let ids = match conv.prompt(&model) {
+                    Ok(prompt) => tk.encode(&prompt)?,
+                    Err(error) => {
+                        conv.messages.pop();
+                        eprintln!("{error}");
+                        continue;
+                    }
+                };
+                if ids.len() > e.core.max_ctx {
+                    conv.messages.pop();
+                    eprintln!("context full: {} tokens, room for {}; use /clear", ids.len(), e.core.max_ctx);
+                    continue;
+                }
+                let r = turn(&mut e, &tk, &mut conv, &ids, n)?;
+                eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
+            }
+        }
+    }
 }
 
 /// One assistant turn on the terminal.
@@ -504,6 +559,7 @@ fn main() -> R {
         Some("census") => census(&a),
         Some("generate") => generate(&a),
         Some("render") => render(&a),
+        Some("chat") => chat_cmd(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
