@@ -1376,7 +1376,7 @@ impl Engine {
     /// The launches of `forward`, with the token ids already on the GPU and `toks.len()` already range-checked.
     fn forward_launches(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>, snaps: &[(usize, usize)]) -> R {
         let t = toks.len();
-        let Engine { core: c, b, slots, diff, .. } = self;
+        let Engine { core: c, b, slots, .. } = self;
         let Slot { st, saved, .. } = &mut slots[slot];
         // saves that fall in this call: (tokens of the call in front of the state, saved state that takes it); at most two, save_points gives no more
         let keep: Vec<(usize, usize)> = snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + t).map(|&(p, i)| (p - pos0, i)).collect();
