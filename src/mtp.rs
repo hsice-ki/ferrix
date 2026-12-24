@@ -45,7 +45,8 @@ impl Engine {
         launch!(c.gpu, c.k.embed, (1, 1), 256, 0; &c.embed.buf, &b.tok, &mut b.h, &d)?;
         // fc reads [embedding | hidden state], each normed on its own
         c.rmsnorm_f("mtp.norm_emb", &b.h.slice(0..hd), &mut b.xn, &m.pre_emb, 1, hd)?;
-        launch!(c.gpu, c.k.rmsnorm, (1, 1), 256, 0; &b.last_n, &zero, &mut b.xn.slice_mut(hd..2 * hd), &zero, &m.pre_hid, &d, &eps)?;
+        let mut second = b.xn.slice_mut(hd..2 * hd);
+        launch!(c.gpu, c.k.rmsnorm, (1, 1), 256, 0; &b.last_n, &zero, &mut second, &zero, &m.pre_hid, &d, &eps)?;
         c.gemm("mtp.fc", &b.xn, &m.fc, &mut b.tmp, 1)?;
         c.gpu.stream.memset_zeros(&mut b.h.slice_mut(0..hd))?;
         c.add_rms("mtp.in", &mut b.h, &b.tmp, &mut b.xn, &m.layer.in_norm, 1, hd)?;
