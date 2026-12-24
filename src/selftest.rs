@@ -765,12 +765,18 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
     rows.push(("dominant".into(), one));
     rows.push(("ties".into(), (0..v).map(|_| rng.below(4) as f32 - 1.0).collect()));
     rows.push(("wide".into(), (0..v).map(|_| rng.f() * 30.0).collect()));
-    let holes = rows[0].1.iter().enumerate().map(|(i, &x)| if i % 97 == 5 { f32::NAN } else if i % 10 != 0 { f32::NEG_INFINITY } else { x }).collect();
+    let holes = rows[0].1.iter().enumerate().map(|(i, &x)| if i % 10 != 0 { f32::NEG_INFINITY } else { x }).collect();
     rows.push(("-inf".into(), holes));
     let mut three = vec![f32::NEG_INFINITY; v];
     (three[7], three[5000], three[v - 1]) = (1.0, 2.0, 2.0);
     rows.push(("three".into(), three));
     rows.push(("none".into(), vec![f32::NEG_INFINITY; v]));
+    // broken rows: one NaN, one +inf, and a NaN among -inf only
+    let broken = |base: &[f32], at: usize, bad: f32| { let mut x = base.to_vec(); x[at] = bad; x };
+    let nan = rows.len();
+    rows.push(("nan".into(), broken(&rows[0].1, v / 2, f32::NAN)));
+    rows.push(("+inf".into(), broken(&rows[0].1, v - 1, f32::INFINITY)));
+    rows.push(("nan in -inf".into(), broken(&vec![f32::NEG_INFINITY; v], 9, f32::NAN)));
     let set = |temperature, top_k, top_p, min_p| Sampling { temperature, top_k, top_p, min_p, seed: 7 };
     let settings = [set(1.0, 0, 1.0, 0.0), set(0.7, 20, 1.0, 0.0), set(1.0, 1, 1.0, 0.0), set(0.8, 0, 0.9, 0.0), set(2.0, 0, 0.99, 0.0),
         set(1.0, 0, 1.0, 0.05), set(1.5, 40, 0.95, 0.02), set(1.0, 1000, 0.95, 0.0), set(5.0, 100_000, 0.999, 0.0), set(1.0, 300_000, 0.5, 0.0),
@@ -782,8 +788,8 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
     }
 
     let g = &e.core.gpu;
-    let mut sm = Sampler::new(g, v, ROWS)?;
-    let mut out = g.stream.alloc_zeros::<i32>(ROWS)?;
+    let mut sm = Sampler::new(g, v, ROWS + 1)?;
+    let mut out = g.stream.alloc_zeros::<i32>(ROWS + 1)?;
     let upload = |names: &[usize]| g.upload_verified("logits rows", &names.iter().flat_map(|&r| rows[r].1.iter().copied()).collect::<Vec<f32>>());
     let run = |sm: &mut Sampler, lg: &cudarc::driver::CudaSlice<f32>, reqs: &[(Sampling, u64)], out: &mut cudarc::driver::CudaSlice<i32>| -> R<Vec<i32>> {
         sm.run(g, &e.core.prof, lg, reqs, out)?;
@@ -802,6 +808,11 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
         let (state, q) = sm.internals(g)?;
         for (j, &(r, si)) in batch.iter().enumerate() {
             let (x, s, pos) = (&rows[r].1, &reqs[j].0, reqs[j].1);
+            drawn.push(toks[j]);
+            if r >= nan { // a broken row has no kept set: only the -1
+                if toks[j] != -1 { bad.push(format!("{} setting {si}: token {} want -1", rows[r].0, toks[j])); }
+                continue;
+            }
             let (ids, weights) = ref_filters(x, s);
             let (got, probs) = gpu_kept(x, &state[j * STATE_WORDS..(j + 1) * STATE_WORDS], &q[j * v..(j + 1) * v]);
             let sum: f64 = weights.iter().sum();
@@ -814,7 +825,6 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
                 bad.push(format!("{} setting {si}: kept {} want {}, probability diff {diff:.1e}, token {} want {want}", rows[r].0, got.len(), ids.len(), toks[j]));
             }
             if let Some(d) = dump.filter(|_| r < real) { std::fs::write(d.join(format!("kept{r}_{si}.u32")), got.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>())?; }
-            drawn.push(toks[j]);
         }
     }
     for b in bad.iter().take(20) { println!("MISMATCH {b}"); }
@@ -856,6 +866,18 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
     for j in 0..ROWS { alone.extend(run(&mut sm, &upload(&[j])?, &reqs[j..=j], &mut out)?); }
     pass &= together == alone;
     println!("FEATURE sample-test alone = one of {ROWS} rows: {}", if together == alone { "same tokens" } else { "DIFFERENT tokens FAIL" });
+
+    // a broken row among 8 good ones gives -1 and changes no other token
+    for r in [nan, nan + 1] {
+        let (mut names9, mut reqs9) = (names.clone(), reqs.clone());
+        names9.insert(3, r);
+        reqs9.insert(3, (settings[6], 2000));
+        let mut got = run(&mut sm, &upload(&names9)?, &reqs9, &mut out)?;
+        let at = got.remove(3);
+        let ok = at == -1 && got == together;
+        pass &= ok;
+        println!("FEATURE sample-test {} row among {ROWS} good ones: token {at}, the other tokens {}{}", rows[r].0, if got == together { "unchanged" } else { "CHANGED" }, if ok { "" } else { " FAIL" });
+    }
 
     // 4. time of one sampled token (one row), as the decode loop pays it: record upload, launches, wait
     let lg = upload(&[2])?;

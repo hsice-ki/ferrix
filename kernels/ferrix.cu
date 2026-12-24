@@ -879,6 +879,8 @@ struct SmpRow { double temperature, top_p, min_p; unsigned long long r; unsigned
 struct SmpState { unsigned int top, kkey, prefix, vkey; unsigned long long above, need, keep_ties, tie_w, total, target; unsigned int chunk, tie_before; };
 static_assert(sizeof(SmpRow) == 40 && sizeof(SmpState) == 72, "layout shared with src/sample.rs");
 
+// top of a row with a NaN or +inf logit (a broken forward pass): smp_pick writes -1 for it, never a token. -inf is a masked token.
+#define SMP_BROKEN 0xffffffffu
 // Order-preserving key of a logit; 0 for NaN and infinities, which are never kept.
 FD unsigned int smp_key(float x) {
     if (!(fabsf(x) <= 3.4028234e38f)) return 0;
@@ -913,7 +915,10 @@ FD unsigned long long smp_block_sum(unsigned long long v, unsigned long long* sh
 __global__ void smp_max(const float* x, int V, SmpState* st) {
     int row = blockIdx.y;
     unsigned int m = 0;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x) m = max(m, smp_key(x[(size_t)row * V + i]));
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x) {
+        float v = x[(size_t)row * V + i];
+        m = max(m, !(v < INFINITY) ? SMP_BROKEN : smp_key(v));
+    }
     for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
     if ((threadIdx.x & 31) == 0) atomicMax(&st[row].top, m);
 }
@@ -924,7 +929,7 @@ __global__ void smp_weights(const float* x, int V, const SmpRow* rows, const Smp
     float best = smp_value(st[row].top);
     size_t base = (size_t)row * V;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x)
-        q[base + i] = smp_key(x[base + i]) ? smp_weight(x[base + i], best, p) : 0ull;
+        q[base + i] = st[row].top != SMP_BROKEN && smp_key(x[base + i]) ? smp_weight(x[base + i], best, p) : 0ull;
 }
 
 // Per key byte at `shift`, among the kept keys under the prefix found so far: token count, and with `mass` the sum of weights. 256 threads.
@@ -1043,7 +1048,8 @@ __global__ void smp_pick(const float* x, int V, const unsigned long long* q, con
     __shared__ unsigned long long rest;
     int row = blockIdx.y, tid = threadIdx.x;
     SmpState s = st[row];
-    if (!s.total) { if (!tid) out[row] = 0x7fffffff; return; }  // no finite logit, as argmax_f32 reports it
+    if (s.top == SMP_BROKEN) { if (!tid) out[row] = -1; return; }
+    if (!s.total) { if (!tid) out[row] = 0x7fffffff; return; }  // only -inf logits, as argmax_f32 reports it
     size_t base = (size_t)row * V;
     int lo = s.chunk * SMP_CHUNK + tid * 16, end = min(V, lo + 16);
     unsigned long long ties = 0;
