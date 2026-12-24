@@ -592,7 +592,7 @@ fn mtp_probe(a: &[String]) -> R {
         let out = &p.ids[prompt.len()..];
         println!("out {kind}#{i} ({} tokens): {:?}", out.len(), tk.decode(out)?);
         if !kinds.contains_key(kind) {
-            let plain = run(&mut e, prompt, out.len(), false, |_| {})?.out;
+            let plain = run(&mut e, prompt, out.len(), &[], |_| true)?.out;
             if plain != out { return Err(format!("mtp-probe: {kind}#{i} differs from generation without the MTP layer").into()); }
             if let Some(d) = opt(a, "--dump") {
                 let g: Vec<[u32; 4]> = p.guesses.iter().map(|g| [g.pos as u32, g.g1, g.g2, g.second]).collect();
