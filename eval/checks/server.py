@@ -47,6 +47,11 @@ answer = chat_out.removesuffix("\n")
 thought = chat_err.split("thinking:\n", 1)[1].rsplit("\nprompt ", 1)[0].removesuffix("\n") if "thinking:\n" in chat_err else ""
 check(thought, "generate --chat --think printed no thinking", chat_err[-500:], "thinking")
 
+# agents that share a long system prompt and differ after it
+SYSTEM = "You are a careful assistant. " + " ".join(f"Rule {i}: when a request mentions topic {i}, answer in at most {i % 7 + 3} words." for i in range(1, 121))
+AGENTS = ["Name three colors.", "What is the capital of Italy?", "Say hello in German."]
+agent_answers = [generate("--chat", "--no-think", "--system", SYSTEM, "--prompt", q, "-n", "24")[0].removesuffix("\n") for q in AGENTS]
+
 # ---- the server ----
 log_path = os.path.join(OUT, "serve.log")
 with open(log_path, "w") as log_file:
@@ -182,6 +187,20 @@ for i, (a, b) in enumerate(zip(alone, together)):
     check(a == b, f"client {i} got something else among 8 than alone", b, a)
 print("FEATURE server: 8 clients at once each got exactly the reply they get alone")
 print(f"HASH server-eight {digest(together)}")
+
+# ---- agents that share a long start: the same text, and only the first ones read all of it ----
+first_token = []
+for turn in range(3):
+    for q, want in zip(AGENTS, agent_answers):
+        t0 = time.perf_counter()
+        chunks, times = stream("/v1/chat/completions", {"messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": q}], "enable_thinking": False,
+                                                        "max_tokens": 24, "temperature": 0, "stream_options": {"include_usage": True}})
+        check(joined(chunks, "content") == want, f"agent {q!r} in round {turn}", joined(chunks, "content"), want)
+        first_token.append((next(t for c, t in zip(chunks, times) if c["choices"] and c["choices"][0]["delta"].get("content")) - t0) * 1e3)
+        shared = chunks[-1]["usage"]["prompt_tokens"]
+check(statistics.median(first_token[3:]) < first_token[0] / 2, "a shared start was read again", first_token, "less than half the time of the first")
+print(f"FEATURE server: 3 agents with the same system prompt ({shared} prompt tokens) get the text of generate; first token {first_token[0]:.0f} ms, once the start is held {statistics.median(first_token[3:]):.0f} ms")
+print(f"HASH server-agents {digest(agent_answers)}")
 
 # ---- stop strings ----
 COUNT = "Count slowly: one, two, three,"
