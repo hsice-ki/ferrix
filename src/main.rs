@@ -192,21 +192,15 @@ fn generate(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let tk = tok::Tok::load(&dir)?;
     // --prompt-file: Linux passes at most 128 KB in one argument (about 32K tokens), less than a full context
-    let mut text = match opt(a, "--prompt-file") {
+    let text = match opt(a, "--prompt-file") {
         Some(f) => std::fs::read_to_string(f)?,
         None => opt(a, "--prompt").ok_or("--prompt or --prompt-file required")?.to_string(),
     };
-    let chat = has(a, "--chat");
-    if !chat && ["--system", "--think", "--no-think"].iter().any(|f| has(a, f)) {
-        return Err("--system, --think and --no-think need --chat".into());
+    if has(a, "--chat") {
+        return generate_chat(a, &dir, &tk, &text);
     }
-    let mut end_of_turn = None;
-    if chat {
-        let template = chat::Template::load(&dir)?;
-        let mut messages: Vec<json::J> = opt(a, "--system").map(|s| chat::message("system", s)).into_iter().collect();
-        messages.push(chat::message("user", &text));
-        text = template.render(&messages, &[], think_flag(a)?)?;
-        end_of_turn = Some(tk.id("<|im_end|>").ok_or("the tokenizer has no <|im_end|>")?);
+    if ["--system", "--think", "--no-think"].iter().any(|f| has(a, f)) {
+        return Err("--system, --think and --no-think need --chat".into());
     }
     let ids = tk.encode(&text)?;
     let n = num(a, "-n", 64usize);
@@ -215,10 +209,8 @@ fn generate(a: &[String]) -> R {
     let mut all = ids.clone();
     let mut printed = String::new();
     let tk2 = &tk;
-    let mut stops = vec![e.core.cfg.eos];
-    stops.extend(end_of_turn);
-    let r = run(&mut e, &ids, n, &stops, |t| {
-        if chat && stops.contains(&t) { return true; }
+    let eos = [e.core.cfg.eos];
+    let r = run(&mut e, &ids, n, &eos, |t| {
         all.push(t);
         if let Ok(s) = tk2.decode(&all[ids.len()..]) {
             if !s.ends_with('\u{FFFD}') && s.len() >= printed.len() {
@@ -230,12 +222,60 @@ fn generate(a: &[String]) -> R {
         true
     })?;
     println!("\n---\n{}", stats(ids.len(), &r, e.core.max_ctx));
+    profile_table(a, &mut e)
+}
+
+fn profile_table(a: &[String], e: &mut Engine) -> R {
     if has(a, "--profile") {
         let (tbl, total) = metrics::prof_table(&e.take_prof()?, &e.core.gpu.info);
         metrics::print_prof(&tbl);
         println!("sum of kernel gpu time: {total:.2} ms (profiling adds host overhead; wall numbers above are inflated)");
     }
     Ok(())
+}
+
+/// `generate --chat`: the prompt is one user message, the answer goes to stdout, thinking and speed to stderr.
+fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str) -> R {
+    let template = chat::Template::load(dir)?;
+    let think = think_flag(a)?;
+    let n = num(a, "-n", 64usize);
+    let mut e = Engine::load(dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    if has(a, "--profile") { e.core.prof.on.set(true); }
+    let model = chat::Model::new(template, |t| tk.id(t), e.core.cfg.eos)?;
+    let mut conv = chat::Conversation::new(&model, think);
+    conv.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
+    conv.messages.push(chat::message("user", text));
+    let ids = tk.encode(&conv.prompt(&model)?)?;
+    let r = turn(&mut e, tk, &mut conv, &ids, n)?;
+    eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
+    profile_table(a, &mut e)
+}
+
+/// One assistant turn on the terminal.
+fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, ids: &[u32], n: usize) -> R<Run> {
+    let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
+    conv.begin();
+    let mut thinking = false; // an unfinished line of thinking is on stderr
+    let mut show = |(part, s): (chat::Part, String)| match part {
+        chat::Part::Thinking => {
+            if !std::mem::replace(&mut thinking, true) { eprintln!("thinking:"); }
+            eprint!("{s}");
+        }
+        chat::Part::Answer => {
+            if std::mem::take(&mut thinking) { eprintln!(); }
+            print!("{s}");
+            let _ = std::io::stdout().flush();
+        }
+    };
+    let stops = conv.stops.clone();
+    let r = run(e, ids, n, &stops, |t| {
+        if let Some(piece) = conv.push(t, &decode) { show(piece); }
+        true
+    })?;
+    conv.end(&decode).into_iter().for_each(&mut show);
+    if thinking { eprintln!(); }
+    println!();
+    Ok(r)
 }
 
 /// render <model> <cases.jsonl>: the chat prompt and token ids of each `{"messages", "tools"?, "enable_thinking"?}` line, one JSON

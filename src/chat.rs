@@ -162,3 +162,122 @@ fn tool_calls(m: &J, after_text: bool, s: &mut String) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// What one loaded model knows about chat: its template, the two thinking tags and the ids that end a turn.
+pub struct Model {
+    pub template: Template,
+    think: u32,
+    end_think: u32,
+    stops: Vec<u32>,
+}
+
+impl Model {
+    /// `id` looks a marker up in the tokenizer; `eos` is the model's own end id (config.json), which also ends a turn.
+    pub fn new(template: Template, id: impl Fn(&str) -> Option<u32>, eos: u32) -> Result<Self, String> {
+        let id = |t: &str| id(t).ok_or_else(|| format!("the tokenizer has no {t}"));
+        Ok(Self { think: id("<think>")?, end_think: id("</think>")?, stops: vec![eos, id("<|im_end|>")?], template })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Thinking,
+    Answer,
+}
+
+/// Incremental decoder of one part of a reply. Newlines that frame a part are not text: leading ones are dropped, and trailing
+/// ones are held until more text follows, so the pieces handed out add up to `text`.
+#[derive(Default)]
+struct Stream {
+    ids: Vec<u32>,
+    /// `ids[prefix..read]` is the context the next piece is decoded after; `ids[..read]` has been handed out
+    prefix: usize,
+    read: usize,
+    held: String,
+    text: String,
+}
+
+impl Stream {
+    /// `last` also hands out an unfinished character, at the end of the part.
+    fn piece(&mut self, decode: &impl Fn(&[u32]) -> String, last: bool) -> Option<String> {
+        if self.read == self.ids.len() { return None; }
+        let seen = decode(&self.ids[self.prefix..self.read]);
+        let now = decode(&self.ids[self.prefix..]);
+        if !last && (now.len() <= seen.len() || now.ends_with('\u{FFFD}')) { return None; }
+        let new = now.get(seen.len()..).unwrap_or("");
+        (self.prefix, self.read) = (self.read, self.ids.len());
+        let new = if self.text.is_empty() { new.trim_start_matches('\n') } else { new };
+        let body = new.trim_end_matches('\n');
+        if body.is_empty() {
+            self.held += new;
+            return None;
+        }
+        let out = std::mem::replace(&mut self.held, new[body.len()..].to_string()) + body;
+        self.text += &out;
+        Some(out)
+    }
+}
+
+/// One conversation: everything that belongs to it and nothing that belongs to the model, so many can exist at once.
+/// A turn is `prompt`, `begin`, one `push` per generated id, `end`.
+pub struct Conversation {
+    pub messages: Vec<J>,
+    pub tools: Vec<J>,
+    pub thinking: bool,
+    /// ids that end a turn
+    pub stops: Vec<u32>,
+    think: u32,
+    end_think: u32,
+    /// the reply in progress is inside its thinking
+    open: bool,
+    thought: Stream,
+    answer: Stream,
+}
+
+impl Conversation {
+    /// `think`: None takes the template's default.
+    pub fn new(model: &Model, think: Option<bool>) -> Self {
+        let thinking = think.unwrap_or(model.template.thinks_by_default);
+        Self { messages: Vec::new(), tools: Vec::new(), thinking, stops: model.stops.clone(), think: model.think, end_think: model.end_think, open: false, thought: Stream::default(), answer: Stream::default() }
+    }
+
+    /// The text to tokenize for the next assistant turn.
+    pub fn prompt(&self, model: &Model) -> Result<String, String> {
+        model.template.render(&self.messages, &self.tools, Some(self.thinking))
+    }
+
+    pub fn begin(&mut self) {
+        // with thinking on, the prompt ends inside the think block
+        (self.open, self.thought, self.answer) = (self.thinking, Stream::default(), Stream::default());
+    }
+
+    /// Takes one generated id and returns the text it completes, if any.
+    pub fn push(&mut self, id: u32, decode: &impl Fn(&[u32]) -> String) -> Option<(Part, String)> {
+        if self.stops.contains(&id) { return None; }
+        if id == self.think && self.thought.ids.is_empty() && self.answer.ids.is_empty() {
+            self.open = true;
+            return None;
+        }
+        if self.open && id == self.end_think {
+            self.open = false;
+            return self.thought.piece(decode, true).map(|s| (Part::Thinking, s));
+        }
+        let (part, stream) = if self.open { (Part::Thinking, &mut self.thought) } else { (Part::Answer, &mut self.answer) };
+        stream.ids.push(id);
+        stream.piece(decode, false).map(|s| (part, s))
+    }
+
+    /// Ends the reply: returns what was still held back, and adds the assistant message to the history.
+    pub fn end(&mut self, decode: &impl Fn(&[u32]) -> String) -> Vec<(Part, String)> {
+        let rest = [(Part::Thinking, self.thought.piece(decode, true)), (Part::Answer, self.answer.piece(decode, true))];
+        let mut reply = message("assistant", &self.answer.text);
+        if let J::Obj(o) = &mut reply { o.push(("reasoning_content".into(), J::Str(self.thought.text.clone()))); }
+        self.messages.push(reply);
+        rest.into_iter().filter_map(|(p, s)| s.map(|s| (p, s))).collect()
+    }
+
+    /// Thinking and answer of the last reply.
+    pub fn reply(&self) -> (&str, &str) {
+        (&self.thought.text, &self.answer.text)
+    }
+}

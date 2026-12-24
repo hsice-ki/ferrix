@@ -1,6 +1,6 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
-use crate::chat::{message, Template};
+use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
 use crate::more;
@@ -289,6 +289,45 @@ fn decoding_stops_on_any_stop_id_or_limit() {
     assert!(!more(true, 7, &stops, 1, 8, 1, 8) && !more(true, 9, &stops, 1, 8, 1, 8));
     assert!(!more(false, 1, &stops, 1, 8, 1, 8), "the caller has left");
     assert!(!more(true, 1, &stops, 8, 8, 1, 8) && !more(true, 1, &stops, 1, 8, 8, 8));
+}
+
+/// Ids below 256 are bytes, so a character can arrive over several tokens; 500 ends the turn, 501 and 502 are the think tags.
+fn bytes(ids: &[u32]) -> String {
+    String::from_utf8_lossy(&ids.iter().filter(|&&i| i < 256).map(|&i| i as u8).collect::<Vec<_>>()).into_owned()
+}
+
+/// (thinking, answer) of a reply made of these pieces; `<` and `>` stand for the think tags and `.` for the end of the turn.
+/// Also checks that the pieces handed out add up to the two texts.
+fn split(thinking: bool, reply: &str) -> (String, String) {
+    let model = Model::new(Template { thinks_by_default: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), 499).unwrap();
+    let mut c = Conversation::new(&model, Some(thinking));
+    c.begin();
+    let mut out = [String::new(), String::new()];
+    let mut add = |(p, s): (Part, String)| out[(p == Part::Answer) as usize] += &s;
+    for id in reply.bytes().map(|b| match b { b'<' => 501, b'>' => 502, b'.' => 500, b => b as u32 }) {
+        if let Some(piece) = c.push(id, &bytes) { add(piece); }
+    }
+    c.end(&bytes).into_iter().for_each(&mut add);
+    let (t, a) = c.reply();
+    assert_eq!([t, a], [out[0].as_str(), out[1].as_str()], "{reply}");
+    assert_eq!(c.messages[0].get("reasoning_content").and_then(J::str), Some(t));
+    (t.into(), a.into())
+}
+
+#[test]
+fn a_reply_splits_into_thinking_and_answer() {
+    let pair = |t: &str, a: &str| (t.to_string(), a.to_string());
+    assert_eq!(split(true, "why\n>\n\nyes."), pair("why", "yes"));
+    assert_eq!(split(true, "<\nwhy\n>\n\nyes"), pair("why", "yes"), "the model wrote the tag itself");
+    assert_eq!(split(false, "<\nwhy\n>\n\nyes"), pair("why", "yes"));
+    assert_eq!(split(false, "\n\nplain\n\ntext\n"), pair("", "plain\n\ntext"));
+    assert_eq!(split(true, "cut off by the lim"), pair("cut off by the lim", ""));
+    assert_eq!(split(true, ">\n\nonly"), pair("", "only"));
+    assert_eq!(split(true, "t>."), pair("t", ""));
+    assert_eq!(split(true, "t>a>b"), pair("t", "ab"), "a second end tag belongs to the answer (the fake decoder writes nothing for it)");
+    assert_eq!(split(true, "né€>né€"), pair("né€", "né€"), "characters split over tokens");
+    let half = Conversation::new(&Model::new(Template { thinks_by_default: true }, |_| Some(0), 1).unwrap(), None);
+    assert!(half.thinking, "no --think: the template decides");
 }
 
 /// GPU: every tile variant gives the same bits as the plain reference tile at every M bucket.
