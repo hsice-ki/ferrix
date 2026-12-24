@@ -347,12 +347,17 @@ fn census(a: &[String]) -> R {
         cudarc::driver::profiler_stop()?;
         println!("census prefill: {p} tokens, {ms:.2} ms wall under the profiler, first token {tok}, {} launches", e.core.prof.launches.get());
     } else {
+        // the decode path users get: the CUDA graph (nsys: add --cuda-graph-trace=node). There is one graph per side of DEC_SPLIT_KEYS,
+        // and the warm-up above has captured only the sides of its 3 decoded tokens.
+        if p + 3 <= model::DEC_SPLIT_KEYS && p + nd > model::DEC_SPLIT_KEYS {
+            println!("warning: {p} to {} keys crosses {}, so the second decode graph is captured inside the profiled region", p + nd, model::DEC_SPLIT_KEYS);
+        }
         e.prefill(&prompt, None)?;
         let mut tok = e.read_token()?;
         let mut pos = p;
         cudarc::driver::profiler_start()?;
         for _ in 0..nd {
-            e.forward(&[tok], pos, true, None)?;
+            e.forward_decode(tok, pos)?;
             pos += 1;
             tok = e.read_token()?;
         }

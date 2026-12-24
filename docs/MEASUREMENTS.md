@@ -21,7 +21,7 @@ gemm-test | deltanet-test | attn-test [--label L]   kernel accuracy (vs f64 host
 gemm-tune [--label L]                      all GEMM tile variants on the prefill shapes: GFLOP/s and accuracy
 kernel-info [--label L]                    registers, spills, smem, resident blocks per SM for every tuned kernel
 autotune <model_dir> [--label L]           run the load-time tuner, print and record the table
-census <model_dir> --phase prefill|decode  run one phase inside the profiler region (for ncu / nsys capture; see COMPUTE.md)
+census <model_dir> --phase prefill|decode  run one phase inside the profiler region (for ncu / nsys capture; see COMPUTE.md). Decode runs the CUDA graph: nsys needs --cuda-graph-trace=node
 # dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32 (CUDA-core kernel) or =tc64 (pin the 64x64x32 tile, no autotune), FERRIX_DELTANET=seq, FERRIX_ATTN=simple
 verify   <model_dir> <ref_dir> [--label L]
 generate <model_dir> --prompt "..." | --prompt-file F [-n N] [--ctx N|auto] [--profile]   # auto: the full model context, or what fits
