@@ -79,7 +79,7 @@ fi
 CAND="$OUT/ferrix-cand"
 
 say "== GPU self-tests (candidate)"
-TESTS="attn-test deltanet-test gemm-test gemv-var"
+TESTS="attn-test deltanet-test gemm-test gemv-var argmax-test"
 grep -q '"gemm-var"' "$TREE/src/main.rs" && TESTS="$TESTS gemm-var"
 for t in $TESTS; do
   gpu 1500 "$CAND" $t > "$OUT/test-$t.log" 2>&1; rc=$?

@@ -410,6 +410,7 @@ fn main() -> R {
         Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &opt(&a, "--m").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or(vec![16, 32, 64, 96, 128, 256, 512]), &shape_list(opt(&a, "--shapes"))),
         Some("gemv-var") => selftest::gemv_var_test(opt(&a, "--reps").and_then(|v| v.parse().ok()).unwrap_or(20)),
         Some("gemm-var") => selftest::gemm_var_test(),
+        Some("argmax-test") => selftest::argmax_test(),
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),
         Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),
         Some("chunk-test") => selftest::chunk_test(&PathBuf::from(&a[1])),

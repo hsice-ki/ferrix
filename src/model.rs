@@ -1191,8 +1191,8 @@ impl Engine {
     pub fn read_token(&self) -> R<u32> {
         self.core.gpu.stream.synchronize()?;
         let tok = self.core.gpu.read_verified("next token", &self.b.next)?[0] as u32;
-        // argmax finds no token when every logit is NaN: a value has left the fp16 range (65504) on the way
-        if tok as usize >= self.core.cfg.vocab { return Err("the logits are not numbers: an activation is larger than fp16 can hold".into()); }
+        // argmax gives -1 for a NaN or +inf logit and no index when every logit is -inf; the usual cause is a value past the fp16 range
+        if tok as usize >= self.core.cfg.vocab { return Err("no next token: a logit is NaN or +infinity, or all are -infinity (most likely an activation is larger than fp16 can hold, 65504)".into()); }
         Ok(tok)
     }
 

@@ -534,6 +534,73 @@ pub fn kernel_info(label: &str) -> R {
     Ok(())
 }
 
+/// argmax-test: the greedy-token kernel against a host argmax on vocabulary-sized fp32 rows (lowest index wins a tie, -inf is a
+/// masked token). A NaN or +inf logit anywhere must give -1, and a row of -inf only must give no index (0x7fffffff).
+pub fn argmax_test() -> R {
+    const N: usize = 248_320; // the Qwen3.5 vocabulary
+    const NONE: i32 = 0x7fffffff;
+    let g = Gpu::select()?;
+    let f = g.func("argmax_f32")?;
+    let mut next = g.stream.alloc_zeros::<i32>(1)?;
+    let (mut bad, mut cases) = (0usize, 0usize);
+    let mut check = |name: &str, x: &[f32], want: i32| -> R {
+        let dx = g.stream.clone_htod(x)?;
+        let n = x.len() as i32;
+        launch!(g, f, (1, 1), 1024, 0; &dx, &n, &mut next)?;
+        let got = g.stream.clone_dtoh(&next)?[0];
+        cases += 1;
+        if got != want { bad += 1; println!("{name}: got {got}, want {want} <-- MISMATCH"); }
+        Ok(())
+    };
+    let host = |x: &[f32]| x.iter().enumerate().fold((f32::NEG_INFINITY, NONE), |b, (i, &v)| if v > b.0 { (v, i as i32) } else { b }).1;
+
+    let mut rng = Rng(0x10_0001);
+    for _ in 0..8 {
+        let x: Vec<f32> = (0..N).map(|_| rng.f() * 20.0).collect();
+        check("random", &x, host(&x))?;
+        let tied: Vec<f32> = x.iter().map(|v| (v / 8.0).round()).collect();
+        check("random with many ties", &tied, host(&tied))?;
+        // structured output sets banned tokens to -inf
+        let mut masked: Vec<f32> = x.iter().map(|&v| if rng.below(2) == 0 { f32::NEG_INFINITY } else { v }).collect();
+        for p in [0, N / 2, N - 1, host(&x) as usize] { masked[p] = f32::NEG_INFINITY; }
+        check("-inf first, middle, last, at the max", &masked, host(&masked))?;
+        for v in [f32::NAN, -f32::NAN, f32::INFINITY] {
+            for p in [0, N / 2, N - 1, host(&x) as usize, rng.below(N)] {
+                let mut y = x.clone();
+                y[p] = v;
+                check(&format!("{v} at {p}"), &y, -1)?;
+            }
+        }
+    }
+    let mut x = vec![0.0f32; N];
+    check("all equal", &x, 0)?;
+    // two equal maxima: in one thread's stride, and with the lower index in the higher thread
+    for (a, b) in [(5, 1029), (700, 1030), (0, N - 1), (N - 2, N - 1)] {
+        (x[a], x[b]) = (1.0, 1.0);
+        check(&format!("tie at {a} and {b}"), &x, a as i32)?;
+        (x[a], x[b]) = (0.0, 0.0);
+    }
+    for p in [0, N - 1] {
+        x[p] = 1.0;
+        check(&format!("max at {p}"), &x, p as i32)?;
+        x[p] = 0.0;
+    }
+    // a larger finite value after the bad one in the same thread's stride must not hide it
+    (x[5], x[1029]) = (f32::NAN, f32::MAX);
+    check("NaN, then f32::MAX in the same stride", &x, -1)?;
+    check("all NaN", &vec![f32::NAN; N], -1)?;
+    check("all +inf", &vec![f32::INFINITY; N], -1)?;
+    let mut masked = vec![f32::NEG_INFINITY; N];
+    check("all -inf", &masked, NONE)?;
+    masked[N - 1] = f32::MIN;
+    check("only the last token not masked", &masked, N as i32 - 1)?;
+
+    println!("argmax-test: {bad} mismatch(es) in {cases} cases");
+    println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
+    if bad > 0 { return Err("argmax-test: the greedy token is wrong".into()); }
+    Ok(())
+}
+
 /// gemv-var: check every decode GEMV variant against the reference `gemv`, bit for bit, on every decode shape of Qwen3.5-0.8B
 /// (N x K, from results/autotune.jsonl gemv_choices). Each variant runs `reps` times. Any bit difference from `gemv`, or more
 /// than one output hash across reps, fails the test (issue #52).

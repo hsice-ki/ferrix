@@ -847,13 +847,18 @@ __global__ void lm_head_f32(const half* x, const half* W, float* y, int N, int K
 }
 
 // Greedy token on fp32 logits = lowest index of the max. Single block of 1024 threads.
+// A NaN or +inf logit gives -1: it enters as (+inf, -1), which wins the reduction and which nothing replaces. -inf is a masked token.
 __global__ void argmax_f32(const float* x, int n, int* out) {
     __shared__ float sv[1024];
     __shared__ int si[1024];
     int tid = threadIdx.x;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
-    for (int i = tid; i < n; i += 1024) { float v = x[i]; if (v > bv) { bv = v; bi = i; } }
+    for (int i = tid; i < n; i += 1024) {
+        float v = x[i];
+        if (!(v < INFINITY)) { bv = INFINITY; bi = -1; }
+        else if (v > bv) { bv = v; bi = i; }
+    }
     sv[tid] = bv; si[tid] = bi;
     __syncthreads();
     for (int s = 512; s > 0; s >>= 1) {
