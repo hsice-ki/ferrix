@@ -549,6 +549,13 @@ __global__ void conv_state(const half* x, half* st, int T, int C) {
     for (int i = 0; i < 3; i++) st[c * 3 + i] = nw[i];
 }
 
+// Saved states (C03): add to *diff the number of 32-bit words in which a and b differ, so a device copy is checked without a byte leaving the card.
+extern "C" __global__ void count_diff(const unsigned* __restrict__ a, const unsigned* __restrict__ b, long n, int* diff) {
+    int d = 0;
+    for (long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) d += a[i] != b[i];
+    if (d) atomicAdd(diff, d);
+}
+
 // Decode (T = 1): conv_silu and conv_state in one launch. Each thread owns one channel: it reads that channel's state, writes its
 // output and then the rolled state, with the same arithmetic order as the two kernels, so the result is bit-identical.
 __global__ void conv_step(const half* x, half* st, const float* w, half* out, int C) {

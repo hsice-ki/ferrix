@@ -1,9 +1,10 @@
 """Reuse of the read prompt, end to end (run by chat_cache.sh): a five-turn chat after a system prompt of over 8,192 tokens, and a batch of the
 same requests out of order. The reference for each turn is `generate` on the rendered history, which reads the whole prompt from a zero state,
 as every chat turn did before. Needs F (ferrix binary), M08, OUT_DIR."""
-import hashlib, json, os, re, subprocess, sys
+import hashlib, json, os, re, subprocess, sys, time
 from transformers import AutoTokenizer
 
+START = time.monotonic()
 F, M, OUT = os.environ["F"], os.environ["M08"], os.path.join(os.environ["OUT_DIR"], "chat_cache")
 os.makedirs(OUT, exist_ok=True)
 N = 24
@@ -47,8 +48,9 @@ QUESTIONS = ["How many marbles are in box 7?", "And in box 8?", "Which of the tw
 
 def reference(messages):
     """(answer, prompt tokens, prefill ms) of one turn read in full."""
-    out, _ = ferrix("render", M, path("one.jsonl", json.dumps({"messages": messages, "enable_thinking": False}) + "\n"))
-    out, _ = ferrix("generate", M, "--prompt-file", path("prompt.txt", json.loads(out)["text"]), "-n", str(N))
+    # Hugging Face's own template (chat.py holds ferrix's to it), so that only generate loads the model here
+    prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    out, _ = ferrix("generate", M, "--prompt-file", path("prompt.txt", prompt), "-n", str(N))
     text, stats = out.rsplit("\n---\n", 1)
     m = STATS.match(stats)
     return text.split("<|im_end|>")[0].split("<|endoftext|>")[0].strip("\n"), int(m[1]), float(m[3])
@@ -97,3 +99,4 @@ if len(reused) < 5 or min(reused) < 8000:
     fail("batch: the shared start was not reused", reused, "at least five requests over 8000 tokens")
 print(f"FEATURE chat-cache batch: {len(jobs)} requests, {len(reused)} resumed ({min(reused)} to {max(reused)} tokens reused), answers equal to the chat's")
 print(f"HASH chat-cache-batch {hashlib.md5(body.encode()).hexdigest()}")
+print(f"FEATURE chat-cache chat and batch took {time.monotonic() - START:.0f} s")

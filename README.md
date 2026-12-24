@@ -51,7 +51,7 @@ Chat (Qwen3.5 0.8B, 2B and 4B; a model with another chat template is refused):
 - A file of requests: `ferrix batch <model> --input in.jsonl --output out.jsonl [-n 64]`, each line `{"custom_id", "prompt" or "messages", "max_tokens", "tools", "enable_thinking"}`.
 - The prompt a chat request becomes, with its token ids and no GPU: `ferrix render <model> cases.jsonl`, each line `{"messages", "tools", "enable_thinking"}`.
 
-`chat` and `batch` do not read again what the request before already covered: a turn reads the new text plus at most a few hundred tokens of the old, and requests that share a long start (a system prompt) resume at its end from the third one on. The bits are those of reading everything. For this Ferrix keeps four copies of its recurrent state on the GPU (75 MiB on the 0.8B and 2B, 197 MiB on the 4B), taken from the context.
+`chat` and `batch` do not read again what the request before already covered: a turn reads the new text plus at most a few hundred tokens of the old, and requests that share a long start (a system prompt) resume at its end from the third one on. The bits are those of reading everything, and no first token is slower for it. For this Ferrix keeps four copies of its recurrent state on the GPU (75 MiB on the 0.8B and 2B, 197 MiB on the 4B), taken from the context.
 
 Answers go to stdout, thinking to stderr. Without `--think` or `--no-think` the model's template decides (0.8B and 2B: no thinking; 4B: thinking). As with Hugging Face, a marker such as `<|im_end|>` typed inside a message becomes that special token.
 
