@@ -1,6 +1,9 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
+use crate::chat::{message, Template};
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
+use crate::json::J;
+use crate::more;
 use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
 
@@ -222,6 +225,70 @@ fn a_prompt_never_ends_in_a_short_chunk() {
             assert!(last >= 64 || last == len, "chunk {chunk}, prompt {len}: ends in {last} tokens");
         }
     }
+}
+
+fn msgs(json: &str) -> Vec<J> {
+    match J::parse(json).unwrap() { J::Arr(a) => a, v => panic!("not a list: {v:?}") }
+}
+
+#[test]
+fn template_writes_qwen35_turns() {
+    let off = Template { thinks_by_default: false };
+    let one = [message("user", "  hi\n\n")];
+    let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
+    assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
+    assert_eq!(Template { thinks_by_default: true }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
+    // an old answer loses its thinking, whether it came as a field or inside the text; an empty system turn is kept
+    for answer in [r#""content":"four","reasoning_content":"2+2""#, r#""content":"<think>\n2+2\n</think>\n\nfour""#] {
+        let h = msgs(&format!(r#"[{{"role":"system","content":""}},{{"role":"user","content":"a"}},{{"role":"assistant",{answer}}},{{"role":"user","content":"b"}}]"#));
+        assert_eq!(off.render(&h, &[], None).unwrap(), "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nfour<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    }
+    for (bad, why) in [("[]", "No messages provided."), (r#"[{"role":"system","content":"s"}]"#, "No user query found in messages."),
+        (r#"[{"role":"user","content":"u"},{"role":"system","content":"s"}]"#, "System message must be at the beginning."),
+        (r#"[{"role":"user","content":"u"},{"role":"robot","content":"s"}]"#, "Unexpected message role.")] {
+        assert_eq!(off.render(&msgs(bad), &[], None).unwrap_err(), why);
+    }
+}
+
+#[test]
+fn template_writes_tools_calls_and_results() {
+    let t = Template { thinks_by_default: false };
+    let tools = msgs(r#"[{"type":"function","function":{"name":"f","parameters":{"z":1,"a":"é"}}}]"#);
+    let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","reasoning_content":"r","tool_calls":[{"function":{"name":"f","arguments":{"z":1.0,"a":true,"l":[1,"x"]}}},{"name":"g","arguments":{}}]},{"role":"tool","content":"one"},{"role":"tool","content":"two"}]"#);
+    let out = t.render(&h, &tools, None).unwrap();
+    assert!(out.starts_with("<|im_start|>system\n# Tools\n\n"));
+    assert!(out.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"z\": 1, \"a\": \"é\"}}}\n</tools>"), "key order is the request's");
+    assert!(out.ends_with("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=f>\n<parameter=z>\n1.0\n</parameter>\n<parameter=a>\nTrue\n</parameter>\n<parameter=l>\n[1, \"x\"]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{out}");
+}
+
+#[test]
+fn json_prints_as_python_does() {
+    let v = J::parse(r#"{"b":[1, -0, 1.50, 1e-5, 0.0001, 1e16, 1.0e2, -0.0, 12345678901234567890123],"a":"\u00e9\u001f\n\"","b2":null}"#).unwrap();
+    let mut s = String::new();
+    v.dump(&mut s);
+    assert_eq!(s, r#"{"b": [1, 0, 1.5, 1e-05, 0.0001, 1e+16, 100.0, -0.0, 12345678901234567890123], "a": "é\u001f\n\"", "b2": null}"#);
+    assert!(J::parse("{\"a\":1,}").is_err());
+}
+
+#[test]
+fn an_unknown_template_is_refused() {
+    let dir = std::env::temp_dir().join(format!("ferrix-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("chat_template.jinja"), "{{ messages }}").unwrap();
+    let e = Template::load(&dir).unwrap_err();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(e.contains("chat is refused"), "{e}");
+}
+
+#[test]
+fn decoding_stops_on_any_stop_id_or_limit() {
+    let stops = [7, 9];
+    assert!(more(true, 1, &stops, 1, 8, 1, 8));
+    assert!(more(true, 7, &[], 1, 8, 1, 8), "no stop ids: go on");
+    assert!(!more(true, 7, &stops, 1, 8, 1, 8) && !more(true, 9, &stops, 1, 8, 1, 8));
+    assert!(!more(false, 1, &stops, 1, 8, 1, 8), "the caller has left");
+    assert!(!more(true, 1, &stops, 8, 8, 1, 8) && !more(true, 1, &stops, 1, 8, 8, 8));
 }
 
 /// GPU: every tile variant gives the same bits as the plain reference tile at every M bucket.
