@@ -39,13 +39,24 @@ def raw(out):
 
 
 POEM, CAPITAL, ASK = "Write a short poem about the sea.", "The capital of France is", "What is 7 times 8? Reply with the number only."
+NAMES = "Name three animals."
 SAMPLED = {"temperature": 0.9, "top_k": 40, "top_p": 0.95, "seed": 7}
 poem = raw(generate("--prompt", POEM, "-n", "40", "--temperature", "0.9", "--top-k", "40", "--top-p", "0.95", "--seed", "7")[0])
 capital = raw(generate("--prompt", CAPITAL, "-n", "32")[0])
-chat_out, chat_err = generate("--chat", "--think", "--prompt", ASK, "-n", "400", "--temperature", "0.7", "--seed", "11")
-answer = chat_out.removesuffix("\n")
-thought = chat_err.split("thinking:\n", 1)[1].rsplit("\nprompt ", 1)[0].removesuffix("\n") if "thinking:\n" in chat_err else ""
-check(thought, "generate --chat --think printed no thinking", chat_err[-500:], "thinking")
+
+
+def chat_reference(*args):
+    """(thinking, answer) of one `generate --chat` turn."""
+    out, err = generate("--chat", *args)
+    thought = err.split("thinking:\n", 1)[1].rsplit("\nprompt ", 1)[0].removesuffix("\n") if "thinking:\n" in err else ""
+    return thought, out.removesuffix("\n")
+
+
+# greedy with thinking, so that a reply has both parts; seeded without, so that the seed shows in an answer
+thinking_ref = chat_reference("--think", "--prompt", ASK, "-n", "1024")
+check(all(thinking_ref), "generate --chat --think did not give both parts", thinking_ref, "thinking and an answer")
+seeded_ref = chat_reference("--no-think", "--prompt", NAMES, "-n", "40", "--temperature", "0.9", "--seed", "11")
+check(seeded_ref[1], "generate --chat --no-think gave no answer", seeded_ref, "an answer")
 
 # agents that share a long system prompt and differ after it
 SYSTEM = "You are a careful assistant. " + " ".join(f"Rule {i}: when a request mentions topic {i}, answer in at most {i % 7 + 3} words." for i in range(1, 121))
@@ -147,16 +158,18 @@ check(joined(chunks, "text") == poem, "streamed completion differs from generate
 text, _, _ = complete(CAPITAL, max_tokens=32, temperature=0)
 check(text == capital, "greedy completion differs from generate", text, capital)
 
-ask = {"enable_thinking": True, "max_tokens": 400, "temperature": 0.7, "seed": 11}
+ask = {"enable_thinking": True, "max_tokens": 1024, "temperature": 0}
 reply, finish, usage = chat(ASK, **ask)
-check(reply == (thought, answer), "chat differs from generate --chat", reply, (thought, answer))
+check(reply == thinking_ref, "chat differs from generate --chat", reply, thinking_ref)
+seeded = chat(NAMES, enable_thinking=False, max_tokens=40, temperature=0.9, seed=11)[0]
+check(seeded == seeded_ref, "seeded chat differs from generate --chat", seeded, seeded_ref)
 chunks, _ = stream("/v1/chat/completions", {"messages": [{"role": "user", "content": ASK}], **ask, "stream_options": {"include_usage": True}})
 check((joined(chunks, "reasoning_content"), joined(chunks, "content")) == reply, "streamed chat differs", chunks[-3:], reply)
 check(chunks[0]["choices"][0]["delta"] == {"role": "assistant"}, "first chunk", chunks[0], "the role")
 check(chunks[-1]["choices"] == [] and chunks[-1]["usage"] == usage, "usage chunk", chunks[-1], usage)
 check(all(c["usage"] is None for c in chunks[:-1]) and chunks[-2]["choices"][0]["finish_reason"] == finish, "chunks before the usage", chunks[-2], finish)
-print(f"FEATURE server: /v1/models, completions (seeded and greedy) and chat (reasoning_content apart, {len(thought)} and {len(answer)} chars) equal to generate, streamed too; include_usage in its own last chunk")
-print(f"HASH server-text {digest([poem, capital, thought, answer])}")
+print(f"FEATURE server: /v1/models, completions (seeded and greedy) and chat (reasoning_content of {len(reply[0])} chars apart from content {reply[1]!r}; seeded answer of {len(seeded[1])} chars) equal to generate, streamed too; include_usage in its own last chunk")
+print(f"HASH server-text {digest([poem, capital, thinking_ref, seeded_ref])}")
 
 # ---- eight clients at once get what each gets alone ----
 jobs = []
