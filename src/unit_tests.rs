@@ -102,7 +102,7 @@ fn quantized_decode_table_matches_the_kernels() {
     for (name, warps) in Q_KERNELS { assert!(CU.contains(&format!("\nQ_VARIANT({name}, {warps}, ")), "{name}"); }
     for (name, k, per_sm) in Q_VARIANTS { assert_eq!(*name, format!("q_{}_x{per_sm}", Q_KERNELS[*k].0)); }
     for v in Q_TILES {
-        assert!(CU.contains(&format!("\nQ_{}({}, {}, {}, {}, {}, {}, {}, ", if v.mats == 2 { "DUAL_TILE" } else { "TILE" }, v.name, v.bm, v.bn, v.bk, v.st, v.wm, v.wn)), "{}", v.name);
+        assert!(CU.contains(&format!("\nQ_{}({}, {}, {}, {}, {}, {}, {}, ", ["TILE", "DUAL_TILE", "TRIPLE_TILE"][v.mats - 1], v.name, v.bm, v.bn, v.bk, v.st, v.wm, v.wn)), "{}", v.name);
         assert!(v.smem() <= SMEM_SM86 && v.threads() <= 1024 && v.bm % (16 * v.wm) == 0 && v.bn % (16 * v.wn) == 0, "{}", v.name);
     }
     // blocks of qkv, z and ab of the 2B, and more matrices than blocks
@@ -335,7 +335,7 @@ fn random_blocks(dtype: Dtype, blocks: usize, rnd: &mut dyn FnMut() -> u64) -> V
 fn xorshift(mut seed: u64) -> impl FnMut() -> u64 { move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed >> 20 } }
 
 /// GPU: every prefill tile for quantized matrices gives the bits of the fp16 tile on the same weights unpacked, for whole and partial tiles. Gate and up
-/// with SwiGLU give those of the three separate kernels.
+/// with SwiGLU give those of the three separate kernels, and three matrices in one launch (two quantized, one fp16) those of three launches.
 #[test]
 #[ignore = "needs a CUDA card"]
 fn gpu_quantized_tiles_match_the_fp16_ones() {
@@ -368,13 +368,22 @@ fn gpu_quantized_tiles_match_the_fp16_ones() {
             }
             let (mut fused, len) = (s.alloc_zeros::<u16>(m * n)?, (m * n) as i64);
             launch!(gpu, swiglu, ((m * n).div_ceil(256), 1), 256, 0; &want[0], &want[1], &mut fused, &len)?;
-            let want = [s.clone_dtoh(&want[0])?, s.clone_dtoh(&fused)?];
+            let want = [s.clone_dtoh(&want[0])?, s.clone_dtoh(&fused)?, s.clone_dtoh(&want[1])?];
             for (v, fs) in Q_TILES.iter().zip(&tiles) {
-                let Some(f) = &fs[ti] else { continue };
-                let mut y = s.alloc_zeros::<u16>(m * n)?;
-                gpu.launch_q_tile(f, v, &x, &mats[0].0, &mats[v.mats - 1].0, &mut y, m, n, k)?;
-                let diff = s.clone_dtoh(&y)?.iter().zip(&want[v.mats - 1]).filter(|(a, b)| a != b).count();
-                assert_eq!(diff, 0, "{dtype:?} {n}x{k} M={m} {}: values that differ of {}", v.name, m * n);
+                let Some(f) = &fs[if v.mats == 3 { 0 } else { ti }] else { continue };
+                let mut y = [s.alloc_zeros::<u16>(m * n)?, s.alloc_zeros::<u16>(m * n)?, s.alloc_zeros::<u16>(m * n)?];
+                let [y0, y1, y2] = &mut y;
+                let checks: &[(usize, usize)] = if v.mats == 3 { // (output, wanted)
+                    gpu.launch_q3_tile(f, v, &x, [&mats[0].0, &mats[1].0, &mats[0].1], [y0, y1, y2], QDims { ty: [ty, ty, 1], n: [ni; 3], ..Default::default() }, m, k)?;
+                    &[(0, 0), (1, 2), (2, 0)]
+                } else {
+                    gpu.launch_q_tile(f, v, &x, &mats[0].0, &mats[v.mats - 1].0, y0, m, n, k)?;
+                    if v.mats == 2 { &[(0, 1)] } else { &[(0, 0)] }
+                };
+                for &(o, w) in checks {
+                    let diff = s.clone_dtoh(&y[o])?.iter().zip(&want[w]).filter(|(a, b)| a != b).count();
+                    assert_eq!(diff, 0, "{dtype:?} {n}x{k} M={m} {} output {o}: values that differ of {}", v.name, m * n);
+                }
             }
         }
         Ok(())

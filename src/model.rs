@@ -331,7 +331,7 @@ struct Kern {
     gemv_v: Vec<CudaFunction>,
     /// decode gate + up + SwiGLU kernels by K / 256 (kernels `gvs_*`)
     gvs: Vec<(usize, CudaFunction)>,
-    /// prefill tiles for quantized matrices, index = position in Q_TILES, then Q4_K, Q5_K, Q6_K (None if it does not fit this GPU)
+    /// prefill tiles for quantized matrices (Gpu::load_q_tiles), index = position in Q_TILES, then type; None if it does not fit this GPU
     qt: Vec<[Option<CudaFunction>; 3]>,
     /// decode kernels for quantized matrices, index = position in Q_KERNELS: q_gemv (K = 2048), q_gemv3 (K = 6144), q_swiglu
     q: Vec<[CudaFunction; 3]>,
@@ -1375,8 +1375,8 @@ impl Engine {
             match (&l.mixer, ls) {
                 (Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
                     let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
-                    if t == 1 && qkv.quantized() {
-                        c.gemv_q("lin.in", false, &b.xn, &[qkv, z, ab], &mut [&mut b.qkv, &mut b.z, &mut b.ab])?;
+                    if qkv.quantized() && (t == 1 || c.use_tc) {
+                        c.same_x_q("lin.in", &b.xn, [qkv, z, ab], [&mut b.qkv, &mut b.z, &mut b.ab], t)?;
                     } else {
                         c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
                         c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
@@ -1411,8 +1411,8 @@ impl Engine {
                 }
                 (Mixer::Attn { q, k, v, o, q_norm, k_norm }, LState::Attn { k: kc, v: vc }) => {
                     let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
-                    if t == 1 && q.quantized() {
-                        c.gemv_q("attn.qkv_proj", false, &b.xn, &[q, k, v], &mut [&mut b.qg, &mut b.kp, &mut b.vp])?;
+                    if q.quantized() && (t == 1 || c.use_tc) {
+                        c.same_x_q("attn.qkv_proj", &b.xn, [q, k, v], [&mut b.qg, &mut b.kp, &mut b.vp], t)?;
                     } else {
                         c.gemm("attn.q_proj", &b.xn, q, &mut b.qg, t)?;
                         c.gemm("attn.k_proj", &b.xn, k, &mut b.kp, t)?;
@@ -1499,7 +1499,7 @@ impl Core {
     /// Fused gate+up+SwiGLU for a prefill chunk (t >= 16 on tensor cores). Returns false when the caller must run the unfused
     /// gate, up and swiglu kernels (decode, short chunks, no tensor cores, or no fused variant fits this GPU).
     fn gate_up_fused(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
-        if self.use_tc && t > 1 && gate.swiglu_q4(up) { return self.gemm_q("mlp.gate_up_swiglu", x, &[gate, up], y, t).map(|_| true); }
+        if self.use_tc && t > 1 && gate.swiglu_q4(up) { return self.gemm_q("mlp.gate_up_swiglu", x, &[gate, up], &mut [y], t).map(|_| true); }
         if !self.use_tc || t < 16 || gate.k % 32 != 0 || gate.n % 2 != 0 || gate.quantized() || up.quantized() { return Ok(false); }
         let vi = match self.dual_pick.get(&m_bucket(t.min(self.cap))).copied().unwrap_or(Some(DUAL_DEFAULT)) { Some(vi) => vi, None => return Ok(false) };
         let Some(f) = self.k.dual.get(vi).and_then(|f| f.as_ref()) else { return Ok(false) };
@@ -1556,21 +1556,32 @@ impl Core {
         Ok(true)
     }
 
-    /// Prefill: Y = X W^T of `t` rows for a quantized matrix, or gate and up with SwiGLU for two.
-    fn gemm_q(&self, name: &'static str, x: &CudaSlice<u16>, ws: &[&W], y: &mut CudaSlice<u16>, t: usize) -> R {
-        let vi = match self.q_tune.get(&(q_label(ws, ws.len() == 2), m_bucket(t.min(self.cap)))) { Some(&vi) => vi, None => *self.q_tiles(ws).first().ok_or("no quantized tile fits this GPU")? };
-        let (n, k, bytes) = (ws[0].n, ws[0].k, ws.iter().map(|w| w.bytes()).sum::<usize>() + t * (ws[0].n + ws[0].k) * 2);
-        self.prof.timed(&self.gpu, name, bytes as u64, (2 * ws.len() * t * n * k) as u64, || self.launch_q_tile(vi, x, ws, y, t))
+    /// Three matrices that read the same x, the first of them quantized, in one launch.
+    fn same_x_q(&self, name: &'static str, x: &CudaSlice<u16>, ws: [&W; 3], mut ys: [&mut CudaSlice<u16>; 3], t: usize) -> R {
+        if t == 1 { self.gemv_q(name, false, x, &ws, &mut ys) } else { self.gemm_q(name, x, &ws, &mut ys, t) }
     }
 
-    fn launch_q_tile(&self, vi: usize, x: &CudaSlice<u16>, ws: &[&W], y: &mut CudaSlice<u16>, t: usize) -> R {
-        let f = self.k.qt[vi][ws[0].q_index()].as_ref().unwrap();
-        self.gpu.launch_q_tile(f, &Q_TILES[vi], x, &ws[0].buf, &ws[ws.len() - 1].buf, y, t, ws[0].n, ws[0].k)
+    /// Prefill of `t` rows: Y = X W^T for a quantized matrix or for each of three, or gate and up with SwiGLU for two.
+    fn gemm_q(&self, name: &'static str, x: &CudaSlice<u16>, ws: &[&W], ys: &mut [&mut CudaSlice<u16>], t: usize) -> R {
+        let vi = match self.q_tune.get(&(q_label(ws, ws.len() == 2), m_bucket(t.min(self.cap)))) { Some(&vi) => vi, None => *self.q_tiles(ws).first().ok_or("no quantized tile fits this GPU")? };
+        let (n, k, bytes): (usize, usize, usize) = (ws.iter().map(|w| w.n).sum(), ws[0].k, ws.iter().map(|w| w.bytes()).sum());
+        self.prof.timed(&self.gpu, name, (bytes + t * (n + k) * 2) as u64, (2 * t * n * k) as u64, || self.launch_q_tile(vi, x, ws, ys, t))
     }
+
+    fn launch_q_tile(&self, vi: usize, x: &CudaSlice<u16>, ws: &[&W], ys: &mut [&mut CudaSlice<u16>], t: usize) -> R {
+        let (f, v, k) = (self.q_tile_fn(vi, ws).unwrap(), &Q_TILES[vi], ws[0].k);
+        if let ([a, b, c], [ya, yb, yc]) = (ws, &mut *ys) {
+            let d = QDims { ty: [a, b, c].map(|w| w.dtype.ggml()), n: [a, b, c].map(|w| w.n as i32), ..Default::default() };
+            return self.gpu.launch_q3_tile(f, v, x, [&a.buf, &b.buf, &c.buf], [&mut **ya, &mut **yb, &mut **yc], d, t, k);
+        }
+        self.gpu.launch_q_tile(f, v, x, &ws[0].buf, &ws[ws.len() - 1].buf, ys[0], t, ws[0].n, k)
+    }
+
+    fn q_tile_fn(&self, vi: usize, ws: &[&W]) -> Option<&CudaFunction> { self.k.qt[vi][if ws.len() == 3 { 0 } else { ws[0].q_index() }].as_ref() }
 
     /// The Q_TILES entries that run these matrices on this GPU.
     fn q_tiles(&self, ws: &[&W]) -> Vec<usize> {
-        (0..Q_TILES.len()).filter(|&vi| Q_TILES[vi].mats == ws.len() && self.k.qt[vi][ws[0].q_index()].is_some()).collect()
+        (0..Q_TILES.len()).filter(|&vi| Q_TILES[vi].mats == ws.len() && self.q_tile_fn(vi, ws).is_some()).collect()
     }
 
     /// Median time of each candidate in ms. Interleaved: each round times every candidate once. Tiles that are far behind after two rounds are not
@@ -1600,8 +1611,8 @@ impl Core {
             let mut ws: Vec<Vec<&W>> = if l.gate.swiglu_q4(&l.up) { vec![vec![&l.gate, &l.up]] } else { vec![vec![&l.gate], vec![&l.up]] };
             ws.push(vec![&l.down]);
             match &l.mixer {
-                Mixer::Linear { qkv, z, ab, out, .. } => ws.extend([vec![qkv], vec![z], vec![ab], vec![out]]),
-                Mixer::Attn { q, k, v, o, .. } => ws.extend([vec![q], vec![k], vec![v], vec![o]]),
+                Mixer::Linear { qkv, z, ab, out, .. } => ws.extend([vec![qkv, z, ab], vec![out]]),
+                Mixer::Attn { q, k, v, o, .. } => ws.extend([vec![q, k, v], vec![o]]),
             }
             for ws in ws.into_iter().filter(|ws| ws[0].quantized()) {
                 let label = q_label(&ws, ws.len() == 2);
@@ -1611,28 +1622,35 @@ impl Core {
         let mut pick = HashMap::new();
         if launches.is_empty() { return Ok(pick); }
         let s = &self.gpu.stream;
-        let (maxk, maxn) = (launches.iter().map(|l| l.1[0].k).max().unwrap(), launches.iter().map(|l| l.1[0].n).max().unwrap());
+        let maxk = launches.iter().map(|l| l.1[0].k).max().unwrap();
         let mut seed = 0x2545F4914F6CDD1Du64;
         let x = s.clone_htod(&noise_f16(&mut seed, self.cap * maxk))?;
-        let (mut y, mut yref) = (s.alloc_zeros::<u16>(self.cap * maxn)?, s.alloc_zeros::<u16>(self.cap * maxn)?);
+        // one output per matrix, except that gate and up share the first
+        let bufs = || (0..3).map(|i| Ok(s.alloc_zeros::<u16>(self.cap * launches.iter().filter_map(|l| l.1.get(i)).map(|w| w.n).max().unwrap_or(1))?)).collect::<R<Vec<CudaSlice<u16>>>>();
+        let (mut y, mut yref) = (bufs()?, bufs()?);
+        let run = |vi: usize, ws: &[&W], y: &mut [CudaSlice<u16>], t: usize| { let mut y: Vec<_> = y[..if ws.len() == 2 { 1 } else { ws.len() }].iter_mut().collect(); self.launch_q_tile(vi, &x, ws, &mut y, t) };
         for (label, ws) in &launches {
-            let (live, n, k) = (self.q_tiles(ws), ws[0].n, ws[0].k);
+            let (live, n, k) = (self.q_tiles(ws), ws.iter().map(|w| w.n).sum::<usize>(), ws[0].k);
             let reference = *live.first().ok_or("no quantized tile fits this GPU")?;
             for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b <= self.cap) {
-                for &vi in &live { self.launch_q_tile(vi, &x, ws, &mut y, bucket)?; } // warm-up
-                let meds = self.time_tiles(&live, reference, |vi| self.launch_q_tile(vi, &x, ws, &mut y, bucket))?;
+                for &vi in &live { run(vi, ws, &mut y, bucket)?; } // warm-up
+                let meds = self.time_tiles(&live, reference, |vi| run(vi, ws, &mut y, bucket))?;
                 let bi = pick_stable(&meds, Some(0));
                 let (mut vi, mut fell_back) = (live[bi], false);
                 if vi != reference {
-                    self.launch_q_tile(reference, &x, ws, &mut yref, bucket)?;
-                    self.launch_q_tile(vi, &x, ws, &mut y, bucket)?;
-                    let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
-                    if a[..bucket * n] != r[..bucket * n] {
+                    run(reference, ws, &mut yref, bucket)?;
+                    run(vi, ws, &mut y, bucket)?;
+                    let mut same = true;
+                    for (i, w) in ws.iter().enumerate().take(if ws.len() == 2 { 1 } else { ws.len() }) {
+                        let (a, r) = (s.clone_dtoh(&y[i])?, s.clone_dtoh(&yref[i])?);
+                        same &= a[..bucket * w.n] == r[..bucket * w.n];
+                    }
+                    if !same {
                         eprintln!("autotune: {} is not bit-identical to {} on {label}@{bucket}; using {}", Q_TILES[vi].name, Q_TILES[reference].name, Q_TILES[reference].name);
                         (vi, fell_back) = (reference, true);
                     }
                 }
-                let tflops = 2.0 * (ws.len() * bucket * n * k) as f64 / (meds[bi] / 1e3) / 1e12;
+                let tflops = 2.0 * (bucket * n * k) as f64 / (meds[bi] / 1e3) / 1e12;
                 pick.insert((label.clone(), bucket), vi);
                 detail.push(TuneRec { launch: Some(label.clone()), n, k, bucket, cands: live.iter().zip(&meds).map(|(&vi, &m)| (Q_TILES[vi].name, m)).collect(), chosen: Q_TILES[vi].name, chosen_tflops: tflops, fell_back });
                 log.push((format!("{label}@M{bucket}"), format!("{} ({tflops:.1} TFLOP/s)", Q_TILES[vi].name)));
@@ -1736,7 +1754,7 @@ impl Core {
 
     fn gemm(&self, name: &'static str, x: &CudaSlice<u16>, w: &W, y: &mut CudaSlice<u16>, t: usize) -> R {
         if t == 1 && w.quantized() { return self.gemv_q(name, false, x, &[w], &mut [y]); }
-        if self.use_tc && w.quantized() { return self.gemm_q(name, x, &[w], y, t); }
+        if self.use_tc && w.quantized() { return self.gemm_q(name, x, &[w], &mut [y], t); }
         let (m, n, k) = (t as i32, w.n as i32, w.k as i32);
         let bytes = (w.n * w.k * 2 + t * w.k * 2 + t * w.n * 2) as u64;
         let flops = (2 * t * w.n * w.k) as u64;

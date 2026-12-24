@@ -934,7 +934,7 @@ __global__ void argmax_f32(const float* x, int n, int* out) {
 // partial sums to ws[z][M][N] and `splitk_reduce` adds them in fixed z order (deterministic) and rounds to fp16.
 // All variants share one signature (X, W, Y, ws, M, N, K); non-split variants ignore ws.
 template <int TM, int TN, int TK, int NST, int WM, int WN, bool PART, bool HINT = false>
-__device__ __forceinline__ void gemm_tc_t(const half* X, const half* W, half* Y, float* ws, int M, int N, int K) {
+__device__ __forceinline__ void gemm_tc_t(const half* X, const half* W, half* Y, float* ws, int M, int N, int K, int bx = blockIdx.x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN, LD = TK + 8, MI = TM / WM / 16, NJ = TN / WN / 8, CH = TK / 8;
     static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
@@ -943,7 +943,7 @@ __device__ __forceinline__ void gemm_tc_t(const half* X, const half* W, half* Y,
     half* Bs = As + NST * TM * LD;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int wm = warp % WM, wn = warp / WM;
-    int m0 = blockIdx.y * TM, n0 = blockIdx.x * TN;
+    int m0 = blockIdx.y * TM, n0 = bx * TN;
     float acc[MI][NJ][4];
 #pragma unroll
     for (int i = 0; i < MI; i++)
@@ -1918,7 +1918,7 @@ template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int sid
 // MIX unpacks the next tile between the multiplies of the current one, so that both units of the SM work; short tiles are faster without it.
 // Dynamic smem = (NST * TM + 2 * TN * (DUAL ? 2 : 1)) * (TK + 8) * 2 bytes. K is a multiple of 2048.
 template <int T, int TM, int TN, int TK, int NST, int WM, int WN, int AHEAD, bool MIX, bool DUAL>
-__device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K) {
+__device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K, int bx = blockIdx.x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN, LD = TK + 8, CH = TK / 8, PER = 64 / TK, MI = TM / WM / 16, NJ = TN / WN / 8, NW = DUAL ? 2 : 1, CHUNKS = (TN * 2 + NT - 1) / NT;
     static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
@@ -1926,7 +1926,7 @@ __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const cha
     half* As = (half*)smraw;
     half* Bs = As + NST * TM * LD;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp % WM, wn = warp / WM;
-    const int m0 = blockIdx.y * TM, n0 = blockIdx.x * TN, S = K / 256, KT = K / TK;
+    const int m0 = blockIdx.y * TM, n0 = bx * TN, S = K / 256, KT = K / TK;
     const QMat mat[2] = {q_mat<T>(W, (size_t)N * S), q_mat<T>(Wu, (size_t)N * S)};
     float acc[NW][MI][NJ][4];
     uint32_t part[NW][MI][NJ][2];  // the open fp16 sums
@@ -2042,6 +2042,19 @@ __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const cha
         }
 #endif
 }
+// Up to three matrices that read the same X in one launch, as in q_gemv, so that the small ones fill SMs that the large one leaves idle: blocks end[i - 1] to
+// end[i] - 1 of a row of blocks do matrix i. With two stages the fp16 tile needs the same shared memory.
+template <int TM, int TN, int TK, int WM, int WN, int AHEAD, bool MIX>
+__device__ __forceinline__ void gemm_q3_t(const half* X, const char* w0, const char* w1, const char* w2, half* y0, half* y1, half* y2, int M, int K, const QDims& d) {
+    const int b = blockIdx.x, i = b < d.end[0] ? 0 : b < d.end[1] ? 1 : 2, bx = b - (i == 0 ? 0 : i == 1 ? d.end[0] : d.end[1]);
+    const int N = i == 0 ? d.n[0] : i == 1 ? d.n[1] : d.n[2], type = i == 0 ? d.type[0] : i == 1 ? d.type[1] : d.type[2];
+    const char* w = i == 0 ? w0 : i == 1 ? w1 : w2;
+    half* y = i == 0 ? y0 : i == 1 ? y1 : y2;
+    if (type == 12) gemm_q_t<12, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
+    else if (type == 13) gemm_q_t<13, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
+    else if (type == 14) gemm_q_t<14, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
+    else gemm_tc_t<TM, TN, TK, 2, WM, WN, false>(X, (const half*)w, y, nullptr, M, N, K, bx);
+}
 #define Q_TILE_T(NAME, T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL)                                                                              \
     extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K) { \
         gemm_q_t<T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL>(X, W, Wu, Y, M, N, K);                                                             \
@@ -2051,7 +2064,13 @@ __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const cha
     Q_TILE_T(NAME##_q5, 13, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)            \
     Q_TILE_T(NAME##_q6, 14, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)
 #define Q_DUAL_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX) Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true)
+#define Q_TRIPLE_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const char* w0, const char* w1, const char* w2, half* y0,      \
+                                                                    half* y1, half* y2, int M, int K, QDims d) {                                   \
+        gemm_q3_t<TM, TN, TK, WM, WN, AHEAD, MIX>(X, w0, w1, w2, y0, y1, y2, M, K, d);                                                             \
+    }
 Q_TILE(tq_64x128x64_s2w8, 64, 128, 64, 2, 2, 4, 2, false)
+Q_TILE(tq_64x96x64_s2w12, 64, 96, 64, 2, 4, 3, 2, false)
 Q_TILE(tq_64x64x64_s2w4, 64, 64, 64, 2, 2, 2, 2, false)
 Q_TILE(tq_64x128x32_s2w8, 64, 128, 32, 2, 2, 4, 2, true)
 Q_TILE(tq_64x64x32_s3w4, 64, 64, 32, 3, 2, 2, 2, true)
@@ -2062,11 +2081,19 @@ Q_TILE(tq_192x128x64_s2w8, 192, 128, 64, 2, 4, 2, 1, true)
 Q_TILE(tq_192x128x32_s2w8, 192, 128, 32, 2, 4, 2, 2, true)
 Q_TILE(tq_256x128x32_s3w8, 256, 128, 32, 3, 4, 2, 1, true)
 Q_DUAL_TILE(dq_64x64x32_s2w4, 64, 64, 32, 2, 2, 2, 2, false)
+Q_DUAL_TILE(dq_64x48x32_s2w6, 64, 48, 32, 2, 2, 3, 2, false)
 Q_DUAL_TILE(dq_64x64x64_s2w8, 64, 64, 64, 2, 2, 4, 4, false)
 Q_DUAL_TILE(dq_128x64x32_s2w8, 128, 64, 32, 2, 2, 4, 2, true)
 Q_DUAL_TILE(dq_128x96x64_s2w12, 128, 96, 64, 2, 4, 3, 1, true)
 Q_DUAL_TILE(dq_192x64x64_s2w8, 192, 64, 64, 2, 4, 2, 1, true)
 Q_DUAL_TILE(dq_192x64x32_s2w8, 192, 64, 32, 2, 4, 2, 2, true)
+Q_TRIPLE_TILE(iq_64x128x64_s2w8, 64, 128, 64, 2, 2, 4, 2, false)
+Q_TRIPLE_TILE(iq_64x64x64_s2w4, 64, 64, 64, 2, 2, 2, 2, false)
+Q_TRIPLE_TILE(iq_128x64x32_s2w4, 128, 64, 32, 2, 2, 2, 2, true)
+Q_TRIPLE_TILE(iq_128x128x64_s2w8, 128, 128, 64, 2, 2, 4, 2, true)
+Q_TRIPLE_TILE(iq_128x128x32_s2w8, 128, 128, 32, 2, 2, 4, 2, true)
+Q_TRIPLE_TILE(iq_192x128x64_s2w8, 192, 128, 64, 2, 4, 2, 1, true)
+Q_TRIPLE_TILE(iq_192x128x32_s2w8, 192, 128, 32, 2, 4, 2, 2, true)
 
 // ---- fp32 residual stream: h is kept in fp32 across layers; layer outputs (x) and the normalised rows (y) are fp16 ----
 extern "C" __global__ void embed_f32(const half* table, const int* tok, float* out, int D) {
