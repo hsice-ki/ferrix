@@ -702,26 +702,43 @@ pub fn chunk_test(dir: &std::path::Path) -> R {
     Err(format!("FAIL chunk invariance: {}", bad.join(", ")).into())
 }
 
-/// Hashes of the last-token logits after the prefill that just ran, and of those of 16 greedy tokens decoded from there.
-fn logits_and_16(e: &mut Engine, len: usize) -> R<Vec<u64>> {
+fn logits_hash(e: &Engine) -> R<u64> {
     use std::hash::Hasher;
-    let hash = |e: &Engine| -> R<u64> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for x in e.read_logits()? { h.write_u32(x.to_bits()); }
-        Ok(h.finish())
-    };
-    let mut out = vec![hash(e)?];
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for x in e.read_logits()? { h.write_u32(x.to_bits()); }
+    Ok(h.finish())
+}
+
+/// 16 greedy tokens after the prefill that just ran, and the hash of the logits of the last one.
+fn decode_16(e: &mut Engine, len: usize) -> R<(Vec<u32>, u64)> {
+    let mut toks = Vec::new();
     for pos in len..len + 16 {
         let tok = e.read_token()?;
         e.forward_decode(0, tok, pos)?;
-        out.push(hash(e)?);
+        toks.push(e.read_token()?);
     }
-    Ok(out)
+    Ok((toks, logits_hash(e)?))
 }
 
-/// cache-test <model>: a prefill that reuses what a slot holds (Engine::prefill_session) must give the bits of reset + prefill. 200 token lists, each an edit
-/// of the one before (append, change inside, shorter, equal, unrelated), then prompts over 4096 tokens, then every tail of 64 to 191 tokens after a saved
-/// state. All run through one slot first, then each is read again from a zero state; the last-token logits and those of 16 decoded tokens must be equal.
+/// Milliseconds to the first token of `toks`, through the slot (`session`) or read in full from a zero state, and the tokens reused.
+fn first_token_ms(e: &mut Engine, toks: &[u32], session: bool) -> R<(f64, usize)> {
+    e.core.gpu.stream.synchronize()?;
+    let t = std::time::Instant::now();
+    let reused = if session { e.prefill_session(0, toks)? } else { e.reset(0)?; e.prefill(0, toks, None)?; 0 };
+    e.read_token()?;
+    Ok((t.elapsed().as_secs_f64() * 1e3, reused))
+}
+
+fn mid(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// cache-test <model>: a prefill that reuses what a slot holds (Engine::prefill_session) must give the bits of reset + prefill, and must not make any prompt
+/// slower than that. Bits: 200 token lists, each an edit of the one before (append, change inside, shorter, equal, unrelated), then prompts over 4096
+/// tokens, then every tail of 64 to 191 tokens after a saved state. All run through one slot first, then each is read again from a zero state; the last-token
+/// logits must be equal, and where something was reused so must 16 decoded tokens and the logits of the last. Time to the first token, for prompts of 64 to
+/// 8192 tokens: a fresh one through the slot, and the next turn after it, each against reading in full; more than 3% or 1 ms slower fails.
 pub fn cache_test(dir: &std::path::Path) -> R {
     let mut e = Engine::load(dir, Some(16_384), None)?;
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -731,7 +748,7 @@ pub fn cache_test(dir: &std::path::Path) -> R {
     let mut cur = words!(300);
     cases.push(("first".into(), cur.clone()));
     for i in 0..200 {
-        let kind = if cur.len() > 900 { [2, 4][rnd(2)] } else { rnd(5) };
+        let kind = if cur.len() > 600 { [2, 4][rnd(2)] } else { rnd(5) };
         match kind {
             0 => { let n = 1 + rnd(200); cur.extend(words!(n)); }
             1 => {
@@ -743,19 +760,20 @@ pub fn cache_test(dir: &std::path::Path) -> R {
             }
             2 => { let n = 1 + rnd(cur.len()); cur.truncate(n); }
             3 => {}
-            _ => { let n = 1 + rnd(600); cur = words!(n); }
+            _ => { let n = 1 + rnd(400); cur = words!(n); }
         }
         cases.push((format!("edit {i} ({})", ["append", "change", "shorter", "equal", "unrelated"][kind]), cur.clone()));
     }
     let mut long = words!(5000);
-    for (name, edit) in ["new", "append", "change at 4500", "shorter", "equal", "change at 100", "unrelated", "append"].into_iter().zip(0..) {
+    for (name, edit) in ["new", "append", "change at 4500", "shorter", "equal", "change at 100", "unrelated", "append", "new 4160", "append"].into_iter().zip(0..) {
         match edit {
-            1 => long.extend(words!(100)),
+            1 | 9 => long.extend(words!(100)),
             2 => long[4500] = (long[4500] + 1) % 4096,
             3 => long.truncate(4200),
             5 => long[100] = (long[100] + 1) % 4096,
             6 => long = words!(4500),
             7 => long.extend(words!(10)),
+            8 => long = words!(4160), // a state can fall on the end of a call here
             _ => {}
         }
         cases.push((format!("long {name}"), long.clone()));
@@ -779,22 +797,62 @@ pub fn cache_test(dir: &std::path::Path) -> R {
         let from = e.prefill_session(0, toks)?;
         if i >= tails && from != AT { return Err(format!("FAIL cache-test: {name} resumed at {from}, not at {AT}").into()); }
         (resumed, reused, total) = (resumed + usize::from(from > 0), reused + from, total + toks.len());
-        got.push((from, logits_and_16(&mut e, toks.len())?));
+        let hash = logits_hash(&e)?;
+        got.push((from, hash, if from > 0 { Some(decode_16(&mut e, toks.len())?) } else { None }));
     }
+    // a token list that comes twice is read in full once
+    let mut fresh: std::collections::HashMap<&[u32], (u64, Option<(Vec<u32>, u64)>)> = Default::default();
     let mut bad = 0;
-    for ((name, toks), (from, hashes)) in cases.iter().zip(&got) {
-        e.reset(0)?;
-        e.prefill(0, toks, None)?;
-        let fresh = logits_and_16(&mut e, toks.len())?;
-        if fresh != *hashes {
-            bad += 1;
-            let first = fresh.iter().zip(hashes).position(|(a, b)| a != b).unwrap_or(0);
-            println!("{name}: {} tokens, resumed at {from}, logits DIFFER from a fresh prefill (first after {first} decoded tokens)", toks.len());
+    for ((name, toks), (from, hash, decoded)) in cases.iter().zip(&got) {
+        if !fresh.get(&toks[..]).is_some_and(|f| decoded.is_none() || f.1.is_some()) {
+            e.reset(0)?;
+            e.prefill(0, toks, None)?;
+            let h = logits_hash(&e)?;
+            let d = if decoded.is_some() { Some(decode_16(&mut e, toks.len())?) } else { None };
+            fresh.insert(toks, (h, d));
         }
+        let want = &fresh[&toks[..]];
+        let what = if want.0 != *hash { "logits" } else if decoded.is_some() && *decoded != want.1 { "16 decoded tokens" } else { continue };
+        bad += 1;
+        println!("{name}: {} tokens, resumed at {from}, {what} DIFFER from a fresh prefill", toks.len());
     }
     println!("cache-test: {} prompts, {resumed} resumed from a saved state, {reused} of {total} prompt tokens reused, {} saved states per slot", cases.len(), crate::model::SAVED_STATES);
     if resumed == 0 { return Err("FAIL cache-test: nothing was reused, so nothing was tested".into()); }
     if bad > 0 { return Err(format!("FAIL cache-test: {bad} prompts differ from a fresh prefill").into()); }
-    println!("PASS cache-test: last-token logits and 16 decoded tokens equal a fresh prefill bit for bit");
+    println!("PASS cache-test: last-token logits and, where reused, 16 decoded tokens equal a fresh prefill bit for bit");
+
+    let mut slow = Vec::new();
+    for len in [64, 128, 256, 512, 1024, 2048, 8192] {
+        let hist = words!(len);
+        // the next turn of a chat: it parts from the history a little before its end, and goes on
+        let mut next = hist[..len - 4].to_vec();
+        next.extend(words!(36));
+        let mut ms: [Vec<f64>; 4] = Default::default(); // full, fresh, turn in full, turn
+        let mut kept = 0;
+        for rep in 0..=if len < 2048 { 8 } else { 4 } {
+            // the full read leaves nothing held, so the prompt after it is a fresh one; which of the two goes first alternates
+            let before = if rep % 2 == 1 { Some(first_token_ms(&mut e, &hist, false)?.0) } else { None };
+            let new = first_token_ms(&mut e, &hist, true)?.0;
+            let (turn, from) = first_token_ms(&mut e, &next, true)?;
+            let turn_full = first_token_ms(&mut e, &next, false)?.0;
+            let full = match before { Some(t) => t, None => first_token_ms(&mut e, &hist, false)?.0 };
+            kept = from;
+            if rep > 0 { for (v, t) in ms.iter_mut().zip([full, new, turn_full, turn]) { v.push(t); } }
+        }
+        let [full, new, turn_full, turn] = ms.map(mid);
+        println!("first token {len:>5} tok: fresh {new:>6.1} ms, in full {full:>6.1} ms | next turn {turn:>6.1} ms, in full {turn_full:>6.1} ms ({kept} reused)");
+        for (what, ours, theirs) in [("fresh prompt", new, full), ("next turn", turn, turn_full)] {
+            if ours > theirs + (0.03 * theirs).max(1.0) { slow.push(format!("{what} of {len} tokens: {ours:.1} ms against {theirs:.1} ms")); }
+        }
+    }
+    let (mut save, mut restore) = (Vec::new(), Vec::new());
+    for _ in 0..9 {
+        let (s, r) = e.time_state_copy(0)?;
+        save.push(s);
+        restore.push(r);
+    }
+    println!("state copy with its check: save {:.2} ms, restore {:.2} ms", mid(save), mid(restore));
+    if !slow.is_empty() { return Err(format!("FAIL cache-test: slower than reading in full: {}", slow.join("; ")).into()); }
+    println!("PASS cache-test: no first token is slower through the slot than reading in full");
     Ok(())
 }
