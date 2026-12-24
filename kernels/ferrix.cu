@@ -1891,8 +1891,25 @@ extern "C" __global__ void add_f32(float* h, const half* x, long n) {
         h[i] = h[i] + h2f(x[i]);
 }
 
+// The loop of add_rmsnorm_f32 for D = 256 J with every load before the first store: a load that follows a store waits for it, eight times per row.
+template <int J> FD void add_rmsnorm_t(float* h, const half* x, half* y, const float* w, float eps, float* sh) {
+    const size_t at = (size_t)blockIdx.x * J * 256 + threadIdx.x;
+    float v[J], g[J], s = 0.f;
+    half a[J];
+#pragma unroll
+    for (int j = 0; j < J; j++) { v[j] = h[at + j * 256]; a[j] = x[at + j * 256]; g[j] = w[threadIdx.x + j * 256]; }
+#pragma unroll
+    for (int j = 0; j < J; j++) { v[j] += h2f(a[j]); s += v[j] * v[j]; h[at + j * 256] = v[j]; }
+    s = block_sum(s, sh);
+    const float inv = 1.f / sqrtf(s / (float)(J * 256) + eps);
+#pragma unroll
+    for (int j = 0; j < J; j++) y[at + j * 256] = f2h(v[j] * inv * (1.f + g[j]));
+}
 extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, const half* x, half* y, const float* w, int D, float eps) {
     __shared__ float sh[32];
+    if (D == 1024) return add_rmsnorm_t<4>(h, x, y, w, eps, sh);
+    if (D == 2048) return add_rmsnorm_t<8>(h, x, y, w, eps, sh);
+    if (D == 2560) return add_rmsnorm_t<10>(h, x, y, w, eps, sh);
     size_t base = (size_t)blockIdx.x * D;
     float s = 0.f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
