@@ -67,7 +67,8 @@ pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut(
     let end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break i; }
         if buf.len() >= MAX_HEAD { return Err(refusal(431, format!("request line and headers are over {MAX_HEAD} bytes"))); }
-        if more(&mut buf, MAX_HEAD - buf.len())? == 0 {
+        let room = MAX_HEAD - buf.len();
+        if more(&mut buf, room)? == 0 {
             return if buf.is_empty() { Ok(None) } else { Err(refusal(400, "the request ended inside its headers")) };
         }
     };
@@ -101,7 +102,8 @@ pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut(
     let mut body = buf.split_off(end + 4);
     if wants_continue && body.len() < length { go_on(); }
     while body.len() < length {
-        if more(&mut body, length - body.len())? == 0 { return Err(refusal(400, "the body is shorter than Content-Length")); }
+        let missing = length - body.len();
+        if more(&mut body, missing)? == 0 { return Err(refusal(400, "the body is shorter than Content-Length")); }
     }
     body.truncate(length);
     Ok(Some(Http { method, path, body }))
