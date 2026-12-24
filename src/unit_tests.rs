@@ -3,6 +3,7 @@
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
+use crate::{num, nums};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -236,4 +237,15 @@ fn gpu_gemm_variants_are_bit_identical() {
 #[ignore = "needs a CUDA card"]
 fn gpu_gemv_variants_are_bit_identical() {
     crate::selftest::gemv_var_test(2).unwrap();
+}
+
+#[test]
+fn a_numeric_flag_is_read_or_refused() {
+    let a: Vec<String> = ["--p", "64,1024", "--n", "8", "--bad", "64,abc", "--end"].map(String::from).to_vec();
+    assert_eq!(nums(&a, "--p", &[128usize]).unwrap(), [64, 1024]);
+    assert_eq!(nums(&a, "--absent", &[128usize]).unwrap(), [128]);
+    assert_eq!((num(&a, "--n", 1usize).unwrap(), num(&a, "--absent", 1usize).unwrap()), (8, 1));
+    assert!(nums(&a, "--bad", &[1usize]).unwrap_err().to_string().contains("'abc' is not a number"));
+    assert!(num(&a, "--p", 1usize).is_err(), "a list where one number is wanted");
+    assert!(num(&a, "--end", 1usize).is_err(), "a flag without a value");
 }

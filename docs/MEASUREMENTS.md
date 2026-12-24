@@ -16,7 +16,7 @@ Read `FINDINGS.md` first: it lists the checks every number must pass and the mis
 ## Commands (via `scripts/run.sh`, which is `cargo run --release --`)
 
 ```
-bench    <model_dir> --label L [--prompt-tokens P] [-n N] [--reps R]
+bench    <model_dir> --label L [--prompt-tokens P[,P...]] [-n N] [--reps R]   # a list: one load, one row per length, labelled L-p<P>
 gemm-test | deltanet-test | attn-test [--label L]   kernel accuracy (vs f64 host) + timing, random data
 gemm-tune [--label L]                      all GEMM tile variants on the prefill shapes: GFLOP/s and accuracy
 kernel-info [--label L]                    registers, spills, smem, resident blocks per SM for every tuned kernel

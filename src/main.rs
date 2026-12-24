@@ -18,7 +18,14 @@ fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).map(String::as_str)
 }
 fn has(a: &[String], k: &str) -> bool { a.iter().any(|x| x == k) }
-fn num<T: std::str::FromStr>(a: &[String], k: &str, d: T) -> T { opt(a, k).and_then(|s| s.parse().ok()).unwrap_or(d) }
+/// The comma list of numbers after flag `k`, `d` when the flag is absent. A missing or unreadable value is an error, never the default.
+fn nums<T: std::str::FromStr + Clone>(a: &[String], k: &str, d: &[T]) -> R<Vec<T>> {
+    let Some(i) = a.iter().position(|x| x == k) else { return Ok(d.to_vec()) };
+    a.get(i + 1).map_or("", String::as_str).split(',').map(|s| s.parse().map_err(|_| format!("{k}: '{s}' is not a number").into())).collect()
+}
+fn num<T: std::str::FromStr + Copy>(a: &[String], k: &str, d: T) -> R<T> {
+    match nums(a, k, &[d])?[..] { [x] => Ok(x), _ => Err(format!("{k} takes one number, not a list").into()) }
+}
 /// `--ctx N` allocates a context of N tokens; `auto` or no flag takes the model's full context, or what fits in this card's memory (#31).
 fn ctx_pin(a: &[String]) -> R<Option<usize>> {
     match opt(a, "--ctx") {
@@ -172,7 +179,7 @@ fn generate(a: &[String]) -> R {
         Some(f) => tk.encode(&std::fs::read_to_string(f)?)?,
         None => tk.encode(opt(a, "--prompt").ok_or("--prompt or --prompt-file required")?)?,
     };
-    let n = num(a, "-n", 64usize);
+    let n = num(a, "-n", 64usize)?;
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
     if has(a, "--profile") { e.core.prof.on.set(true); }
     let mut all = ids.clone();
@@ -197,15 +204,15 @@ fn generate(a: &[String]) -> R {
     Ok(())
 }
 
-/// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row.
+/// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row per prompt length:
+/// `--prompt-tokens 64,1024` loads the model once and labels the rows `<label>-p<P>`.
 fn bench(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let label = opt(a, "--label").ok_or("--label required (rows are keyed by label)")?;
-    let (p, n, reps) = (num(a, "--prompt-tokens", 128usize), num(a, "-n", 128usize), num(a, "--reps", 5usize));
-    let ctx = p + n.max(8); // the warm-up decodes 8 tokens
+    let (lens, n, reps) = (nums(a, "--prompt-tokens", &[128usize])?, num(a, "-n", 128usize)?, num(a, "--reps", 5usize)?);
+    let ctx = lens.iter().max().unwrap() + n.max(8); // the warm-up decodes 8 tokens; `split` gives at least one length
     let tk = tok::Tok::load(&dir)?;
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
-    let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
     let t_load = Instant::now();
     let mut e = Engine::load(&dir, Some(ctx), chunk_pin(a)?)?;
     let load_s = t_load.elapsed().as_secs_f64();
@@ -213,11 +220,22 @@ fn bench(a: &[String]) -> R {
     // some cards read memory faster than their clock and bus width say (issue #92): what the tuner measured is the roof then
     info.peak_bw_gbs = info.peak_bw_gbs.max(e.core.read_gbs);
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
+    for &p in &lens {
+        let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
+        let label = if lens.len() > 1 { format!("{label}-p{p}") } else { label.to_string() };
+        bench_len(&mut e, &dir, &label, &prompt, (n, reps, ctx), &info, (vram_after_load, load_s))?;
+    }
+    Ok(())
+}
+
+/// One prompt length of `bench`: warm-up, the timed runs, the profiled pass, one row.
+fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32], (n, reps, ctx): (usize, usize, usize), info: &gpu::GpuInfo, (vram_after_load, load_s): (usize, f64)) -> R {
+    let p = prompt.len();
     let warm = p.min(2 * e.core.tmax);
-    run(&mut e, &prompt[..warm], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
+    run(e, &prompt[..warm], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
     let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
-        let r = run(&mut e, &prompt, n, false, |_| {})?;
+        let r = run(e, prompt, n, false, |_| {})?;
         pre.push(r.prefill_ms);
         pre_enq.push(r.prefill_enq_ms);
         pre_span.push(r.prefill_span_ms);
@@ -229,10 +247,10 @@ fn bench(a: &[String]) -> R {
     let vram_peak = e.core.gpu.vram_used()? >> 20;
     // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
     e.core.prof.on.set(true);
-    let pr = run(&mut e, &prompt, n, false, |_| {})?;
+    let pr = run(e, prompt, n, false, |_| {})?;
     e.core.prof.on.set(false);
-    let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), &info);
-    let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), &info);
+    let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), info);
+    let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), info);
     let gpu_dec_per_tok = gpu_dec / pr.decode_ms.len().max(1) as f64; // event-inflated, see FINDINGS F6
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     let dbytes = e.decode_bytes(p + n / 2);
@@ -245,7 +263,7 @@ fn bench(a: &[String]) -> R {
         match chunks.last_mut() { Some(c) if c.1 == end - pos => c.0 += 1, _ => chunks.push((1, end - pos)) }
         pos = end;
     }
-    let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
+    let mut row = metrics::header(label, "bench", info, &e.core.gpu.module_kind);
     row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": e.core.tmax, "chunk": chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
     row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
         "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
@@ -256,10 +274,10 @@ fn bench(a: &[String]) -> R {
         "kernel_ms_sum_per_tok_event_inflated": gpu_dec_per_tok,
         "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
         "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
-    row["gemm_tuning"] = tuning_json(&e);
+    row["gemm_tuning"] = tuning_json(e);
     row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
     row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
-    let warns = metrics::sanity(&row, &info);
+    let warns = metrics::sanity(&row, info);
     row["sanity_warnings"] = json!(warns);
     metrics::append("results/bench.jsonl", &row)?;
     let cut: Vec<String> = chunks.iter().map(|(n, t)| format!("{n}x{t}")).collect();
@@ -330,7 +348,7 @@ fn autotune_cmd(a: &[String]) -> R {
 fn census(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let phase = opt(a, "--phase").unwrap_or("prefill");
-    let (p, nd) = (num(a, "--tokens", 512usize), num(a, "--decode", 16usize));
+    let (p, nd) = (num(a, "--tokens", 512usize)?, num(a, "--decode", 16usize)?);
     let tk = tok::Tok::load(&dir)?;
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
     let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
@@ -412,8 +430,8 @@ fn main() -> R {
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
-        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &opt(&a, "--m").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or(vec![16, 32, 64, 96, 128, 256, 512]), &shape_list(opt(&a, "--shapes"))),
-        Some("gemv-var") => selftest::gemv_var_test(opt(&a, "--reps").and_then(|v| v.parse().ok()).unwrap_or(20)),
+        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &nums(&a, "--m", &[16usize, 32, 64, 96, 128, 256, 512])?, &shape_list(opt(&a, "--shapes"))),
+        Some("gemv-var") => selftest::gemv_var_test(num(&a, "--reps", 20usize)?),
         Some("gemm-var") => selftest::gemm_var_test(),
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),
         Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),
