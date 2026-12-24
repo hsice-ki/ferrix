@@ -3,6 +3,7 @@ mod gpu;
 mod graph;
 mod metrics;
 mod model;
+mod sample;
 mod selftest;
 mod tok;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod weights;
 
 use gpu::R;
 use model::Engine;
+use sample::Sampling;
 use serde_json::{json, Value};
 use std::{io::Write, path::PathBuf, time::Instant};
 
@@ -52,14 +54,16 @@ struct Run {
     decode_launches: u64,
 }
 
-/// Greedy generation: prefill the prompt (chunked), then decode one token at a time. Wall-clock timed per phase.
-fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: impl FnMut(u32)) -> R<Run> {
+/// Generation: prefill the prompt (chunked), then decode one token at a time. Wall-clock timed per phase. Greedy without `sampling`; with it the
+/// sampled token replaces the greedy one.
+fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, sampling: Option<&Sampling>, mut on_tok: impl FnMut(u32)) -> R<Run> {
     e.reset()?;
     let l0 = e.core.prof.launches.get();
     let t0 = Instant::now();
     let ev = |e: &Engine| e.core.gpu.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
     let span0 = ev(e)?;
     e.prefill(prompt, None)?;
+    if let Some(s) = sampling { e.sample(s, 0)?; }
     let mut pos = prompt.len();
     let span1 = ev(e)?;
     let prefill_enq_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -75,6 +79,7 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
         let t = Instant::now();
         let (s0, ) = (ev(e)?, );
         e.forward_decode(tok, pos)?;
+        if let Some(s) = sampling { e.sample(s, out.len() as u64)?; }
         let s1 = ev(e)?;
         decode_enq_ms.push(t.elapsed().as_secs_f64() * 1e3);
         pos += 1;
@@ -149,7 +154,7 @@ fn verify(a: &[String]) -> R {
         "hfbf16_vs_fp32": {"rel_l2": rel_l2(&lbf, &l32), "max_abs": max_abs(&lbf, &l32), "cos": cos_sim(&lbf, &l32), "top1_match": top1(&lbf) == top1(&l32)},
     });
     println!("logits: {lj}");
-    let g = run(&mut e, &ids, 32, true, |_| {})?;
+    let g = run(&mut e, &ids, 32, true, None, |_| {})?;
     let gref = |n: &str| -> R<Vec<u32>> { Ok(serde_json::from_slice(&std::fs::read(format!("{refd}/{n}/greedy.json"))?)?) };
     let (g32, gbf) = (gref("fp32")?, gref("bf16")?);
     let common = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
@@ -166,6 +171,8 @@ fn verify(a: &[String]) -> R {
 
 fn generate(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
+    // before the model loads: a setting that cannot be honoured stops the run at once
+    let sampling = Sampling::parse(a)?;
     let tk = tok::Tok::load(&dir)?;
     // --prompt-file: Linux passes at most 128 KB in one argument (about 32K tokens), less than a full context
     let ids = match opt(a, "--prompt-file") {
@@ -175,10 +182,11 @@ fn generate(a: &[String]) -> R {
     let n = num(a, "-n", 64usize);
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
     if has(a, "--profile") { e.core.prof.on.set(true); }
+    if let Some(s) = &sampling { eprintln!("ferrix: sampling temperature {} top-k {} top-p {} min-p {} seed {}", s.temperature, s.top_k, s.top_p, s.min_p, s.seed); }
     let mut all = ids.clone();
     let mut printed = String::new();
     let tk2 = &tk;
-    let r = run(&mut e, &ids, n, true, |t| {
+    let r = run(&mut e, &ids, n, true, sampling.as_ref(), |t| {
         all.push(t);
         if let Ok(s) = tk2.decode(&all[ids.len()..]) {
             if !s.ends_with('\u{FFFD}') && s.len() >= printed.len() {
@@ -214,10 +222,10 @@ fn bench(a: &[String]) -> R {
     info.peak_bw_gbs = info.peak_bw_gbs.max(e.core.read_gbs);
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
     let warm = p.min(2 * e.core.tmax);
-    run(&mut e, &prompt[..warm], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
+    run(&mut e, &prompt[..warm], 8, false, None, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
     let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
-        let r = run(&mut e, &prompt, n, false, |_| {})?;
+        let r = run(&mut e, &prompt, n, false, None, |_| {})?;
         pre.push(r.prefill_ms);
         pre_enq.push(r.prefill_enq_ms);
         pre_span.push(r.prefill_span_ms);
@@ -229,7 +237,7 @@ fn bench(a: &[String]) -> R {
     let vram_peak = e.core.gpu.vram_used()? >> 20;
     // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
     e.core.prof.on.set(true);
-    let pr = run(&mut e, &prompt, n, false, |_| {})?;
+    let pr = run(&mut e, &prompt, n, false, None, |_| {})?;
     e.core.prof.on.set(false);
     let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), &info);
     let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), &info);
@@ -335,7 +343,7 @@ fn census(a: &[String]) -> R {
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
     let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
     let mut e = Engine::load(&dir, Some(p + nd + 8), chunk_pin(a)?)?;
-    run(&mut e, &prompt, 4, false, |_| {})?; // warm-up outside the profiled region
+    run(&mut e, &prompt, 4, false, None, |_| {})?; // warm-up outside the profiled region
     e.reset()?;
     if phase == "prefill" {
         e.core.gpu.stream.synchronize()?;
@@ -404,6 +412,7 @@ fn main() -> R {
         Some("autotune") => autotune_cmd(&a),
         Some("census") => census(&a),
         Some("generate") => generate(&a),
+        Some("sample-test") => selftest::sample_test(&PathBuf::from(&a[1]), opt(&a, "--dump").map(PathBuf::from).as_deref()),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),

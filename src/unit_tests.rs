@@ -237,3 +237,25 @@ fn gpu_gemm_variants_are_bit_identical() {
 fn gpu_gemv_variants_are_bit_identical() {
     crate::selftest::gemv_var_test(2).unwrap();
 }
+
+#[test]
+fn sampling_settings_are_honoured_or_refused() {
+    let parse = |s: &str| crate::sample::Sampling::parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    for greedy in ["", "--temperature 0", "-n 5 --temperature 0.0"] { assert_eq!(parse(greedy), Ok(None), "{greedy}"); }
+    let s = parse("--temperature 0.8 --top-k 300000 --top-p 0.9 --min-p 0.05 --seed 18446744073709551615").unwrap().unwrap();
+    assert_eq!((s.temperature, s.top_k, s.top_p, s.min_p, s.seed), (0.8, 300_000, 0.9, 0.05, u64::MAX));
+    let d = parse("--temperature 2 --seed 3").unwrap().unwrap();
+    assert_eq!((d.top_k, d.top_p, d.min_p), (0, 1.0, 0.0));
+    for bad in ["--temperature -1", "--temperature nan", "--temperature inf", "--temperature", "--temperature x", "--temperature 1 --top-k -3",
+                "--temperature 1 --top-k 1.5", "--temperature 1 --top-p 1.1", "--temperature 1 --min-p -0.1", "--temperature 1 --seed -1",
+                "--temperature 1 --seed", "--top-k 5", "--top-p 0.9", "--min-p 0.1", "--seed 4", "--temperature 0 --top-k 5"] {
+        assert!(parse(bad).is_err(), "{bad} was accepted");
+    }
+}
+
+#[test]
+fn draw_is_splitmix64_of_seed_and_position() {
+    // the first two outputs of splitmix64 from state 0
+    assert_eq!(crate::sample::draw(0, 0), 0xE220_A839_7B1D_CDAF);
+    assert_eq!(crate::sample::draw(0, 1), 0x6E78_9E6A_A1B9_65F4);
+}

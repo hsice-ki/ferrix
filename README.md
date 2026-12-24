@@ -46,9 +46,11 @@ cargo run --release -- generate /path/to/Qwen3.5-0.8B --prompt "The capital of F
 
 The context is the model's full length (262,144 tokens) when it fits in the card's free memory, and the longest that fits otherwise; `--ctx N` allocates less. `--prompt-file F` reads the prompt from a file, for prompts too long for a command line.
 
+`generate` takes the most likely token at every step. `--temperature T` (above 0) samples instead, with `--top-k N`, `--top-p P` and `--min-p P` filtering in the order Hugging Face applies them (all off unless given) and `--seed N` to repeat a run; without `--seed` the seed used is printed.
+
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
 
-Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `kernel-info`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
+Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `sample-test`, `kernel-info`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
 ## Which GPUs work
 
