@@ -1173,6 +1173,9 @@ impl Engine {
         Ok(pos)
     }
 
+    /// Drop everything the slot holds: after a request that failed, its states may be what made it fail.
+    pub fn forget(&mut self, slot: usize) { self.slots[slot].cut(0); }
+
     /// Keep the slot's live states as those after `pos` tokens, if save_over finds them a place.
     fn save(&mut self, slot: usize, pos: usize) -> R {
         let saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();

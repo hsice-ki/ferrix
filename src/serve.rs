@@ -538,6 +538,7 @@ pub fn serve(a: &[String]) -> R {
                 let _ = job.out.send(Ev::Done { finish, completion });
             }
             Err(error) => {
+                e.forget(crate::SLOT);
                 eprintln!("ferrix: request {} failed: {error}{seed}", job.id);
                 let _ = job.out.send(Ev::Failed(error.to_string()));
             }

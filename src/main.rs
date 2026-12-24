@@ -446,6 +446,7 @@ fn batch_cmd(a: &[String]) -> R {
         let mut row = match job.request.and_then(|r| answer(&mut e, &tk, &model, r, n, think, sampling.as_ref()).map_err(|e| e.to_string())) {
             Ok(row) => row,
             Err(error) => {
+                e.forget(SLOT);
                 eprintln!("line {}: {error}", job.line);
                 json!({"error": error, "line": job.line})
             }
