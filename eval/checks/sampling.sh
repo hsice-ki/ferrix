@@ -20,8 +20,8 @@ def kept(x, t, k, p, mp):
 
 d = sys.argv[1]
 meta = json.load(open(d + "/settings.json"))
-equal = tied = rounded = 0
-bad = []
+equal = tied = 0
+rounded, bad = [], []
 for r in range(meta["rows"]):
     x = np.fromfile(f"{d}/row{r}.f32", dtype="<f4")
     for i, s in enumerate(meta["settings"]):
@@ -32,12 +32,14 @@ for r in range(meta["rows"]):
         # Hugging Face sorts unstably: which of two equal logits stays at the cut is not defined there
         elif len(a) == len(b) and np.array_equal(np.sort(x[a]), np.sort(x[b])): tied += 1
         else:
-            same64 = np.array_equal(kept(torch.from_numpy(x.copy()).double(), *s), ours)
-            rounded += int(same64)
-            bad.append(f"row {r} settings {s}: ours {len(ours)}, HF {len(theirs)}, only ours {len(a)}, only HF {len(b)}, HF in float64 equals ours: {same64}")
+            line = f"row {r} settings {s}: ours {len(ours)}, HF {len(theirs)}, only ours {len(a)}, only HF {len(b)}"
+            # The warpers sum probabilities in the precision of the logits. A set that the same warpers give for these logits in float64 differs
+            # from their float32 run by that rounding; any other difference is a failure.
+            (rounded if np.array_equal(kept(torch.from_numpy(x.copy()).double(), *s), ours) else bad).append(line)
+for line in rounded: print("fp32 rounding:", line)
 for line in bad[:20]: print("MISMATCH", line)
-print(f"FEATURE hf-warpers (transformers {transformers.__version__}): {meta['rows']} real rows x {len(meta['settings'])} settings: {equal} kept sets equal, "
-      f"{tied} differ only in which of equal logits stays, {len(bad)} differ otherwise ({rounded} of them equal HF run in float64)")
+print(f"FEATURE hf-warpers (transformers {transformers.__version__}): {meta['rows']} real rows x {len(meta['settings'])} settings on float32 logits: "
+      f"{equal} kept sets equal, {tied} differ only in which of equal logits stays, {len(rounded)} equal only with the warpers in float64, {len(bad)} differ")
 sys.exit(1 if bad else 0)
 EOF
 

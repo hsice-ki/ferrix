@@ -889,7 +889,8 @@ FD unsigned int smp_key(float x) {
 }
 FD float smp_value(unsigned int key) { return __uint_as_float((key >> 31) ? key & 0x7fffffffu : ~key); }
 FD unsigned long long smp_weight(float x, float best, const SmpRow& p) {
-    double z = ((double)x - (double)best) / p.temperature;
+    double d = (double)x - (double)best;
+    double z = d == 0.0 ? 0.0 : d * (1.0 / p.temperature);  // a multiply per token, not an fp64 divide; 1/T is infinite for the tiniest T
     // below 2^-44 the weight is 0 whatever exp says, so most of the vocabulary needs no fp64 exp (a min-p that small still has to compare)
     if (z < -30.5 && (p.min_p == 0.0 || p.min_p >= 1e-13)) return p.min_p > 0.0 ? SMP_UNDER_MINP : 0ull;
     double w = exp(z);
