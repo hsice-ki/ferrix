@@ -18,8 +18,7 @@ echo "FEATURE bench refuses '--prompt-tokens 64,abc', '-n x' and '--reps' withou
 "$F" bench "$M08" --label list --prompt-tokens 128,512 -n 32 --reps 5 > list.log 2>&1 || die "bench list: $(tail -n 3 list.log)"
 "$F" bench "$M08" --label one --prompt-tokens 128 -n 32 --reps 5 > one.log 2>&1 || die "bench one: $(tail -n 3 one.log)"
 [ "$(grep -c -E '^prefill [0-9]+ tok:' list.log)" = 2 ] && [ "$(grep -c '^decode: ' list.log)" = 2 ] || die "a list of two lengths did not print two results"
-row() { grep "\"label\":\"$1\"" "results/$2.jsonl"; }
-field() { row "$1" bench | "$PY" -I -c 'import json,sys; r=json.loads(sys.stdin.read()); print(eval(sys.argv[1]))' "$2"; }
+field() { grep "\"label\":\"$1\"" results/bench.jsonl |"$PY" -I -c 'import json,sys; r=json.loads(sys.stdin.read()); print(eval(sys.argv[1]))' "$2"; }
 for l in list-p128 list-p512 one; do
   echo "FEATURE bench row $l: $(field $l '"prompt %d, prefill p50 %.3f ms, decode p50 %.3f ms/tok, %d launches/tok, %d warnings" % (r["config"]["prompt_tokens"], r["prefill"]["ms"]["p50"], r["decode"]["ms_per_tok"]["p50"], r["decode"]["launches_per_tok"], len(r["sanity_warnings"]))')"
 done
@@ -32,7 +31,7 @@ census() { "$F" census "$M08" --phase decode --tokens "$1" --decode "$2"; }
 "$NSYS" stats -r cuda_api_sum,cuda_gpu_trace -f csv -o census census.nsys-rep > stats.log 2>&1 || die "nsys stats: $(tail -n 5 stats.log)"
 graphs=$("$PY" -I -c 'import csv,sys; print(sum(int(r["Num Calls"]) for r in csv.DictReader(open(sys.argv[1])) if r["Name"].startswith("cuGraphLaunch")))' census_cuda_api_sum.csv)
 mkdir -p results; "$PY" -I "$REPO/eval/timeline.py" census_cuda_gpu_trace.csv census > timeline.log || die "timeline.py: $(tail -n 3 timeline.log)"
-kernels=$(row census timeline | "$PY" -I -c 'import json,sys; print(json.loads(sys.stdin.read())["kernels_per_step"])')
+kernels=$("$PY" -I -c 'import json; print(json.loads(open("results/timeline.jsonl").readline())["kernels_per_step"])')
 want=$(field list-p512 'r["decode"]["launches_per_tok"]')
 [ "$graphs" = 20 ] || die "census decode made $graphs graph launches for 20 tokens"
 [ "$kernels" = "$want" ] || die "census decode ran $kernels kernels per token, bench counts $want launches"
