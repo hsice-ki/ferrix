@@ -247,7 +247,7 @@ fn sampling_settings_are_honoured_or_refused() {
     let d = parse("--temperature 2 --seed 3").unwrap().unwrap();
     assert_eq!((d.top_k, d.top_p, d.min_p), (0, 1.0, 0.0));
     for bad in ["--temperature -1", "--temperature nan", "--temperature inf", "--temperature", "--temperature x", "--temperature 1 --top-k -3",
-                "--temperature 1 --top-k 1.5", "--temperature 1 --top-p 1.1", "--temperature 1 --min-p -0.1", "--temperature 1 --seed -1",
+                "--temperature 1 --top-k 1.5", "--temperature 1 --top-p 1.1", "--temperature 1 --top-p 0.99999999", "--temperature 1 --min-p -0.1", "--temperature 1 --seed -1",
                 "--temperature 1 --seed", "--top-k 5", "--top-p 0.9", "--min-p 0.1", "--seed 4", "--temperature 0 --top-k 5"] {
         assert!(parse(bad).is_err(), "{bad} was accepted");
     }

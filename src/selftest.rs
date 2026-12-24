@@ -786,7 +786,7 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
     let mut out = g.stream.alloc_zeros::<i32>(ROWS)?;
     let upload = |names: &[usize]| g.upload_verified("logits rows", &names.iter().flat_map(|&r| rows[r].1.iter().copied()).collect::<Vec<f32>>());
     let run = |sm: &mut Sampler, lg: &cudarc::driver::CudaSlice<f32>, reqs: &[(Sampling, u64)], out: &mut cudarc::driver::CudaSlice<i32>| -> R<Vec<i32>> {
-        sm.run(g, lg, reqs, out)?;
+        sm.run(g, &e.core.prof, lg, reqs, out)?;
         g.stream.synchronize()?;
         Ok(g.read_verified("sampled tokens", out)?[..reqs.len()].to_vec())
     };
@@ -794,6 +794,7 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
     // 1. every row under every setting; a batch mixes rows and settings
     let pairs: Vec<(usize, usize)> = (0..rows.len()).flat_map(|r| (0..settings.len()).map(move |s| (r, s))).collect();
     let (mut bad, mut worst, mut drawn) = (Vec::new(), 0f64, Vec::new());
+    let limit_p = v as f64 * 2f64.powi(-44); // the mass the fixed-point weights can cut off (ferrix.cu, smp_weight)
     for (b, batch) in pairs.chunks(ROWS).enumerate() {
         let lg = upload(&batch.iter().map(|p| p.0).collect::<Vec<_>>())?;
         let reqs: Vec<(Sampling, u64)> = batch.iter().enumerate().map(|(j, p)| (settings[p.1], (b * ROWS + j) as u64)).collect();
@@ -809,7 +810,7 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
             let want = ids.iter().zip(&weights).find(|&(_, &w)| { cum += w; cum > target }).map_or(0x7fff_ffff, |p| *p.0 as i32);
             let diff = if got == ids { probs.iter().zip(&weights).map(|(p, w)| (p - w / sum).abs()).fold(0.0, f64::max) } else { f64::INFINITY };
             if got == ids { worst = worst.max(diff); }
-            if got != ids || diff > 1e-9 || toks[j] != want {
+            if got != ids || diff > limit_p || toks[j] != want {
                 bad.push(format!("{} setting {si}: kept {} want {}, probability diff {diff:.1e}, token {} want {want}", rows[r].0, got.len(), ids.len(), toks[j]));
             }
             if let Some(d) = dump.filter(|_| r < real) { std::fs::write(d.join(format!("kept{r}_{si}.u32")), got.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>())?; }
@@ -817,7 +818,7 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
         }
     }
     for b in bad.iter().take(20) { println!("MISMATCH {b}"); }
-    println!("FEATURE sample-test kept sets: {} rows x {} settings, {} mismatches, largest probability difference {worst:.1e}", rows.len(), settings.len(), bad.len());
+    println!("FEATURE sample-test kept sets: {} rows x {} settings, {} mismatches, largest probability difference {worst:.1e} (limit {limit_p:.1e})", rows.len(), settings.len(), bad.len());
     let mut pass = bad.is_empty();
 
     // 2. 100,000 draws (positions 0.. of one seed) from one row, with a small top-k and with the whole vocabulary
@@ -862,10 +863,15 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
     for (name, s) in [("temperature", set(1.0, 0, 1.0, 0.0)), ("top-k 20", set(0.8, 20, 1.0, 0.0)), ("top-p 0.9", set(0.8, 0, 0.9, 0.0)), ("top-k 20 top-p 0.9 min-p 0.05", set(0.8, 20, 0.9, 0.05))] {
         for i in 0..20 { run(&mut sm, &lg, &[(s, i)], &mut out)?; }
         let t = std::time::Instant::now();
-        for i in 0..200 { sm.run(g, &lg, &[(s, i)], &mut out)?; g.stream.synchronize()?; }
+        for i in 0..200 { sm.run(g, &e.core.prof, &lg, &[(s, i)], &mut out)?; g.stream.synchronize()?; }
         times.push(format!("{name} {:.0} us", t.elapsed().as_secs_f64() * 1e6 / 200.0));
     }
     println!("FEATURE sample-test time per token on {}: {}", g.info.name, times.join(" | "));
+    e.core.prof.on.set(true);
+    for i in 0..50 { run(&mut sm, &lg, &[(set(0.8, 20, 0.9, 0.05), i)], &mut out)?; }
+    e.core.prof.on.set(false);
+    let kernels: Vec<String> = e.take_prof()?.iter().map(|(n, a)| format!("{n} {:.0} us x{}", a.ms * 1e3 / a.calls as f64, a.calls / 50)).collect();
+    println!("FEATURE sample-test kernel time with all filters: {}", kernels.join(" | "));
     println!("HASH sample-test tokens {}", drawn.iter().chain(&together).fold(0xcbf29ce484222325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x100000001b3)));
     if !pass { return Err("FAIL sample-test".into()); }
     println!("PASS");

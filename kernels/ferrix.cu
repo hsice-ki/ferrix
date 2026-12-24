@@ -868,7 +868,8 @@ __global__ void argmax_f32(const float* x, int n, int* out) {
 
 // ---- Sampling (src/sample.rs). One row of V fp32 logits per request; every kernel takes grid y = rows ----
 // Hugging Face order: temperature, top-k, top-p, min-p, then one draw. A token weighs exp((x - max) / T) in fixed point (2^-44 of the best
-// token's weight), so every sum is an exact integer: the kept set and the drawn token do not depend on sum order, block count or card.
+// token's weight), so every sum is an exact integer: the kept set and the drawn token do not depend on sum order, block count or card. A weight is
+// cut off below 2^-44, at most V * 2^-44 = 1.4e-8 of all mass, which is why src/sample.rs refuses a top-p that close to 1.
 // top-k and top-p find their cut among all V logits by radix select: 4 passes of 8 key bits (smp_hist, then smp_step).
 #define SMP_CHUNK 4096            // tokens per block in the last two passes: 256 threads x 16
 #define SMP_UNDER_MINP (1ull << 63)  // weight flag: counts for top-p (which runs first) but is never drawn
@@ -886,7 +887,10 @@ FD unsigned int smp_key(float x) {
 }
 FD float smp_value(unsigned int key) { return __uint_as_float((key >> 31) ? key & 0x7fffffffu : ~key); }
 FD unsigned long long smp_weight(float x, float best, const SmpRow& p) {
-    double w = exp(((double)x - (double)best) / p.temperature);
+    double z = ((double)x - (double)best) / p.temperature;
+    // below 2^-44 the weight is 0 whatever exp says, so most of the vocabulary needs no fp64 exp (a min-p that small still has to compare)
+    if (z < -30.5 && (p.min_p == 0.0 || p.min_p >= 1e-13)) return p.min_p > 0.0 ? SMP_UNDER_MINP : 0ull;
+    double w = exp(z);
     return (unsigned long long)(w * 17592186044416.0) | (w < p.min_p ? SMP_UNDER_MINP : 0ull);  // 2^44
 }
 // Draw weight of a token: 0 unless every filter keeps it. `rank` counts the tokens of the top-p cut key in id order.

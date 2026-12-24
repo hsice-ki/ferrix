@@ -1195,7 +1195,7 @@ impl Engine {
         let c = &self.core;
         if self.sampler.is_none() { self.sampler = Some(Sampler::new(&c.gpu, c.cfg.vocab, 1)?); }
         let (sm, logits, next) = (self.sampler.as_mut().unwrap(), &self.b.logits, &mut self.b.next);
-        c.prof.timed(&c.gpu, "sample", (c.cfg.vocab * 4) as u64, 0, || sm.run(&c.gpu, logits, &[(*s, pos)], next))
+        sm.run(&c.gpu, &c.prof, logits, &[(*s, pos)], next)
     }
 
     // The host copy must wait for the GPU: forward() only enqueues work (issue #51).

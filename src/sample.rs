@@ -1,6 +1,6 @@
 //! Sampling. The settings belong to the request; `Sampler` owns the kernels and scratch buffers and takes one record per logits row, so that
 //! several requests can share a step. The filters and the draw are in kernels/ferrix.cu (`smp_*`).
-use crate::gpu::{Gpu, R};
+use crate::gpu::{Gpu, Prof, R};
 use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
 
 /// Tokens per block of smp_chunk and smp_pick (SMP_CHUNK in ferrix.cu).
@@ -36,7 +36,8 @@ impl Sampling {
         let unit = |x: &f64| (0.0..=1.0).contains(x);
         let temperature = get::<f64>(a, "--temperature", "a number from 0", |t| t.is_finite() && *t >= 0.0)?.unwrap_or(0.0);
         let top_k = get::<u32>(a, "--top-k", "a whole number from 0 (0 = off)", |_| true)?;
-        let top_p = get::<f64>(a, "--top-p", "a number from 0 to 1 (1 = off)", unit)?;
+        // closer to 1 than the kernels' weights resolve (ferrix.cu, smp_weight) is refused, not rounded
+        let top_p = get::<f64>(a, "--top-p", "a number from 0 to 0.9999999, or 1 (off)", |p| unit(p) && (*p <= 0.999_999_9 || *p == 1.0))?;
         let min_p = get::<f64>(a, "--min-p", "a number from 0 to 1 (0 = off)", unit)?;
         let seed = get::<u64>(a, "--seed", "a whole number from 0 to 2^64 - 1", |_| true)?;
         if temperature == 0.0 {
@@ -96,7 +97,7 @@ impl Sampler {
     }
 
     /// Draw one token for each request: row i of `logits` with the settings and answer position `reqs[i]` into `out[i]`.
-    pub fn run(&mut self, gpu: &Gpu, logits: &CudaSlice<f32>, reqs: &[(Sampling, u64)], out: &mut CudaSlice<i32>) -> R {
+    pub fn run(&mut self, gpu: &Gpu, prof: &Prof, logits: &CudaSlice<f32>, reqs: &[(Sampling, u64)], out: &mut CudaSlice<i32>) -> R {
         let rows = reqs.len();
         if rows == 0 || rows > self.rows || logits.len() < rows * self.vocab || out.len() < rows {
             return Err(format!("sample: {rows} rows do not fit the buffers").into());
@@ -106,21 +107,22 @@ impl Sampler {
         gpu.stream.memset_zeros(&mut self.state)?;
         let (v, chunks) = (self.vocab as i32, self.vocab.div_ceil(CHUNK));
         let nc = chunks as i32;
-        launch!(gpu, self.max, (BLOCKS, rows), 256, 0; logits, &v, &mut self.state)?;
-        launch!(gpu, self.weights, (BLOCKS, rows), 256, 0; logits, &v, &self.recs, &self.state, &mut self.q)?;
+        let row_bytes = (rows * self.vocab * 4) as u64;
+        prof.timed(gpu, "smp.max", row_bytes, 0, || launch!(gpu, self.max, (BLOCKS, rows), 256, 0; logits, &v, &mut self.state))?;
+        prof.timed(gpu, "smp.weights", row_bytes * 3, 0, || launch!(gpu, self.weights, (BLOCKS, rows), 256, 0; logits, &v, &self.recs, &self.state, &mut self.q))?;
         // a filter that no row uses costs no pass
         let top_k = reqs.iter().any(|(s, _)| s.top_k > 0 && (s.top_k as usize) < self.vocab);
         let top_p = reqs.iter().any(|(s, _)| s.top_p < 1.0);
         for (phase, on) in [(0i32, top_k), (1, top_p)] {
             if !on { continue; }
             for shift in [24i32, 16, 8, 0] {
-                launch!(gpu, self.hist, (BLOCKS, rows), 256, 0; logits, &v, &self.q, &self.state, &mut self.bins, &shift, &phase)?;
-                launch!(gpu, self.step, (1, rows), 256, 0; &self.recs, &mut self.state, &mut self.bins, &shift, &phase)?;
+                prof.timed(gpu, "smp.hist", row_bytes, 0, || launch!(gpu, self.hist, (BLOCKS, rows), 256, 0; logits, &v, &self.q, &self.state, &mut self.bins, &shift, &phase))?;
+                prof.timed(gpu, "smp.step", (rows * 4096) as u64, 0, || launch!(gpu, self.step, (1, rows), 256, 0; &self.recs, &mut self.state, &mut self.bins, &shift, &phase))?;
             }
         }
-        launch!(gpu, self.chunk, (chunks, rows), 256, 0; logits, &v, &self.q, &self.state, &mut self.part)?;
-        launch!(gpu, self.total, (1, rows), 256, chunks * 16; &nc, &self.recs, &mut self.state, &self.part)?;
-        launch!(gpu, self.pick, (1, rows), 256, 0; logits, &v, &self.q, &self.state, &mut *out)?;
+        prof.timed(gpu, "smp.chunk", row_bytes * 3, 0, || launch!(gpu, self.chunk, (chunks, rows), 256, 0; logits, &v, &self.q, &self.state, &mut self.part))?;
+        prof.timed(gpu, "smp.total", (rows * chunks * 16) as u64, 0, || launch!(gpu, self.total, (1, rows), 256, chunks * 16; &nc, &self.recs, &mut self.state, &self.part))?;
+        prof.timed(gpu, "smp.pick", (rows * CHUNK * 12) as u64, 0, || launch!(gpu, self.pick, (1, rows), 256, 0; logits, &v, &self.q, &self.state, &mut *out))?;
         Ok(())
     }
 
