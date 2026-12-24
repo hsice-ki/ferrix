@@ -1224,7 +1224,8 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                                              const float* __restrict__ u, const float* __restrict__ w,
                                              const float* __restrict__ Aq, const float* __restrict__ cumo,
                                              const float* __restrict__ clast, float* __restrict__ S,
-                                             half* __restrict__ out, int T, int H) {
+                                             half* __restrict__ out, int T, int H,
+                                             float* k0 = nullptr, int c0 = -1, float* k1 = nullptr, int c1 = -1) {
     constexpr int MW = scan_mw(NS), RG = 64 / RT, NT = RG * MW / 4, NJ = (512 + NT - 1) / NT;
     int h = blockIdx.x, sl = blockIdx.y, tid = threadIdx.x;
     int W = scan_w(NS, sl), col0 = 0;
@@ -1383,6 +1384,13 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                 if (m == SC_NT - 1) {
 #pragma unroll
                     for (int r = 0; r < 2 * RT; r++) *(float4*)&Ss[rg * 2 * RT + r][cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
+                    // dn_scan_keep: the state after chunk c0 or c1 also goes to k0 or k1
+                    float* keep = ch == c0 ? k0 : ch == c1 ? k1 : nullptr;
+                    if (keep) {
+#pragma unroll
+                        for (int r = 0; r < 2 * RT; r++)
+                            *(float4*)&keep[((size_t)h * DK + rg * 2 * RT + r) * DK + col0 + cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
+                    }
                 }
             }
         }
@@ -1407,6 +1415,16 @@ SCAN_VARIANT(dn_scan_s8, 8, 4)
 SCAN_VARIANT(dn_scan_s3, 3, 4)
 SCAN_VARIANT(dn_scan_s6, 6, 4)
 SCAN_VARIANT(dn_scan_s8r2, 8, 2)
+
+// dn_scan that also keeps the state after up to two chunks (saved states, C03). The call is not cut and nothing is copied; its output and state are those of
+// every SCAN_VARIANT, bit for bit (cache-test).
+extern "C" __global__ void __launch_bounds__(64 / 4 * scan_mw(4) / 4) dn_scan_keep(
+    const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ u,
+    const float* __restrict__ w, const float* __restrict__ Aq, const float* __restrict__ cumo,
+    const float* __restrict__ clast, float* __restrict__ S, half* __restrict__ out, int T, int H,
+    float* k0, int c0, float* k1, int c1) {
+    dn_scan_body<4, 4>(qn, kn, u, w, Aq, cumo, clast, S, out, T, H, k0, c0, k1, c1);
+}
 
 // ---- GEMV family for decode (t = 1): y[N] = W[N,K] x[K], fp16 in, fp32 accumulate ----
 // The v0 kernel (`gemv`) stages x in shared memory and syncs before streaming W, and each launch pays about 6.5 us of ramp,

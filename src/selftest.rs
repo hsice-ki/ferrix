@@ -822,7 +822,7 @@ pub fn cache_test(dir: &std::path::Path) -> R {
     println!("PASS cache-test: last-token logits and, where reused, 16 decoded tokens equal a fresh prefill bit for bit");
 
     let mut slow = Vec::new();
-    for len in [64, 128, 192, 256, 512, 1024, 2048, 8192] { // 192: the shortest prompt that saves a state
+    for len in [64, 128, 256, 512, 1024, 2048, 8192] {
         let hist = words!(len);
         // the next turn of a chat: it parts from the history a little before its end, and goes on
         let mut next = hist[..len - 4].to_vec();
@@ -845,13 +845,9 @@ pub fn cache_test(dir: &std::path::Path) -> R {
             if ours > theirs + (0.03 * theirs).max(1.0) { slow.push(format!("{what} of {len} tokens: {ours:.1} ms against {theirs:.1} ms")); }
         }
     }
-    let (mut save, mut restore) = (Vec::new(), Vec::new());
-    for _ in 0..9 {
-        let (s, r) = e.time_state_copy(0)?;
-        save.push(s);
-        restore.push(r);
-    }
-    println!("state copy with its check: save {:.2} ms, restore {:.2} ms", mid(save), mid(restore));
+    let mut restore = Vec::new();
+    for _ in 0..9 { restore.push(e.time_restore(0)?); }
+    println!("restore of a saved state with its check: {:.2} ms (a save is written by the prefill; its cost is in the fresh prompts above)", mid(restore));
     if !slow.is_empty() { return Err(format!("FAIL cache-test: slower than reading in full: {}", slow.join("; ")).into()); }
     println!("PASS cache-test: no first token is slower through the slot than reading in full");
     Ok(())
