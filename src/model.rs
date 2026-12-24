@@ -1,5 +1,5 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
-use crate::gpu::{Agg, Gpu, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
+use crate::gpu::{Agg, Gpu, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_TILES, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
 use crate::graph::{DecodeGraph, Kernels};
 use crate::weights::{f16_bits, Dtype, Weights};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, PushKernelArg};
@@ -278,13 +278,13 @@ fn pick_stable(meds: &[f64], default: Option<usize>) -> usize {
 
 /// Weight matrix [n, k] on the device: row-major fp16 (converted once from the model's bf16), or the quantized values of a GGUF file.
 pub struct W {
-    /// what decode reads: fp16 rows, or the planes of a quantized matrix (`to_planes` in ferrix.cu)
+    /// fp16 rows, or the planes of a quantized matrix (`to_planes` in ferrix.cu)
     pub buf: CudaSlice<u8>,
     pub n: usize,
     pub k: usize,
     /// type of `buf`
     dtype: Dtype,
-    /// fp16 copy of a quantized matrix. shortcut: the prefill kernels read fp16 only, drop it when they read the planes
+    /// fp16 copy of a quantized matrix for prefill on a card without tensor cores: the `gemm` kernel there reads fp16 only
     half: Option<CudaSlice<u8>>,
 }
 
@@ -292,9 +292,10 @@ impl W {
     fn quantized(&self) -> bool { self.dtype != Dtype::F16 }
     /// gate and up of a shape that `q_swiglu` runs
     fn swiglu_q4(&self, up: &W) -> bool { [self, up].iter().all(|w| w.dtype == Dtype::Q4K && w.k == 2048 && w.n == self.n) }
-    /// what prefill reads
     fn fp16(&self) -> &CudaSlice<u8> { self.half.as_ref().unwrap_or(&self.buf) }
     fn bytes(&self) -> usize { self.dtype.bytes(self.n * self.k) }
+    /// index of the kernels for this type in Kern::qt
+    fn q_index(&self) -> usize { match self.dtype { Dtype::Q5K => 1, Dtype::Q6K => 2, _ => 0 } }
 }
 
 enum Mixer {
@@ -330,6 +331,8 @@ struct Kern {
     gemv_v: Vec<CudaFunction>,
     /// decode gate + up + SwiGLU kernels by K / 256 (kernels `gvs_*`)
     gvs: Vec<(usize, CudaFunction)>,
+    /// prefill tiles for quantized matrices, index = position in Q_TILES, then Q4_K, Q5_K, Q6_K (None if it does not fit this GPU)
+    qt: Vec<[Option<CudaFunction>; 3]>,
     /// decode kernels for quantized matrices, index = position in Q_KERNELS: q_gemv (K = 2048), q_gemv3 (K = 6144), q_swiglu
     q: Vec<[CudaFunction; 3]>,
     embed_q: CudaFunction,
@@ -376,6 +379,8 @@ pub struct Core {
     dec_partials: RefCell<CudaSlice<f32>>,
     /// autotuned tile choice per (N, K, M bucket) -> index into TC_VARIANTS; unlisted shapes use variant 0
     pub tune: HashMap<(usize, usize, usize), usize>,
+    /// the same for quantized matrices: (`q_label`, M bucket) -> index into Q_TILES; unlisted = the first tile that fits
+    pub q_tune: HashMap<(String, usize), usize>,
     pub tune_log: Vec<(String, String)>,
     /// autotuned dn_scan slicing per prompt-length bucket (index into SCAN_VARIANTS; unlisted = 0)
     pub scan_pick: HashMap<usize, usize>,
@@ -401,8 +406,10 @@ pub struct Core {
 }
 
 /// One autotune decision: the shape, every candidate's time, and the winner (also written to results/autotune.jsonl).
+/// `launch` is the label of quantized matrices (`q_label`).
 #[derive(Clone, Debug)]
 pub struct TuneRec {
+    pub launch: Option<String>,
     pub n: usize,
     pub k: usize,
     pub bucket: usize,
@@ -512,6 +519,8 @@ impl Engine {
         let st = Weights::open(dir)?;
         let cfg = Cfg::load(dir, &st)?;
         let gpu = Gpu::select()?;
+        // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
+        let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let s = gpu.stream.clone();
         let p = "model.language_model.";
         let mut weight_bytes = 0u64;
@@ -523,10 +532,11 @@ impl Engine {
                 return Ok(W { buf: raw, n, k, dtype: Dtype::F16, half: None });
             }
             let ty = dtype.ggml();
-            // shortcut: decode reads these three types at K = 2048 and 6144 (the 2B) and everything else as fp16, extend q_gemv for models of another width
+            // shortcut: the quantized kernels cover these three types at K = 2048 and 6144 (the 2B), everything else becomes fp16; extend q_gemv for models of
+            // another width
             let planes = matches!(dtype, Dtype::Q4K | Dtype::Q5K | Dtype::Q6K) && (k == 2048 || k == 6144);
-            // the embedding is read by decode kernels only, in prefill too
-            let half = if planes && name.ends_with("embed_tokens.weight") { None } else {
+            // the embedding never goes through a prefill GEMM
+            let half = if planes && (use_tc || name.ends_with("embed_tokens.weight")) { None } else {
                 let mut half = s.alloc_zeros::<u8>(n * k * 2)?;
                 launch!(gpu, unpack, (blocks, 1), 256, 0; &raw, &mut half, &len, &ty)?;
                 Some(half)
@@ -603,6 +613,7 @@ impl Engine {
         let g = &gpu;
         let k = Kern {
             embed: g.func("embed_f32")?, embed_q: g.func("embed_q")?,
+            qt: g.load_q_tiles()?,
             q: Q_KERNELS.iter().map(|v| Ok([g.func(&format!("q_gemv_{}", v.0))?, g.func(&format!("q_gemv3_{}", v.0))?, g.func(&format!("q_swiglu_{}", v.0))?])).collect::<R<Vec<_>>>()?,
             rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
@@ -628,8 +639,6 @@ impl Engine {
             daq: s.alloc_zeros::<f32>(lh * tmax * 64)?, dcl: s.alloc_zeros::<f32>(lh * (tmax / 64))?,
             last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
         }) };
-        // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
-        let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         s.synchronize()?;
@@ -663,7 +672,7 @@ impl Engine {
             .collect::<R<Vec<_>>>()?;
         s.synchronize()?;
         let dec_len = dec_part_len(cfg.kv_heads);
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let mut e = Self { core, b, st: sts, graphs: [None, None], use_graph };
         e.tune_at_load(chunk)?;
@@ -718,7 +727,7 @@ impl Engine {
             std::fs::write(&tmp, format!("{row}\n"))?;
             if let Err(e) = std::fs::rename(&tmp, &p) { let _ = std::fs::remove_file(&tmp); return Err(e.into()); }
         }
-        eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", self.core.tune.len(), self.core.tune.keys().map(|k| (k.0, k.1)).collect::<std::collections::HashSet<_>>().len(), self.core.tune_ms);
+        eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", self.core.tune_detail.len(), self.core.tune_detail.iter().map(|r| (&r.launch, r.n, r.k)).collect::<std::collections::HashSet<_>>().len(), self.core.tune_ms);
         Ok(())
     }
 
@@ -811,7 +820,7 @@ impl Engine {
     /// Drop every tuning pick so a fresh autotune starts clean.
     fn clear_tuning(&mut self) {
         let c = &mut self.core;
-        c.tune.clear(); c.tune_log.clear(); c.tune_detail.clear(); c.scan_pick.clear(); c.scan_detail.clear();
+        c.tune.clear(); c.q_tune.clear(); c.tune_log.clear(); c.tune_detail.clear(); c.scan_pick.clear(); c.scan_detail.clear();
         c.gemv_pick.clear(); c.q_pick.clear(); c.gemv_detail.clear(); c.dual_pick.clear(); c.calls.clear(); c.tune_ms = 0.0;
     }
 
@@ -826,9 +835,17 @@ impl Engine {
             .filter(|v| v["kind"] == "autotune" && v["gpu"]["name"] == gpu.as_str()).last()
             .ok_or_else(|| format!("{path}: no autotune row for {gpu}"))?;
         let find = |name: &str| TC_VARIANTS.iter().position(|v| v.name == name);
-        let (mut tune, mut log, mut detail) = (HashMap::new(), Vec::new(), Vec::new());
+        let (mut tune, mut q_tune, mut log, mut detail) = (HashMap::new(), HashMap::new(), Vec::new(), Vec::new());
         for c in row["gemm_tuning"]["choices"].as_array().into_iter().flatten() {
             let (n, k, b) = (c["n"].as_u64().unwrap_or(0) as usize, c["k"].as_u64().unwrap_or(0) as usize, c["m_bucket"].as_u64().unwrap_or(0) as usize);
+            if let Some(l) = c["launch"].as_str() {
+                let vi = Q_TILES.iter().position(|v| Some(v.name) == c["chosen"].as_str()).ok_or("unknown tile in tuning file")?;
+                if self.core.k.qt[vi][0].is_none() { return Err(format!("{path}: tile {} does not fit this GPU", Q_TILES[vi].name).into()); }
+                q_tune.insert((l.to_string(), b), vi);
+                log.push((format!("{l}@M{b}"), format!("{} (replayed)", Q_TILES[vi].name)));
+                detail.push(TuneRec { launch: Some(l.to_string()), n, k, bucket: b, cands: Vec::new(), chosen: Q_TILES[vi].name, chosen_tflops: c["chosen_tflops"].as_f64().unwrap_or(0.0), fell_back: false });
+                continue;
+            }
             let mut vi = find(c["chosen"].as_str().unwrap_or("")).ok_or("unknown tile in tuning file")?;
             let substituted = TC_VARIANTS[vi].splits > 1;
             if substituted {
@@ -839,7 +856,7 @@ impl Engine {
             if self.core.k.tcv[vi].is_none() { return Err(format!("{}: tile {} does not fit this GPU", path, TC_VARIANTS[vi].name).into()); }
             tune.insert((n, k, b), vi);
             log.push((format!("{n}x{k}@M{b}"), format!("{} (replayed)", TC_VARIANTS[vi].name)));
-            detail.push(TuneRec { n, k, bucket: b, cands: Vec::new(), chosen: TC_VARIANTS[vi].name, chosen_tflops: c["chosen_tflops"].as_f64().unwrap_or(0.0), fell_back: substituted });
+            detail.push(TuneRec { launch: None, n, k, bucket: b, cands: Vec::new(), chosen: TC_VARIANTS[vi].name, chosen_tflops: c["chosen_tflops"].as_f64().unwrap_or(0.0), fell_back: substituted });
         }
         let mut scan = HashMap::new();
         for c in row["gemm_tuning"]["scan_choices"].as_array().into_iter().flatten() {
@@ -860,6 +877,7 @@ impl Engine {
         self.core.read_gbs = row["gemm_tuning"]["gemv_choices"].as_array().into_iter().flatten()
             .max_by_key(|c| c["n"].as_u64().unwrap_or(0) * c["k"].as_u64().unwrap_or(0)).and_then(|c| c["gb_s"].as_f64()).unwrap_or(0.0);
         self.core.tune = tune;
+        self.core.q_tune = q_tune;
         self.core.tune_log = log;
         self.core.tune_detail = detail;
         self.core.scan_pick = scan;
@@ -896,6 +914,7 @@ impl Engine {
                 Mixer::Attn { q, k, v, o, .. } => ws.extend([q, k, v, o]),
             }
         }
+        ws.retain(|w| !w.quantized()); // those have their own tiles (autotune_q_tiles)
         for w in &ws { if w.n != c.cfg.vocab && !shapes.contains(&(w.n, w.k)) { shapes.push((w.n, w.k)); } }
         let (maxk, maxn) = (shapes.iter().map(|x| x.1).max().unwrap_or(0), shapes.iter().map(|x| x.0).max().unwrap_or(0));
         let mut seed = 0x2545F4914F6CDD1Du64;
@@ -910,27 +929,13 @@ impl Engine {
         for &(n, k) in &shapes {
             let w = ws.iter().find(|w| w.n == n && w.k == k).unwrap();
             for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b <= c.cap) {
-                let run = |vi: usize, y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(c.k.tcv[vi].as_ref().unwrap(), &c.k.reduce, &TC_VARIANTS[vi], &x, w.fp16(), y, &mut c.ws.borrow_mut(), bucket, n, k) };
+                let run = |vi: usize, y: &mut CudaSlice<u16>| -> R<bool> { c.gpu.launch_tc(c.k.tcv[vi].as_ref().unwrap(), &c.k.reduce, &TC_VARIANTS[vi], &x, &w.buf, y, &mut c.ws.borrow_mut(), bucket, n, k) };
                 let mut live: Vec<usize> = Vec::new();
                 for (vi, v) in TC_VARIANTS.iter().enumerate() {
                     if c.k.tcv[vi].is_none() || !kpart_allowed(v) { continue; }
                     if run(vi, &mut y)? { live.push(vi); } // warm-up; also skips shapes a tile cannot run
                 }
-                // interleaved: each round times every candidate once; the median over rounds is compared. Tiles that are far behind after two rounds
-                // are not timed again; the reference tile always is.
-                let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
-                for rep in 0..TUNE_REPS {
-                    let best = times.iter().map(|t| t.iter().copied().fold(f64::MAX, f64::min)).fold(f64::MAX, f64::min);
-                    for (ci, &vi) in live.iter().enumerate() {
-                        if rep >= 2 && vi != ridx && times[ci].iter().all(|&t| t > TUNE_DROP * best) { continue; }
-                        let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                        run(vi, &mut y)?;
-                        let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-                        b.synchronize()?;
-                        times[ci].push(a.elapsed_ms(&b)? as f64);
-                    }
-                }
-                let meds: Vec<f64> = times.iter_mut().map(|t| median(t)).collect();
+                let meds = c.time_tiles(&live, ridx, |vi| run(vi, &mut y).map(|_| ()))?;
                 let cands: Vec<(&'static str, f64)> = live.iter().zip(&meds).map(|(&vi, &m)| (TC_VARIANTS[vi].name, m)).collect();
                 if live.is_empty() {
                     eprintln!("autotune: no GEMM tile runs {n}x{k}@M{bucket}; using the reference tile {}", TC_VARIANTS[ridx].name);
@@ -945,9 +950,9 @@ impl Engine {
                     // The winner must give the reference's bits on the full output. Plain tiles do, and a split tile must match the
                     // reference of its own partition; a different K order is rejected, not accepted within a tolerance.
                     let (rv, rf) = (&TC_VARIANTS[ridx], c.k.tcv[ridx].as_ref().unwrap());
-                    c.gpu.launch_tc(rf, &c.k.reduce, rv, &x, w.fp16(), &mut yref, &mut c.ws.borrow_mut(), bucket, n, k)?;
+                    c.gpu.launch_tc(rf, &c.k.reduce, rv, &x, &w.buf, &mut yref, &mut c.ws.borrow_mut(), bucket, n, k)?;
                     let (wv, wf) = (&TC_VARIANTS[vi], c.k.tcv[vi].as_ref().unwrap());
-                    c.gpu.launch_tc(wf, &c.k.reduce, wv, &x, w.fp16(), &mut y, &mut c.ws.borrow_mut(), bucket, n, k)?;
+                    c.gpu.launch_tc(wf, &c.k.reduce, wv, &x, &w.buf, &mut y, &mut c.ws.borrow_mut(), bucket, n, k)?;
                     s.synchronize()?;
                     let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
                     if a[..bucket * n] != r[..bucket * n] {
@@ -957,11 +962,13 @@ impl Engine {
                     }
                 }
                 tune.insert((n, k, bucket), vi);
-                detail.push(TuneRec { n, k, bucket, cands, chosen: TC_VARIANTS[vi].name, chosen_tflops: 2.0 * (bucket * n * k) as f64 / (t / 1e3) / 1e12, fell_back });
+                detail.push(TuneRec { launch: None, n, k, bucket, cands, chosen: TC_VARIANTS[vi].name, chosen_tflops: 2.0 * (bucket * n * k) as f64 / (t / 1e3) / 1e12, fell_back });
                 log.push((format!("{n}x{k}@M{bucket}"), format!("{} ({:.1} TFLOP/s)", TC_VARIANTS[vi].name, 2.0 * (bucket * n * k) as f64 / (t / 1e3) / 1e12)));
             }
         }
+        let q_tune = c.autotune_q_tiles(&mut log, &mut detail)?;
         self.core.tune = tune;
+        self.core.q_tune = q_tune;
         self.core.tune_log = log;
         self.core.tune_detail = detail;
         self.core.tune_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -972,6 +979,7 @@ impl Engine {
     /// The fused epilogue rounds like the unfused path, so every candidate gives the same bits; the pick only changes speed. The
     /// unfused path is the reference: a fused tile must beat it by TUNE_MARGIN and match its bits to be kept.
     fn autotune_dual(&mut self) -> R {
+        if self.core.layers[0].gate.quantized() { return Ok(()); } // timed by autotune_q_tiles
         let t0 = Instant::now();
         let b = &mut self.b;
         let c = &self.core;
@@ -988,7 +996,7 @@ impl Engine {
         let rpos = live.len() - 1;
         let run = |cand: Option<usize>, bucket: usize, y: &mut CudaSlice<u16>, b: &mut Bufs| -> R<()> {
             match cand {
-                Some(vi) => c.gpu.launch_dual(c.k.dual[vi].as_ref().unwrap(), &DUAL_VARIANTS[vi], &x, gate.fp16(), up.fp16(), y, bucket, n, k),
+                Some(vi) => c.gpu.launch_dual(c.k.dual[vi].as_ref().unwrap(), &DUAL_VARIANTS[vi], &x, &gate.buf, &up.buf, y, bucket, n, k),
                 None => {
                     c.gemm("mlp.gate", &x, gate, &mut b.mg, bucket)?;
                     c.gemm("mlp.up", &x, up, &mut b.mu, bucket)?;
@@ -1491,12 +1499,13 @@ impl Core {
     /// Fused gate+up+SwiGLU for a prefill chunk (t >= 16 on tensor cores). Returns false when the caller must run the unfused
     /// gate, up and swiglu kernels (decode, short chunks, no tensor cores, or no fused variant fits this GPU).
     fn gate_up_fused(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
-        if !self.use_tc || t < 16 || gate.k % 32 != 0 || gate.n % 2 != 0 { return Ok(false); }
+        if self.use_tc && t > 1 && gate.swiglu_q4(up) { return self.gemm_q("mlp.gate_up_swiglu", x, &[gate, up], y, t).map(|_| true); }
+        if !self.use_tc || t < 16 || gate.k % 32 != 0 || gate.n % 2 != 0 || gate.quantized() || up.quantized() { return Ok(false); }
         let vi = match self.dual_pick.get(&m_bucket(t.min(self.cap))).copied().unwrap_or(Some(DUAL_DEFAULT)) { Some(vi) => vi, None => return Ok(false) };
         let Some(f) = self.k.dual.get(vi).and_then(|f| f.as_ref()) else { return Ok(false) };
         let bytes = (2 * gate.n * gate.k * 2 + t * gate.k * 2 + t * gate.n * 2) as u64;
         let flops = (4 * t * gate.n * gate.k) as u64;
-        self.prof.timed(&self.gpu, "mlp.gate_up_swiglu", bytes, flops, || self.gpu.launch_dual(f, &DUAL_VARIANTS[vi], x, gate.fp16(), up.fp16(), y, t, gate.n, gate.k))?;
+        self.prof.timed(&self.gpu, "mlp.gate_up_swiglu", bytes, flops, || self.gpu.launch_dual(f, &DUAL_VARIANTS[vi], x, &gate.buf, &up.buf, y, t, gate.n, gate.k))?;
         Ok(true)
     }
 
@@ -1545,6 +1554,91 @@ impl Core {
         let bytes = (2 * gate.n * gate.k * 2 + gate.k * 2 + gate.n * 2) as u64;
         self.prof.timed(&self.gpu, "mlp.gate_up_swiglu", bytes, (4 * gate.n * gate.k) as u64, || launch!(self.gpu, f, (div_ceil(gate.n, 8), 1), 256, 0; x, &gate.buf, &up.buf, y, &n))?;
         Ok(true)
+    }
+
+    /// Prefill: Y = X W^T of `t` rows for a quantized matrix, or gate and up with SwiGLU for two.
+    fn gemm_q(&self, name: &'static str, x: &CudaSlice<u16>, ws: &[&W], y: &mut CudaSlice<u16>, t: usize) -> R {
+        let vi = match self.q_tune.get(&(q_label(ws, ws.len() == 2), m_bucket(t.min(self.cap)))) { Some(&vi) => vi, None => *self.q_tiles(ws).first().ok_or("no quantized tile fits this GPU")? };
+        let (n, k, bytes) = (ws[0].n, ws[0].k, ws.iter().map(|w| w.bytes()).sum::<usize>() + t * (ws[0].n + ws[0].k) * 2);
+        self.prof.timed(&self.gpu, name, bytes as u64, (2 * ws.len() * t * n * k) as u64, || self.launch_q_tile(vi, x, ws, y, t))
+    }
+
+    fn launch_q_tile(&self, vi: usize, x: &CudaSlice<u16>, ws: &[&W], y: &mut CudaSlice<u16>, t: usize) -> R {
+        let f = self.k.qt[vi][ws[0].q_index()].as_ref().unwrap();
+        self.gpu.launch_q_tile(f, &Q_TILES[vi], x, &ws[0].buf, &ws[ws.len() - 1].buf, y, t, ws[0].n, ws[0].k)
+    }
+
+    /// The Q_TILES entries that run these matrices on this GPU.
+    fn q_tiles(&self, ws: &[&W]) -> Vec<usize> {
+        (0..Q_TILES.len()).filter(|&vi| Q_TILES[vi].mats == ws.len() && self.k.qt[vi][ws[0].q_index()].is_some()).collect()
+    }
+
+    /// Median time of each candidate in ms. Interleaved: each round times every candidate once. Tiles that are far behind after two rounds are not
+    /// timed again; the reference tile `keep` always is.
+    fn time_tiles(&self, live: &[usize], keep: usize, mut run: impl FnMut(usize) -> R) -> R<Vec<f64>> {
+        let s = &self.gpu.stream;
+        let mut times: Vec<Vec<f64>> = vec![Vec::new(); live.len()];
+        for rep in 0..TUNE_REPS {
+            let best = times.iter().map(|t| t.iter().copied().fold(f64::MAX, f64::min)).fold(f64::MAX, f64::min);
+            for (ci, &vi) in live.iter().enumerate() {
+                if rep >= 2 && vi != keep && times[ci].iter().all(|&t| t > TUNE_DROP * best) { continue; }
+                let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                run(vi)?;
+                let b = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                b.synchronize()?;
+                times[ci].push(a.elapsed_ms(&b)? as f64);
+            }
+        }
+        Ok(times.iter_mut().map(|t| median(t)).collect())
+    }
+
+    /// `autotune` for the quantized matrices: every Q_TILES entry on each distinct prefill launch and M bucket. A tile that does not give the bits of
+    /// the reference tile is never picked.
+    fn autotune_q_tiles(&self, log: &mut Vec<(String, String)>, detail: &mut Vec<TuneRec>) -> R<HashMap<(String, usize), usize>> {
+        let mut launches: Vec<(String, Vec<&W>)> = Vec::new();
+        for l in &self.layers {
+            let mut ws: Vec<Vec<&W>> = if l.gate.swiglu_q4(&l.up) { vec![vec![&l.gate, &l.up]] } else { vec![vec![&l.gate], vec![&l.up]] };
+            ws.push(vec![&l.down]);
+            match &l.mixer {
+                Mixer::Linear { qkv, z, ab, out, .. } => ws.extend([vec![qkv], vec![z], vec![ab], vec![out]]),
+                Mixer::Attn { q, k, v, o, .. } => ws.extend([vec![q], vec![k], vec![v], vec![o]]),
+            }
+            for ws in ws.into_iter().filter(|ws| ws[0].quantized()) {
+                let label = q_label(&ws, ws.len() == 2);
+                if !launches.iter().any(|l| l.0 == label) { launches.push((label, ws)); }
+            }
+        }
+        let mut pick = HashMap::new();
+        if launches.is_empty() { return Ok(pick); }
+        let s = &self.gpu.stream;
+        let (maxk, maxn) = (launches.iter().map(|l| l.1[0].k).max().unwrap(), launches.iter().map(|l| l.1[0].n).max().unwrap());
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let x = s.clone_htod(&noise_f16(&mut seed, self.cap * maxk))?;
+        let (mut y, mut yref) = (s.alloc_zeros::<u16>(self.cap * maxn)?, s.alloc_zeros::<u16>(self.cap * maxn)?);
+        for (label, ws) in &launches {
+            let (live, n, k) = (self.q_tiles(ws), ws[0].n, ws[0].k);
+            let reference = *live.first().ok_or("no quantized tile fits this GPU")?;
+            for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b <= self.cap) {
+                for &vi in &live { self.launch_q_tile(vi, &x, ws, &mut y, bucket)?; } // warm-up
+                let meds = self.time_tiles(&live, reference, |vi| self.launch_q_tile(vi, &x, ws, &mut y, bucket))?;
+                let bi = pick_stable(&meds, Some(0));
+                let (mut vi, mut fell_back) = (live[bi], false);
+                if vi != reference {
+                    self.launch_q_tile(reference, &x, ws, &mut yref, bucket)?;
+                    self.launch_q_tile(vi, &x, ws, &mut y, bucket)?;
+                    let (a, r) = (s.clone_dtoh(&y)?, s.clone_dtoh(&yref)?);
+                    if a[..bucket * n] != r[..bucket * n] {
+                        eprintln!("autotune: {} is not bit-identical to {} on {label}@{bucket}; using {}", Q_TILES[vi].name, Q_TILES[reference].name, Q_TILES[reference].name);
+                        (vi, fell_back) = (reference, true);
+                    }
+                }
+                let tflops = 2.0 * (ws.len() * bucket * n * k) as f64 / (meds[bi] / 1e3) / 1e12;
+                pick.insert((label.clone(), bucket), vi);
+                detail.push(TuneRec { launch: Some(label.clone()), n, k, bucket, cands: live.iter().zip(&meds).map(|(&vi, &m)| (Q_TILES[vi].name, m)).collect(), chosen: Q_TILES[vi].name, chosen_tflops: tflops, fell_back });
+                log.push((format!("{label}@M{bucket}"), format!("{} ({tflops:.1} TFLOP/s)", Q_TILES[vi].name)));
+            }
+        }
+        Ok(pick)
     }
 
     /// Decode: y_i = W_i x for up to three matrices, one of them quantized at least, in one launch. y is fp16, or fp32 where T has 4 bytes. With
@@ -1642,6 +1736,7 @@ impl Core {
 
     fn gemm(&self, name: &'static str, x: &CudaSlice<u16>, w: &W, y: &mut CudaSlice<u16>, t: usize) -> R {
         if t == 1 && w.quantized() { return self.gemv_q(name, false, x, &[w], &mut [y]); }
+        if self.use_tc && w.quantized() { return self.gemm_q(name, x, &[w], y, t); }
         let (m, n, k) = (t as i32, w.n as i32, w.k as i32);
         let bytes = (w.n * w.k * 2 + t * w.k * 2 + t * w.n * 2) as u64;
         let flops = (2 * t * w.n * w.k) as u64;
@@ -1654,7 +1749,7 @@ impl Core {
                 let bucket = m_bucket(t.min(self.cap));
                 let vi = self.tune.get(&(w.n, w.k, bucket)).copied().unwrap_or(0);
                 let (v, f) = (&TC_VARIANTS[vi], self.k.tcv[vi].as_ref().unwrap());
-                let ok = self.gpu.launch_tc(f, &self.k.reduce, v, x, w.fp16(), y, &mut self.ws.borrow_mut(), t, w.n, w.k)?;
+                let ok = self.gpu.launch_tc(f, &self.k.reduce, v, x, &w.buf, y, &mut self.ws.borrow_mut(), t, w.n, w.k)?;
                 if !ok { return Err(format!("tuned tile {} cannot run {}x{} at M={t}", v.name, w.n, w.k).into()); }
                 Ok(())
             } else {

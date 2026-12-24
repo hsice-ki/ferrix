@@ -1868,6 +1868,206 @@ extern "C" __global__ void __launch_bounds__(32) embed_q(const char* table, cons
     else q_embed<14>(table, tok[blockIdx.x], out, N, D);
 }
 
+// ---- Prefill with the quantized weights of a GGUF file (sm_80+) ----
+// The tiles of gemm_tc_t and gemm_dual_t with W read from the planes above. The unit of work of a thread is a chunk: 32 weights of one row, from the 16
+// nibble bytes h (0 or 1) of a lane of 64 columns. Their words wait in registers for AHEAD lanes, and are unpacked into shared memory one tile before use,
+// as the fp16 values that `unpack` gives. The products are summed as in gemm_tc_t, so the bits are those of the fp16 tiles on unpacked weights.
+struct QChunk { uint4 n; uint h0, h1; uint4 hdr; };
+template <int T> FD void q_chunk_load(QChunk& q, const QMat& m, size_t row, int S, int k64, int h) {
+    const size_t at = row * S * 4 + k64, block = row * S + k64 / 4;
+    q.n = m.nib[row * S * 8 + k64 / 32 * 64 + h * 32 + k64 % 32];
+    if constexpr (T == 13) q.h0 = ((const uint*)m.hi)[at * 2 + h];
+    if constexpr (T == 14) {
+        const uint2 v = ((const uint2*)m.hi)[at * 2 + h];
+        q.h0 = v.x; q.h1 = v.y;
+        q.hdr.x = ((const uint*)m.hdr)[at];
+        q.hdr.y = ((const unsigned short*)m.d)[block];
+    } else q.hdr = ((const uint4*)m.hdr)[block];
+}
+// 1 + q / 2^bits, where q is the `bits` bits of v from bit `at`: q goes to the top of the mantissa, which is faster than an integer conversion.
+FD float q_mantissa(uint v, int at, int bits) {
+    const int up = 23 - bits - at;
+    return __uint_as_float(((up >= 0 ? v << up : v >> -up) & (((1u << bits) - 1) << (23 - bits))) | 0x3f800000u);
+}
+// Eight of the chunk's weights to fp16: part p (0, 1) of the 16 low nibbles (side 0, columns 16 h on) or the 16 high ones (side 1, columns 32 + 16 h on)
+template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int side, int p, half* out) {
+    constexpr int BITS = T == 12 ? 4 : T == 13 ? 5 : 6;
+    const uint w[4] = {q.n.x, q.n.y, q.n.z, q.n.w};
+    float a, c;  // weight = a * q - c
+    if constexpr (T == 14) { a = q_half(q.hdr.y) * (float)(signed char)(q.hdr.x >> (8 * (h + 2 * side))); c = 32.f * a; }
+    else {
+        uint sc, mn; q_scales(q.hdr, k64, sc, mn);
+        a = q_half(q.hdr.x) * (float)(side ? sc >> 8 : sc & 255u); c = q_half(q.hdr.x >> 16) * (float)(side ? mn >> 8 : mn & 255u);
+    }
+    const float am = a * (float)(1 << BITS), cm = am + c;
+    half2 r[4];
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        uint v = w[2 * p + i];
+        if constexpr (T == 13) v = ((v >> (4 * side)) & 0x0f0f0f0fu) | (((q.h0 >> (4 * side + 2 * p + i)) & 0x01010101u) << 4);
+        if constexpr (T == 14) v = ((v >> (4 * side)) & 0x0f0f0f0fu) | ((((side ? q.h1 : q.h0) >> (2 * (2 * p + i))) & 0x03030303u) << 4);
+        float f[4];
+#pragma unroll
+        for (int b = 0; b < 4; b++) f[b] = q_mantissa(v, 8 * b + (T == 12 ? 4 * side : 0), BITS) * am - cm;
+        r[i * 2] = __floats2half2_rn(f[0], f[1]);
+        r[i * 2 + 1] = __floats2half2_rn(f[2], f[3]);
+    }
+    ((uint4*)out)[p] = *(uint4*)r;
+}
+// Block tile TM x TN x TK (32 or 64) with NST cp.async stages of X and two of W. DUAL: W is gate and Wu is up, and Y = silu(gate) * up as in gemm_dual_t.
+// MIX unpacks the next tile between the multiplies of the current one, so that both units of the SM work; short tiles are faster without it.
+// Dynamic smem = (NST * TM + 2 * TN * (DUAL ? 2 : 1)) * (TK + 8) * 2 bytes. K is a multiple of 2048.
+template <int T, int TM, int TN, int TK, int NST, int WM, int WN, int AHEAD, bool MIX, bool DUAL>
+__device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NT = 32 * WM * WN, LD = TK + 8, CH = TK / 8, PER = 64 / TK, MI = TM / WM / 16, NJ = TN / WN / 8, NW = DUAL ? 2 : 1, CHUNKS = (TN * 2 + NT - 1) / NT;
+    static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
+    extern __shared__ __align__(16) unsigned char smraw[];
+    half* As = (half*)smraw;
+    half* Bs = As + NST * TM * LD;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp % WM, wn = warp / WM;
+    const int m0 = blockIdx.y * TM, n0 = blockIdx.x * TN, S = K / 256, KT = K / TK;
+    const QMat mat[2] = {q_mat<T>(W, (size_t)N * S), q_mat<T>(Wu, (size_t)N * S)};
+    float acc[NW][MI][NJ][4];
+    uint32_t part[NW][MI][NJ][2];  // the open fp16 sums
+#pragma unroll
+    for (int w = 0; w < NW; w++)
+#pragma unroll
+        for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int j = 0; j < NJ; j++) {
+                acc[w][i][j][0] = acc[w][i][j][1] = acc[w][i][j][2] = acc[w][i][j][3] = 0.f;
+                part[w][i][j][0] = part[w][i][j][1] = 0;
+            }
+    auto load_x = [&](int kt) {
+        half* a = As + kt % NST * TM * LD;
+        for (int c = tid; c < TM * CH; c += NT) {
+            const int r = c / CH, ch = c % CH, gm = m0 + r;
+            const bool ok = gm < M;
+            cp_async16(smem_u32(&a[r * LD + ch * 8]), X + (size_t)(ok ? gm : 0) * K + kt * TK + ch * 8, ok);
+        }
+    };
+    QChunk q[AHEAD][NW][CHUNKS];
+    auto load_w = [&](int k64, int slot) {
+#pragma unroll
+        for (int i = 0; i < CHUNKS; i++) {
+            const int c = tid + i * NT;
+            if (c < TN * 2)
+#pragma unroll
+                for (int w = 0; w < NW; w++) q_chunk_load<T>(q[slot][w][i], mat[w], min(n0 + c / 2, N - 1), S, k64, c & 1);
+        }
+    };
+    // columns ks / 16 * 16 on, 16 of them, of tile kt
+    auto unpack_w = [&](int kt, int slot, int half_lane, int ks) {
+#pragma unroll
+        for (int i = 0; i < CHUNKS; i++) {
+            const int c = tid + i * NT, side = TK == 64 ? ks / 32 : half_lane;
+            if (c < TN * 2)
+#pragma unroll
+                for (int w = 0; w < NW; w++) {
+                    half* row = Bs + ((kt & 1) * NW + w) * TN * LD + c / 2 * LD + (c & 1) * 16 + (TK == 64 ? side * 32 : 0);
+                    q_chunk_unpack<T>(q[slot][w][i], kt / PER, c & 1, side, ks / 16 & 1, row);
+                }
+        }
+    };
+#pragma unroll
+    for (int g = 0; g < AHEAD; g++) load_w(g, g);
+#pragma unroll
+    for (int s = 0; s < NST - 1; s++) { load_x(s); cp_commit(); }
+#pragma unroll
+    for (int ks = 0; ks < TK; ks += 16) unpack_w(0, 0, 0, ks);
+    if constexpr (PER == 1) load_w(AHEAD, 0);
+#pragma unroll 1
+    for (int k0 = 0; k0 < KT; k0 += AHEAD * PER)
+#pragma unroll
+    for (int st = 0; st < AHEAD * PER; st++) {
+        const int kt = k0 + st, slot = (st + 1) / PER % AHEAD, half_lane = (st + 1) % PER;  // the next tile's words
+        cp_wait_n<NST - 2>();
+        __syncthreads();  // tile kt of X has landed and tile kt of W is unpacked
+        if (kt + NST - 1 < KT) load_x(kt + NST - 1);
+        cp_commit();
+        const half* a = As + (kt % NST) * TM * LD;
+#pragma unroll
+        for (int ks = 0; ks < TK; ks += 16) {
+            uint32_t af[MI][4], bf[NW][NJ][2];
+#pragma unroll
+            for (int mi = 0; mi < MI; mi++) {
+                const int row = wm * (TM / WM) + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                ldmatrix_x4(af[mi], smem_u32(&a[row * LD + ks + (lane >> 4) * 8]));
+            }
+#pragma unroll
+            for (int w = 0; w < NW; w++) {
+                const half* b = Bs + ((kt & 1) * NW + w) * TN * LD;
+#pragma unroll
+                for (int nj = 0; nj < NJ / 2; nj++) {
+                    const int n = wn * (TN / WN) + nj * 16 + ((lane >> 4) & 1) * 8 + (lane & 7);
+                    uint32_t r[4];
+                    ldmatrix_x4(r, smem_u32(&b[n * LD + ks + ((lane >> 3) & 1) * 8]));
+                    bf[w][nj * 2][0] = r[0]; bf[w][nj * 2][1] = r[1]; bf[w][nj * 2 + 1][0] = r[2]; bf[w][nj * 2 + 1][1] = r[3];
+                }
+            }
+#pragma unroll
+            for (int w = 0; w < NW; w++)
+#pragma unroll
+                for (int mi = 0; mi < MI; mi++)
+#pragma unroll
+                    for (int nj = 0; nj < NJ; nj++) mma16816h_add(part[w][mi][nj], af[mi], bf[w][nj]);
+            if (MIX && kt + 1 < KT) unpack_w(kt + 1, slot, half_lane, ks);
+        }
+        if (!MIX && kt + 1 < KT)
+#pragma unroll
+            for (int ks = 0; ks < TK; ks += 16) unpack_w(kt + 1, slot, half_lane, ks);
+        if (half_lane == PER - 1 && (kt + 1) / PER + AHEAD < K / 64) load_w((kt + 1) / PER + AHEAD, slot);  // that was the last use of the slot
+        if (half_lane == 0)  // 64 columns are summed
+#pragma unroll
+            for (int w = 0; w < NW; w++)
+#pragma unroll
+                for (int mi = 0; mi < MI; mi++)
+#pragma unroll
+                    for (int nj = 0; nj < NJ; nj++) { add_half4(acc[w][mi][nj], part[w][mi][nj]); part[w][mi][nj][0] = part[w][mi][nj][1] = 0; }
+    }
+    auto out = [&](const float* g, const float* u) {
+        return DUAL ? __floats2half2_rn(silu(rh(g[0])) * rh(u[0]), silu(rh(g[1])) * rh(u[1])) : __floats2half2_rn(g[0], g[1]);
+    };
+#pragma unroll
+    for (int mi = 0; mi < MI; mi++)
+#pragma unroll
+        for (int nj = 0; nj < NJ; nj++) {
+            const int row = m0 + wm * (TM / WM) + mi * 16 + (lane >> 2), col = n0 + wn * (TN / WN) + nj * 8 + (lane & 3) * 2;
+            const float *g = acc[0][mi][nj], *u = acc[NW - 1][mi][nj];
+            if (col < N) {
+                if (row < M) *(__half2*)(Y + (size_t)row * N + col) = out(g, u);
+                if (row + 8 < M) *(__half2*)(Y + (size_t)(row + 8) * N + col) = out(g + 2, u + 2);
+            }
+        }
+#endif
+}
+#define Q_TILE_T(NAME, T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL)                                                                              \
+    extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K) { \
+        gemm_q_t<T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL>(X, W, Wu, Y, M, N, K);                                                             \
+    }
+#define Q_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                         \
+    Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)            \
+    Q_TILE_T(NAME##_q5, 13, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)            \
+    Q_TILE_T(NAME##_q6, 14, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)
+#define Q_DUAL_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX) Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true)
+Q_TILE(tq_64x128x64_s2w8, 64, 128, 64, 2, 2, 4, 2, false)
+Q_TILE(tq_64x64x64_s2w4, 64, 64, 64, 2, 2, 2, 2, false)
+Q_TILE(tq_64x128x32_s2w8, 64, 128, 32, 2, 2, 4, 2, true)
+Q_TILE(tq_64x64x32_s3w4, 64, 64, 32, 3, 2, 2, 2, true)
+Q_TILE(tq_128x64x32_s2w4, 128, 64, 32, 2, 2, 2, 2, true)
+Q_TILE(tq_128x128x64_s2w8, 128, 128, 64, 2, 2, 4, 2, true)
+Q_TILE(tq_128x128x32_s2w8, 128, 128, 32, 2, 2, 4, 2, true)
+Q_TILE(tq_192x128x64_s2w8, 192, 128, 64, 2, 4, 2, 1, true)
+Q_TILE(tq_192x128x32_s2w8, 192, 128, 32, 2, 4, 2, 2, true)
+Q_TILE(tq_256x128x32_s3w8, 256, 128, 32, 3, 4, 2, 1, true)
+Q_DUAL_TILE(dq_64x64x32_s2w4, 64, 64, 32, 2, 2, 2, 2, false)
+Q_DUAL_TILE(dq_64x64x64_s2w8, 64, 64, 64, 2, 2, 4, 4, false)
+Q_DUAL_TILE(dq_128x64x32_s2w8, 128, 64, 32, 2, 2, 4, 2, true)
+Q_DUAL_TILE(dq_128x96x64_s2w12, 128, 96, 64, 2, 4, 3, 1, true)
+Q_DUAL_TILE(dq_192x64x64_s2w8, 192, 64, 64, 2, 4, 2, 1, true)
+Q_DUAL_TILE(dq_192x64x32_s2w8, 192, 64, 32, 2, 4, 2, 2, true)
+
 // ---- fp32 residual stream: h is kept in fp32 across layers; layer outputs (x) and the normalised rows (y) are fp16 ----
 extern "C" __global__ void embed_f32(const half* table, const int* tok, float* out, int D) {
     const half* src = table + (size_t)tok[blockIdx.x] * D;

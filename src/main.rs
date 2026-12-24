@@ -285,7 +285,7 @@ pub fn tuning_json(e: &Engine) -> Value {
     let dual_name = |v: &Option<usize>| v.map(|i| crate::gpu::DUAL_VARIANTS[i].name).unwrap_or("unfused");
     json!({"autotune_ms": e.core.tune_ms,
         "dual_choices": dual.iter().map(|(b, v)| json!({"m_bucket": b, "chosen": dual_name(v)})).collect::<Vec<_>>(),
-        "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "n": r.n, "k": r.k, "m_bucket": r.bucket,
+        "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "launch": r.launch, "n": r.n, "k": r.k, "m_bucket": r.bucket,
             "chosen": r.chosen, "chosen_tflops": r.chosen_tflops, "fell_back_to_baseline": r.fell_back,
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "gemv_choices": e.core.gemv_detail.iter().map(|r| json!({"launch": r.launch, "n": r.n, "k": r.k, "instances_rotated": r.instances.min(8), "chosen": r.chosen, "gb_s": r.gb_s,
@@ -305,7 +305,7 @@ fn autotune_cmd(a: &[String]) -> R {
     for r in &e.core.tune_detail {
         let mut c = r.cands.clone();
         c.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
-        println!("{:<14} {:>6} | {:<18} {:>8.1} | {}", format!("{}x{}", r.n, r.k), r.bucket, r.chosen.trim_start_matches("tc_"), r.chosen_tflops,
+        println!("{:<14} {:>6} | {:<18} {:>8.1} | {}", r.launch.clone().unwrap_or_else(|| format!("{}x{}", r.n, r.k)), r.bucket, r.chosen.trim_start_matches("tc_"), r.chosen_tflops,
             c.iter().take(4).map(|(n, t)| format!("{} {:.3}", n.trim_start_matches("tc_"), t)).collect::<Vec<_>>().join(", "));
     }
     println!("decode GEMV per matrix (rotating {} weights; us per call):", 8);

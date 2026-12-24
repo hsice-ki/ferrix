@@ -1,6 +1,6 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
-use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
+use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
 
@@ -101,6 +101,10 @@ fn gemv_names_match_fields() {
 fn quantized_decode_table_matches_the_kernels() {
     for (name, warps) in Q_KERNELS { assert!(CU.contains(&format!("\nQ_VARIANT({name}, {warps}, ")), "{name}"); }
     for (name, k, per_sm) in Q_VARIANTS { assert_eq!(*name, format!("q_{}_x{per_sm}", Q_KERNELS[*k].0)); }
+    for v in Q_TILES {
+        assert!(CU.contains(&format!("\nQ_{}({}, {}, {}, {}, {}, {}, {}, ", if v.mats == 2 { "DUAL_TILE" } else { "TILE" }, v.name, v.bm, v.bn, v.bk, v.st, v.wm, v.wn)), "{}", v.name);
+        assert!(v.smem() <= SMEM_SM86 && v.threads() <= 1024 && v.bm % (16 * v.wm) == 0 && v.bn % (16 * v.wn) == 0, "{}", v.name);
+    }
     // blocks of qkv, z and ab of the 2B, and more matrices than blocks
     assert_eq!(q_split(&[8_650_752, 2_359_296, 131_072], 28), [21, 27, 28]);
     assert_eq!(q_split(&[5, 5, 5], 1), [1, 2, 3]);
@@ -318,6 +322,68 @@ fn gpu_unpack_matches_gguf_py() {
     }
 }
 
+/// Random blocks of a quantized type with scales of a size that weights have.
+fn random_blocks(dtype: Dtype, blocks: usize, rnd: &mut dyn FnMut() -> u64) -> Vec<u8> {
+    let size = dtype.block().1;
+    let mut b: Vec<u8> = (0..size * blocks).map(|_| rnd() as u8).collect();
+    for b in b.chunks_exact_mut(size) {
+        let (d, m) = ((0x1000 + (rnd() % 0x800) as u16).to_le_bytes(), (0x1400 + (rnd() % 0x800) as u16).to_le_bytes());
+        if dtype == Dtype::Q6K { b[208..].copy_from_slice(&d); } else { b[..2].copy_from_slice(&d); b[2..4].copy_from_slice(&m); }
+    }
+    b
+}
+fn xorshift(mut seed: u64) -> impl FnMut() -> u64 { move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed >> 20 } }
+
+/// GPU: every prefill tile for quantized matrices gives the bits of the fp16 tile on the same weights unpacked, for whole and partial tiles. Gate and up
+/// with SwiGLU give those of the three separate kernels.
+#[test]
+#[ignore = "needs a CUDA card"]
+fn gpu_quantized_tiles_match_the_fp16_ones() {
+    use cudarc::driver::PushKernelArg;
+    let gpu = crate::gpu::Gpu::select().unwrap();
+    if !gpu.tc_capable() { return; }
+    let (tc, tiles) = (gpu.load_tc_variants().unwrap(), gpu.load_q_tiles().unwrap());
+    let f = |n: &str| gpu.func(n).unwrap();
+    let (reduce, to_planes, unpack, swiglu, r) = (f("splitk_reduce"), f("to_planes"), f("unpack"), f("swiglu"), tc_ref_index(1));
+    let mut rnd = xorshift(0x9e3779b97f4a7c15);
+    let mut run = |n: usize, k: usize, ti: usize, dtype: Dtype| -> crate::gpu::R {
+        let s = &gpu.stream;
+        let mut ws = s.alloc_zeros::<f32>(crate::gpu::SPLITK_WS_FLOATS)?;
+        let (len, ni, si, ty, blocks) = ((n * k) as i64, n as i32, (k / 256) as i32, dtype.ggml(), n * k / 256);
+        let mut mats = Vec::new();
+        for _ in 0..2 {
+            let src = gpu.upload_verified("blocks", &random_blocks(dtype, blocks, &mut rnd))?;
+            let (mut planes, mut half) = (s.alloc_zeros::<u8>(dtype.bytes(n * k))?, s.alloc_zeros::<u8>(n * k * 2)?);
+            launch!(gpu, to_planes, (blocks.div_ceil(256), 1), 256, 0; &src, &mut planes, &ni, &si, &ty)?;
+            launch!(gpu, unpack, (blocks.min(4096), 1), 256, 0; &src, &mut half, &len, &ty)?;
+            mats.push((planes, half));
+        }
+        let x = s.clone_htod(&(0..520 * k).map(|_| f16_bits(rnd() as i32 as f32 / i32::MAX as f32)).collect::<Vec<u16>>())?;
+        for m in [2usize, 37, 64, 200, 520] {
+            let mut want = Vec::new();
+            for (_, half) in &mats {
+                let mut y = s.alloc_zeros::<u16>(m * n)?;
+                assert!(gpu.launch_tc(tc[r].as_ref().unwrap(), &reduce, &TC_VARIANTS[r], &x, half, &mut y, &mut ws, m, n, k)?);
+                want.push(y);
+            }
+            let (mut fused, len) = (s.alloc_zeros::<u16>(m * n)?, (m * n) as i64);
+            launch!(gpu, swiglu, ((m * n).div_ceil(256), 1), 256, 0; &want[0], &want[1], &mut fused, &len)?;
+            let want = [s.clone_dtoh(&want[0])?, s.clone_dtoh(&fused)?];
+            for (v, fs) in Q_TILES.iter().zip(&tiles) {
+                let Some(f) = &fs[ti] else { continue };
+                let mut y = s.alloc_zeros::<u16>(m * n)?;
+                gpu.launch_q_tile(f, v, &x, &mats[0].0, &mats[v.mats - 1].0, &mut y, m, n, k)?;
+                let diff = s.clone_dtoh(&y)?.iter().zip(&want[v.mats - 1]).filter(|(a, b)| a != b).count();
+                assert_eq!(diff, 0, "{dtype:?} {n}x{k} M={m} {}: values that differ of {}", v.name, m * n);
+            }
+        }
+        Ok(())
+    };
+    for (ti, dtype) in [Dtype::Q4K, Dtype::Q5K, Dtype::Q6K].into_iter().enumerate() {
+        for (n, k) in [(274, 2048), (130, 6144)] { run(n, k, ti, dtype).unwrap(); }
+    }
+}
+
 /// GPU: the planes that decode reads hold the values of the file, every q_gemv and q_swiglu kernel gives the same bits for any number of blocks, and
 /// the products are those of a sum in fp64.
 #[test]
@@ -326,15 +392,10 @@ fn gpu_quantized_gemv_matches_fp64() {
     use cudarc::driver::PushKernelArg;
     let gpu = crate::gpu::Gpu::select().unwrap();
     let f = |n: &str| gpu.func(n).unwrap();
-    let mut seed = 0x9e3779b97f4a7c15u64;
-    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed >> 20 };
+    let mut rnd = xorshift(0x9e3779b97f4a7c15);
     let run = |n: usize, k: usize, dtype: Dtype, rnd: &mut dyn FnMut() -> u64| -> crate::gpu::R {
-        let (size, blocks) = (dtype.block().1, n * k / 256);
-        let mut b: Vec<u8> = (0..size * blocks).map(|_| rnd() as u8).collect();
-        for b in b.chunks_exact_mut(size) {
-            let (d, m) = ((0x1000 + (rnd() % 0x800) as u16).to_le_bytes(), (0x1400 + (rnd() % 0x800) as u16).to_le_bytes());
-            if dtype == Dtype::Q6K { b[208..].copy_from_slice(&d); } else { b[..2].copy_from_slice(&d); b[2..4].copy_from_slice(&m); }
-        }
+        let blocks = n * k / 256;
+        let b = random_blocks(dtype, blocks, rnd);
         let s = &gpu.stream;
         let (len, ni, ki, si, ty) = ((n * k) as i64, n as i32, k as i32, (k / 256) as i32, dtype.ggml());
         let (src, mut planes, mut half) = (gpu.upload_verified("blocks", &b)?, s.alloc_zeros::<u8>(b.len())?, s.alloc_zeros::<u16>(n * k)?);
