@@ -1,6 +1,9 @@
+mod batch;
+mod chat;
 #[macro_use]
 mod gpu;
 mod graph;
+mod json;
 mod metrics;
 mod model;
 mod selftest;
@@ -12,7 +15,7 @@ mod weights;
 use gpu::R;
 use model::{mtp::{Guess, Hits}, Engine};
 use serde_json::{json, Value};
-use std::{io::Write, path::PathBuf, time::Instant};
+use std::{io::{IsTerminal, Write}, path::PathBuf, time::Instant};
 
 fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).map(String::as_str)
@@ -34,6 +37,16 @@ fn chunk_pin(a: &[String]) -> R<Option<usize>> {
     }
 }
 
+/// `--think` / `--no-think`; neither takes the template's own default.
+fn think_flag(a: &[String]) -> R<Option<bool>> {
+    match (has(a, "--think"), has(a, "--no-think")) {
+        (true, true) => Err("--think and --no-think exclude each other".into()),
+        (true, false) => Ok(Some(true)),
+        (false, true) => Ok(Some(false)),
+        (false, false) => Ok(None),
+    }
+}
+
 type ProfMap = std::collections::BTreeMap<&'static str, gpu::Agg>;
 
 struct Run {
@@ -52,8 +65,14 @@ struct Run {
     decode_launches: u64,
 }
 
+/// Whether decoding goes on after `tok`: the caller still wants tokens, `tok` is no stop id, and neither limit is reached.
+fn more(wanted: bool, tok: u32, stops: &[u32], made: usize, n: usize, pos: usize, max_ctx: usize) -> bool {
+    wanted && !stops.contains(&tok) && made < n && pos < max_ctx
+}
+
 /// Greedy generation: prefill the prompt (chunked), then decode one token at a time. Wall-clock timed per phase.
-fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: impl FnMut(u32)) -> R<Run> {
+/// Ends at a token in `stops`, after `n` tokens, at the end of the context, or when `on_tok` returns false.
+fn run(e: &mut Engine, prompt: &[u32], n: usize, stops: &[u32], mut on_tok: impl FnMut(u32) -> bool) -> R<Run> {
     e.reset()?;
     let l0 = e.core.prof.launches.get();
     let t0 = Instant::now();
@@ -69,9 +88,9 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
     let prof_prefill = if e.core.prof.on.get() { Some(e.take_prof()?) } else { None };
     let l1 = e.core.prof.launches.get();
     let mut out = vec![tok];
-    on_tok(tok);
+    let mut wanted = on_tok(tok);
     let (mut decode_ms, mut decode_enq_ms, mut decode_span_ms) = (Vec::new(), Vec::new(), Vec::new());
-    while out.len() < n && pos < e.core.max_ctx && !(stop_eos && tok == e.core.cfg.eos) {
+    while more(wanted, tok, stops, out.len(), n, pos, e.core.max_ctx) {
         let t = Instant::now();
         let (s0, ) = (ev(e)?, );
         e.forward_decode(tok, pos)?;
@@ -82,7 +101,7 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
         decode_ms.push(t.elapsed().as_secs_f64() * 1e3);
         decode_span_ms.push(s0.elapsed_ms(&s1)? as f64);
         out.push(tok);
-        on_tok(tok);
+        wanted = on_tok(tok);
     }
     let l2 = e.core.prof.launches.get();
     let prof_decode = if e.core.prof.on.get() { Some(e.take_prof()?) } else { None };
@@ -149,7 +168,8 @@ fn verify(a: &[String]) -> R {
         "hfbf16_vs_fp32": {"rel_l2": rel_l2(&lbf, &l32), "max_abs": max_abs(&lbf, &l32), "cos": cos_sim(&lbf, &l32), "top1_match": top1(&lbf) == top1(&l32)},
     });
     println!("logits: {lj}");
-    let g = run(&mut e, &ids, 32, true, |_| {})?;
+    let eos = [e.core.cfg.eos];
+    let g = run(&mut e, &ids, 32, &eos, |_| true)?;
     let gref = |n: &str| -> R<Vec<u32>> { Ok(serde_json::from_slice(&std::fs::read(format!("{refd}/{n}/greedy.json"))?)?) };
     let (g32, gbf) = (gref("fp32")?, gref("bf16")?);
     let common = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
@@ -164,21 +184,34 @@ fn verify(a: &[String]) -> R {
     Ok(())
 }
 
+/// The one-line speed summary of a run.
+fn stats(prompt: usize, r: &Run, ctx: usize) -> String {
+    format!("prompt {} tok | prefill {:.1} ms ({:.0} tok/s) | decode {} tok, {:.2} ms/tok ({:.1} tok/s) | context {} tok", prompt, r.prefill_ms, prompt as f64 / r.prefill_ms * 1e3, r.decode_ms.len(), r.decode_ms.iter().sum::<f64>() / r.decode_ms.len().max(1) as f64, 1e3 * r.decode_ms.len() as f64 / r.decode_ms.iter().sum::<f64>().max(1e-9), ctx)
+}
+
 fn generate(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let tk = tok::Tok::load(&dir)?;
     // --prompt-file: Linux passes at most 128 KB in one argument (about 32K tokens), less than a full context
-    let ids = match opt(a, "--prompt-file") {
-        Some(f) => tk.encode(&std::fs::read_to_string(f)?)?,
-        None => tk.encode(opt(a, "--prompt").ok_or("--prompt or --prompt-file required")?)?,
+    let text = match opt(a, "--prompt-file") {
+        Some(f) => std::fs::read_to_string(f)?,
+        None => opt(a, "--prompt").ok_or("--prompt or --prompt-file required")?.to_string(),
     };
+    if has(a, "--chat") {
+        return generate_chat(a, &dir, &tk, &text);
+    }
+    if ["--system", "--think", "--no-think"].iter().any(|f| has(a, f)) {
+        return Err("--system, --think and --no-think need --chat".into());
+    }
+    let ids = tk.encode(&text)?;
     let n = num(a, "-n", 64usize);
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
     if has(a, "--profile") { e.core.prof.on.set(true); }
     let mut all = ids.clone();
     let mut printed = String::new();
     let tk2 = &tk;
-    let r = run(&mut e, &ids, n, true, |t| {
+    let eos = [e.core.cfg.eos];
+    let r = run(&mut e, &ids, n, &eos, |t| {
         all.push(t);
         if let Ok(s) = tk2.decode(&all[ids.len()..]) {
             if !s.ends_with('\u{FFFD}') && s.len() >= printed.len() {
@@ -187,14 +220,204 @@ fn generate(a: &[String]) -> R {
                 printed = s;
             }
         }
+        true
     })?;
-    println!("\n---\nprompt {} tok | prefill {:.1} ms ({:.0} tok/s) | decode {} tok, {:.2} ms/tok ({:.1} tok/s) | context {} tok", ids.len(), r.prefill_ms, ids.len() as f64 / r.prefill_ms * 1e3, r.decode_ms.len(), r.decode_ms.iter().sum::<f64>() / r.decode_ms.len().max(1) as f64, 1e3 * r.decode_ms.len() as f64 / r.decode_ms.iter().sum::<f64>().max(1e-9), e.core.max_ctx);
+    println!("\n---\n{}", stats(ids.len(), &r, e.core.max_ctx));
+    profile_table(a, &mut e)
+}
+
+fn profile_table(a: &[String], e: &mut Engine) -> R {
     if has(a, "--profile") {
         let (tbl, total) = metrics::prof_table(&e.take_prof()?, &e.core.gpu.info);
         metrics::print_prof(&tbl);
         println!("sum of kernel gpu time: {total:.2} ms (profiling adds host overhead; wall numbers above are inflated)");
     }
     Ok(())
+}
+
+/// `generate --chat`: the prompt is one user message, the answer goes to stdout, thinking and speed to stderr.
+fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str) -> R {
+    let template = chat::Template::load(dir)?;
+    let think = think_flag(a)?;
+    let n = num(a, "-n", 64usize);
+    let mut e = Engine::load(dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    if has(a, "--profile") { e.core.prof.on.set(true); }
+    let model = chat::Model::new(template, |t| tk.id(t), e.core.cfg.eos)?;
+    let mut conv = chat::Conversation::new(&model, think);
+    conv.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
+    conv.messages.push(chat::message("user", text));
+    let ids = tk.encode(&conv.prompt(&model)?)?;
+    let r = turn(&mut e, tk, &mut conv, &ids, n)?;
+    eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
+    profile_table(a, &mut e)
+}
+
+/// `-n` for the chat commands: absent is None, anything but a positive number is refused.
+fn count(a: &[String], k: &str) -> R<Option<usize>> {
+    if !has(a, k) { return Ok(None); }
+    let v = opt(a, k).unwrap_or("");
+    Ok(Some(v.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("{k} {v}: expected a positive number"))?))
+}
+
+/// chat <model>: one conversation on a terminal or through a pipe, with the model loaded once. Answers go to stdout; the `> ` prompt,
+/// thinking and speed go to stderr. `/clear` forgets the history; `/exit` or the end of input ends.
+fn chat_cmd(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let tk = tok::Tok::load(&dir)?;
+    let template = chat::Template::load(&dir)?;
+    let think = think_flag(a)?;
+    let n = count(a, "-n")?.unwrap_or(usize::MAX); // no -n: a reply ends by itself or with the context
+    let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    let model = chat::Model::new(template, |t| tk.id(t), e.core.cfg.eos)?;
+    let fresh = || {
+        let mut c = chat::Conversation::new(&model, think);
+        c.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
+        c
+    };
+    let mut conv = fresh();
+    let terminal = std::io::stdin().is_terminal();
+    let mut line = String::new();
+    loop {
+        if terminal { eprint!("> "); }
+        line.clear();
+        if std::io::stdin().read_line(&mut line)? == 0 { return Ok(()); }
+        match line.trim_end_matches(['\r', '\n']) {
+            "/exit" => return Ok(()),
+            "/clear" => conv = fresh(),
+            "" => {}
+            text => {
+                conv.messages.push(chat::message("user", text));
+                let ids = match conv.prompt(&model) {
+                    Ok(prompt) => tk.encode(&prompt)?,
+                    Err(error) => {
+                        conv.messages.pop();
+                        eprintln!("{error}");
+                        continue;
+                    }
+                };
+                if ids.len() > e.core.max_ctx {
+                    conv.messages.pop();
+                    eprintln!("context full: {} tokens, room for {}; use /clear", ids.len(), e.core.max_ctx);
+                    continue;
+                }
+                let r = turn(&mut e, &tk, &mut conv, &ids, n)?;
+                eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
+            }
+        }
+    }
+}
+
+/// One assistant turn on the terminal.
+fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, ids: &[u32], n: usize) -> R<Run> {
+    let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
+    conv.begin();
+    let mut thinking = false; // an unfinished line of thinking is on stderr
+    let mut show = |(part, s): (chat::Part, String)| match part {
+        chat::Part::Thinking => {
+            if !std::mem::replace(&mut thinking, true) { eprintln!("thinking:"); }
+            eprint!("{s}");
+        }
+        chat::Part::Answer => {
+            if std::mem::take(&mut thinking) { eprintln!(); }
+            print!("{s}");
+            let _ = std::io::stdout().flush();
+        }
+    };
+    let stops = conv.stops.clone();
+    let r = run(e, ids, n, &stops, |t| {
+        if let Some(piece) = conv.push(t, &decode) { show(piece); }
+        true
+    })?;
+    conv.end(&decode).into_iter().for_each(&mut show);
+    if thinking { eprintln!(); }
+    println!();
+    Ok(r)
+}
+
+/// render <model> <cases.jsonl>: the chat prompt and token ids of each `{"messages", "tools"?, "enable_thinking"?}` line, one JSON
+/// line each, without a GPU. `eval/checks/chat.sh` compares them with Hugging Face `apply_chat_template`.
+fn render(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let tk = tok::Tok::load(&dir)?;
+    let template = chat::Template::load(&dir)?;
+    for job in batch::parse(&std::fs::read(&a[2])?) {
+        let batch::Input::Chat { messages, tools, think } = job.request?.input else { return Err("render takes messages".into()) };
+        println!("{}", match template.render(&messages, &tools, think) {
+            Ok(text) => json!({"ids": tk.encode(&text)?, "text": text}),
+            Err(error) => json!({"error": error}),
+        });
+    }
+    Ok(())
+}
+
+/// batch <model> --input F --output F: one request per JSONL line, one result per line in the same order, with the model loaded once.
+/// A line that fails gives an error line and the job goes on.
+fn batch_cmd(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let input = opt(a, "--input").ok_or("--input required")?;
+    let output = opt(a, "--output").ok_or("--output required")?;
+    let jobs = batch::parse(&std::fs::read(input)?);
+    if std::fs::canonicalize(output).is_ok_and(|o| std::fs::canonicalize(input).is_ok_and(|i| i == o)) {
+        return Err("--output would overwrite --input".into());
+    }
+    let n = count(a, "-n")?.unwrap_or(64);
+    let think = think_flag(a)?;
+    let tk = tok::Tok::load(&dir)?;
+    let template = chat::Template::load(&dir); // an unknown template fails only the lines that need it
+    let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    let eos = e.core.cfg.eos;
+    let model = template.and_then(|t| chat::Model::new(t, |t| tk.id(t), eos));
+    let mut out = std::fs::File::create(output)?;
+    // requests in, results out by position: a later version can run several at once
+    let total = jobs.len();
+    for (i, job) in jobs.into_iter().enumerate() {
+        let mut row = match job.request.and_then(|r| answer(&mut e, &tk, &model, r, n, think).map_err(|e| e.to_string())) {
+            Ok(row) => row,
+            Err(error) => {
+                eprintln!("line {}: {error}", job.line);
+                json!({"error": error, "line": job.line})
+            }
+        };
+        row["custom_id"] = job.id;
+        writeln!(out, "{row}")?;
+        eprintln!("{}/{total} done", i + 1);
+    }
+    Ok(())
+}
+
+/// The result of one batch request. `n` and `think` are the command line's, used where the line does not say.
+fn answer(e: &mut Engine, tk: &tok::Tok, model: &Result<chat::Model, String>, request: batch::Request, n: usize, think: Option<bool>) -> R<Value> {
+    let n = request.max_tokens.unwrap_or(n);
+    let (text, mut conv) = match request.input {
+        batch::Input::Prompt(p) => (p, None),
+        batch::Input::Chat { messages, tools, think: own } => {
+            let model = model.as_ref().map_err(String::clone)?;
+            let mut conv = chat::Conversation::new(model, own.or(think));
+            (conv.messages, conv.tools) = (messages, tools);
+            (conv.prompt(model)?, Some(conv))
+        }
+    };
+    let ids = tk.encode(&text)?;
+    if ids.is_empty() { return Err("empty prompt".into()); }
+    if ids.len() > e.core.max_ctx { return Err(format!("prompt of {} tokens, context of {}", ids.len(), e.core.max_ctx).into()); }
+    let stops = conv.as_ref().map_or_else(|| vec![e.core.cfg.eos], |c| c.stops.clone());
+    let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
+    if let Some(c) = &mut conv { c.begin(); }
+    let r = run(e, &ids, n, &stops, |t| {
+        if let Some(c) = &mut conv { c.push(t, &decode); }
+        true
+    })?;
+    let stopped = r.out.last().is_some_and(|t| stops.contains(t));
+    let mut row = json!({"tokens": r.out, "prompt_tokens": ids.len(), "finish": if stopped { "stop" } else { "length" }});
+    match conv {
+        Some(mut c) => {
+            c.end(&decode);
+            let (thinking, answer) = c.reply();
+            (row["reasoning"], row["text"]) = (json!(thinking), json!(answer));
+        }
+        None => row["text"] = json!(tk.decode(&r.out[..r.out.len() - stopped as usize])?),
+    }
+    Ok(row)
 }
 
 /// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row.
@@ -214,10 +437,10 @@ fn bench(a: &[String]) -> R {
     info.peak_bw_gbs = info.peak_bw_gbs.max(e.core.read_gbs);
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
     let warm = p.min(2 * e.core.tmax);
-    run(&mut e, &prompt[..warm], 8, false, |_| {})?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
+    run(&mut e, &prompt[..warm], 8, &[], |_| true)?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
     let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
-        let r = run(&mut e, &prompt, n, false, |_| {})?;
+        let r = run(&mut e, &prompt, n, &[], |_| true)?;
         pre.push(r.prefill_ms);
         pre_enq.push(r.prefill_enq_ms);
         pre_span.push(r.prefill_span_ms);
@@ -229,7 +452,7 @@ fn bench(a: &[String]) -> R {
     let vram_peak = e.core.gpu.vram_used()? >> 20;
     // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
     e.core.prof.on.set(true);
-    let pr = run(&mut e, &prompt, n, false, |_| {})?;
+    let pr = run(&mut e, &prompt, n, &[], |_| true)?;
     e.core.prof.on.set(false);
     let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), &info);
     let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), &info);
@@ -452,7 +675,7 @@ fn census(a: &[String]) -> R {
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
     let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
     let mut e = Engine::load(&dir, Some(p + nd + 8), chunk_pin(a)?)?;
-    run(&mut e, &prompt, 4, false, |_| {})?; // warm-up outside the profiled region
+    run(&mut e, &prompt, 4, &[], |_| true)?; // warm-up outside the profiled region
     e.reset()?;
     if phase == "prefill" {
         e.core.gpu.stream.synchronize()?;
@@ -521,6 +744,9 @@ fn main() -> R {
         Some("autotune") => autotune_cmd(&a),
         Some("census") => census(&a),
         Some("generate") => generate(&a),
+        Some("render") => render(&a),
+        Some("chat") => chat_cmd(&a),
+        Some("batch") => batch_cmd(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),

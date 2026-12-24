@@ -1,6 +1,10 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
+use crate::batch::{parse, Input, Request};
+use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
+use crate::json::J;
+use crate::more;
 use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
 use crate::model::mtp::{Guess, Hits};
@@ -222,6 +226,123 @@ fn a_prompt_never_ends_in_a_short_chunk() {
             }
             assert!(last >= 64 || last == len, "chunk {chunk}, prompt {len}: ends in {last} tokens");
         }
+    }
+}
+
+fn msgs(json: &str) -> Vec<J> {
+    match J::parse(json).unwrap() { J::Arr(a) => a, v => panic!("not a list: {v:?}") }
+}
+
+#[test]
+fn template_writes_qwen35_turns() {
+    let off = Template { thinks_by_default: false };
+    let one = [message("user", "  hi\n\n")];
+    let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
+    assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
+    assert_eq!(Template { thinks_by_default: true }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
+    // an old answer loses its thinking, whether it came as a field or inside the text; an empty system turn is kept
+    for answer in [r#""content":"four","reasoning_content":"2+2""#, r#""content":"<think>\n2+2\n</think>\n\nfour""#] {
+        let h = msgs(&format!(r#"[{{"role":"system","content":""}},{{"role":"user","content":"a"}},{{"role":"assistant",{answer}}},{{"role":"user","content":"b"}}]"#));
+        assert_eq!(off.render(&h, &[], None).unwrap(), "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nfour<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    }
+    for (bad, why) in [("[]", "No messages provided."), (r#"[{"role":"system","content":"s"}]"#, "No user query found in messages."),
+        (r#"[{"role":"user","content":"u"},{"role":"system","content":"s"}]"#, "System message must be at the beginning."),
+        (r#"[{"role":"user","content":"u"},{"role":"robot","content":"s"}]"#, "Unexpected message role.")] {
+        assert_eq!(off.render(&msgs(bad), &[], None).unwrap_err(), why);
+    }
+}
+
+#[test]
+fn template_writes_tools_calls_and_results() {
+    let t = Template { thinks_by_default: false };
+    let tools = msgs(r#"[{"type":"function","function":{"name":"f","parameters":{"z":1,"a":"é"}}}]"#);
+    let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","reasoning_content":"r","tool_calls":[{"function":{"name":"f","arguments":{"z":1.0,"a":true,"l":[1,"x"]}}},{"name":"g","arguments":{}}]},{"role":"tool","content":"one"},{"role":"tool","content":"two"}]"#);
+    let out = t.render(&h, &tools, None).unwrap();
+    assert!(out.starts_with("<|im_start|>system\n# Tools\n\n"));
+    assert!(out.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"z\": 1, \"a\": \"é\"}}}\n</tools>"), "key order is the request's");
+    assert!(out.ends_with("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=f>\n<parameter=z>\n1.0\n</parameter>\n<parameter=a>\nTrue\n</parameter>\n<parameter=l>\n[1, \"x\"]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{out}");
+}
+
+#[test]
+fn json_prints_as_python_does() {
+    let v = J::parse(r#"{"b":[1, -0, 1.50, 1e-5, 0.0001, 1e16, 1.0e2, -0.0, 12345678901234567890123],"a":"\u00e9\u001f\n\"","b2":null}"#).unwrap();
+    let mut s = String::new();
+    v.dump(&mut s);
+    assert_eq!(s, r#"{"b": [1, 0, 1.5, 1e-05, 0.0001, 1e+16, 100.0, -0.0, 12345678901234567890123], "a": "é\u001f\n\"", "b2": null}"#);
+    assert!(J::parse("{\"a\":1,}").is_err());
+}
+
+#[test]
+fn an_unknown_template_is_refused() {
+    let dir = std::env::temp_dir().join(format!("ferrix-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("chat_template.jinja"), "{{ messages }}").unwrap();
+    let e = Template::load(&dir).unwrap_err();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(e.contains("chat is refused"), "{e}");
+}
+
+#[test]
+fn decoding_stops_on_any_stop_id_or_limit() {
+    let stops = [7, 9];
+    assert!(more(true, 1, &stops, 1, 8, 1, 8));
+    assert!(more(true, 7, &[], 1, 8, 1, 8), "no stop ids: go on");
+    assert!(!more(true, 7, &stops, 1, 8, 1, 8) && !more(true, 9, &stops, 1, 8, 1, 8));
+    assert!(!more(false, 1, &stops, 1, 8, 1, 8), "the caller has left");
+    assert!(!more(true, 1, &stops, 8, 8, 1, 8) && !more(true, 1, &stops, 1, 8, 8, 8));
+}
+
+/// Ids below 256 are bytes, so a character can arrive over several tokens; 500 ends the turn, 501 and 502 are the think tags.
+fn bytes(ids: &[u32]) -> String {
+    String::from_utf8_lossy(&ids.iter().filter(|&&i| i < 256).map(|&i| i as u8).collect::<Vec<_>>()).into_owned()
+}
+
+/// (thinking, answer) of a reply made of these pieces; `<` and `>` stand for the think tags and `.` for the end of the turn.
+/// Also checks that the pieces handed out add up to the two texts.
+fn split(thinking: bool, reply: &str) -> (String, String) {
+    let model = Model::new(Template { thinks_by_default: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), 499).unwrap();
+    let mut c = Conversation::new(&model, Some(thinking));
+    c.begin();
+    let mut out = [String::new(), String::new()];
+    let mut add = |(p, s): (Part, String)| out[(p == Part::Answer) as usize] += &s;
+    for id in reply.bytes().map(|b| match b { b'<' => 501, b'>' => 502, b'.' => 500, b => b as u32 }) {
+        if let Some(piece) = c.push(id, &bytes) { add(piece); }
+    }
+    c.end(&bytes).into_iter().for_each(&mut add);
+    let (t, a) = c.reply();
+    assert_eq!([t, a], [out[0].as_str(), out[1].as_str()], "{reply}");
+    assert_eq!(c.messages[0].get("reasoning_content").and_then(J::str), Some(t));
+    (t.into(), a.into())
+}
+
+#[test]
+fn a_reply_splits_into_thinking_and_answer() {
+    let pair = |t: &str, a: &str| (t.to_string(), a.to_string());
+    assert_eq!(split(true, "why\n>\n\nyes."), pair("why", "yes"));
+    assert_eq!(split(true, "<\nwhy\n>\n\nyes"), pair("why", "yes"), "the model wrote the tag itself");
+    assert_eq!(split(false, "<\nwhy\n>\n\nyes"), pair("why", "yes"));
+    assert_eq!(split(false, "\n\nplain\n\ntext\n"), pair("", "plain\n\ntext"));
+    assert_eq!(split(true, "cut off by the lim"), pair("cut off by the lim", ""));
+    assert_eq!(split(true, ">\n\nonly"), pair("", "only"));
+    assert_eq!(split(true, "t>."), pair("t", ""));
+    assert_eq!(split(true, "t>a>b"), pair("t", "ab"), "a second end tag belongs to the answer (the fake decoder writes nothing for it)");
+    assert_eq!(split(true, "né€>né€"), pair("né€", "né€"), "characters split over tokens");
+    let half = Conversation::new(&Model::new(Template { thinks_by_default: true }, |_| Some(0), 1).unwrap(), None);
+    assert!(half.thinking, "no --think: the template decides");
+}
+
+#[test]
+fn a_bad_batch_line_keeps_its_place() {
+    let file = b"{\"custom_id\":\"a\",\"prompt\":\"hi\",\"max_tokens\":3}\n\nnot json\r\n{\"custom_id\":\"c\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":true}\r\n{\"custom_id\":\"a\",\"prompt\":\"again\"}\n{\"custom_id\":\"e\",\"prompt\":\"p\",\"temperature\":1}\n\xff\n";
+    let jobs = parse(file);
+    assert_eq!(jobs.iter().map(|j| j.line).collect::<Vec<_>>(), [1, 3, 4, 5, 6, 7]);
+    assert_eq!(jobs.iter().map(|j| j.request.is_ok()).collect::<Vec<_>>(), [true, false, true, false, false, false]);
+    assert!(matches!(&jobs[0].request, Ok(Request { input: Input::Prompt(p), max_tokens: Some(3) }) if p == "hi"));
+    assert!(matches!(&jobs[2].request, Ok(Request { input: Input::Chat { messages, think: Some(true), .. }, max_tokens: None }) if messages.len() == 1));
+    assert_eq!((jobs[2].id.as_str(), jobs[4].id.as_str()), (Some("c"), Some("e")));
+    for bad in ["[1]", "{}", r#"{"prompt":"p","messages":[]}"#, r#"{"prompt":1}"#, r#"{"prompt":"p","max_tokens":0}"#, r#"{"prompt":"p","tools":[]}"#, r#"{"messages":"x"}"#] {
+        assert!(parse(bad.as_bytes())[0].request.is_err(), "{bad}");
     }
 }
 

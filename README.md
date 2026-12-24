@@ -44,6 +44,15 @@ cargo build --release
 cargo run --release -- generate /path/to/Qwen3.5-0.8B --prompt "The capital of France is" -n 32
 ```
 
+Chat (Qwen3.5 0.8B, 2B and 4B; a model with another chat template is refused):
+
+- One answer: `ferrix generate <model> --chat --prompt "Why is the sky blue?" [--system TEXT] [--think | --no-think]`
+- A conversation: `ferrix chat <model> [--system TEXT] [--think | --no-think]`, one message per line; `/clear` forgets, `/exit` ends.
+- A file of requests: `ferrix batch <model> --input in.jsonl --output out.jsonl [-n 64]`, each line `{"custom_id", "prompt" or "messages", "max_tokens", "tools", "enable_thinking"}`.
+- The prompt a chat request becomes, with its token ids and no GPU: `ferrix render <model> cases.jsonl`, each line `{"messages", "tools", "enable_thinking"}`.
+
+Answers go to stdout, thinking to stderr. Without `--think` or `--no-think` the model's template decides (0.8B and 2B: no thinking; 4B: thinking). As with Hugging Face, a marker such as `<|im_end|>` typed inside a message becomes that special token.
+
 The context is the model's full length (262,144 tokens) when it fits in the card's free memory, and the longest that fits otherwise; `--ctx N` allocates less. `--prompt-file F` reads the prompt from a file, for prompts too long for a command line.
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
