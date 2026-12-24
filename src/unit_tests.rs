@@ -456,3 +456,106 @@ fn kl_of_two_logit_rows() {
     assert!((kl(&p, &[3f32.ln(), 0.0]) - (4f64 / 3.0).ln() / 2.0).abs() < 1e-7);
     assert!(kl(&[1000.0, 0.0], &[999.0, 0.0]).abs() < 1e-12, "large logits do not overflow");
 }
+
+#[test]
+fn sampling_settings_are_honoured_or_refused() {
+    let parse = |s: &str| crate::sample::Sampling::parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    for greedy in ["", "--temperature 0", "-n 5 --temperature 0.0"] { assert_eq!(parse(greedy), Ok(None), "{greedy}"); }
+    let s = parse("--temperature 0.8 --top-k 300000 --top-p 0.9 --min-p 0.05 --seed 18446744073709551615").unwrap().unwrap();
+    assert_eq!((s.temperature, s.top_k, s.top_p, s.min_p, s.seed), (0.8, 300_000, 0.9, 0.05, u64::MAX));
+    let d = parse("--temperature 2 --seed 3").unwrap().unwrap();
+    assert_eq!((d.top_k, d.top_p, d.min_p), (0, 1.0, 0.0));
+    for bad in ["--temperature -1", "--temperature nan", "--temperature inf", "--temperature", "--temperature x", "--temperature 1 --top-k -3",
+                "--temperature 1 --top-k 1.5", "--temperature 1 --top-p 1.1", "--temperature 1 --top-p 0.99999999", "--temperature 1 --min-p -0.1", "--temperature 1 --seed -1",
+                "--temperature 1 --seed", "--top-k 5", "--top-p 0.9", "--min-p 0.1", "--seed 4", "--temperature 0 --top-k 5"] {
+        assert!(parse(bad).is_err(), "{bad} was accepted");
+    }
+}
+
+#[test]
+fn draw_is_splitmix64_of_seed_and_position() {
+    // the first two outputs of splitmix64 from state 0
+    assert_eq!(crate::sample::draw(0, 0), 0xE220_A839_7B1D_CDAF);
+    assert_eq!(crate::sample::draw(0, 1), 0x6E78_9E6A_A1B9_65F4);
+}
+
+#[test]
+fn http_requests_are_read_within_limits() {
+    use crate::serve::{read_request, MAX_BODY};
+    let read = |text: &[u8]| read_request(&mut &text[..], std::time::Instant::now() + std::time::Duration::from_secs(5), || {});
+    let r = read(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\ncontent-length: 4\r\n\r\n{\"a\"rest").unwrap().unwrap();
+    assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice()), ("POST", "/v1/completions", &b"{\"a\""[..]));
+    assert!(read(b"GET /v1/models HTTP/1.1\r\n\r\n").unwrap().is_some());
+    assert!(read(b"").unwrap().is_none());
+    let too_long = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1);
+    let big_head = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "y".repeat(20_000));
+    let cases: [(&[u8], u16); 12] = [
+        (b"nonsense\r\n\r\n", 400), (b"GET / HTTP/2\r\n\r\n", 400), (b"GET / HTTP/1.1\r\nbad header\r\n\r\n", 400), (b"GET / HTTP/1.1\r\n", 400),
+        (b"POST / HTTP/1.1\r\n\r\n", 411), (b"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", 400), (b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxx", 400),
+        (b"POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n", 413), (b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 411),
+        (b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort", 400), (too_long.as_bytes(), 413), (big_head.as_bytes(), 431),
+    ];
+    for (text, status) in cases {
+        assert_eq!(read(text).unwrap_err().status, status, "{:?}", String::from_utf8_lossy(&text[..text.len().min(80)]));
+    }
+}
+
+#[test]
+fn stop_strings_are_cut_even_when_split() {
+    let run = |stops: &[&str], pieces: &[&str]| {
+        let mut s = crate::serve::Stops::new(stops.iter().map(|x| x.to_string()).collect());
+        let mut out = String::new();
+        for p in pieces {
+            let (text, hit) = s.push(p);
+            out += &text;
+            if hit { return (out, true); }
+        }
+        (out + &s.flush(), false)
+    };
+    assert_eq!(run(&["END"], &["a END b"]), ("a ".into(), true));
+    assert_eq!(run(&["END"], &["a E", "N", "D b"]), ("a ".into(), true));
+    assert_eq!(run(&["END"], &["a E", "Nx"]), ("a ENx".into(), false));
+    assert_eq!(run(&["END"], &["tail EN"]), ("tail EN".into(), false));
+    assert_eq!(run(&["cd", "bc"], &["abcd"]), ("a".into(), true));
+    assert_eq!(run(&["ü€"], &["xü", "€y"]), ("x".into(), true));
+    assert_eq!(run(&[], &["any", "thing"]), ("anything".into(), false));
+    // nothing that could become the stop string leaves early
+    let mut s = crate::serve::Stops::new(vec!["\n\nUser:".into()]);
+    assert_eq!(s.push("hi\n"), ("hi".into(), false));
+    assert_eq!(s.push("\nUs"), ("".into(), false));
+}
+
+#[test]
+fn request_fields_are_honoured_or_named() {
+    use crate::serve::{params, Input};
+    let p = |chat, body: &str| params(chat, body.as_bytes(), "m");
+    let ok = p(false, r#"{"model":"m","prompt":"hi","max_tokens":5,"temperature":0.5,"top_k":3,"top_p":0.9,"min_p":0.1,"seed":9,"stop":"x","stream":true,"stream_options":{"include_usage":true},"n":1,"logprobs":false}"#).unwrap();
+    let s = ok.sampling.unwrap();
+    assert_eq!((ok.max_tokens, s.temperature, s.top_k, s.top_p, s.min_p, s.seed, ok.stop, ok.stream, ok.usage), (Some(5), 0.5, 3, 0.9, 0.1, 9, vec!["x".to_string()], true, true));
+    assert!(p(false, r#"{"prompt":"hi","temperature":0,"top_p":0.5,"seed":1}"#).unwrap().sampling.is_none(), "temperature 0 is greedy");
+    assert_eq!(p(false, r#"{"prompt":"hi","max_tokens":null}"#).unwrap().sampling.unwrap().temperature, 1.0, "the API default");
+    let chat = p(true, r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a"}]}],"enable_thinking":true,"max_completion_tokens":7}"#).unwrap();
+    assert!(matches!(chat.input, Input::Chat { think: Some(true), .. }) && chat.max_tokens == Some(7));
+    for (chat, body, named) in [
+        (false, r#"{"prompt":"a","model":"other"}"#, "model"), (false, r#"{"prompt":["a","b"]}"#, "prompt"), (false, r#"{}"#, "prompt"),
+        (false, r#"{"prompt":"a","temperature":-1}"#, "temperature"), (false, r#"{"prompt":"a","top_p":2}"#, "top_p"), (false, r#"{"prompt":"a","top_k":-1}"#, "top_k"),
+        (false, r#"{"prompt":"a","min_p":"x"}"#, "min_p"), (false, r#"{"prompt":"a","seed":-1}"#, "seed"), (false, r#"{"prompt":"a","max_tokens":0}"#, "max_tokens"),
+        (false, r#"{"prompt":"a","stop":[""]}"#, "stop"), (false, r#"{"prompt":"a","stop":5}"#, "stop"), (false, r#"{"prompt":"a","n":2}"#, "n"),
+        (false, r#"{"prompt":"a","logit_bias":{}}"#, "logit_bias"), (false, r#"{"prompt":"a","stream_options":{"include_usage":true}}"#, "stream_options"),
+        (false, r#"{"prompt":"a","stream":true,"stream_options":{"other":1}}"#, "stream_options"), (false, r#"{"prompt":"a","messages":[]}"#, "messages"),
+        (true, r#"{"messages":[],"tools":[]}"#, "tools"), (true, r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}"#, "messages"),
+        (true, r#"{"messages":[{"role":"user","content":"a","name":"x"}]}"#, "messages"), (true, r#"{"messages":[1]}"#, "messages"),
+        (true, r#"{"messages":[],"max_tokens":1,"max_completion_tokens":2}"#, "max_completion_tokens"),
+    ] {
+        let r = p(chat, body).unwrap_err();
+        assert_eq!((r.status, r.param.as_deref()), (400, Some(named)), "{body}: {}", r.message);
+    }
+    for body in [&b"{"[..], b"[1]", b"\xff\xfe", "[".repeat(100_000).as_bytes()] {
+        assert_eq!(params(false, body, "m").unwrap_err().status, 400);
+    }
+}
+
+#[test]
+fn events_are_one_line_of_data() {
+    assert_eq!(crate::serve::event(&serde_json::json!({"text": "a\nb\r\n\ndata: x"})), "data: {\"text\":\"a\\nb\\r\\n\\ndata: x\"}\n\n");
+}

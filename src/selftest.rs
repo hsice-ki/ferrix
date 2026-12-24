@@ -6,6 +6,7 @@ use crate::model::{Engine, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
 use crate::metrics;
+use crate::sample::{draw, Sampler, Sampling, STATE_WORDS};
 use crate::weights::{f16_bits, f16_value};
 use cudarc::driver::{sys::CUevent_flags, PushKernelArg};
 use serde_json::{json, Value};
@@ -882,5 +883,202 @@ pub fn cache_test(dir: &std::path::Path) -> R {
     if resumed == 0 { return Err("FAIL cache-test: nothing was reused, so nothing was tested".into()); }
     if bad > 0 { return Err(format!("FAIL cache-test: {bad} prompts differ from a fresh prefill").into()); }
     println!("PASS cache-test: last-token logits and 16 decoded tokens equal a fresh prefill bit for bit");
+    Ok(())
+}
+
+/// The f64 reference of the sampling filters, by a full sort: the kept token ids in id order and each one's weight.
+fn ref_filters(x: &[f32], s: &Sampling) -> (Vec<u32>, Vec<f64>) {
+    let mut ids: Vec<u32> = (0..x.len() as u32).filter(|&i| x[i as usize].is_finite()).collect();
+    ids.sort_by(|&a, &b| x[b as usize].partial_cmp(&x[a as usize]).unwrap().then(a.cmp(&b)));
+    let Some(&first) = ids.first() else { return (Vec::new(), Vec::new()) };
+    let (best, k) = (x[first as usize] as f64, s.top_k as usize);
+    if k > 0 && k < ids.len() {
+        let last = x[ids[k - 1] as usize];
+        ids.retain(|&i| x[i as usize] >= last);
+    }
+    let w = |i: u32| ((x[i as usize] as f64 - best) / s.temperature).exp();
+    if s.top_p < 1.0 {
+        let need = s.top_p * ids.iter().rev().map(|&i| w(i)).sum::<f64>();
+        let (mut before, mut n) = (0.0, 0);
+        while n < ids.len() && (n == 0 || before < need) { before += w(ids[n]); n += 1; }
+        ids.truncate(n);
+    }
+    ids.retain(|&i| w(i) >= s.min_p);
+    ids.sort();
+    let weights = ids.iter().map(|&i| w(i)).collect();
+    (ids, weights)
+}
+
+/// What the kernels kept, from the state and weights they left (the predicate of smp_draw in ferrix.cu): ids and probabilities.
+fn gpu_kept(x: &[f32], st: &[u64], q: &[u64]) -> (Vec<u32>, Vec<f64>) {
+    let (kkey, vkey, keep, total) = ((st[0] >> 32) as u32, (st[1] >> 32) as u32, st[4], st[6] as f64);
+    let (mut ids, mut probs, mut rank) = (Vec::new(), Vec::new(), 0u64);
+    for (i, (&v, &w)) in x.iter().zip(q).enumerate() {
+        let u = (v + 0.0).to_bits();
+        let key = if !v.is_finite() { 0 } else if u >> 31 == 1 { !u } else { u | 0x8000_0000 };
+        if key == 0 || key < kkey || key < vkey { continue; }
+        if key == vkey { rank += 1; if rank > keep { continue; } }
+        if w >> 63 == 1 { continue; } // under min-p
+        ids.push(i as u32);
+        probs.push(w as f64 / total);
+    }
+    (ids, probs)
+}
+
+/// sample-test <model> [--dump DIR]: the sampling kernels on real and made-up logits rows against `ref_filters`, 100,000 draws against the expected
+/// distribution, one request alone and among others, and the time per token. `--dump` writes the real rows and kept sets for eval/checks/sampling.sh.
+pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
+    const ROWS: usize = 8;
+    let tk = crate::tok::Tok::load(dir)?;
+    let mut e = Engine::load(dir, Some(4096), None)?;
+    let v = e.core.cfg.vocab;
+    let prompts = ["The capital of France is", "def fibonacci(n):", "Once upon a time, in a small village,", "2 + 2 =", "The three laws of thermodynamics are",
+        "Dear Sir or Madam,", "import numpy as np\n", "In 1969, humans first", "Translate to German: Good morning.\nAnswer:"];
+    let mut rows: Vec<(String, Vec<f32>)> = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        e.reset(0)?;
+        e.prefill(0, &tk.encode(p)?, None)?;
+        rows.push((format!("real{i}"), e.read_logits()?));
+    }
+    let real = rows.len();
+    let mut rng = Rng(0x9E3779B97F4A7C15);
+    rows.push(("flat".into(), vec![0.5; v]));
+    let mut one: Vec<f32> = (0..v).map(|_| rng.f()).collect();
+    one[v / 3] = 40.0;
+    rows.push(("dominant".into(), one));
+    rows.push(("ties".into(), (0..v).map(|_| rng.below(4) as f32 - 1.0).collect()));
+    rows.push(("wide".into(), (0..v).map(|_| rng.f() * 30.0).collect()));
+    let holes = rows[0].1.iter().enumerate().map(|(i, &x)| if i % 10 != 0 { f32::NEG_INFINITY } else { x }).collect();
+    rows.push(("-inf".into(), holes));
+    let mut three = vec![f32::NEG_INFINITY; v];
+    (three[7], three[5000], three[v - 1]) = (1.0, 2.0, 2.0);
+    rows.push(("three".into(), three));
+    rows.push(("none".into(), vec![f32::NEG_INFINITY; v]));
+    // broken rows: one NaN, one +inf, and a NaN among -inf only
+    let broken = |base: &[f32], at: usize, bad: f32| { let mut x = base.to_vec(); x[at] = bad; x };
+    let nan = rows.len();
+    rows.push(("nan".into(), broken(&rows[0].1, v / 2, f32::NAN)));
+    rows.push(("+inf".into(), broken(&rows[0].1, v - 1, f32::INFINITY)));
+    rows.push(("nan in -inf".into(), broken(&vec![f32::NEG_INFINITY; v], 9, f32::NAN)));
+    let set = |temperature, top_k, top_p, min_p| Sampling { temperature, top_k, top_p, min_p, seed: 7 };
+    let settings = [set(1.0, 0, 1.0, 0.0), set(0.7, 20, 1.0, 0.0), set(1.0, 1, 1.0, 0.0), set(0.8, 0, 0.9, 0.0), set(2.0, 0, 0.99, 0.0),
+        set(1.0, 0, 1.0, 0.05), set(1.5, 40, 0.95, 0.02), set(1.0, 1000, 0.95, 0.0), set(5.0, 100_000, 0.999, 0.0), set(1.0, 300_000, 0.5, 0.0),
+        set(1.0, 0, 0.0, 0.0), set(1.0, 0, 1.0, 1.0), set(1e-4, 0, 0.9, 0.0), set(3.0, 0, 0.5, 0.0)];
+    if let Some(d) = dump {
+        std::fs::create_dir_all(d)?;
+        for (i, (_, x)) in rows.iter().take(real).enumerate() { std::fs::write(d.join(format!("row{i}.f32")), x.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>())?; }
+        std::fs::write(d.join("settings.json"), json!({"rows": real, "settings": settings.iter().map(|s| json!([s.temperature, s.top_k, s.top_p, s.min_p])).collect::<Vec<_>>()}).to_string())?;
+    }
+
+    let g = &e.core.gpu;
+    let mut sm = Sampler::new(g, v, ROWS + 1)?;
+    let mut out = g.stream.alloc_zeros::<i32>(ROWS + 1)?;
+    let upload = |names: &[usize]| g.upload_verified("logits rows", &names.iter().flat_map(|&r| rows[r].1.iter().copied()).collect::<Vec<f32>>());
+    let run = |sm: &mut Sampler, lg: &cudarc::driver::CudaSlice<f32>, reqs: &[(Sampling, u64)], out: &mut cudarc::driver::CudaSlice<i32>| -> R<Vec<i32>> {
+        sm.run(g, &e.core.prof, lg, reqs, out)?;
+        g.stream.synchronize()?;
+        Ok(g.read_verified("sampled tokens", out)?[..reqs.len()].to_vec())
+    };
+
+    // 1. every row under every setting; a batch mixes rows and settings
+    let pairs: Vec<(usize, usize)> = (0..rows.len()).flat_map(|r| (0..settings.len()).map(move |s| (r, s))).collect();
+    let (mut bad, mut worst, mut drawn) = (Vec::new(), 0f64, Vec::new());
+    let limit_p = v as f64 * 2f64.powi(-44); // the mass the fixed-point weights can cut off (ferrix.cu, smp_weight)
+    for (b, batch) in pairs.chunks(ROWS).enumerate() {
+        let lg = upload(&batch.iter().map(|p| p.0).collect::<Vec<_>>())?;
+        let reqs: Vec<(Sampling, u64)> = batch.iter().enumerate().map(|(j, p)| (settings[p.1], (b * ROWS + j) as u64)).collect();
+        let toks = run(&mut sm, &lg, &reqs, &mut out)?;
+        let (state, q) = sm.internals(g)?;
+        for (j, &(r, si)) in batch.iter().enumerate() {
+            let (x, s, pos) = (&rows[r].1, &reqs[j].0, reqs[j].1);
+            drawn.push(toks[j]);
+            if r >= nan { // a broken row has no kept set: only the -1
+                if toks[j] != -1 { bad.push(format!("{} setting {si}: token {} want -1", rows[r].0, toks[j])); }
+                continue;
+            }
+            let (ids, weights) = ref_filters(x, s);
+            let (got, probs) = gpu_kept(x, &state[j * STATE_WORDS..(j + 1) * STATE_WORDS], &q[j * v..(j + 1) * v]);
+            let sum: f64 = weights.iter().sum();
+            let target = draw(s.seed, pos) as f64 / 18_446_744_073_709_551_616.0 * sum;
+            let mut cum = 0.0;
+            let want = ids.iter().zip(&weights).find(|&(_, &w)| { cum += w; cum > target }).map_or(0x7fff_ffff, |p| *p.0 as i32);
+            let diff = if got == ids { probs.iter().zip(&weights).map(|(p, w)| (p - w / sum).abs()).fold(0.0, f64::max) } else { f64::INFINITY };
+            if got == ids { worst = worst.max(diff); }
+            if got != ids || diff > limit_p || toks[j] != want {
+                bad.push(format!("{} setting {si}: kept {} want {}, probability diff {diff:.1e}, token {} want {want}", rows[r].0, got.len(), ids.len(), toks[j]));
+            }
+            if let Some(d) = dump.filter(|_| r < real) { std::fs::write(d.join(format!("kept{r}_{si}.u32")), got.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>())?; }
+        }
+    }
+    for b in bad.iter().take(20) { println!("MISMATCH {b}"); }
+    println!("FEATURE sample-test kept sets: {} rows x {} settings, {} mismatches, largest probability difference {worst:.1e} (limit {limit_p:.1e})", rows.len(), settings.len(), bad.len());
+    let mut pass = bad.is_empty();
+
+    // 2. 100,000 draws (positions 0.. of one seed) from one row, with a small top-k and with the whole vocabulary
+    const DRAWS: usize = 100_000;
+    let lg = upload(&[2; ROWS])?;
+    for s in [set(1.5, 50, 0.95, 0.0), set(1.2, 0, 0.9, 0.0)] {
+        let mut seen = vec![0u32; v];
+        for first in (0..DRAWS).step_by(ROWS) {
+            let reqs: Vec<(Sampling, u64)> = (0..ROWS).map(|j| (s, (first + j) as u64)).collect();
+            for t in run(&mut sm, &lg, &reqs, &mut out)? { *seen.get_mut(t as usize).ok_or("sample-test: no token drawn")? += 1; }
+        }
+        let (ids, weights) = ref_filters(&rows[2].1, &s);
+        let sum: f64 = weights.iter().sum();
+        let (mut chi, mut bins, mut rest_e, mut rest_o, mut inside) = (0f64, 0usize, 0f64, 0f64, 0u64);
+        for (&i, &w) in ids.iter().zip(&weights) {
+            let (want, got) = (DRAWS as f64 * w / sum, seen[i as usize] as f64);
+            inside += got as u64;
+            if want >= 5.0 { chi += (got - want).powi(2) / want; bins += 1; } else { rest_e += want; rest_o += got; }
+        }
+        if rest_e > 0.0 { chi += (rest_o - rest_e).powi(2) / rest_e; bins += 1; }
+        // the 99.9% point of chi-square with bins - 1 degrees of freedom (Wilson-Hilferty)
+        let df = (bins.max(2) - 1) as f64;
+        let limit = df * (1.0 - 2.0 / (9.0 * df) + 3.0902 * (2.0 / (9.0 * df)).sqrt()).powi(3);
+        let ok = chi <= limit && inside == DRAWS as u64;
+        pass &= ok;
+        println!("FEATURE sample-test draws: top-k {} top-p {}: {DRAWS} draws over {} kept tokens, chi-square {chi:.1} (limit {limit:.1}, {df} degrees of freedom), {} outside the kept set{}",
+            s.top_k, s.top_p, ids.len(), DRAWS as u64 - inside, if ok { "" } else { " FAIL" });
+    }
+
+    // 3. the same draw alone and as one of 8 rows
+    let names: Vec<usize> = (0..ROWS).collect();
+    let reqs: Vec<(Sampling, u64)> = (0..ROWS).map(|j| (settings[[1, 3, 4, 6, 7, 8, 0, 13][j]], 1000 + j as u64)).collect();
+    let together = run(&mut sm, &upload(&names)?, &reqs, &mut out)?;
+    let mut alone = Vec::new();
+    for j in 0..ROWS { alone.extend(run(&mut sm, &upload(&[j])?, &reqs[j..=j], &mut out)?); }
+    pass &= together == alone;
+    println!("FEATURE sample-test alone = one of {ROWS} rows: {}", if together == alone { "same tokens" } else { "DIFFERENT tokens FAIL" });
+
+    // a broken row among 8 good ones gives -1 and changes no other token
+    for r in [nan, nan + 1] {
+        let (mut names9, mut reqs9) = (names.clone(), reqs.clone());
+        names9.insert(3, r);
+        reqs9.insert(3, (settings[6], 2000));
+        let mut got = run(&mut sm, &upload(&names9)?, &reqs9, &mut out)?;
+        let at = got.remove(3);
+        let ok = at == -1 && got == together;
+        pass &= ok;
+        println!("FEATURE sample-test {} row among {ROWS} good ones: token {at}, the other tokens {}{}", rows[r].0, if got == together { "unchanged" } else { "CHANGED" }, if ok { "" } else { " FAIL" });
+    }
+
+    // 4. time of one sampled token (one row), as the decode loop pays it: record upload, launches, wait
+    let lg = upload(&[2])?;
+    let mut times = Vec::new();
+    for (name, s) in [("temperature", set(1.0, 0, 1.0, 0.0)), ("top-k 20", set(0.8, 20, 1.0, 0.0)), ("top-p 0.9", set(0.8, 0, 0.9, 0.0)), ("top-k 20 top-p 0.9 min-p 0.05", set(0.8, 20, 0.9, 0.05))] {
+        for i in 0..20 { run(&mut sm, &lg, &[(s, i)], &mut out)?; }
+        let t = std::time::Instant::now();
+        for i in 0..200 { sm.run(g, &e.core.prof, &lg, &[(s, i)], &mut out)?; g.stream.synchronize()?; }
+        times.push(format!("{name} {:.0} us", t.elapsed().as_secs_f64() * 1e6 / 200.0));
+    }
+    println!("FEATURE sample-test time per token on {}: {}", g.info.name, times.join(" | "));
+    e.core.prof.on.set(true);
+    for i in 0..50 { run(&mut sm, &lg, &[(set(0.8, 20, 0.9, 0.05), i)], &mut out)?; }
+    e.core.prof.on.set(false);
+    let kernels: Vec<String> = e.take_prof()?.iter().map(|(n, a)| format!("{n} {:.0} us x{}", a.ms * 1e3 / a.calls as f64, a.calls / 50)).collect();
+    println!("FEATURE sample-test kernel time with all filters: {}", kernels.join(" | "));
+    println!("HASH sample-test tokens {}", drawn.iter().chain(&together).fold(0xcbf29ce484222325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x100000001b3)));
+    if !pass { return Err("FAIL sample-test".into()); }
+    println!("PASS");
     Ok(())
 }

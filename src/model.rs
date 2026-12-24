@@ -1,6 +1,7 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
 use crate::gpu::{Agg, Gpu, Prof, DUAL_VARIANTS, GEMV_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
 use crate::graph::{DecodeGraph, Kernels};
+use crate::sample::{Sampler, Sampling};
 use crate::weights::{f16_bits, Dtype, Safetensors};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, PushKernelArg};
 use serde_json::Value;
@@ -433,6 +434,8 @@ pub struct Engine {
     /// the checkpoint's MTP layer; loaded by `load_mtp` only
     mtp: Option<mtp::Mtp>,
     use_graph: bool,
+    /// built at the first sampled token: greedy allocates and launches nothing for it
+    sampler: Option<Sampler>,
 }
 
 /// `n` values in [-1, 1) as fp16 bits: the activations the tuners multiply with.
@@ -746,7 +749,7 @@ impl Engine {
         let dec_len = dec_part_len(cfg.kv_heads);
         let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
-        let mut e = Self { core, b, slots: vec![Slot { st: sts, graphs: [None, None], held: Vec::new(), saved }], mtp, use_graph };
+        let mut e = Self { core, b, slots: vec![Slot { st: sts, graphs: [None, None], held: Vec::new(), saved }], mtp, use_graph, sampler: None };
         e.tune_at_load(chunk)?;
         e.graph_identity()?;
         Ok(e)
@@ -1438,6 +1441,14 @@ impl Engine {
         self.core.gemv_pick = live_map;
         eprintln!("decode logits fingerprint {live:016x}: {sets} forced GEMV sets, {} with another fingerprint{}", other.len(), other.iter().map(|s| format!(" ({s})")).collect::<String>());
         Ok(())
+    }
+
+    /// Replace the greedy pick of the last logits with a sampled token: `pos` is its position in the answer.
+    pub fn sample(&mut self, s: &Sampling, pos: u64) -> R {
+        let c = &self.core;
+        if self.sampler.is_none() { self.sampler = Some(Sampler::new(&c.gpu, c.cfg.vocab, 1)?); }
+        let (sm, logits, next) = (self.sampler.as_mut().unwrap(), &self.b.logits, &mut self.b.next);
+        sm.run(&c.gpu, &c.prof, logits, &[(*s, pos)], next)
     }
 
     // The host copy must wait for the GPU: forward() only enqueues work (issue #51).

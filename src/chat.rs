@@ -186,9 +186,10 @@ pub enum Part {
 }
 
 /// Incremental decoder of one part of a reply. Newlines that frame a part are not text: leading ones are dropped, and trailing
-/// ones are held until more text follows, so the pieces handed out add up to `text`.
+/// ones are held until more text follows, so the pieces handed out add up to `text`. A `raw` stream (a completion) keeps them all.
 #[derive(Default)]
-struct Stream {
+pub struct Stream {
+    raw: bool,
     ids: Vec<u32>,
     /// `ids[prefix..read]` is the context the next piece is decoded after; `ids[..read]` has been handed out
     prefix: usize,
@@ -198,16 +199,24 @@ struct Stream {
 }
 
 impl Stream {
+    pub fn raw() -> Self { Self { raw: true, ..Self::default() } }
+
+    /// Takes one id and returns the text it completes, if any.
+    pub fn push(&mut self, id: u32, decode: &impl Fn(&[u32]) -> String) -> Option<String> {
+        self.ids.push(id);
+        self.piece(decode, false)
+    }
+
     /// `last` also hands out an unfinished character, at the end of the part.
-    fn piece(&mut self, decode: &impl Fn(&[u32]) -> String, last: bool) -> Option<String> {
+    pub fn piece(&mut self, decode: &impl Fn(&[u32]) -> String, last: bool) -> Option<String> {
         if self.read == self.ids.len() { return None; }
         let seen = decode(&self.ids[self.prefix..self.read]);
         let now = decode(&self.ids[self.prefix..]);
         if !last && (now.len() <= seen.len() || now.ends_with('\u{FFFD}')) { return None; }
         let new = now.get(seen.len()..).unwrap_or("");
         (self.prefix, self.read) = (self.read, self.ids.len());
-        let new = if self.text.is_empty() { new.trim_start_matches('\n') } else { new };
-        let body = new.trim_end_matches('\n');
+        let new = if self.text.is_empty() && !self.raw { new.trim_start_matches('\n') } else { new };
+        let body = if self.raw { new } else { new.trim_end_matches('\n') };
         if body.is_empty() {
             self.held += new;
             return None;
@@ -263,8 +272,7 @@ impl Conversation {
             return self.thought.piece(decode, true).map(|s| (Part::Thinking, s));
         }
         let (part, stream) = if self.open { (Part::Thinking, &mut self.thought) } else { (Part::Answer, &mut self.answer) };
-        stream.ids.push(id);
-        stream.piece(decode, false).map(|s| (part, s))
+        stream.push(id, decode).map(|s| (part, s))
     }
 
     /// Ends the reply: returns what was still held back, and adds the assistant message to the history.
