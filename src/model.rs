@@ -67,6 +67,35 @@ pub fn plan_calls(len: usize, calls: &[CallRec]) -> Vec<usize> {
     ends.reverse();
     ends
 }
+/// Saved states a slot keeps, each the DeltaNet and conv states after some prompt tokens (18.6 MiB on the 0.8B and 2B, 49 MiB on the 4B), allocated at load and
+/// so taken from the context. One slot has one KV cache, so the states that stay valid lie along one prompt: the end of a start that many prompts share, a
+/// second such start further on (a group with its own long context), the turn before and the newest turn.
+pub const SAVED_STATES: usize = 4;
+/// Where to resume a prompt of `len` tokens whose first `common` tokens are those held: the furthest saved state (positions in `saved`, 0: empty) inside
+/// them that leaves at least CHUNK_STEP tokens to read; 0: from the start.
+pub fn resume_point(saved: &[usize], common: usize, len: usize) -> usize {
+    saved.iter().copied().filter(|&p| p <= common && p + CHUNK_STEP <= len).max().unwrap_or(0)
+}
+/// Positions, ascending, at which a prefill that reads a prompt of `len` tokens from `pos` on saves the state: near the end of what it shares with the prompt
+/// before it (`common`, at most `len`), where the next prompt may part from it too, and near its own end, where the next turn goes on. Each is a multiple of
+/// CHUNK_STEP with at least CHUNK_STEP of those tokens after it, so every prompt that shares them can resume there.
+pub fn save_points(pos: usize, common: usize, len: usize) -> Vec<usize> {
+    let below = |x: usize| x.saturating_sub(CHUNK_STEP) / CHUNK_STEP * CHUNK_STEP;
+    let mut v: Vec<usize> = [below(common), below(len)].into_iter().filter(|&p| p > pos).collect();
+    v.dedup();
+    v
+}
+/// Which of the saved states (positions, 0: empty) the state at `new` replaces; None: `new` is not kept. When all are in use, the one that goes is the cheapest
+/// to lose: the one with the fewest tokens after the state below it, which are what a prompt then reads again. The furthest, the newest turn, always stays.
+pub fn save_over(saved: &[usize], new: usize) -> Option<usize> {
+    if saved.contains(&new) { return None; }
+    if let Some(i) = saved.iter().position(|&p| p == 0) { return Some(i); }
+    let mut all = saved.to_vec();
+    all.push(new);
+    all.sort_unstable();
+    let lose = (0..all.len() - 1).min_by_key(|&i| all[i] - if i == 0 { 0 } else { all[i - 1] })?;
+    saved.iter().position(|&p| p == all[lose])
+}
 /// End of the prefill chunk that starts at `pos` in a prompt of `len` tokens: `pos + chunk`, moved so that the prompt never ends in a chunk of under
 /// 64 tokens. Calls of under 16 tokens run other kernels, whose bits differ, and which prompts end in one would depend on the chunk, so on the card.
 pub fn chunk_end(pos: usize, len: usize, chunk: usize) -> usize {
@@ -368,12 +397,32 @@ pub struct ScanRec {
     pub fell_back: bool,
 }
 
+/// The GPU state of one conversation; nothing in it belongs to the model. There is one slot today.
+struct Slot {
+    /// the live DeltaNet and conv states, and the KV cache: the slot's KV range is all of the context
+    st: Vec<LState>,
+    /// decode-token graphs (they hold this slot's buffer addresses), [context <= DEC_SPLIT_KEYS (plain attention), longer (split-KV attention)]; captured on first use
+    graphs: [Option<DecodeGraph>; 2],
+    /// the prompt tokens whose KV entries are those a prefill of them wrote (Engine::prefill_session)
+    held: Vec<u32>,
+    saved: Vec<Saved>,
+}
+
+/// The DeltaNet and conv states after the first `pos` held tokens (0: empty). Only prefill makes them: the decode kernels give other bits.
+struct Saved { pos: usize, st: Vec<(CudaSlice<u16>, CudaSlice<f32>)> }
+
+impl Slot {
+    /// The KV entries from `pos` on are about to be written: what was held from there is gone.
+    fn cut(&mut self, pos: usize) {
+        self.held.truncate(pos);
+        for s in &mut self.saved { if s.pos > pos { s.pos = 0; } }
+    }
+}
+
 pub struct Engine {
     pub core: Core,
     b: Bufs,
-    st: Vec<LState>,
-    /// decode-token graphs, [context <= DEC_SPLIT_KEYS (plain attention), longer (split-KV attention)]; captured on first use
-    graphs: [Option<DecodeGraph>; 2],
+    slots: Vec<Slot>,
     use_graph: bool,
 }
 
@@ -523,6 +572,11 @@ impl Engine {
             daq: s.alloc_zeros::<f32>(lh * tmax * 64)?, dcl: s.alloc_zeros::<f32>(lh * (tmax / 64))?,
             last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
         }) };
+        // before anything is sized: the saved states come out of the context
+        let saved = (0..SAVED_STATES).map(|_| -> R<Saved> {
+            let lin = cfg.linear.iter().filter(|x| **x);
+            Ok(Saved { pos: 0, st: lin.map(|_| -> R<_> { Ok((z(cd * 3)?, s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)?)) }).collect::<R<Vec<_>>>()? })
+        }).collect::<R<Vec<_>>>()?;
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
@@ -560,7 +614,7 @@ impl Engine {
         let dec_len = dec_part_len(cfg.kv_heads);
         let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
-        let mut e = Self { core, b, st: sts, graphs: [None, None], use_graph };
+        let mut e = Self { core, b, slots: vec![Slot { st: sts, graphs: [None, None], held: Vec::new(), saved }], use_graph };
         e.tune_at_load(chunk)?;
         e.graph_identity()?;
         Ok(e)
@@ -619,9 +673,9 @@ impl Engine {
 
     /// Zero the recurrent and conv state for a new sequence. The KV cache is not cleared: attention never reads past the tokens stored so far,
     /// and clearing a full-context cache would add milliseconds to every prompt.
-    pub fn reset(&mut self) -> R {
+    pub fn reset(&mut self, slot: usize) -> R {
         let s = self.core.gpu.stream.clone();
-        for l in self.st.iter_mut() {
+        for l in self.slots[slot].st.iter_mut() {
             match l {
                 LState::Lin { conv, s: st } => { s.memset_zeros(conv)?; s.memset_zeros(st)?; }
                 LState::Attn { .. } => {}
@@ -644,11 +698,11 @@ impl Engine {
     pub fn fingerprint(&mut self) -> R<u64> {
         use std::hash::Hasher;
         let toks: Vec<u32> = (0..16u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        self.reset()?;
-        self.forward(&toks, 0, true, None)?;
+        self.reset(0)?;
+        self.forward(0, &toks, 0, true, None)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for x in self.read_logits()? { h.write_u32(x.to_bits()); }
-        self.reset()?;
+        self.reset(0)?;
         Ok(h.finish())
     }
 
@@ -665,14 +719,14 @@ impl Engine {
     fn decode_fingerprint(&mut self) -> R<u64> {
         use std::hash::Hasher;
         let toks: Vec<u32> = (0..20u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        self.reset()?;
-        self.forward(&toks[..16], 0, false, None)?;
+        self.reset(0)?;
+        self.forward(0, &toks[..16], 0, false, None)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (i, &t) in toks[16..].iter().enumerate() {
-            self.forward(&[t], 16 + i, true, None)?;
+            self.forward(0, &[t], 16 + i, true, None)?;
             for x in self.read_logits()? { h.write_u32(x.to_bits()); }
         }
-        self.reset()?;
+        self.reset(0)?;
         Ok(h.finish())
     }
 
@@ -683,11 +737,11 @@ impl Engine {
         use std::hash::Hasher;
         let toks: Vec<u32> = (0..262u32).map(|i| (i * 7919 + 1) % 4096).collect();
         let run = |e: &mut Self, graph: bool| -> R<Vec<u64>> {
-            e.reset()?;
-            e.forward(&toks[..250], 0, false, None)?;
+            e.reset(0)?;
+            e.forward(0, &toks[..250], 0, false, None)?;
             let mut hs = Vec::new();
             for (i, &t) in toks[250..].iter().enumerate() {
-                if graph { e.forward_decode(t, 250 + i)?; } else { e.forward(&[t], 250 + i, true, None)?; }
+                if graph { e.forward_decode(0, t, 250 + i)?; } else { e.forward(0, &[t], 250 + i, true, None)?; }
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 for x in e.read_logits()? { h.write_u32(x.to_bits()); }
                 hs.push(h.finish());
@@ -696,7 +750,7 @@ impl Engine {
         };
         let plain = run(self, false)?;
         let graph = run(self, true)?;
-        self.reset()?;
+        self.reset(0)?;
         let diff = plain.iter().zip(&graph).filter(|(a, b)| a != b).count();
         eprintln!("decode graph identity: {} tokens across ctx 256, {diff} differ{}", plain.len(), if diff > 0 { " -> graph off" } else { "" });
         if diff > 0 { self.use_graph = false; }
@@ -928,19 +982,85 @@ impl Engine {
     }
 
     /// Prefill `toks` from position 0, in chunks of `chunk` tokens or, for None, cut the fastest way for this prompt (Core::prefill_ends).
-    pub fn prefill(&mut self, toks: &[u32], chunk: Option<usize>) -> R {
-        let ctx = self.core.max_ctx;
-        if toks.len() > ctx { return Err(format!("the prompt has {} tokens, longer than this context of {ctx} tokens", toks.len()).into()); }
+    pub fn prefill(&mut self, slot: usize, toks: &[u32], chunk: Option<usize>) -> R {
+        self.fits(toks.len())?;
         let ends = self.core.prefill_ends(toks.len(), chunk);
-        self.prefill_calls(toks, &ends)
+        self.prefill_calls(slot, toks, &ends)
+    }
+
+    fn fits(&self, len: usize) -> R {
+        let ctx = self.core.max_ctx;
+        if len > ctx { return Err(format!("the prompt has {len} tokens, longer than this context of {ctx} tokens").into()); }
+        Ok(())
     }
 
     /// Prefill `toks` from position 0 in calls that end at `ends`. Logits are computed after the last one only.
-    pub fn prefill_calls(&mut self, toks: &[u32], ends: &[usize]) -> R {
+    pub fn prefill_calls(&mut self, slot: usize, toks: &[u32], ends: &[usize]) -> R {
         let mut pos = 0;
         for &end in ends {
-            self.forward(&toks[pos..end], pos, end == toks.len(), None)?;
+            self.forward(slot, &toks[pos..end], pos, end == toks.len(), None)?;
             pos = end;
+        }
+        Ok(())
+    }
+
+    /// Prefill `toks`, reading only what the slot's held tokens and saved states do not already cover (C02, C03). The logits, the states and the KV entries
+    /// are those of `reset` and `prefill`, bit for bit: a saved state sits at a multiple of CHUNK_STEP, where the calls of any cut give the same bits.
+    /// Returns the number of tokens taken from the slot.
+    pub fn prefill_session(&mut self, slot: usize, toks: &[u32]) -> R<usize> {
+        self.fits(toks.len())?;
+        // Where the load could not show that the cut leaves the bits alone (no tensor cores, or autotune_calls found a difference), nothing is reused.
+        // A pinned chunk is timed by no load; chunk-test covers every pinned size.
+        let reuse = self.core.use_tc && (self.core.pin.is_some() || !self.core.calls.is_empty());
+        let s = &self.slots[slot];
+        let common = s.held.iter().zip(toks).take_while(|(a, b)| a == b).count();
+        let saved: Vec<usize> = s.saved.iter().map(|s| s.pos).collect();
+        let pos = if reuse { resume_point(&saved, common, toks.len()) } else { 0 };
+        match saved.iter().position(|&p| pos > 0 && p == pos) {
+            Some(i) => self.copy_state(slot, i, true)?,
+            None => self.reset(slot)?,
+        }
+        self.slots[slot].cut(pos);
+        let stops = if reuse { save_points(pos, common, toks.len()) } else { Vec::new() };
+        let mut from = pos;
+        for to in stops.into_iter().chain([toks.len()]) {
+            let mut at = from;
+            // the cuts are timed for a prompt that starts at position 0; deeper ones change the speed only
+            for end in self.core.prefill_ends(to - from, None) {
+                self.forward(slot, &toks[at..from + end], at, from + end == toks.len(), None)?;
+                at = from + end;
+            }
+            let held = &mut self.slots[slot].held;
+            held.extend_from_slice(&toks[held.len()..to]);
+            if to < toks.len() { self.save(slot, to)?; }
+            from = to;
+        }
+        Ok(pos)
+    }
+
+    /// Keep the slot's live states as those after `pos` tokens, if save_over finds them a place.
+    fn save(&mut self, slot: usize, pos: usize) -> R {
+        let saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();
+        let Some(i) = save_over(&saved, pos) else { return Ok(()) };
+        self.slots[slot].saved[i].pos = 0; // empty while it is written: a failed copy leaves no half of a state
+        self.copy_state(slot, i, false)?;
+        self.slots[slot].saved[i].pos = pos;
+        Ok(())
+    }
+
+    /// Copy the slot's live DeltaNet and conv states into saved state `i`, or with `restore` out of it.
+    fn copy_state(&mut self, slot: usize, i: usize, restore: bool) -> R {
+        let gpu = &self.core.gpu;
+        let Slot { st, saved, .. } = &mut self.slots[slot];
+        let live = st.iter_mut().filter_map(|l| if let LState::Lin { conv, s } = l { Some((conv, s)) } else { None });
+        for ((conv, s), (sc, ss)) in live.zip(&mut saved[i].st) {
+            if restore {
+                gpu.copy_verified("saved conv state", sc, conv)?;
+                gpu.copy_verified("saved recurrent state", ss, s)?;
+            } else {
+                gpu.copy_verified("conv state", conv, sc)?;
+                gpu.copy_verified("recurrent state", s, ss)?;
+            }
         }
         Ok(())
     }
@@ -955,8 +1075,8 @@ impl Engine {
         let sizes: Vec<usize> = (1..=cap / CHUNK_STEP).map(|i| i * CHUNK_STEP).collect();
         let probe: Vec<u32> = (0..cap as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         let logits = |e: &mut Self, ends: &[usize]| -> R<Vec<u32>> {
-            e.reset()?;
-            e.prefill_calls(&probe, ends)?;
+            e.reset(0)?;
+            e.prefill_calls(0, &probe, ends)?;
             Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
         };
         // one prompt, cut as n | cap - n and as one call, runs every size
@@ -973,20 +1093,20 @@ impl Engine {
         let mut times: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
         for rep in 0..=TUNE_REPS {
             for (i, &n) in sizes.iter().enumerate().filter(|(_, n)| rep <= 3 || **n <= TMAX) {
-                self.reset()?;
+                self.reset(0)?;
                 s.synchronize()?;
                 let a = Instant::now();
-                self.forward(&probe[..n], 0, false, None)?;
+                self.forward(0, &probe[..n], 0, false, None)?;
                 s.synchronize()?;
                 if rep > 0 { times[i].push(a.elapsed().as_secs_f64() * 1e3); }
             }
         }
-        self.reset()?;
+        self.reset(0)?;
         // attention kernel alone: [no context, CHUNK_DEEP tokens of it], on a scratch KV cache. It holds copies of the probe's own keys and values:
         // at its power limit a card clocks by what the numbers draw, and zeros draw less (F44).
         let c = &self.core;
         let mut attn: Vec<[Vec<f64>; 2]> = vec![[Vec::new(), Vec::new()]; sizes.len()];
-        let kv = self.st.iter().find_map(|l| if let LState::Attn { k, v } = l { Some((k, v)) } else { None });
+        let kv = self.slots[0].st.iter().find_map(|l| if let LState::Attn { k, v } = l { Some((k, v)) } else { None });
         if let (true, Some((k, v))) = (c.use_fa, kv) {
             let keys = CHUNK_DEEP + cap;
             let (mut kc, mut vc) = (s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?, s.alloc_zeros::<u16>(c.cfg.kv_heads * keys * D_HEAD)?);
@@ -1205,41 +1325,44 @@ impl Engine {
 
     /// Run `toks` at positions pos0.. through the model. With `logits`, computes last-token logits + greedy argmax.
     /// `cap` receives the hidden state (bf16 bits) after every layer, for verification.
-    pub fn forward(&mut self, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<u16>>>) -> R {
+    pub fn forward(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<u16>>>) -> R {
         if toks.is_empty() || toks.len() > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
             return Err(format!("forward: t={} pos0={pos0} out of range (tmax {}, max_ctx {})", toks.len(), self.core.tmax, self.core.max_ctx).into());
         }
         let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
-        self.forward_launches(toks, pos0, logits, cap)
+        self.slots[slot].cut(pos0);
+        self.forward_launches(slot, toks, pos0, logits, cap)
     }
 
     /// One decode token (greedy, with logits). Replays a CUDA graph of the token's launches when it can, else runs `forward`.
-    pub fn forward_decode(&mut self, tok: u32, pos: usize) -> R {
-        if !self.use_graph || !self.core.graph_ok() || pos + 1 > self.core.max_ctx { return self.forward(&[tok], pos, true, None); }
+    pub fn forward_decode(&mut self, slot: usize, tok: u32, pos: usize) -> R {
+        if !self.use_graph || !self.core.graph_ok() || pos + 1 > self.core.max_ctx { return self.forward(slot, &[tok], pos, true, None); }
+        self.slots[slot].cut(pos);
         let ctx = pos + 1;
         let long = ctx > DEC_SPLIT_KEYS;
         self.core.gpu.ids_upload_verified(&[tok as i32], &mut self.b.tok)?;
-        if self.graphs[long as usize].is_none() {
+        if self.slots[slot].graphs[long as usize].is_none() {
             let (stream, k) = (self.core.gpu.stream.clone(), &self.core.k);
             let kernels = Kernels { rope: k.rope.cu_function(), kv_store: k.kv_store.cu_function(), attn: k.attn.cu_function(), dec_part: k.attn_dec_part.cu_function(), dec_merge: k.attn_dec_merge.cu_function() };
             let al = self.core.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
             let g = DecodeGraph::capture(&stream, &kernels, al, long, || {
                 let before = self.core.prof.launches.get();
-                self.forward_launches(&[tok], pos, true, None)?;
+                self.forward_launches(slot, &[tok], pos, true, None)?;
                 Ok(self.core.prof.launches.get() - before)
             })?;
-            self.graphs[long as usize] = Some(g);
+            self.slots[slot].graphs[long as usize] = Some(g);
         }
-        let g = self.graphs[long as usize].as_mut().unwrap();
+        let g = self.slots[slot].graphs[long as usize].as_mut().unwrap();
         self.core.prof.launches.set(self.core.prof.launches.get() + g.launches);
         g.run(pos, ctx, if long { dec_splits(ctx) } else { 0 })
     }
 
     /// The launches of `forward`, with the token ids already on the GPU and `toks.len()` already range-checked.
-    fn forward_launches(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>) -> R {
+    fn forward_launches(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>) -> R {
         let t = toks.len();
-        let Engine { core: c, b, st, .. } = self;
+        let Engine { core: c, b, slots, .. } = self;
+        let st = &mut slots[slot].st;
         let hd = c.cfg.hidden;
         {
             let (d, ) = (hd as i32, );

@@ -47,10 +47,15 @@ fn think_flag(a: &[String]) -> R<Option<bool>> {
     }
 }
 
+/// The slot of the one conversation a command holds.
+const SLOT: usize = 0;
+
 type ProfMap = std::collections::BTreeMap<&'static str, gpu::Agg>;
 
 struct Run {
     out: Vec<u32>,
+    /// prompt tokens taken from the slot instead of read
+    reused: usize,
     prefill_ms: f64,
     /// host time to enqueue the prefill (launch cost) and time then blocked waiting for the GPU
     prefill_enq_ms: f64,
@@ -70,15 +75,16 @@ fn more(wanted: bool, tok: u32, stops: &[u32], made: usize, n: usize, pos: usize
     wanted && !stops.contains(&tok) && made < n && pos < max_ctx
 }
 
-/// Greedy generation: prefill the prompt (chunked), then decode one token at a time. Wall-clock timed per phase.
+/// Greedy generation: prefill the prompt (chunked), then decode one token at a time. Wall-clock timed per phase. With `session` the prefill takes what it can
+/// from the slot's earlier prompts (Engine::prefill_session); without it the whole prompt is read from a zero state.
 /// Ends at a token in `stops`, after `n` tokens, at the end of the context, or when `on_tok` returns false.
-fn run(e: &mut Engine, prompt: &[u32], n: usize, stops: &[u32], mut on_tok: impl FnMut(u32) -> bool) -> R<Run> {
-    e.reset()?;
+fn run(e: &mut Engine, slot: usize, session: bool, prompt: &[u32], n: usize, stops: &[u32], mut on_tok: impl FnMut(u32) -> bool) -> R<Run> {
+    if !session { e.reset(slot)?; }
     let l0 = e.core.prof.launches.get();
     let t0 = Instant::now();
     let ev = |e: &Engine| e.core.gpu.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
     let span0 = ev(e)?;
-    e.prefill(prompt, None)?;
+    let reused = if session { e.prefill_session(slot, prompt)? } else { e.prefill(slot, prompt, None)?; 0 };
     let mut pos = prompt.len();
     let span1 = ev(e)?;
     let prefill_enq_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -93,7 +99,7 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stops: &[u32], mut on_tok: impl
     while more(wanted, tok, stops, out.len(), n, pos, e.core.max_ctx) {
         let t = Instant::now();
         let (s0, ) = (ev(e)?, );
-        e.forward_decode(tok, pos)?;
+        e.forward_decode(slot, tok, pos)?;
         let s1 = ev(e)?;
         decode_enq_ms.push(t.elapsed().as_secs_f64() * 1e3);
         pos += 1;
@@ -105,7 +111,7 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stops: &[u32], mut on_tok: impl
     }
     let l2 = e.core.prof.launches.get();
     let prof_decode = if e.core.prof.on.get() { Some(e.take_prof()?) } else { None };
-    Ok(Run { out, prefill_ms, prefill_enq_ms, prefill_span_ms, decode_ms, decode_enq_ms, decode_span_ms, prof_prefill, prof_decode, prefill_launches: l1 - l0, decode_launches: l2 - l1 })
+    Ok(Run { out, reused, prefill_ms, prefill_enq_ms, prefill_span_ms, decode_ms, decode_enq_ms, decode_span_ms, prof_prefill, prof_decode, prefill_launches: l1 - l0, decode_launches: l2 - l1 })
 }
 
 fn read_f32(path: &str) -> R<Vec<f32>> {
@@ -139,13 +145,13 @@ fn verify(a: &[String]) -> R {
     let t = ids.len();
     let mut e = Engine::load(&dir, Some(t + 64), chunk_pin(a)?)?;
     let hd = e.core.cfg.hidden;
-    e.reset()?;
+    e.reset(SLOT)?;
     let mut cap = Vec::new();
     if t <= e.core.tmax {
-        e.forward(&ids, 0, true, Some(&mut cap))?;
+        e.forward(SLOT, &ids, 0, true, Some(&mut cap))?;
     } else {
         // longer than one chunk: exercises chunk boundaries; no per-layer capture
-        e.prefill(&ids, None)?;
+        e.prefill(SLOT, &ids, None)?;
     }
     let mut layers = Vec::new();
     println!("{:<6} {:>14} {:>14} {:>14}", "layer", "ours_vs_fp32", "hfbf16_vs_fp32", "ours_vs_hfbf16");
@@ -169,7 +175,7 @@ fn verify(a: &[String]) -> R {
     });
     println!("logits: {lj}");
     let eos = [e.core.cfg.eos];
-    let g = run(&mut e, &ids, 32, &eos, |_| true)?;
+    let g = run(&mut e, SLOT, false, &ids, 32, &eos, |_| true)?;
     let gref = |n: &str| -> R<Vec<u32>> { Ok(serde_json::from_slice(&std::fs::read(format!("{refd}/{n}/greedy.json"))?)?) };
     let (g32, gbf) = (gref("fp32")?, gref("bf16")?);
     let common = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
@@ -186,7 +192,8 @@ fn verify(a: &[String]) -> R {
 
 /// The one-line speed summary of a run.
 fn stats(prompt: usize, r: &Run, ctx: usize) -> String {
-    format!("prompt {} tok | prefill {:.1} ms ({:.0} tok/s) | decode {} tok, {:.2} ms/tok ({:.1} tok/s) | context {} tok", prompt, r.prefill_ms, prompt as f64 / r.prefill_ms * 1e3, r.decode_ms.len(), r.decode_ms.iter().sum::<f64>() / r.decode_ms.len().max(1) as f64, 1e3 * r.decode_ms.len() as f64 / r.decode_ms.iter().sum::<f64>().max(1e-9), ctx)
+    let reused = if r.reused > 0 { format!(", {} reused", r.reused) } else { String::new() };
+    format!("prompt {} tok{reused} | prefill {:.1} ms ({:.0} tok/s) | decode {} tok, {:.2} ms/tok ({:.1} tok/s) | context {} tok", prompt, r.prefill_ms, (prompt - r.reused) as f64 / r.prefill_ms * 1e3, r.decode_ms.len(), r.decode_ms.iter().sum::<f64>() / r.decode_ms.len().max(1) as f64, 1e3 * r.decode_ms.len() as f64 / r.decode_ms.iter().sum::<f64>().max(1e-9), ctx)
 }
 
 fn generate(a: &[String]) -> R {
@@ -211,7 +218,7 @@ fn generate(a: &[String]) -> R {
     let mut printed = String::new();
     let tk2 = &tk;
     let eos = [e.core.cfg.eos];
-    let r = run(&mut e, &ids, n, &eos, |t| {
+    let r = run(&mut e, SLOT, false, &ids, n, &eos, |t| {
         all.push(t);
         if let Ok(s) = tk2.decode(&all[ids.len()..]) {
             if !s.ends_with('\u{FFFD}') && s.len() >= printed.len() {
@@ -247,7 +254,7 @@ fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str)
     conv.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
     conv.messages.push(chat::message("user", text));
     let ids = tk.encode(&conv.prompt(&model)?)?;
-    let r = turn(&mut e, tk, &mut conv, &ids, n)?;
+    let r = turn(&mut e, tk, &mut conv, false, &ids, n)?;
     eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
     profile_table(a, &mut e)
 }
@@ -300,7 +307,7 @@ fn chat_cmd(a: &[String]) -> R {
                     eprintln!("context full: {} tokens, room for {}; use /clear", ids.len(), e.core.max_ctx);
                     continue;
                 }
-                let r = turn(&mut e, &tk, &mut conv, &ids, n)?;
+                let r = turn(&mut e, &tk, &mut conv, true, &ids, n)?;
                 eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
             }
         }
@@ -308,7 +315,7 @@ fn chat_cmd(a: &[String]) -> R {
 }
 
 /// One assistant turn on the terminal.
-fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, ids: &[u32], n: usize) -> R<Run> {
+fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, session: bool, ids: &[u32], n: usize) -> R<Run> {
     let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
     conv.begin();
     let mut thinking = false; // an unfinished line of thinking is on stderr
@@ -324,7 +331,7 @@ fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, ids: &[u32
         }
     };
     let stops = conv.stops.clone();
-    let r = run(e, ids, n, &stops, |t| {
+    let r = run(e, SLOT, session, ids, n, &stops, |t| {
         if let Some(piece) = conv.push(t, &decode) { show(piece); }
         true
     })?;
@@ -403,10 +410,12 @@ fn answer(e: &mut Engine, tk: &tok::Tok, model: &Result<chat::Model, String>, re
     let stops = conv.as_ref().map_or_else(|| vec![e.core.cfg.eos], |c| c.stops.clone());
     let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
     if let Some(c) = &mut conv { c.begin(); }
-    let r = run(e, &ids, n, &stops, |t| {
+    // requests that start alike share what was read for the one before: the bits are those of reading each in full
+    let r = run(e, SLOT, true, &ids, n, &stops, |t| {
         if let Some(c) = &mut conv { c.push(t, &decode); }
         true
     })?;
+    if r.reused > 0 { eprintln!("{} of {} prompt tokens reused", r.reused, ids.len()); }
     let stopped = r.out.last().is_some_and(|t| stops.contains(t));
     let mut row = json!({"tokens": r.out, "prompt_tokens": ids.len(), "finish": if stopped { "stop" } else { "length" }});
     match conv {
@@ -437,10 +446,10 @@ fn bench(a: &[String]) -> R {
     info.peak_bw_gbs = info.peak_bw_gbs.max(e.core.read_gbs);
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
     let warm = p.min(2 * e.core.tmax);
-    run(&mut e, &prompt[..warm], 8, &[], |_| true)?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
+    run(&mut e, SLOT, false, &prompt[..warm], 8, &[], |_| true)?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
     let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
-        let r = run(&mut e, &prompt, n, &[], |_| true)?;
+        let r = run(&mut e, SLOT, false, &prompt, n, &[], |_| true)?;
         pre.push(r.prefill_ms);
         pre_enq.push(r.prefill_enq_ms);
         pre_span.push(r.prefill_span_ms);
@@ -452,7 +461,7 @@ fn bench(a: &[String]) -> R {
     let vram_peak = e.core.gpu.vram_used()? >> 20;
     // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
     e.core.prof.on.set(true);
-    let pr = run(&mut e, &prompt, n, &[], |_| true)?;
+    let pr = run(&mut e, SLOT, false, &prompt, n, &[], |_| true)?;
     e.core.prof.on.set(false);
     let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), &info);
     let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), &info);
@@ -558,24 +567,24 @@ fn census(a: &[String]) -> R {
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
     let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
     let mut e = Engine::load(&dir, Some(p + nd + 8), chunk_pin(a)?)?;
-    run(&mut e, &prompt, 4, &[], |_| true)?; // warm-up outside the profiled region
-    e.reset()?;
+    run(&mut e, SLOT, false, &prompt, 4, &[], |_| true)?; // warm-up outside the profiled region
+    e.reset(SLOT)?;
     if phase == "prefill" {
         e.core.gpu.stream.synchronize()?;
         cudarc::driver::profiler_start()?;
         let t = Instant::now();
-        e.prefill(&prompt, None)?;
+        e.prefill(SLOT, &prompt, None)?;
         let tok = e.read_token()?;
         let ms = t.elapsed().as_secs_f64() * 1e3;
         cudarc::driver::profiler_stop()?;
         println!("census prefill: {p} tokens, {ms:.2} ms wall under the profiler, first token {tok}, {} launches", e.core.prof.launches.get());
     } else {
-        e.prefill(&prompt, None)?;
+        e.prefill(SLOT, &prompt, None)?;
         let mut tok = e.read_token()?;
         let mut pos = p;
         cudarc::driver::profiler_start()?;
         for _ in 0..nd {
-            e.forward(&[tok], pos, true, None)?;
+            e.forward(SLOT, &[tok], pos, true, None)?;
             pos += 1;
             tok = e.read_token()?;
         }
@@ -639,6 +648,7 @@ fn main() -> R {
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),
         Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),
         Some("chunk-test") => selftest::chunk_test(&PathBuf::from(&a[1])),
+        Some("cache-test") => selftest::cache_test(&PathBuf::from(&a[1])),
         _ => probe(),
     }
 }

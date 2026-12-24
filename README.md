@@ -51,13 +51,15 @@ Chat (Qwen3.5 0.8B, 2B and 4B; a model with another chat template is refused):
 - A file of requests: `ferrix batch <model> --input in.jsonl --output out.jsonl [-n 64]`, each line `{"custom_id", "prompt" or "messages", "max_tokens", "tools", "enable_thinking"}`.
 - The prompt a chat request becomes, with its token ids and no GPU: `ferrix render <model> cases.jsonl`, each line `{"messages", "tools", "enable_thinking"}`.
 
+`chat` and `batch` do not read again what the request before already covered: a turn reads the new text plus at most a few hundred tokens of the old, and requests that share a long start (a system prompt) resume at its end from the third one on. The bits are those of reading everything. For this Ferrix keeps four copies of its recurrent state on the GPU (75 MiB on the 0.8B and 2B, 197 MiB on the 4B), taken from the context.
+
 Answers go to stdout, thinking to stderr. Without `--think` or `--no-think` the model's template decides (0.8B and 2B: no thinking; 4B: thinking). As with Hugging Face, a marker such as `<|im_end|>` typed inside a message becomes that special token.
 
 The context is the model's full length (262,144 tokens) when it fits in the card's free memory, and the longest that fits otherwise; `--ctx N` allocates less. `--prompt-file F` reads the prompt from a file, for prompts too long for a command line.
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
 
-Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `kernel-info`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
+Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `kernel-info`, `cache-test <model>`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
 ## Which GPUs work
 

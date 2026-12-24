@@ -5,7 +5,7 @@ use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
 use crate::more;
-use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
+use crate::model::{resume_point, save_over, save_points, SAVED_STATES, call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
@@ -357,4 +357,53 @@ fn gpu_gemm_variants_are_bit_identical() {
 #[ignore = "needs a CUDA card"]
 fn gpu_gemv_variants_are_bit_identical() {
     crate::selftest::gemv_var_test(2).unwrap();
+}
+
+/// What a slot does with one prompt after another, positions only; returns where it resumed.
+fn session(saved: &mut [usize; SAVED_STATES], common: usize, len: usize) -> usize {
+    let pos = resume_point(saved, common, len);
+    for s in saved.iter_mut() { if *s > pos { *s = 0; } }
+    for at in save_points(pos, common, len) {
+        assert!(at % CHUNK_STEP == 0 && at > pos && at + CHUNK_STEP <= len, "save at {at}, read from {pos} of {len}");
+        if let Some(i) = save_over(saved, at) { saved[i] = at; }
+    }
+    pos
+}
+
+#[test]
+fn saved_states_keep_a_shared_start_and_the_newest_turn() {
+    let (mut saved, shared) = ([0; SAVED_STATES], 5000);
+    assert_eq!(session(&mut saved, 0, shared + 300), 0);
+    // the second agent reads everything: only now is it known where the shared start ends
+    assert_eq!(session(&mut saved, shared, shared + 500), 0);
+    assert_eq!(session(&mut saved, shared, shared + 40), 4928);
+    // one agent goes on for many turns: each resumes near the end of the turn before, and the shared start stays
+    let mut len = shared + 40;
+    for turn in 0..50 {
+        let next = len + 100 + turn * 13 % 300;
+        let pos = session(&mut saved, len - 4, next);
+        assert!(len - pos < 2 * CHUNK_STEP, "turn {turn}: resumed at {pos} after {len} tokens");
+        len = next;
+    }
+    assert_eq!(session(&mut saved, shared, shared + 100), 4928);
+    // a prompt that shares nothing starts again, and nothing of the old one is left
+    assert_eq!(session(&mut saved, 3, 700), 0);
+    assert_eq!(saved.iter().filter(|&&p| p > 0).collect::<Vec<_>>(), [&576]);
+}
+
+#[test]
+fn saved_state_choice() {
+    assert_eq!(resume_point(&[128, 0, 512, 320], 511, 1000), 320);
+    assert_eq!(resume_point(&[128, 0, 512, 320], 600, 575), 320); // 512 would leave 63 tokens
+    assert_eq!(resume_point(&[128, 0, 512, 320], 100, 1000), 0);
+    assert_eq!(save_points(0, 0, 127), Vec::<usize>::new());
+    assert_eq!(save_points(0, 0, 128), [64]);
+    assert_eq!(save_points(0, 1000, 2000), [896, 1920]);
+    assert_eq!(save_points(1920, 2000, 2000), Vec::<usize>::new());
+    assert_eq!(save_over(&[64, 0, 0, 0], 64), None);
+    assert_eq!(save_over(&[64, 0, 0, 0], 128), Some(1));
+    // full: the closest after the one below goes, never the furthest
+    assert_eq!(save_over(&[1920, 2240, 2304, 2900], 3200), Some(2));
+    assert_eq!(save_over(&[1920, 2240, 2600, 2900], 2944), Some(3));
+    assert_eq!(save_over(&[1920, 2240, 2600, 2900], 1984), None);
 }
