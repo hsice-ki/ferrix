@@ -3,7 +3,7 @@
 An LLM inference engine written in Rust and CUDA, with no Python in the engine. NVIDIA GPUs only, CUDA 12.x.
 Ferrix measures your GPU when a model loads and picks its kernel variants (GEMM tiles, DeltaNet scan slicing, decode GEMV) from those measurements instead of from hard-coded values for one card.
 
-Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
+Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. The 2B also runs from a Q4_K_M GGUF file; its weights are unpacked to fp16 at load, so for now it takes the memory and has the speed of the bf16 model. Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
 
 ## Speed
 
@@ -35,13 +35,14 @@ The first launch of a model on a card times the kernels (45 s for the 0.8B and 7
 - CUDA toolkit 12.x (tested with 12.9). CUDA 13 is not supported because it drops Pascal.
 - A host compiler that nvcc accepts: `g++-12`, `g++-13` or `g++-14`.
 - Rust (edition 2024) and cargo.
-- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`).
+- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a Qwen3.5 2B Q4_K_M `.gguf` file, which needs no other file.
 
 ## How to run
 
 ```
 cargo build --release
 cargo run --release -- generate /path/to/Qwen3.5-0.8B --prompt "The capital of France is" -n 32
+cargo run --release -- generate /path/to/Qwen3.5-2B-Q4_K_M.gguf --prompt "The capital of France is" -n 32
 ```
 
 The context is the model's full length (262,144 tokens) when it fits in the card's free memory, and the longest that fits otherwise; `--ctx N` allocates less. `--prompt-file F` reads the prompt from a file, for prompts too long for a command line.
