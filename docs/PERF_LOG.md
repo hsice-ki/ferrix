@@ -714,3 +714,26 @@ Output bits do not change.
 **Verdict.** Keep. Prefill is faster than before by up to 5.4%, and nowhere slower beyond the noise. Decode does not change.
 
 **Not run.** Any card with more than 28 SMs. The 4B on the RTX 3050 (its weights do not fit) and past 65,536 tokens on the RTX 3060 (its context there is 103,134 tokens). New llama.cpp runs: the README ratios use the stored rows of its last run.
+
+## 2026-12-24 Qwen3.5 2B Q4_K_M: kernels that read the quantized weights
+
+The file is Unsloth's `Qwen3.5-2B-Q4_K_M.gguf`. "Unpacked to fp16" is the first version of the GGUF loader, which made fp16 weights at load (prefill measured again with the new `add_rmsnorm_f32`). The last column of each card reads the Q4_K, Q5_K and Q6_K weights in the kernels; its difference to llama.cpp is in brackets. Ferrix's numbers are the mean of two runs. llama.cpp runs the same file with flash attention, and its numbers are the best of all its runs at ubatch 512 and 2,048. At 64 tokens that is the median of 40 samples, because its first sample is slow and pulls down the mean of five.
+
+| tok/s | llama.cpp, RTX 3060 | unpacked to fp16 | quantized kernels | llama.cpp, RTX 3050 | unpacked to fp16 | quantized kernels |
+|---|---|---|---|---|---|---|
+| Prefill, 64 tokens | 4,650 | 4,429 | 4,932 (+6%) | 3,741 | 3,203 | 3,798 (+2%) |
+| Prefill, 512 tokens | 6,992 | 8,283 | 7,672 (+10%) | 5,181 | 6,309 | 5,603 (+8%) |
+| Prefill, 4,096 tokens | 7,830 | 8,997 | 8,410 (+7%) | 5,799 | 6,551 | 6,349 (+9%) |
+| Decode | 193.8 | 83.0 | 210.6 (+9%) | 133.5 | 53.0 | 142.1 (+6%) |
+
+**Memory.** 1,758 MiB on the RTX 3050 and 1,780 on the RTX 3060 in the 64- and 512-token rows, against 4,126 and 4,148 for the bf16 model. The full context of 262,144 tokens still works on both cards: a planted fact is found in prompts of 30,000, 120,000 and 240,000 tokens.
+
+**Decode.** A matrix is stored in planes (nibbles, high bits, scales), so that a warp reads 2,048 weights of a row with a few wide loads. The rows of a matrix are split evenly over the blocks, matrices with the same input share a launch, and the output layer runs at 337 of 342 GB/s (RTX 3060). `add_rmsnorm_f32` loads everything first (F46), which is worth 3 to 4% here, and 1.4% (RTX 3060) and 0.6% (RTX 3050) for the bf16 2B.
+
+**Prefill.** The tiles unpack the next weight tile while they multiply the current one (F47). qkv, z and ab share a launch, and so do q, k and v. That saves 0.7 ms of a 64-token call (4 to 5%), 0.4 to 0.8 ms at 512 tokens and about 1 ms at 4,096 (0.2%). Against the fp16 weights a 64-token call is 11% (RTX 3060) and 19% (RTX 3050) faster, because it waits for memory. Prompts of 512 tokens are 7% and 11% slower and those of 4,096 are 7% and 3% slower: there the unpacking costs more than the smaller reads save. That is the price of not keeping 2.6 GiB of fp16 weights.
+
+**Same output.** Quantized prefill gives the logits and tokens of the fp16 path bit for bit: on random weights for every tile, and on the nine prompts of the real file. The mean logit error against the exact result of the file is 0.00166 (llama.cpp: 0.025), and the first token is right on nine of nine prompts (llama.cpp: eight). The bf16 models keep their output: the hashes of the 2B and 4B prompt sets and of the 0.8B suite did not change.
+
+**First launch.** Tuning takes 38 s on the RTX 3060 and 51 s on the RTX 3050; later launches load in 2 s.
+
+**Verdict.** Keep.

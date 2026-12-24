@@ -3,7 +3,7 @@
 An LLM inference engine written in Rust and CUDA, with no Python in the engine. NVIDIA GPUs only, CUDA 12.x.
 Ferrix measures your GPU when a model loads and picks its kernel variants (GEMM tiles, DeltaNet scan slicing, decode GEMV) from those measurements instead of from hard-coded values for one card.
 
-Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. The 2B also runs from a Q4_K_M GGUF file; its weights are unpacked to fp16 at load, so for now it takes the memory and has the speed of the bf16 model. Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
+Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. The 2B also runs from a Q4_K_M GGUF file. The kernels read its quantized weights directly, so it takes 1.7 GiB of GPU memory at a short context where the bf16 model takes 4.0 GiB. Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
 
 ## Speed
 
@@ -26,6 +26,17 @@ Tokens per second at batch 1 with bf16 weights, and in brackets the difference t
 | 4,096 | 186.2 (+28.4%) | 122.3 (+17.3%) | 82.4 (+1.7%) | 52.9 (+1.8%) | 37.6 (-0.5%) |
 | 65,536 | 128.8 (+18.2%) | 83.6 (+11.4%) | 68.8 (+1.5%) | 44.1 (+1.5%) | 30.7 (-0.2%) |
 | 262,016 | 65.1 (+11.0%) | 41.8 (+6.0%) | 45.3 (+2.5%) | 28.9 (llama.cpp does not fit) | does not fit |
+
+The 2B from a Q4_K_M GGUF file (Unsloth's), and in brackets the difference to llama.cpp on the same file:
+
+| | RTX 3060 | RTX 3050 |
+|---|---|---|
+| Prefill, 64 tokens | 4,932 (+6%) | 3,798 (+2%) |
+| Prefill, 512 tokens | 7,672 (+10%) | 5,603 (+8%) |
+| Prefill, 4,096 tokens | 8,410 (+7%) | 6,349 (+9%) |
+| Decode | 210.6 (+9%) | 142.1 (+6%) |
+
+The mean logit error against the exact result of that file is 0.0017 for Ferrix and 0.025 for llama.cpp.
 
 The first launch of a model on a card times the kernels (45 s for the 0.8B and 74 s for the 2B on the RTX 3050; 34 s, 55 s and, for the 4B, 54 s on the RTX 3060); later launches replay the result.
 
