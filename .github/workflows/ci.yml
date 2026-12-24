@@ -20,5 +20,9 @@ jobs:
           persist-credentials: false
       - run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gcc g++
       - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy
+      # Engine, build and run time have no Python (SPEC.md). Nothing before the build may bring one in.
+      - run: "! command -v python3 && ! command -v python"
       - run: . "$HOME/.cargo/env" && cargo build --release --locked && cargo test --release --locked --no-run
+      - run: py=$(find src kernels -name '*.py') && echo "$py" && [ -z "$py" ]
+      - run: libs=$(ldd target/release/ferrix) && echo "$libs" && ! echo "$libs" | grep -i python
       - run: . "$HOME/.cargo/env" && cargo clippy --release --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
