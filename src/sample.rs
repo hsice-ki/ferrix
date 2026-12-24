@@ -25,6 +25,18 @@ pub struct Sampling {
     pub seed: u64,
 }
 
+/// The ranges the sampler honours, for the command line and the server alike. top_p closer to 1 than the kernels' weights resolve
+/// (ferrix.cu, smp_weight) is refused, not rounded.
+pub fn temperature_ok(t: f64) -> bool { t.is_finite() && t >= 0.0 }
+pub fn top_p_ok(p: f64) -> bool { (0.0..=0.999_999_9).contains(&p) || p == 1.0 }
+pub fn min_p_ok(p: f64) -> bool { (0.0..=1.0).contains(&p) }
+pub const TOP_P: &str = "a number from 0 to 0.9999999, or 1 (off)";
+
+/// A seed for a run that was not given one: the clock, mixed so that runs started close together do not share draws.
+pub fn fresh_seed() -> u64 {
+    draw(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64), 0)
+}
+
 impl Sampling {
     /// The settings in a command line. None is greedy (temperature 0, the default). A value that cannot be honoured is an error.
     pub fn parse(a: &[String]) -> Result<Option<Self>, String> {
@@ -33,12 +45,10 @@ impl Sampling {
             let v = a.get(i + 1).map(String::as_str).unwrap_or("");
             v.parse().ok().filter(|x| ok(x)).map(Some).ok_or_else(|| format!("{k} {v:?}: expected {what}"))
         }
-        let unit = |x: &f64| (0.0..=1.0).contains(x);
-        let temperature = get::<f64>(a, "--temperature", "a number from 0", |t| t.is_finite() && *t >= 0.0)?.unwrap_or(0.0);
+        let temperature = get::<f64>(a, "--temperature", "a number from 0", |t| temperature_ok(*t))?.unwrap_or(0.0);
         let top_k = get::<u32>(a, "--top-k", "a whole number from 0 (0 = off)", |_| true)?;
-        // closer to 1 than the kernels' weights resolve (ferrix.cu, smp_weight) is refused, not rounded
-        let top_p = get::<f64>(a, "--top-p", "a number from 0 to 0.9999999, or 1 (off)", |p| unit(p) && (*p <= 0.999_999_9 || *p == 1.0))?;
-        let min_p = get::<f64>(a, "--min-p", "a number from 0 to 1 (0 = off)", unit)?;
+        let top_p = get::<f64>(a, "--top-p", TOP_P, |p| top_p_ok(*p))?;
+        let min_p = get::<f64>(a, "--min-p", "a number from 0 to 1 (0 = off)", |p| min_p_ok(*p))?;
         let seed = get::<u64>(a, "--seed", "a whole number from 0 to 2^64 - 1", |_| true)?;
         if temperature == 0.0 {
             let given = [("--top-k", top_k.is_some()), ("--top-p", top_p.is_some()), ("--min-p", min_p.is_some()), ("--seed", seed.is_some())];
@@ -47,8 +57,7 @@ impl Sampling {
                 None => Ok(None),
             };
         }
-        // without --seed: the clock, mixed so that runs started close together do not share draws
-        let seed = seed.unwrap_or_else(|| draw(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64), 0));
+        let seed = seed.unwrap_or_else(fresh_seed);
         Ok(Some(Self { temperature, top_k: top_k.unwrap_or(0), top_p: top_p.unwrap_or(1.0), min_p: min_p.unwrap_or(0.0), seed }))
     }
 

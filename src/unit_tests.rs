@@ -1,6 +1,10 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
+use crate::batch::{parse, Input, Request};
+use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
+use crate::json::J;
+use crate::more;
 use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
 
@@ -224,6 +228,123 @@ fn a_prompt_never_ends_in_a_short_chunk() {
     }
 }
 
+fn msgs(json: &str) -> Vec<J> {
+    match J::parse(json).unwrap() { J::Arr(a) => a, v => panic!("not a list: {v:?}") }
+}
+
+#[test]
+fn template_writes_qwen35_turns() {
+    let off = Template { thinks_by_default: false };
+    let one = [message("user", "  hi\n\n")];
+    let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
+    assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
+    assert_eq!(Template { thinks_by_default: true }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
+    // an old answer loses its thinking, whether it came as a field or inside the text; an empty system turn is kept
+    for answer in [r#""content":"four","reasoning_content":"2+2""#, r#""content":"<think>\n2+2\n</think>\n\nfour""#] {
+        let h = msgs(&format!(r#"[{{"role":"system","content":""}},{{"role":"user","content":"a"}},{{"role":"assistant",{answer}}},{{"role":"user","content":"b"}}]"#));
+        assert_eq!(off.render(&h, &[], None).unwrap(), "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nfour<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    }
+    for (bad, why) in [("[]", "No messages provided."), (r#"[{"role":"system","content":"s"}]"#, "No user query found in messages."),
+        (r#"[{"role":"user","content":"u"},{"role":"system","content":"s"}]"#, "System message must be at the beginning."),
+        (r#"[{"role":"user","content":"u"},{"role":"robot","content":"s"}]"#, "Unexpected message role.")] {
+        assert_eq!(off.render(&msgs(bad), &[], None).unwrap_err(), why);
+    }
+}
+
+#[test]
+fn template_writes_tools_calls_and_results() {
+    let t = Template { thinks_by_default: false };
+    let tools = msgs(r#"[{"type":"function","function":{"name":"f","parameters":{"z":1,"a":"é"}}}]"#);
+    let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","reasoning_content":"r","tool_calls":[{"function":{"name":"f","arguments":{"z":1.0,"a":true,"l":[1,"x"]}}},{"name":"g","arguments":{}}]},{"role":"tool","content":"one"},{"role":"tool","content":"two"}]"#);
+    let out = t.render(&h, &tools, None).unwrap();
+    assert!(out.starts_with("<|im_start|>system\n# Tools\n\n"));
+    assert!(out.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"z\": 1, \"a\": \"é\"}}}\n</tools>"), "key order is the request's");
+    assert!(out.ends_with("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=f>\n<parameter=z>\n1.0\n</parameter>\n<parameter=a>\nTrue\n</parameter>\n<parameter=l>\n[1, \"x\"]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{out}");
+}
+
+#[test]
+fn json_prints_as_python_does() {
+    let v = J::parse(r#"{"b":[1, -0, 1.50, 1e-5, 0.0001, 1e16, 1.0e2, -0.0, 12345678901234567890123],"a":"\u00e9\u001f\n\"","b2":null}"#).unwrap();
+    let mut s = String::new();
+    v.dump(&mut s);
+    assert_eq!(s, r#"{"b": [1, 0, 1.5, 1e-05, 0.0001, 1e+16, 100.0, -0.0, 12345678901234567890123], "a": "é\u001f\n\"", "b2": null}"#);
+    assert!(J::parse("{\"a\":1,}").is_err());
+}
+
+#[test]
+fn an_unknown_template_is_refused() {
+    let dir = std::env::temp_dir().join(format!("ferrix-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("chat_template.jinja"), "{{ messages }}").unwrap();
+    let e = Template::load(&dir).unwrap_err();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(e.contains("chat is refused"), "{e}");
+}
+
+#[test]
+fn decoding_stops_on_any_stop_id_or_limit() {
+    let stops = [7, 9];
+    assert!(more(true, 1, &stops, 1, 8, 1, 8));
+    assert!(more(true, 7, &[], 1, 8, 1, 8), "no stop ids: go on");
+    assert!(!more(true, 7, &stops, 1, 8, 1, 8) && !more(true, 9, &stops, 1, 8, 1, 8));
+    assert!(!more(false, 1, &stops, 1, 8, 1, 8), "the caller has left");
+    assert!(!more(true, 1, &stops, 8, 8, 1, 8) && !more(true, 1, &stops, 1, 8, 8, 8));
+}
+
+/// Ids below 256 are bytes, so a character can arrive over several tokens; 500 ends the turn, 501 and 502 are the think tags.
+fn bytes(ids: &[u32]) -> String {
+    String::from_utf8_lossy(&ids.iter().filter(|&&i| i < 256).map(|&i| i as u8).collect::<Vec<_>>()).into_owned()
+}
+
+/// (thinking, answer) of a reply made of these pieces; `<` and `>` stand for the think tags and `.` for the end of the turn.
+/// Also checks that the pieces handed out add up to the two texts.
+fn split(thinking: bool, reply: &str) -> (String, String) {
+    let model = Model::new(Template { thinks_by_default: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), 499).unwrap();
+    let mut c = Conversation::new(&model, Some(thinking));
+    c.begin();
+    let mut out = [String::new(), String::new()];
+    let mut add = |(p, s): (Part, String)| out[(p == Part::Answer) as usize] += &s;
+    for id in reply.bytes().map(|b| match b { b'<' => 501, b'>' => 502, b'.' => 500, b => b as u32 }) {
+        if let Some(piece) = c.push(id, &bytes) { add(piece); }
+    }
+    c.end(&bytes).into_iter().for_each(&mut add);
+    let (t, a) = c.reply();
+    assert_eq!([t, a], [out[0].as_str(), out[1].as_str()], "{reply}");
+    assert_eq!(c.messages[0].get("reasoning_content").and_then(J::str), Some(t));
+    (t.into(), a.into())
+}
+
+#[test]
+fn a_reply_splits_into_thinking_and_answer() {
+    let pair = |t: &str, a: &str| (t.to_string(), a.to_string());
+    assert_eq!(split(true, "why\n>\n\nyes."), pair("why", "yes"));
+    assert_eq!(split(true, "<\nwhy\n>\n\nyes"), pair("why", "yes"), "the model wrote the tag itself");
+    assert_eq!(split(false, "<\nwhy\n>\n\nyes"), pair("why", "yes"));
+    assert_eq!(split(false, "\n\nplain\n\ntext\n"), pair("", "plain\n\ntext"));
+    assert_eq!(split(true, "cut off by the lim"), pair("cut off by the lim", ""));
+    assert_eq!(split(true, ">\n\nonly"), pair("", "only"));
+    assert_eq!(split(true, "t>."), pair("t", ""));
+    assert_eq!(split(true, "t>a>b"), pair("t", "ab"), "a second end tag belongs to the answer (the fake decoder writes nothing for it)");
+    assert_eq!(split(true, "né€>né€"), pair("né€", "né€"), "characters split over tokens");
+    let half = Conversation::new(&Model::new(Template { thinks_by_default: true }, |_| Some(0), 1).unwrap(), None);
+    assert!(half.thinking, "no --think: the template decides");
+}
+
+#[test]
+fn a_bad_batch_line_keeps_its_place() {
+    let file = b"{\"custom_id\":\"a\",\"prompt\":\"hi\",\"max_tokens\":3}\n\nnot json\r\n{\"custom_id\":\"c\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":true}\r\n{\"custom_id\":\"a\",\"prompt\":\"again\"}\n{\"custom_id\":\"e\",\"prompt\":\"p\",\"temperature\":1}\n\xff\n";
+    let jobs = parse(file);
+    assert_eq!(jobs.iter().map(|j| j.line).collect::<Vec<_>>(), [1, 3, 4, 5, 6, 7]);
+    assert_eq!(jobs.iter().map(|j| j.request.is_ok()).collect::<Vec<_>>(), [true, false, true, false, false, false]);
+    assert!(matches!(&jobs[0].request, Ok(Request { input: Input::Prompt(p), max_tokens: Some(3) }) if p == "hi"));
+    assert!(matches!(&jobs[2].request, Ok(Request { input: Input::Chat { messages, think: Some(true), .. }, max_tokens: None }) if messages.len() == 1));
+    assert_eq!((jobs[2].id.as_str(), jobs[4].id.as_str()), (Some("c"), Some("e")));
+    for bad in ["[1]", "{}", r#"{"prompt":"p","messages":[]}"#, r#"{"prompt":1}"#, r#"{"prompt":"p","max_tokens":0}"#, r#"{"prompt":"p","tools":[]}"#, r#"{"messages":"x"}"#] {
+        assert!(parse(bad.as_bytes())[0].request.is_err(), "{bad}");
+    }
+}
+
 /// GPU: every tile variant gives the same bits as the plain reference tile at every M bucket.
 #[test]
 #[ignore = "needs a CUDA card"]
@@ -258,4 +379,85 @@ fn draw_is_splitmix64_of_seed_and_position() {
     // the first two outputs of splitmix64 from state 0
     assert_eq!(crate::sample::draw(0, 0), 0xE220_A839_7B1D_CDAF);
     assert_eq!(crate::sample::draw(0, 1), 0x6E78_9E6A_A1B9_65F4);
+}
+
+#[test]
+fn http_requests_are_read_within_limits() {
+    use crate::serve::{read_request, MAX_BODY};
+    let read = |text: &[u8]| read_request(&mut &text[..], std::time::Instant::now() + std::time::Duration::from_secs(5), || {});
+    let r = read(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\ncontent-length: 4\r\n\r\n{\"a\"rest").unwrap().unwrap();
+    assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice()), ("POST", "/v1/completions", &b"{\"a\""[..]));
+    assert!(read(b"GET /v1/models HTTP/1.1\r\n\r\n").unwrap().is_some());
+    assert!(read(b"").unwrap().is_none());
+    let too_long = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1);
+    let big_head = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "y".repeat(20_000));
+    let cases: [(&[u8], u16); 12] = [
+        (b"nonsense\r\n\r\n", 400), (b"GET / HTTP/2\r\n\r\n", 400), (b"GET / HTTP/1.1\r\nbad header\r\n\r\n", 400), (b"GET / HTTP/1.1\r\n", 400),
+        (b"POST / HTTP/1.1\r\n\r\n", 411), (b"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", 400), (b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxx", 400),
+        (b"POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n", 413), (b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 411),
+        (b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort", 400), (too_long.as_bytes(), 413), (big_head.as_bytes(), 431),
+    ];
+    for (text, status) in cases {
+        assert_eq!(read(text).unwrap_err().status, status, "{:?}", String::from_utf8_lossy(&text[..text.len().min(80)]));
+    }
+}
+
+#[test]
+fn stop_strings_are_cut_even_when_split() {
+    let run = |stops: &[&str], pieces: &[&str]| {
+        let mut s = crate::serve::Stops::new(stops.iter().map(|x| x.to_string()).collect());
+        let mut out = String::new();
+        for p in pieces {
+            let (text, hit) = s.push(p);
+            out += &text;
+            if hit { return (out, true); }
+        }
+        (out + &s.flush(), false)
+    };
+    assert_eq!(run(&["END"], &["a END b"]), ("a ".into(), true));
+    assert_eq!(run(&["END"], &["a E", "N", "D b"]), ("a ".into(), true));
+    assert_eq!(run(&["END"], &["a E", "Nx"]), ("a ENx".into(), false));
+    assert_eq!(run(&["END"], &["tail EN"]), ("tail EN".into(), false));
+    assert_eq!(run(&["cd", "bc"], &["abcd"]), ("a".into(), true));
+    assert_eq!(run(&["ü€"], &["xü", "€y"]), ("x".into(), true));
+    assert_eq!(run(&[], &["any", "thing"]), ("anything".into(), false));
+    // nothing that could become the stop string leaves early
+    let mut s = crate::serve::Stops::new(vec!["\n\nUser:".into()]);
+    assert_eq!(s.push("hi\n"), ("hi".into(), false));
+    assert_eq!(s.push("\nUs"), ("".into(), false));
+}
+
+#[test]
+fn request_fields_are_honoured_or_named() {
+    use crate::serve::{params, Input};
+    let p = |chat, body: &str| params(chat, body.as_bytes(), "m");
+    let ok = p(false, r#"{"model":"m","prompt":"hi","max_tokens":5,"temperature":0.5,"top_k":3,"top_p":0.9,"min_p":0.1,"seed":9,"stop":"x","stream":true,"stream_options":{"include_usage":true},"n":1,"logprobs":false}"#).unwrap();
+    let s = ok.sampling.unwrap();
+    assert_eq!((ok.max_tokens, s.temperature, s.top_k, s.top_p, s.min_p, s.seed, ok.stop, ok.stream, ok.usage), (Some(5), 0.5, 3, 0.9, 0.1, 9, vec!["x".to_string()], true, true));
+    assert!(p(false, r#"{"prompt":"hi","temperature":0,"top_p":0.5,"seed":1}"#).unwrap().sampling.is_none(), "temperature 0 is greedy");
+    assert_eq!(p(false, r#"{"prompt":"hi","max_tokens":null}"#).unwrap().sampling.unwrap().temperature, 1.0, "the API default");
+    let chat = p(true, r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a"}]}],"enable_thinking":true,"max_completion_tokens":7}"#).unwrap();
+    assert!(matches!(chat.input, Input::Chat { think: Some(true), .. }) && chat.max_tokens == Some(7));
+    for (chat, body, named) in [
+        (false, r#"{"prompt":"a","model":"other"}"#, "model"), (false, r#"{"prompt":["a","b"]}"#, "prompt"), (false, r#"{}"#, "prompt"),
+        (false, r#"{"prompt":"a","temperature":-1}"#, "temperature"), (false, r#"{"prompt":"a","top_p":2}"#, "top_p"), (false, r#"{"prompt":"a","top_k":-1}"#, "top_k"),
+        (false, r#"{"prompt":"a","min_p":"x"}"#, "min_p"), (false, r#"{"prompt":"a","seed":-1}"#, "seed"), (false, r#"{"prompt":"a","max_tokens":0}"#, "max_tokens"),
+        (false, r#"{"prompt":"a","stop":[""]}"#, "stop"), (false, r#"{"prompt":"a","stop":5}"#, "stop"), (false, r#"{"prompt":"a","n":2}"#, "n"),
+        (false, r#"{"prompt":"a","logit_bias":{}}"#, "logit_bias"), (false, r#"{"prompt":"a","stream_options":{"include_usage":true}}"#, "stream_options"),
+        (false, r#"{"prompt":"a","stream":true,"stream_options":{"other":1}}"#, "stream_options"), (false, r#"{"prompt":"a","messages":[]}"#, "messages"),
+        (true, r#"{"messages":[],"tools":[]}"#, "tools"), (true, r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}"#, "messages"),
+        (true, r#"{"messages":[{"role":"user","content":"a","name":"x"}]}"#, "messages"), (true, r#"{"messages":[1]}"#, "messages"),
+        (true, r#"{"messages":[],"max_tokens":1,"max_completion_tokens":2}"#, "max_completion_tokens"),
+    ] {
+        let r = p(chat, body).unwrap_err();
+        assert_eq!((r.status, r.param.as_deref()), (400, Some(named)), "{body}: {}", r.message);
+    }
+    for body in [&b"{"[..], b"[1]", b"\xff\xfe", "[".repeat(100_000).as_bytes()] {
+        assert_eq!(params(false, body, "m").unwrap_err().status, 400);
+    }
+}
+
+#[test]
+fn events_are_one_line_of_data() {
+    assert_eq!(crate::serve::event(&serde_json::json!({"text": "a\nb\r\n\ndata: x"})), "data: {\"text\":\"a\\nb\\r\\n\\ndata: x\"}\n\n");
 }
