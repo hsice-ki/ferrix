@@ -237,3 +237,10 @@ fn gpu_gemm_variants_are_bit_identical() {
 fn gpu_gemv_variants_are_bit_identical() {
     crate::selftest::gemv_var_test(2).unwrap();
 }
+
+/// GPU: the greedy-token kernel matches a host argmax and reports a NaN or +inf logit.
+#[test]
+#[ignore = "needs a CUDA card"]
+fn gpu_argmax_reports_a_broken_logit() {
+    crate::selftest::argmax_test().unwrap();
+}
