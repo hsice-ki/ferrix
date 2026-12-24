@@ -1,5 +1,6 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
+use crate::batch::{parse, Input, Request};
 use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
@@ -328,6 +329,20 @@ fn a_reply_splits_into_thinking_and_answer() {
     assert_eq!(split(true, "né€>né€"), pair("né€", "né€"), "characters split over tokens");
     let half = Conversation::new(&Model::new(Template { thinks_by_default: true }, |_| Some(0), 1).unwrap(), None);
     assert!(half.thinking, "no --think: the template decides");
+}
+
+#[test]
+fn a_bad_batch_line_keeps_its_place() {
+    let file = b"{\"custom_id\":\"a\",\"prompt\":\"hi\",\"max_tokens\":3}\n\nnot json\r\n{\"custom_id\":\"c\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":true}\r\n{\"custom_id\":\"a\",\"prompt\":\"again\"}\n{\"custom_id\":\"e\",\"prompt\":\"p\",\"temperature\":1}\n\xff\n";
+    let jobs = parse(file);
+    assert_eq!(jobs.iter().map(|j| j.line).collect::<Vec<_>>(), [1, 3, 4, 5, 6, 7]);
+    assert_eq!(jobs.iter().map(|j| j.request.is_ok()).collect::<Vec<_>>(), [true, false, true, false, false, false]);
+    assert!(matches!(&jobs[0].request, Ok(Request { input: Input::Prompt(p), max_tokens: Some(3) }) if p == "hi"));
+    assert!(matches!(&jobs[2].request, Ok(Request { input: Input::Chat { messages, think: Some(true), .. }, max_tokens: None }) if messages.len() == 1));
+    assert_eq!((jobs[2].id.as_str(), jobs[4].id.as_str()), (Some("c"), Some("e")));
+    for bad in ["[1]", "{}", r#"{"prompt":"p","messages":[]}"#, r#"{"prompt":1}"#, r#"{"prompt":"p","max_tokens":0}"#, r#"{"prompt":"p","tools":[]}"#, r#"{"messages":"x"}"#] {
+        assert!(parse(bad.as_bytes())[0].request.is_err(), "{bad}");
+    }
 }
 
 /// GPU: every tile variant gives the same bits as the plain reference tile at every M bucket.

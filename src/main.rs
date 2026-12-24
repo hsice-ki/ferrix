@@ -1,3 +1,4 @@
+mod batch;
 mod chat;
 #[macro_use]
 mod gpu;
@@ -339,16 +340,84 @@ fn render(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let tk = tok::Tok::load(&dir)?;
     let template = chat::Template::load(&dir)?;
-    for line in std::fs::read_to_string(&a[2])?.split('\n').filter(|l| !l.trim().is_empty()) {
-        let case = json::J::parse(line)?;
-        let list = |k: &str| match case.get(k) { Some(json::J::Arr(x)) => x.clone(), _ => Vec::new() };
-        let think = match case.get("enable_thinking") { Some(json::J::Bool(b)) => Some(*b), _ => None };
-        println!("{}", match template.render(&list("messages"), &list("tools"), think) {
+    for job in batch::parse(&std::fs::read(&a[2])?) {
+        let batch::Input::Chat { messages, tools, think } = job.request?.input else { return Err("render takes messages".into()) };
+        println!("{}", match template.render(&messages, &tools, think) {
             Ok(text) => json!({"ids": tk.encode(&text)?, "text": text}),
             Err(error) => json!({"error": error}),
         });
     }
     Ok(())
+}
+
+/// batch <model> --input F --output F: one request per JSONL line, one result per line in the same order, with the model loaded once.
+/// A line that fails gives an error line and the job goes on.
+fn batch_cmd(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let input = opt(a, "--input").ok_or("--input required")?;
+    let output = opt(a, "--output").ok_or("--output required")?;
+    let jobs = batch::parse(&std::fs::read(input)?);
+    if std::fs::canonicalize(output).is_ok_and(|o| std::fs::canonicalize(input).is_ok_and(|i| i == o)) {
+        return Err("--output would overwrite --input".into());
+    }
+    let n = count(a, "-n")?.unwrap_or(64);
+    let think = think_flag(a)?;
+    let tk = tok::Tok::load(&dir)?;
+    let template = chat::Template::load(&dir); // an unknown template fails only the lines that need it
+    let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    let eos = e.core.cfg.eos;
+    let model = template.and_then(|t| chat::Model::new(t, |t| tk.id(t), eos));
+    let mut out = std::fs::File::create(output)?;
+    // requests in, results out by position: a later version can run several at once
+    let total = jobs.len();
+    for (i, job) in jobs.into_iter().enumerate() {
+        let mut row = match job.request.and_then(|r| answer(&mut e, &tk, &model, r, n, think).map_err(|e| e.to_string())) {
+            Ok(row) => row,
+            Err(error) => {
+                eprintln!("line {}: {error}", job.line);
+                json!({"error": error, "line": job.line})
+            }
+        };
+        row["custom_id"] = job.id;
+        writeln!(out, "{row}")?;
+        eprintln!("{}/{total} done", i + 1);
+    }
+    Ok(())
+}
+
+/// The result of one batch request. `n` and `think` are the command line's, used where the line does not say.
+fn answer(e: &mut Engine, tk: &tok::Tok, model: &Result<chat::Model, String>, request: batch::Request, n: usize, think: Option<bool>) -> R<Value> {
+    let n = request.max_tokens.unwrap_or(n);
+    let (text, mut conv) = match request.input {
+        batch::Input::Prompt(p) => (p, None),
+        batch::Input::Chat { messages, tools, think: own } => {
+            let model = model.as_ref().map_err(String::clone)?;
+            let mut conv = chat::Conversation::new(model, own.or(think));
+            (conv.messages, conv.tools) = (messages, tools);
+            (conv.prompt(model)?, Some(conv))
+        }
+    };
+    let ids = tk.encode(&text)?;
+    if ids.is_empty() { return Err("empty prompt".into()); }
+    if ids.len() > e.core.max_ctx { return Err(format!("prompt of {} tokens, context of {}", ids.len(), e.core.max_ctx).into()); }
+    let stops = conv.as_ref().map_or_else(|| vec![e.core.cfg.eos], |c| c.stops.clone());
+    let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
+    if let Some(c) = &mut conv { c.begin(); }
+    let r = run(e, &ids, n, &stops, |t| {
+        if let Some(c) = &mut conv { c.push(t, &decode); }
+        true
+    })?;
+    let stopped = r.out.last().is_some_and(|t| stops.contains(t));
+    let mut row = json!({"tokens": r.out, "prompt_tokens": ids.len(), "finish": if stopped { "stop" } else { "length" }});
+    match conv {
+        Some(mut c) => {
+            c.end(&decode);
+            let (thinking, answer) = c.reply();
+            (row["reasoning"], row["text"]) = (json!(thinking), json!(answer));
+        }
+        None => row["text"] = json!(tk.decode(&r.out[..r.out.len() - stopped as usize])?),
+    }
+    Ok(row)
 }
 
 /// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row.
@@ -560,6 +629,7 @@ fn main() -> R {
         Some("generate") => generate(&a),
         Some("render") => render(&a),
         Some("chat") => chat_cmd(&a),
+        Some("batch") => batch_cmd(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
