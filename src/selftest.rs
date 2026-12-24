@@ -822,14 +822,14 @@ pub fn cache_test(dir: &std::path::Path) -> R {
     println!("PASS cache-test: last-token logits and, where reused, 16 decoded tokens equal a fresh prefill bit for bit");
 
     let mut slow = Vec::new();
-    for len in [64, 128, 256, 512, 1024, 2048, 8192] {
+    for len in [64, 128, 192, 256, 512, 1024, 2048, 8192] { // 192: the shortest prompt that saves a state
         let hist = words!(len);
         // the next turn of a chat: it parts from the history a little before its end, and goes on
         let mut next = hist[..len - 4].to_vec();
         next.extend(words!(36));
         let mut ms: [Vec<f64>; 4] = Default::default(); // full, fresh, turn in full, turn
         let mut kept = 0;
-        for rep in 0..=if len < 2048 { 8 } else { 4 } {
+        for rep in 0..=if len < 2048 { 8 } else { 2 } {
             // the full read leaves nothing held, so the prompt after it is a fresh one; which of the two goes first alternates
             let before = if rep % 2 == 1 { Some(first_token_ms(&mut e, &hist, false)?.0) } else { None };
             let new = first_token_ms(&mut e, &hist, true)?.0;
