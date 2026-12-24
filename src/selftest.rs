@@ -742,6 +742,25 @@ fn read_verified(g: &Gpu, y: &cudarc::driver::CudaSlice<u16>, faults: &mut usize
 pub fn chunk_test(dir: &std::path::Path) -> R {
     let mut e = Engine::load(dir, Some(32_773), Some(TMAX_CAP))?;
     let mut bad = Vec::new();
+    // A call without logits stops the last layer after its K and V (K17). A capture runs every layer in full: both must store the same bytes.
+    let toks: Vec<u32> = (0..8201u32).map(|i| (i * 7919 + 1) % 4096).collect();
+    let mut kv = |full: bool| -> R<(Vec<u16>, u64)> {
+        e.reset()?;
+        e.take_last_kv()?;
+        let (l0, mut pos) = (e.core.prof.launches.get(), 0);
+        for end in [64, 1088, 5184, toks.len()] {
+            let mut cap = Vec::new();
+            e.forward(&toks[pos..end], pos, false, full.then_some(&mut cap))?;
+            pos = end;
+        }
+        let launches = e.core.prof.launches.get() - l0;
+        Ok((e.take_last_kv()?, launches))
+    };
+    let ((skip, skip_launches), (full, full_launches)) = (kv(false)?, kv(true)?);
+    let differ = skip.iter().zip(&full).filter(|(a, b)| a != b).count();
+    let written = skip.iter().filter(|&&x| x != 0).count();
+    println!("last layer K and V after 4 calls: {differ} of {written} non-zero values differ between the skip ({skip_launches} launches) and the full layer ({full_launches})");
+    if differ != 0 || written == 0 || skip_launches >= full_launches { bad.push("last layer K and V with the skip".to_string()); }
     for n in [2048, 2049, 2057, 1000, 8192, 8201, 32_773] {
         let toks: Vec<u32> = (0..n as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         let mut run = |ends: &[usize]| -> R<Vec<u32>> {

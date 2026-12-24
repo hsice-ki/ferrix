@@ -19,7 +19,7 @@ pub const TUNE_BUCKETS: &[usize] = &[16, 32, 48, 64, 96, 128, 160, 192, 224, 256
     1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096];
 /// Version of the tuner's rules: the K order (kpart_allowed, tc_ref_index), which shapes and which prefill calls are timed. Part of the tune-cache
 /// key, so a table tuned under other rules is never replayed.
-const TUNE_RULES: u32 = 6;
+const TUNE_RULES: u32 = 7;
 /// dn_scan slicing buckets (by forward-call length).
 pub const SCAN_BUCKETS: &[usize] = &[64, 128, 256, 512, 1024, 2048, 4096];
 /// Prefill chunks are multiples of this: the DeltaNet chunk blocks then start at the same absolute positions for every way to cut a prompt, so the
@@ -34,7 +34,7 @@ const CHUNK_DEEP: usize = 8192;
 /// Call sizes whose attention time per token grows with depth by at most this factor of the best are timed again for CHUNK_BUSY_MS without a pause.
 const CHUNK_GOOD: f64 = 1.05;
 const CHUNK_BUSY_MS: f64 = 200.0;
-/// What one prefill call of `tokens` tokens costs, measured at load.
+/// What one prefill call of `tokens` tokens without logits costs (every call but a prompt's last), measured at load.
 #[derive(Clone, Debug)]
 pub struct CallRec {
     pub tokens: usize,
@@ -1024,7 +1024,8 @@ impl Engine {
                 attn[i][1][0] += a.elapsed_ms(&b)? as f64 / (2 * runs) as f64;
             }
         }
-        let layers = c.cfg.linear.iter().filter(|x| !**x).count() as f64;
+        // full-attention layers that score keys in a call without logits: not the last layer, which only stores its K and V then
+        let layers = c.cfg.linear[..c.cfg.layers - 1].iter().filter(|x| !**x).count() as f64;
         let calls: Vec<CallRec> = sizes.iter().enumerate().map(|(i, &tokens)| {
             let [near, deep] = &mut attn[i];
             let ms_per_ki = if near.is_empty() { 0.0 } else { layers * (median(deep) - median(near)) / (CHUNK_DEEP / 1024) as f64 };
@@ -1203,7 +1204,20 @@ impl Engine {
 
     pub fn take_prof(&self) -> R<BTreeMap<&'static str, Agg>> { self.core.prof.drain() }
 
-    /// Run `toks` at positions pos0.. through the model. With `logits`, computes last-token logits + greedy argmax.
+    /// The last layer's K, then V, read back and then cleared: chunk-test compares them with and without the skip of forward_launches.
+    pub fn take_last_kv(&mut self) -> R<Vec<u16>> {
+        let Engine { core: c, st, .. } = self;
+        let Some(LState::Attn { k, v }) = st.last_mut() else { return Err("the last layer is not full attention".into()) };
+        c.gpu.stream.synchronize()?;
+        let mut out = c.gpu.read_verified("last layer K", k)?;
+        out.extend(c.gpu.read_verified("last layer V", v)?);
+        c.gpu.stream.memset_zeros(k)?;
+        c.gpu.stream.memset_zeros(v)?;
+        Ok(out)
+    }
+
+    /// Run `toks` at positions pos0.. through the model. With `logits`, computes last-token logits + greedy argmax; without, a full-attention
+    /// last layer only stores its K and V (unless `cap` is set), so only the KV cache and the DeltaNet states hold results.
     /// `cap` receives the hidden state (bf16 bits) after every layer, for verification.
     pub fn forward(&mut self, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<u16>>>) -> R {
         if toks.is_empty() || toks.len() > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
@@ -1283,17 +1297,21 @@ impl Engine {
                 }
                 (Mixer::Attn { q, k, v, o, q_norm, k_norm }, LState::Attn { k: kc, v: vc }) => {
                     let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
-                    c.gemm("attn.q_proj", &b.xn, q, &mut b.qg, t)?;
+                    // Without logits nothing reads the last layer's output (the next call's embed overwrites h): only its K and V are kept.
+                    // A capture wants every layer's output.
+                    let full = logits || cap.is_some() || li + 1 < c.cfg.layers;
+                    if full { c.gemm("attn.q_proj", &b.xn, q, &mut b.qg, t)?; }
                     c.gemm("attn.k_proj", &b.xn, k, &mut b.kp, t)?;
                     c.gemm("attn.v_proj", &b.xn, v, &mut b.vp, t)?;
-                    c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, t * nh, D_HEAD)?;
+                    if full { c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, t * nh, D_HEAD)?; }
                     // k_norm in place: input and output are the same buffer, so go through qg-free scratch `att2`
                     c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, t * kvh, D_HEAD)?;
                     let (p0, rot, mc) = (pos0 as i32, c.cfg.rot_dim as i32, c.max_ctx as i32);
                     let (nhi, kvhi) = (nh as i32, kvh as i32);
-                    c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut b.q, &nhi, &p0, &c.inv_freq, &rot))?;
+                    if full { c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut b.q, &nhi, &p0, &c.inv_freq, &rot))?; }
                     c.prof.timed(&c.gpu, "attn.rope_k", (t * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * kvh, 1), 32, 0; &mut b.att2, &kvhi, &p0, &c.inv_freq, &rot))?;
                     c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &b.att2, &b.vp, &mut *kc, &mut *vc, &p0, &mc, &kvhi))?;
+                    if !full { break; } // the mixer's output, the MLP and the final add would not be read
                     let ctxlen = pos0 + t;
                     // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
                     let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
