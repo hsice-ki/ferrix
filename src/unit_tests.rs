@@ -424,8 +424,9 @@ fn saved_state_choice() {
     assert_eq!(resume_point(&[128, 0, 512, 320], 511, 1000), 320);
     assert_eq!(resume_point(&[128, 0, 512, 320], 600, 575), 320); // 512 would leave 63 tokens
     assert_eq!(resume_point(&[128, 0, 512, 320], 100, 1000), 0);
-    assert_eq!(save_points(0, 0, 127), Vec::<usize>::new());
-    assert_eq!(save_points(0, 0, 128), [64]);
+    assert_eq!(save_points(0, 0, 191), Vec::<usize>::new()); // a state at 64 spares too little to pay for itself
+    assert_eq!(save_points(0, 0, 192), [128]);
+    assert_eq!(save_points(128, 191, 256), [192]);
     assert_eq!(save_points(0, 1000, 2000), [896, 1920]);
     assert_eq!(save_points(1920, 2000, 2000), Vec::<usize>::new());
     assert_eq!(save_over(&[64, 0, 0, 0], 64), None);

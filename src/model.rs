@@ -72,6 +72,9 @@ pub fn plan_calls(len: usize, calls: &[CallRec]) -> Vec<usize> {
 /// so taken from the context. One slot has one KV cache, so the states that stay valid lie along one prompt: the end of a start that many prompts share, a
 /// second such start further on (a group with its own long context), the turn before and the newest turn.
 pub const SAVED_STATES: usize = 4;
+/// No state is saved after fewer tokens. A save costs the copy (0.46 ms on the 0.8B) and the cut in the DeltaNet kernels, and a state at CHUNK_STEP spares
+/// 64 tokens of reading at most: on the RTX 3050 it made a fresh 128-token prompt 1.4 ms (9%) slower (cache-test).
+pub const SAVE_FROM: usize = 2 * CHUNK_STEP;
 /// Where to resume a prompt of `len` tokens whose first `common` tokens are those held: the furthest saved state (positions in `saved`, 0: empty) inside
 /// them that leaves at least CHUNK_STEP tokens to read; 0: from the start. Resuming always pays: it spares a CHUNK_STEP of reading or more, about 3 ms on
 /// the test cards by the call times of the load, and a restore takes well under 1 ms (cache-test prints it).
@@ -80,12 +83,12 @@ pub fn resume_point(saved: &[usize], common: usize, len: usize) -> usize {
 }
 /// Positions, ascending, at which a prefill that reads a prompt of `len` tokens from `pos` on saves the state: near the end of what it shares with the prompt
 /// before it (`common`, at most `len`), where the next prompt may part from it too, and near its own end, where the next turn goes on. Each is a multiple of
-/// CHUNK_STEP with at least CHUNK_STEP of those tokens after it, so every prompt that shares them can resume there. A save adds no prefill call: only the
-/// DeltaNet kernels of the call around it are cut there. So it costs well under the 3 ms of reading that even the closest state, CHUNK_STEP above the one
-/// below it, spares a later prompt.
+/// CHUNK_STEP, at least SAVE_FROM, with at least CHUNK_STEP of those tokens after it, so every prompt that shares them can resume there. A save adds no
+/// prefill call: only the DeltaNet kernels of the call around it are cut there. So it costs about 1 ms, well under the 3 ms of reading that even the closest
+/// state, CHUNK_STEP above the one below it, spares a later prompt.
 pub fn save_points(pos: usize, common: usize, len: usize) -> Vec<usize> {
     let below = |x: usize| x.saturating_sub(CHUNK_STEP) / CHUNK_STEP * CHUNK_STEP;
-    let mut v: Vec<usize> = [below(common), below(len)].into_iter().filter(|&p| p > pos).collect();
+    let mut v: Vec<usize> = [below(common), below(len)].into_iter().filter(|&p| p > pos && p >= SAVE_FROM).collect();
     v.dedup();
     v
 }
