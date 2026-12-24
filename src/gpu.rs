@@ -368,18 +368,19 @@ impl Gpu {
         Err(format!("token ids: upload read back wrong {UPLOAD_TRIES} times").into())
     }
 
-    /// Copy `n` values of `src` from `off` into `dst` and check the copy against the source. A device-to-device copy can flip one
-    /// bit (issue #64), so a mismatch is copied again, up to UPLOAD_TRIES times.
-    pub fn copy_row_verified(&self, src: &cudarc::driver::CudaSlice<u16>, off: usize, n: usize, dst: &mut cudarc::driver::CudaSlice<u16>) -> R {
+    /// Copy `src` into `dst` (same length) and check the copy against the source, byte for byte. A device-to-device copy can flip one bit (issue #64), so
+    /// a mismatch is copied again, up to UPLOAD_TRIES times.
+    pub fn copy_verified<T: cudarc::driver::DeviceRepr>(&self, name: &str, src: &cudarc::driver::CudaSlice<T>, dst: &mut cudarc::driver::CudaSlice<T>) -> R {
         for attempt in 1..=UPLOAD_TRIES {
-            self.stream.memcpy_dtod(&src.slice(off..off + n), dst)?;
+            self.stream.memcpy_dtod(src, dst)?;
             self.stream.synchronize()?;
-            let want = self.stream.clone_dtoh(&src.slice(off..off + n))?;
+            let want = self.stream.clone_dtoh(src)?;
             let got = self.stream.clone_dtoh(&*dst)?;
-            if want == got { return Ok(()); }
-            eprintln!("ferrix: last hidden state copy differs from its source (try {attempt} of {UPLOAD_TRIES})");
+            self.stream.synchronize()?;
+            if as_bytes(&want) == as_bytes(&got) { return Ok(()); }
+            eprintln!("ferrix: {name} copy differs from its source (try {attempt} of {UPLOAD_TRIES})");
         }
-        Err(format!("last hidden state: copy differs from its source {UPLOAD_TRIES} times").into())
+        Err(format!("{name}: copy differs from its source {UPLOAD_TRIES} times").into())
     }
 
     pub fn vram_used(&self) -> R<usize> {
