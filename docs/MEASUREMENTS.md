@@ -68,6 +68,7 @@ For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf1
 | `layers[].ours_vs_hfbf16_rel_l2` | Ferrix vs HF bf16 directly |
 | `*_max_abs` | max absolute difference |
 | `logits.*` | last-token logits: rel L2, max abs, cosine, top-1 match, top-5 sets |
+| `forced` | teacher forcing: HF fp32's greedy tokens are fed in, and the next-token distribution is compared at up to 32 `positions`, from the last prompt token on. `ours_vs_fp32` and `hfbf16_vs_fp32` (the floor) hold mean `kl` (KL(fp32 ‖ other) in nats), `kl_max` and `top1` (positions with fp32's top token). Present only when the references have `logits_forced.bin`; `verify` prints it as its own `forced:` line. `eval/suite.sh` fails when the mean KL grows over 3% or `top1` drops against a base that also prints it |
 | `greedy` | 32 greedy tokens from Ferrix, HF fp32, HF bf16, and how many leading tokens agree. Free-running greedy diverges on near-ties even between HF bf16 and HF fp32, so a divergence is only a bug if the per-layer error is above the noise floor |
 
 Layer capture runs only when the prompt fits one prefill call (`tmax` tokens). Longer prompts (the 1060-token `long` set) check the boundaries between calls through logits and greedy only.

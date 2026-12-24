@@ -244,6 +244,8 @@ def read(path):
                     d[key] = ast.literal_eval(line.split(":", 1)[1].strip())
             if line.startswith("logits:"):
                 d["rel"] = json.loads(line[len("logits:"):])["ours_vs_fp32"]["rel_l2"]
+            if line.startswith("forced:"):
+                d["forced"] = json.loads(line[len("forced:"):])["ours_vs_fp32"]
     except Exception:
         pass
     return d
@@ -258,8 +260,12 @@ print("accuracy: greedy tokens matching the HF reference (of 32), first run of e
 print("prompt   base/bf16 cand/bf16 | base/fp32 cand/fp32 | rel-l2 base  rel-l2 cand")
 tot = {"bb": 0, "cb": 0, "bf": 0, "cf": 0}
 rb, rc = [], []
+fb, fc = [], []   # teacher-forced scores, of the prompts where both builds printed them
 for p in prompts:
     b, c = read(f"{out}/acc-base-{p}-1.log"), read(f"{out}/acc-cand-{p}-1.log")
+    if "forced" in c:
+        fc.append(c["forced"])
+        if "forced" in b: fb.append(b["forced"])
     bb, cb = prefix(b.get("greedy ours"), b.get("greedy hf bf16")), prefix(c.get("greedy ours"), c.get("greedy hf bf16"))
     bf, cf = prefix(b.get("greedy ours"), b.get("greedy hf fp32")), prefix(c.get("greedy ours"), c.get("greedy hf fp32"))
     tot["bb"] += bb; tot["cb"] += cb; tot["bf"] += bf; tot["cf"] += cf
@@ -269,6 +275,12 @@ for p in prompts:
 mb = sum(rb) / len(rb) if rb else 0.0
 mc = sum(rc) / len(rc) if rc else 0.0
 print("RESULT greedy_bf16_base=%d greedy_bf16_cand=%d greedy_fp32_base=%d greedy_fp32_cand=%d relL2_base=%.5f relL2_cand=%.5f" % (tot["bb"], tot["cb"], tot["bf"], tot["cf"], mb, mc))
+def forced(v): return sum(x["kl"] for x in v) / len(v), sum(x["top1"] for x in v)
+if fc and len(fb) == len(fc):
+    (kb, tb), (kc, tc) = forced(fb), forced(fc)
+    print("FORCED prompts=%d kl_base=%.6e kl_cand=%.6e top1_base=%d top1_cand=%d worse=%d" % (len(fc), kb, kc, tb, tc, kc > kb * 1.03 or tc < tb))
+elif fc:
+    print("teacher-forced: the base prints no forced line, so no gate; candidate mean KL %.6e, top-1 %d" % forced(fc))
 PY
   cat "$OUT/accuracy.txt" >> "$SUMMARY"
   ACC=$(grep '^RESULT greedy_bf16' "$OUT/accuracy.txt" || true)
@@ -278,6 +290,12 @@ PY
   elif [ "${FC:-0}" -lt "${FB:-0}" ] && [ $ALLOW = 0 ]; then verdict FAIL "accuracy: greedy agreement with HF fp32 fell from $FB to $FC tokens ($ACC)"
   elif awk "BEGIN{exit !(${RC:-1} > ${RB:-0} * 1.03)}" && [ $ALLOW = 0 ]; then verdict FAIL "accuracy: mean logit error against HF fp32 rose from $RB to $RC ($ACC)"
   else verdict PASS "accuracy vs HF fp32: greedy $FC (base $FB), mean logit error $RC (base $RB); agreement with HF bf16 $ACAND (base $ABASE) is reported only ($ACC)"; fi
+  # Teacher-forced distributions: mean KL against HF fp32 must not grow over 3%, and top-1 matches must not drop.
+  FK=$(grep '^FORCED ' "$OUT/accuracy.txt" || true)
+  if [ -n "$FK" ]; then
+    if [ $ALLOW = 0 ] && echo "$FK" | grep -q 'worse=1'; then verdict FAIL "accuracy, teacher-forced: worse than the base ($FK)"
+    else verdict PASS "accuracy, teacher-forced vs HF fp32 ($FK)"; fi
+  fi
 
   if [ $SPEED = 1 ]; then
     say "== speed vs base (bench 64, 1024, 4096 tokens; base, candidate, base; tolerance 3%)"

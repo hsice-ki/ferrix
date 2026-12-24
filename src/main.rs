@@ -119,7 +119,42 @@ fn topk(a: &[f32], k: usize) -> Vec<usize> {
     i
 }
 
-/// verify <model> <ref_dir>: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), plus greedy tokens.
+/// KL(p ‖ q) in nats between the next-token distributions of two logit rows, in fp64.
+fn kl(p: &[f32], q: &[f32]) -> f64 {
+    let log_softmax = |v: &[f32]| {
+        let m = v.iter().fold(f32::MIN, |m, &x| m.max(x)) as f64;
+        let z = v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+        v.iter().map(|&x| x as f64 - m - z).collect::<Vec<f64>>()
+    };
+    log_softmax(p).iter().zip(log_softmax(q)).map(|(a, b)| a.exp() * (a - b)).sum()
+}
+
+/// Teacher forcing: every token fed in is HF fp32's greedy token, so a near-tie cannot split the two sequences. Scores the next-token
+/// distribution against HF fp32 at each position from the last prompt token on, and HF bf16's the same way as the floor.
+/// `first` is the logits after the prefill of the `t` prompt tokens. None when the references have no `logits_forced.bin`.
+fn forced_scores(e: &mut Engine, refd: &str, t: usize, g32: &[u32], first: &[f32]) -> R<Option<Value>> {
+    let path = |d: &str| format!("{refd}/{d}/logits_forced.bin");
+    if !std::path::Path::new(&path("fp32")).exists() { return Ok(None); }
+    let (r32, rbf) = (read_f32(&path("fp32"))?, read_f32(&path("bf16"))?);
+    let v = first.len();
+    let n = r32.len() / v;
+    if n == 0 || n > g32.len() + 1 || r32.len() != n * v || rbf.len() != r32.len() {
+        return Err(format!("{refd}: logits_forced.bin does not hold 1 to {} rows of {v} logits for both dtypes", g32.len() + 1).into());
+    }
+    let (mut ours, mut floor) = (Vec::new(), Vec::new());
+    for (j, (p, b)) in r32.chunks_exact(v).zip(rbf.chunks_exact(v)).enumerate() {
+        let lg = if j == 0 { first.to_vec() } else {
+            e.forward_decode(g32[j - 1], t + j - 1)?;
+            e.read_logits()?
+        };
+        ours.push((kl(p, &lg), top1(p) == top1(&lg)));
+        floor.push((kl(p, b), top1(p) == top1(b)));
+    }
+    let sum = |x: &[(f64, bool)]| json!({"kl": x.iter().map(|s| s.0).sum::<f64>() / n as f64, "kl_max": x.iter().map(|s| s.0).fold(0.0, f64::max), "top1": x.iter().filter(|s| s.1).count()});
+    Ok(Some(json!({"positions": n, "ours_vs_fp32": sum(&ours), "hfbf16_vs_fp32": sum(&floor)})))
+}
+
+/// verify <model> <ref_dir>: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), teacher-forced KL, plus greedy tokens.
 fn verify(a: &[String]) -> R {
     let (dir, refd) = (PathBuf::from(&a[1]), a[2].clone());
     let label = opt(a, "--label").unwrap_or("verify");
@@ -156,15 +191,19 @@ fn verify(a: &[String]) -> R {
         "hfbf16_vs_fp32": {"rel_l2": rel_l2(&lbf, &l32), "max_abs": max_abs(&lbf, &l32), "cos": cos_sim(&lbf, &l32), "top1_match": top1(&lbf) == top1(&l32)},
     });
     println!("logits: {lj}");
-    let g = run(&mut e, &ids, 32, true, |_| {})?;
     let gref = |n: &str| -> R<Vec<u32>> { Ok(serde_json::from_slice(&std::fs::read(format!("{refd}/{n}/greedy.json"))?)?) };
     let (g32, gbf) = (gref("fp32")?, gref("bf16")?);
+    // a line of its own: eval/suite.sh and the runner compare the `logits:` line between builds
+    let forced = forced_scores(&mut e, &refd, t, &g32, &lg)?;
+    if let Some(f) = &forced { println!("forced: {f}"); }
+    let g = run(&mut e, &ids, 32, true, |_| {})?;
     let common = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
     println!("greedy ours   : {:?}\ngreedy hf fp32: {g32:?}\ngreedy hf bf16: {gbf:?}", g.out);
     let mut row = metrics::header(label, "verify", &e.core.gpu.info, &e.core.gpu.module_kind);
     row["prompt_ids"] = json!(ids);
     row["layers"] = Value::Array(layers);
     row["logits"] = lj;
+    if let Some(f) = forced { row["forced"] = f; }
     row["greedy"] = json!({"ours": g.out, "hf_fp32": g32, "hf_bf16": gbf,
         "match_prefix_vs_fp32": common(&g.out, &g32), "match_prefix_vs_bf16": common(&g.out, &gbf), "compared": g.out.len().min(g32.len())});
     metrics::append("results/accuracy.jsonl", &row)?;

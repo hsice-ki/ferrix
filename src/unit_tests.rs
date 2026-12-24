@@ -3,7 +3,7 @@
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
-use crate::{num, nums};
+use crate::{kl, num, nums};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -248,4 +248,14 @@ fn a_numeric_flag_is_read_or_refused() {
     assert!(nums(&a, "--bad", &[1usize]).unwrap_err().to_string().contains("'abc' is not a number"));
     assert!(num(&a, "--p", 1usize).is_err(), "a list where one number is wanted");
     assert!(num(&a, "--end", 1usize).is_err(), "a flag without a value");
+}
+
+#[test]
+fn kl_of_two_logit_rows() {
+    let p = [0.0f32, 0.0];
+    assert_eq!(kl(&p, &p), 0.0);
+    assert_eq!(kl(&p, &[5.0, 5.0]), 0.0, "a shift of every logit is the same distribution");
+    // (1/2, 1/2) against (3/4, 1/4): ln(4/3) / 2
+    assert!((kl(&p, &[3f32.ln(), 0.0]) - (4f64 / 3.0).ln() / 2.0).abs() < 1e-7);
+    assert!(kl(&[1000.0, 0.0], &[999.0, 0.0]).abs() < 1e-12, "large logits do not overflow");
 }
