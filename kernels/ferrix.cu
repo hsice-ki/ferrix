@@ -247,6 +247,34 @@ __global__ void to_half(__nv_bfloat16* w, long n) {
     for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) ((half*)w)[i] = f2h(__bfloat162float(w[i]));
 }
 
+// Value i of a tensor in a ggml block format; `type` is ggml's number (Dtype::ggml, weights.rs). Every block has an even size, so its fp16 fields are
+// aligned. The scales of Q4_K and Q5_K are exact in fp32, so q * d - m rounds once.
+FD float ggml_value(const uint8_t* src, long i, int type) {
+    if (type == 8) {  // Q8_0, 32 values: fp16 d, int8 q[32]
+        const uint8_t* b = src + i / 32 * 34;
+        return h2f(*(const half*)b) * (int8_t)b[2 + i % 32];
+    }
+    const int j = (int)(i & 255), row = j / 32, col = j % 32;
+    if (type == 14) {  // Q6_K, 256 values: low 4 bits [128], high 2 bits [64], int8 scale[16], fp16 d
+        const uint8_t* b = src + i / 256 * 210;
+        const int q = ((b[j / 128 * 64 + j % 64] >> (row & 2 ? 4 : 0)) & 15) | ((b[128 + j / 128 * 32 + col] >> (2 * (row & 3))) & 3) << 4;
+        return h2f(*(const half*)(b + 208)) * (int8_t)b[192 + j / 16] * (q - 32);
+    }
+    // Q4_K and Q5_K, 256 values in 8 rows of 32: fp16 d, fp16 dmin, 6-bit scale and min of each row [12], Q5_K only: bit 4 [32], low 4 bits [128]
+    const uint8_t* b = src + i / 256 * (type == 13 ? 176 : 144);
+    const uint8_t* s = b + 4;
+    const int r = row & 3;
+    const int sc = row < 4 ? s[r] & 63 : (s[8 + r] & 15) | ((s[r] >> 2) & 48);
+    const int mn = row < 4 ? s[4 + r] & 63 : (s[8 + r] >> 4) | ((s[4 + r] >> 2) & 48);
+    int q = (b[(type == 13 ? 48 : 16) + row / 2 * 32 + col] >> (row & 1 ? 4 : 0)) & 15;
+    if (type == 13) q |= ((b[16 + col] >> row) & 1) << 4;
+    return h2f(*(const half*)b) * sc * q - h2f(*(const half*)(b + 2)) * mn;
+}
+// Quantized weights to fp16, once, when a GGUF model loads.
+__global__ void unpack(const uint8_t* src, half* dst, long n, int type) {
+    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) dst[i] = f2h(ggml_value(src, i, type));
+}
+
 // dst[t][j] = src[t * ld + off + j], j < cols: splits the merged in_a | in_b output into its two matrices (exact copy)
 extern "C" __global__ void split_cols(const half* src, half* dst, int T, int ld, int off, int cols) {
     long n = (long)T * cols;

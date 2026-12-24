@@ -2,7 +2,7 @@
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
-use crate::weights::{f16_bits, f16_value};
+use crate::weights::{f16_bits, f16_value, Dtype};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -236,4 +236,75 @@ fn gpu_gemm_variants_are_bit_identical() {
 #[ignore = "needs a CUDA card"]
 fn gpu_gemv_variants_are_bit_identical() {
     crate::selftest::gemv_var_test(2).unwrap();
+}
+
+/// A GGUF file with one string, one array and a 2 x 256 Q4_K tensor, written to a temporary file.
+fn small_gguf(cut: usize) -> std::path::PathBuf {
+    let mut f = b"GGUF".to_vec();
+    let text = |f: &mut Vec<u8>, s: &str| { f.extend((s.len() as u64).to_le_bytes()); f.extend(s.as_bytes()); };
+    f.extend(3u32.to_le_bytes()); f.extend(1u64.to_le_bytes()); f.extend(2u64.to_le_bytes());
+    text(&mut f, "general.architecture"); f.extend(8u32.to_le_bytes()); text(&mut f, "qwen35");
+    text(&mut f, "list"); f.extend(9u32.to_le_bytes()); f.extend(5u32.to_le_bytes()); f.extend(2u64.to_le_bytes()); f.extend(7i32.to_le_bytes()); f.extend((-1i32).to_le_bytes());
+    text(&mut f, "blk.3.attn_q.weight"); f.extend(2u32.to_le_bytes()); f.extend(256u64.to_le_bytes()); f.extend(2u64.to_le_bytes()); f.extend(12u32.to_le_bytes()); f.extend(0u64.to_le_bytes());
+    f.resize(f.len().next_multiple_of(32), 0);
+    f.extend((0..288u32).map(|i| i as u8));
+    f.truncate(f.len() - cut);
+    let p = std::env::temp_dir().join(format!("ferrix-test-{}-{cut}.gguf", std::process::id()));
+    std::fs::write(&p, f).unwrap();
+    p
+}
+
+#[test]
+fn a_gguf_file_reads_as_hugging_face_tensors() {
+    let p = small_gguf(0);
+    let w = crate::weights::Weights::open(&p).unwrap();
+    let name = "model.language_model.layers.3.self_attn.q_proj.weight";
+    assert_eq!((w.tensors[name].dtype, &w.tensors[name].shape[..]), (Dtype::Q4K, &[2, 256][..]));
+    assert_eq!(w.bytes(name).unwrap(), (0..288u32).map(|i| i as u8).collect::<Vec<_>>());
+    let m = w.meta.as_ref().unwrap();
+    assert_eq!((&m["general.architecture"], &m["list"]), (&serde_json::json!("qwen35"), &serde_json::json!([7, -1])));
+    drop(w);
+    std::fs::remove_file(p).unwrap();
+    for cut in [1, 288, 320, 400] { // a file that ends early is an error, not a crash
+        let p = small_gguf(cut);
+        assert!(crate::weights::Weights::open(&p).is_err(), "{cut} bytes short");
+        std::fs::remove_file(p).unwrap();
+    }
+}
+
+#[test]
+fn gguf_values_go_back_to_the_hugging_face_ones() {
+    use crate::gguf::hf_value;
+    assert_eq!(hf_value("model.language_model.norm.weight", 1.25), 0.25);
+    assert_eq!(hf_value("model.language_model.layers.3.self_attn.q_norm.weight", 1.25), 0.25);
+    assert_eq!(hf_value("model.language_model.layers.0.linear_attn.norm.weight", 1.25), 1.25);
+    assert!((hf_value("model.language_model.layers.0.linear_attn.A_log", -4.0) - 4f32.ln()).abs() < 1e-7);
+}
+
+/// GPU: the block formats of a Q4_K_M file unpack to the values that llama.cpp's own reader (gguf-py, dequantize) gives, as fp16. The hashes come from there.
+#[test]
+#[ignore = "needs a CUDA card"]
+fn gpu_unpack_matches_gguf_py() {
+    use cudarc::driver::PushKernelArg;
+    let gpu = crate::gpu::Gpu::select().unwrap();
+    let unpack = gpu.func("unpack").unwrap();
+    for (dtype, blocks, want) in [(Dtype::Q8_0, 24, 0x9ace0bd7ef12df51u64), (Dtype::Q4K, 3, 0x00e8cfcd2fd65e58), (Dtype::Q5K, 3, 0x3314f367e76718d8), (Dtype::Q6K, 3, 0x2fb601ba67763023)] {
+        let size = dtype.block().1;
+        let mut b: Vec<u8> = (0..(size * blocks) as u32).map(|i| ((i * 37 + 11) ^ (i >> 3)) as u8).collect();
+        for (k, b) in b.chunks_exact_mut(size).enumerate() {
+            let (d, m) = ((0x1c00 + k as u16 * 77).to_le_bytes(), (0x1a55 + k as u16 * 31).to_le_bytes());
+            match dtype {
+                Dtype::Q6K => b[208..].copy_from_slice(&d),
+                Dtype::Q8_0 => b[..2].copy_from_slice(&d),
+                _ => { b[..2].copy_from_slice(&d); b[2..4].copy_from_slice(&m); }
+            }
+        }
+        let (n, ty) = (768i64, dtype.ggml());
+        let src = gpu.upload_verified("blocks", &b).unwrap();
+        let mut dst = gpu.stream.alloc_zeros::<u16>(768).unwrap();
+        (|| -> crate::gpu::R { launch!(gpu, unpack, (3, 1), 256, 0; &src, &mut dst, &n, &ty) })().unwrap();
+        gpu.stream.synchronize().unwrap();
+        let got = gpu.read_verified("values", &dst).unwrap().iter().fold(0xcbf29ce484222325u64, |h, &u| (h ^ u as u64).wrapping_mul(0x100000001b3));
+        assert_eq!(got, want, "{dtype:?}");
+    }
 }

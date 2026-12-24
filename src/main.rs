@@ -1,5 +1,6 @@
 #[macro_use]
 mod gpu;
+mod gguf;
 mod graph;
 mod metrics;
 mod model;
@@ -71,7 +72,7 @@ fn run(e: &mut Engine, prompt: &[u32], n: usize, stop_eos: bool, mut on_tok: imp
     let mut out = vec![tok];
     on_tok(tok);
     let (mut decode_ms, mut decode_enq_ms, mut decode_span_ms) = (Vec::new(), Vec::new(), Vec::new());
-    while out.len() < n && pos < e.core.max_ctx && !(stop_eos && tok == e.core.cfg.eos) {
+    while out.len() < n && pos < e.core.max_ctx && !(stop_eos && e.core.cfg.eos.contains(&tok)) {
         let t = Instant::now();
         let (s0, ) = (ev(e)?, );
         e.forward_decode(tok, pos)?;
@@ -246,7 +247,7 @@ fn bench(a: &[String]) -> R {
         pos = end;
     }
     let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
-    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": e.core.tmax, "chunk": chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
+    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": e.core.tmax, "chunk": chunks, "precision": e.core.cfg.precision, "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
     row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
         "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
         "wall_minus_gpu_span_ms": mean(&pre) - mean(&pre_span), "kernel_ms_sum_event_inflated": gpu_pre});
@@ -382,8 +383,8 @@ fn main() -> R {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
         Some("info") => {
-            let st = weights::Safetensors::open_model_dir(&PathBuf::from(&a[1]))?;
-            let total: usize = st.tensors.values().map(|t| t.numel() * t.dtype.size()).sum();
+            let st = weights::Weights::open(&PathBuf::from(&a[1]))?;
+            let total: usize = st.tensors.values().map(|t| t.dtype.bytes(t.numel())).sum();
             println!("{} tensors, {} bytes", st.tensors.len(), total);
             let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
             for (n, t) in &st.tensors {

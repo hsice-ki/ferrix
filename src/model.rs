@@ -1,7 +1,7 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
 use crate::gpu::{Agg, Gpu, Prof, DUAL_VARIANTS, GEMV_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS};
 use crate::graph::{DecodeGraph, Kernels};
-use crate::weights::{f16_bits, Dtype, Safetensors};
+use crate::weights::{f16_bits, Dtype, Weights};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, PushKernelArg};
 use serde_json::Value;
 use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
@@ -135,14 +135,18 @@ pub struct Cfg {
     /// DeltaNet key heads (q and k); lin_heads (the value heads) is a whole multiple of it (4B: 2x)
     pub lin_k_heads: usize,
     pub conv_k: usize,
-    pub eos: u32,
+    /// tokens that end the text
+    pub eos: Vec<u32>,
     /// longest context the model was trained for (config.json, max_position_embeddings)
     pub max_pos: usize,
     pub linear: Vec<bool>,
+    /// format of the weights in the file: "bf16", or for a GGUF its quantization, like "Q4_K_M"
+    pub precision: String,
 }
 
 impl Cfg {
-    fn load(dir: &Path) -> R<Self> {
+    fn load(dir: &Path, st: &Weights) -> R<Self> {
+        if let Some(m) = &st.meta { return Self::from_gguf(m, st); }
         let v: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
         let t = &v["text_config"];
         let u = |k: &str| t[k].as_u64().ok_or_else(|| format!("config.json: missing {k}"));
@@ -161,16 +165,57 @@ impl Cfg {
             lin_heads: u("linear_num_value_heads")? as usize,
             lin_k_heads: u("linear_num_key_heads")? as usize,
             conv_k: u("linear_conv_kernel_dim")? as usize,
-            eos: u("eos_token_id")? as u32,
+            eos: vec![u("eos_token_id")? as u32],
             max_pos: u("max_position_embeddings")? as usize,
             linear: t["layer_types"].as_array().ok_or("layer_types")?.iter().map(|x| x == "linear_attention").collect(),
+            precision: "bf16".into(),
         };
+        c.supported(head_dim, u("linear_key_head_dim")? as usize, u("linear_value_head_dim")? as usize)
+    }
+
+    fn from_gguf(m: &crate::gguf::Meta, st: &Weights) -> R<Self> {
+        let get = |k: &str| m.get(k).ok_or_else(|| format!("GGUF: missing {k}"));
+        let arch = get("general.architecture")?;
+        if arch != "qwen35" { return Err(format!("GGUF: architecture {arch} is not supported, only qwen35").into()); }
+        let u = |k: &str| -> R<usize> { Ok(get(&format!("qwen35.{k}"))?.as_u64().ok_or_else(|| format!("GGUF: {k} is not a count"))? as usize) };
+        let f = |k: &str| -> R<f64> { Ok(get(&format!("qwen35.{k}"))?.as_f64().ok_or_else(|| format!("GGUF: {k} is not a number"))?) };
+        let embed = st.tensors.get("model.language_model.embed_tokens.weight").ok_or("GGUF: no token_embd.weight")?;
+        let layers = u("block_count")?;
+        // the converter names <|im_end|> as the end; the base model ends a text with <|endoftext|>
+        let end = get("tokenizer.ggml.tokens")?.as_array().and_then(|t| t.iter().position(|t| t == "<|endoftext|>"));
+        let eos = get("tokenizer.ggml.eos_token_id")?.as_u64().map(|x| x as u32);
+        let c = Cfg {
+            hidden: u("embedding_length")?,
+            inter: u("feed_forward_length")?,
+            layers,
+            heads: u("attention.head_count")?,
+            kv_heads: u("attention.head_count_kv")?,
+            vocab: embed.shape[0],
+            eps: f("attention.layer_norm_rms_epsilon")? as f32,
+            rope_theta: f("rope.freq_base")?,
+            rot_dim: u("rope.dimension_count")?,
+            lin_heads: u("ssm.time_step_rank")?,
+            lin_k_heads: u("ssm.group_count")?,
+            conv_k: u("ssm.conv_kernel")?,
+            eos: eos.into_iter().chain(end.map(|i| i as u32)).collect(),
+            max_pos: u("context_length")?,
+            linear: (0..layers).map(|i| st.tensors.contains_key(&format!("model.language_model.layers.{i}.linear_attn.A_log"))).collect(),
+            precision: match get("general.file_type")?.as_u64() { Some(15) => "Q4_K_M".into(), t => return Err(format!("GGUF: file type {t:?} is not supported, only Q4_K_M (15)").into()) },
+        };
+        // the converter stores the value heads in another order when there are more of them than key heads (Qwen3.5 4B)
+        if c.lin_heads != c.lin_k_heads { return Err("GGUF: models with more DeltaNet value heads than key heads are not supported yet".into()); }
+        let lin_dv = u("ssm.inner_size")? / c.lin_heads.max(1);
+        c.supported(u("attention.key_length")?, u("ssm.state_size")?, lin_dv)
+    }
+
+    fn supported(self, head_dim: usize, lin_dk: usize, lin_dv: usize) -> R<Self> {
+        let c = self;
         // Shape family the kernels cover: 4:1 GQA attention, DeltaNet value heads a whole multiple of the key heads (0.8B and 2B: equal; 4B: 2x).
         let ok = head_dim == D_HEAD
             && c.heads * 4 / 4 == c.heads
             && c.heads == 4 * c.kv_heads
-            && u("linear_key_head_dim")? as usize == LIN_DK
-            && u("linear_value_head_dim")? as usize == LIN_DK
+            && lin_dk == LIN_DK
+            && lin_dv == LIN_DK
             && c.lin_k_heads > 0 && c.lin_heads % c.lin_k_heads == 0
             && c.conv_k == 4
             && c.hidden % 256 == 0
@@ -198,7 +243,7 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, cap: usize) -> Option<
     // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
     TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); TUNE_RULES.hash(&mut h); cap.hash(&mut h);
     cfg.hidden.hash(&mut h); cfg.inter.hash(&mut h); cfg.layers.hash(&mut h); cfg.heads.hash(&mut h); cfg.kv_heads.hash(&mut h);
-    cfg.vocab.hash(&mut h); cfg.lin_k_heads.hash(&mut h); cfg.lin_heads.hash(&mut h); cfg.conv_k.hash(&mut h); cfg.rot_dim.hash(&mut h); cfg.linear.hash(&mut h);
+    cfg.precision.hash(&mut h); cfg.vocab.hash(&mut h); cfg.lin_k_heads.hash(&mut h); cfg.lin_heads.hash(&mut h); cfg.conv_k.hash(&mut h); cfg.rot_dim.hash(&mut h); cfg.linear.hash(&mut h);
     let model = format!("h{}-i{}-l{}-q{}kv{}-lk{}lv{}", cfg.hidden, cfg.inter, cfg.layers, cfg.heads, cfg.kv_heads, cfg.lin_k_heads, cfg.lin_heads);
     let name: String = info.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     Some(base.join("tune").join(format!("{name}-{}sm-cc{}{}-{model}-{:016x}.json", info.sms, info.cc.0, info.cc.1, h.finish())))
@@ -386,14 +431,16 @@ fn bf16_to_f32(bits: &[u8]) -> Vec<f32> {
     bits.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect()
 }
 
-fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
+fn f32s(st: &Weights, name: &str) -> R<Vec<f32>> {
     let t = st.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
     let b = st.bytes(name).unwrap();
-    match t.dtype {
-        Dtype::Bf16 => Ok(bf16_to_f32(b)),
-        Dtype::F32 => Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
-        Dtype::F16 => Err(format!("{name}: f16 not supported").into()),
-    }
+    let mut v = match t.dtype {
+        Dtype::Bf16 => bf16_to_f32(b),
+        Dtype::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+        d => return Err(format!("{name}: {d:?} not supported").into()),
+    };
+    if st.meta.is_some() { for x in &mut v { *x = crate::gguf::hf_value(name, *x); } }
+    Ok(v)
 }
 
 impl Core {
@@ -427,31 +474,41 @@ impl Engine {
         if let Some(c) = chunk {
             if c == 0 || c % 64 != 0 || c > TMAX_CAP { return Err(format!("--chunk {c}: must be a multiple of 64 and at most {TMAX_CAP}").into()); }
         }
-        let cfg = Cfg::load(dir)?;
+        let st = Weights::open(dir)?;
+        let cfg = Cfg::load(dir, &st)?;
         let gpu = Gpu::select()?;
-        let st = Safetensors::open_model_dir(dir)?;
         let s = gpu.stream.clone();
         let p = "model.language_model.";
         let mut weight_bytes = 0u64;
-        let to_half = gpu.func("to_half")?;
-        let mat = |name: &str, bytes: &[u8], n: usize, k: usize| -> R<W> {
-            let (mut buf, len) = (gpu.upload_verified(name, bytes)?, (n * k) as i64);
-            launch!(gpu, to_half, (div_ceil(n * k, 256).min(4096), 1), 256, 0; &mut buf, &len)?;
+        let (to_half, unpack) = (gpu.func("to_half")?, gpu.func("unpack")?);
+        let mat = |name: &str, dtype: Dtype, bytes: &[u8], n: usize, k: usize| -> R<W> {
+            let (mut raw, len, blocks) = (gpu.upload_verified(name, bytes)?, (n * k) as i64, div_ceil(n * k, 256).min(4096));
+            if dtype == Dtype::Bf16 {
+                launch!(gpu, to_half, (blocks, 1), 256, 0; &mut raw, &len)?;
+                return Ok(W { buf: raw, n, k });
+            }
+            let (mut buf, ty) = (s.alloc_zeros::<u8>(n * k * 2)?, dtype.ggml());
+            launch!(gpu, unpack, (blocks, 1), 256, 0; &raw, &mut buf, &len, &ty)?;
             Ok(W { buf, n, k })
         };
-        let mut w = |name: &str, n: usize, k: usize| -> R<W> {
+        let raw = |name: &str, n: usize, k: usize| -> R<(Dtype, &[u8])> {
             let t = st.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
-            if t.dtype != Dtype::Bf16 || t.shape != [n, k] {
-                return Err(format!("{name}: expected bf16 [{n},{k}], got {:?} {:?}", t.dtype, t.shape).into());
+            if matches!(t.dtype, Dtype::F16 | Dtype::F32) || t.shape != [n, k] {
+                return Err(format!("{name}: expected bf16 or quantized [{n},{k}], got {:?} {:?}", t.dtype, t.shape).into());
             }
+            Ok((t.dtype, st.bytes(name).unwrap()))
+        };
+        let mut w = |name: &str, n: usize, k: usize| -> R<W> {
+            let (dtype, bytes) = raw(name, n, k)?;
             weight_bytes += (n * k * 2) as u64;
-            mat(name, st.bytes(name).unwrap(), n, k)
+            mat(name, dtype, bytes, n, k)
         };
         let f = |name: &str| -> R<CudaSlice<f32>> { Ok(gpu.upload_verified(name, &f32s(&st, name)?)?) };
         // in_a then in_b stacked along N ([2 * lh, hd]) for the prefill GEMM. Not counted in weight_bytes: decode reads the separate tensors.
         let cat = |a: &str, b: &str, n: usize, k: usize| -> R<W> {
-            let v: Vec<u8> = st.bytes(a).unwrap().iter().chain(st.bytes(b).unwrap().iter()).copied().collect();
-            mat(a, &v, 2 * n, k)
+            let ((da, va), (db, vb)) = (raw(a, n, k)?, raw(b, n, k)?);
+            if da != db { return Err(format!("{a} is {da:?} and {b} is {db:?}: expected one type").into()); }
+            mat(a, da, &[va, vb].concat(), 2 * n, k)
         };
         let (hd, it, lh) = (cfg.hidden, cfg.inter, cfg.lin_heads);
         let embed = w(&format!("{p}embed_tokens.weight"), cfg.vocab, hd)?;
