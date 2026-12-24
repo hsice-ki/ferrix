@@ -130,6 +130,11 @@ pub const DEC_PART: usize = 258;
 pub const ATTN_STATIC_SMEM: usize = 1152;
 /// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
 const VRAM_RESERVE: usize = 256 << 20;
+/// Refuse a model whose `weights` bytes do not leave VRAM_RESERVE of the `free` bytes, before anything is uploaded.
+pub fn check_weights(weights: usize, free: usize) -> Result<(), String> {
+    if free >= weights + VRAM_RESERVE { return Ok(()); }
+    Err(format!("this model does not fit on this card: its weights need {} MiB, plus {} MiB for working buffers, and {} MiB are free", weights.div_ceil(1 << 20), VRAM_RESERVE >> 20, free >> 20))
+}
 /// Tokens of context to allocate: `want`, or for None the model's full context cut to what `free` bytes hold with VRAM_RESERVE kept back.
 /// `kv_bytes` is the KV cache of one token; `smem_keys` bounds the context where the flash attention kernel is not used.
 pub fn pick_ctx(want: Option<usize>, max_pos: usize, kv_bytes: usize, free: usize, smem_keys: usize) -> Result<usize, String> {
@@ -594,6 +599,9 @@ impl Engine {
         let st = Safetensors::open_model_dir(dir)?;
         let s = gpu.stream.clone();
         let p = "model.language_model.";
+        // what the uploads below take, from the file headers: matrices as bf16, vectors and the conv filter as fp32
+        let upload = st.tensors.iter().filter(|(n, _)| n.starts_with(p)).map(|(_, t)| t.numel() * if t.shape.len() == 2 { 2 } else { 4 }).sum();
+        check_weights(upload, gpu.vram_free()?)?;
         let mut weight_bytes = 0u64;
         let to_half = gpu.func("to_half")?;
         let mat = |name: &str, bytes: &[u8], n: usize, k: usize| -> R<W> {
@@ -1462,8 +1470,8 @@ impl Engine {
 
     /// Run `toks` at positions pos0.. through the model. With `logits`, computes last-token logits + greedy argmax; without, a full-attention
     /// last layer only stores its K and V (unless `cap` is set), so only the KV cache and the DeltaNet states hold results.
-    /// `cap` receives the hidden state (bf16 bits) after every layer, for verification.
-    pub fn forward(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<u16>>>) -> R {
+    /// `cap` receives the fp32 hidden state after every layer, for verification.
+    pub fn forward(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<f32>>>) -> R {
         if toks.is_empty() || toks.len() > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
             return Err(format!("forward: t={} pos0={pos0} out of range (tmax {}, max_ctx {})", toks.len(), self.core.tmax, self.core.max_ctx).into());
         }
@@ -1497,7 +1505,7 @@ impl Engine {
     }
 
     /// The launches of `forward`, with the token ids already on the GPU and `toks.len()` already range-checked.
-    fn forward_launches(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>) -> R {
+    fn forward_launches(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<f32>>>) -> R {
         let t = toks.len();
         let Engine { core: c, b, slots, mtp, .. } = self;
         let st = &mut slots[slot].st;
@@ -1522,8 +1530,7 @@ impl Engine {
             if let Some(cap) = cap.as_deref_mut() {
                 c.gpu.stream.synchronize()?;
                 let all = c.gpu.stream.clone_dtoh(&b.h)?;
-                // capture as bf16 bits (round to nearest even) so the layer compare keeps its format
-                cap.push(all[..t * hd].iter().map(|x| { let u = x.to_bits(); ((u + 0x7fff + ((u >> 16) & 1)) >> 16) as u16 }).collect());
+                cap.push(all[..t * hd].to_vec());
                 let _ = li;
             }
         }

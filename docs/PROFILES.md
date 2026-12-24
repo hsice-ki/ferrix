@@ -72,7 +72,9 @@ Reading: with 64x64 tiles every output tile re-reads its X and W slabs from L2 (
 
 ## Decode timeline (nsys), 19 steps after a 256-token prompt
 
-Capture: `nsys profile -t cuda --capture-range=cudaProfilerApi --capture-range-end=stop -f true ferrix census <model> --phase decode --tokens 256 --decode 20`, then `nsys stats -r cuda_gpu_trace -f csv` and `eval/timeline.py` (rows in `results/timeline.jsonl`).
+The numbers below are from the plain launch path. `census --phase decode` now runs the CUDA-graph decode that `generate` uses; `--cuda-graph-trace=node` lists the kernels inside the graph one by one.
+
+Capture: `nsys profile -t cuda --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop -f true ferrix census <model> --phase decode --tokens 256 --decode 20`, then `nsys stats -r cuda_gpu_trace -f csv` and `eval/timeline.py` (rows in `results/timeline.jsonl`).
 
 | | before the GEMV change (v6) | after (107cfd9) |
 |---|---|---|

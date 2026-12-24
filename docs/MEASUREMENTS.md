@@ -16,12 +16,12 @@ Read `FINDINGS.md` first: it lists the checks every number must pass and the mis
 ## Commands (via `scripts/run.sh`, which is `cargo run --release --`)
 
 ```
-bench    <model_dir> --label L [--prompt-tokens P] [-n N] [--reps R]
+bench    <model_dir> --label L [--prompt-tokens P[,P...]] [-n N] [--reps R]   # a list: one load, one row per length, labelled L-p<P>
 gemm-test | deltanet-test | attn-test [--label L]   kernel accuracy (vs f64 host) + timing, random data
 gemm-tune [--label L]                      all GEMM tile variants on the prefill shapes: GFLOP/s and accuracy
 kernel-info [--label L]                    registers, spills, smem, resident blocks per SM for every tuned kernel
 autotune <model_dir> [--label L]           run the load-time tuner, print and record the table
-census <model_dir> --phase prefill|decode  run one phase inside the profiler region (for ncu / nsys capture; see COMPUTE.md)
+census <model_dir> --phase prefill|decode  run one phase inside the profiler region (for ncu / nsys capture; see COMPUTE.md). Decode runs the CUDA graph: nsys needs --cuda-graph-trace=node
 # dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32 (CUDA-core kernel) or =tc64 (pin the 64x64x32 tile, no autotune), FERRIX_DELTANET=seq, FERRIX_ATTN=simple
 verify   <model_dir> <ref_dir> [--label L]
 generate <model_dir> --prompt "..." | --prompt-file F [-n N] [--ctx N|auto] [--profile]   # auto: the full model context, or what fits
@@ -63,11 +63,12 @@ For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf1
 
 | field | meaning |
 |---|---|
-| `layers[].ours_vs_fp32_rel_l2` | relative L2 error of the hidden state after each layer, Ferrix vs HF fp32. `verify` copies the state in bf16, which alone costs 0.0017, so an engine error below that does not show here; the logits are copied in fp32 |
+| `layers[].ours_vs_fp32_rel_l2` | relative L2 error of the hidden state after each layer, Ferrix vs HF fp32. `verify` copies the state as fp32, unrounded (before 2026-12-24 it rounded to bf16, which alone costs 0.0017: layer values in older rows are not comparable) |
 | `layers[].hfbf16_vs_fp32_rel_l2` | the same for HF bf16 vs HF fp32. This is the noise floor of bf16 itself; Ferrix rounds activations to fp16 and stays well below it |
 | `layers[].ours_vs_hfbf16_rel_l2` | Ferrix vs HF bf16 directly |
 | `*_max_abs` | max absolute difference |
 | `logits.*` | last-token logits: rel L2, max abs, cosine, top-1 match, top-5 sets |
+| `forced` | teacher forcing: HF fp32's greedy tokens are fed in, and the next-token distribution is compared at up to 32 `positions`, from the last prompt token on. `ours_vs_fp32` and `hfbf16_vs_fp32` (the floor) hold mean `kl` (KL(fp32 ‖ other) in nats), `kl_max` and `top1` (positions with fp32's top token). Present only when the references have `logits_forced.bin`; `verify` prints it as its own `forced:` line. `eval/suite.sh` fails when the mean KL grows over 3% or `top1` drops against a base that also prints it |
 | `greedy` | 32 greedy tokens from Ferrix, HF fp32, HF bf16, and how many leading tokens agree. Free-running greedy diverges on near-ties even between HF bf16 and HF fp32, so a divergence is only a bug if the per-layer error is above the noise floor |
 
 Layer capture runs only when the prompt fits one prefill call (`tmax` tokens). Longer prompts (the 1060-token `long` set) check the boundaries between calls through logits and greedy only.

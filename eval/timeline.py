@@ -1,7 +1,7 @@
 """Summarize an nsys GPU-trace CSV of decode steps into a scheduling row (test harness, python allowed here only).
 
 usage: timeline.py <cuda_gpu_trace.csv> <label>
-Capture: nsys profile -t cuda --capture-range=cudaProfilerApi --capture-range-end=stop -o rep -f true ferrix census <model> --phase decode ...
+Capture: nsys profile -t cuda --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop -o rep -f true ferrix census <model> --phase decode ...
          nsys stats -r cuda_gpu_trace -f csv -o trace rep.nsys-rep
 Writes/updates one row (kind: timeline) in results/timeline.jsonl: GPU span and idle time per token, the distribution of gaps between
 consecutive kernels, the host-side token-to-token idle, and the top kernels by time per token.

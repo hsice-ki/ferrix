@@ -4,10 +4,10 @@ use crate::batch::{parse, Input, Request};
 use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
-use crate::more;
-use crate::model::{resume_point, save_over, save_points, SAVED_STATES, call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
+use crate::model::{resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
 use crate::model::mtp::{Guess, Hits};
+use crate::{kl, more, num, nums};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -191,6 +191,15 @@ fn context_is_the_models_or_what_fits() {
     assert_eq!(pick_ctx(None, max, kv, 11 * GIB, 12_000), Ok(12_000), "no flash kernel: shared memory is the limit");
     assert!(pick_ctx(Some(12_001), max, kv, 11 * GIB, 12_000).is_err());
     assert_eq!(pick_ctx(None, max, kv, 0, usize::MAX), Ok(0), "no free memory");
+}
+
+#[test]
+fn weights_that_do_not_fit_are_refused_with_both_numbers() {
+    let (weights, reserve) = (8000 << 20, 256 << 20);
+    assert_eq!(check_weights(weights, weights + reserve), Ok(()));
+    let e = check_weights(weights, weights + reserve - 1).unwrap_err();
+    assert!(e.contains("8000 MiB") && e.contains("8255 MiB are free"), "{e}");
+    assert!(check_weights(weights, 0).is_err());
 }
 
 #[test]
@@ -425,4 +434,25 @@ fn saved_state_choice() {
     assert_eq!(save_over(&[1920, 2240, 2304, 2900], 3200), Some(2));
     assert_eq!(save_over(&[1920, 2240, 2600, 2900], 2944), Some(3));
     assert_eq!(save_over(&[1920, 2240, 2600, 2900], 1984), None);
+}
+
+#[test]
+fn a_numeric_flag_is_read_or_refused() {
+    let a: Vec<String> = ["--p", "64,1024", "--n", "8", "--bad", "64,abc", "--end"].map(String::from).to_vec();
+    assert_eq!(nums(&a, "--p", &[128usize]).unwrap(), [64, 1024]);
+    assert_eq!(nums(&a, "--absent", &[128usize]).unwrap(), [128]);
+    assert_eq!((num(&a, "--n", 1usize).unwrap(), num(&a, "--absent", 1usize).unwrap()), (8, 1));
+    assert!(nums(&a, "--bad", &[1usize]).unwrap_err().to_string().contains("'abc' is not a number"));
+    assert!(num(&a, "--p", 1usize).is_err(), "a list where one number is wanted");
+    assert!(num(&a, "--end", 1usize).is_err(), "a flag without a value");
+}
+
+#[test]
+fn kl_of_two_logit_rows() {
+    let p = [0.0f32, 0.0];
+    assert_eq!(kl(&p, &p), 0.0);
+    assert_eq!(kl(&p, &[5.0, 5.0]), 0.0, "a shift of every logit is the same distribution");
+    // (1/2, 1/2) against (3/4, 1/4): ln(4/3) / 2
+    assert!((kl(&p, &[3f32.ln(), 0.0]) - (4f64 / 3.0).ln() / 2.0).abs() < 1e-7);
+    assert!(kl(&[1000.0, 0.0], &[999.0, 0.0]).abs() < 1e-12, "large logits do not overflow");
 }

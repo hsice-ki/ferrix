@@ -21,7 +21,14 @@ fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).map(String::as_str)
 }
 fn has(a: &[String], k: &str) -> bool { a.iter().any(|x| x == k) }
-fn num<T: std::str::FromStr>(a: &[String], k: &str, d: T) -> T { opt(a, k).and_then(|s| s.parse().ok()).unwrap_or(d) }
+/// The comma list of numbers after flag `k`, `d` when the flag is absent. A missing or unreadable value is an error, never the default.
+fn nums<T: std::str::FromStr + Clone>(a: &[String], k: &str, d: &[T]) -> R<Vec<T>> {
+    let Some(i) = a.iter().position(|x| x == k) else { return Ok(d.to_vec()) };
+    a.get(i + 1).map_or("", String::as_str).split(',').map(|s| s.parse().map_err(|_| format!("{k}: '{s}' is not a number").into())).collect()
+}
+fn num<T: std::str::FromStr + Copy>(a: &[String], k: &str, d: T) -> R<T> {
+    match nums(a, k, &[d])?[..] { [x] => Ok(x), _ => Err(format!("{k} takes one number, not a list").into()) }
+}
 /// `--ctx N` allocates a context of N tokens; `auto` or no flag takes the model's full context, or what fits in this card's memory (#31).
 fn ctx_pin(a: &[String]) -> R<Option<usize>> {
     match opt(a, "--ctx") {
@@ -137,7 +144,42 @@ fn topk(a: &[f32], k: usize) -> Vec<usize> {
     i
 }
 
-/// verify <model> <ref_dir>: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), plus greedy tokens.
+/// KL(p ‖ q) in nats between the next-token distributions of two logit rows, in fp64.
+fn kl(p: &[f32], q: &[f32]) -> f64 {
+    let log_softmax = |v: &[f32]| {
+        let m = v.iter().fold(f32::MIN, |m, &x| m.max(x)) as f64;
+        let z = v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+        v.iter().map(|&x| x as f64 - m - z).collect::<Vec<f64>>()
+    };
+    log_softmax(p).iter().zip(log_softmax(q)).map(|(a, b)| a.exp() * (a - b)).sum()
+}
+
+/// Teacher forcing: every token fed in is HF fp32's greedy token, so a near-tie cannot split the two sequences. Scores the next-token
+/// distribution against HF fp32 at each position from the last prompt token on, and HF bf16's the same way as the floor.
+/// `first` is the logits after the prefill of the `t` prompt tokens. None when the references have no `logits_forced.bin`.
+fn forced_scores(e: &mut Engine, refd: &str, t: usize, g32: &[u32], first: &[f32]) -> R<Option<Value>> {
+    let path = |d: &str| format!("{refd}/{d}/logits_forced.bin");
+    if !std::path::Path::new(&path("fp32")).exists() { return Ok(None); }
+    let (r32, rbf) = (read_f32(&path("fp32"))?, read_f32(&path("bf16"))?);
+    let v = first.len();
+    let n = r32.len() / v;
+    if n == 0 || n > g32.len() + 1 || r32.len() != n * v || rbf.len() != r32.len() {
+        return Err(format!("{refd}: logits_forced.bin does not hold 1 to {} rows of {v} logits for both dtypes", g32.len() + 1).into());
+    }
+    let (mut ours, mut floor) = (Vec::new(), Vec::new());
+    for (j, (p, b)) in r32.chunks_exact(v).zip(rbf.chunks_exact(v)).enumerate() {
+        let lg = if j == 0 { first.to_vec() } else {
+            e.forward_decode(SLOT, g32[j - 1], t + j - 1)?;
+            e.read_logits()?
+        };
+        ours.push((kl(p, &lg), top1(p) == top1(&lg)));
+        floor.push((kl(p, b), top1(p) == top1(b)));
+    }
+    let sum = |x: &[(f64, bool)]| json!({"kl": x.iter().map(|s| s.0).sum::<f64>() / n as f64, "kl_max": x.iter().map(|s| s.0).fold(0.0, f64::max), "top1": x.iter().filter(|s| s.1).count()});
+    Ok(Some(json!({"positions": n, "ours_vs_fp32": sum(&ours), "hfbf16_vs_fp32": sum(&floor)})))
+}
+
+/// verify <model> <ref_dir>: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), teacher-forced KL, plus greedy tokens.
 fn verify(a: &[String]) -> R {
     let (dir, refd) = (PathBuf::from(&a[1]), a[2].clone());
     let label = opt(a, "--label").unwrap_or("verify");
@@ -157,7 +199,7 @@ fn verify(a: &[String]) -> R {
     println!("{:<6} {:>14} {:>14} {:>14}", "layer", "ours_vs_fp32", "hfbf16_vs_fp32", "ours_vs_hfbf16");
     // reference hidden_i (i>=1) is the output of layer i-1; the last one (24) is post final norm, so skip it here
     for l in 0..cap.len().saturating_sub(1) {
-        let ours: Vec<f32> = cap[l].iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+        let ours: &[f32] = &cap[l];
         let r32 = read_f32(&format!("{refd}/fp32/hidden_{}.bin", l + 1))?;
         let rbf = read_f32(&format!("{refd}/bf16/hidden_{}.bin", l + 1))?;
         assert_eq!(ours.len(), t * hd);
@@ -175,15 +217,19 @@ fn verify(a: &[String]) -> R {
     });
     println!("logits: {lj}");
     let eos = [e.core.cfg.eos];
-    let g = run(&mut e, SLOT, false, &ids, 32, &eos, |_| true)?;
     let gref = |n: &str| -> R<Vec<u32>> { Ok(serde_json::from_slice(&std::fs::read(format!("{refd}/{n}/greedy.json"))?)?) };
     let (g32, gbf) = (gref("fp32")?, gref("bf16")?);
+    // a line of its own: eval/suite.sh and the runner compare the `logits:` line between builds
+    let forced = forced_scores(&mut e, &refd, t, &g32, &lg)?;
+    if let Some(f) = &forced { println!("forced: {f}"); }
+    let g = run(&mut e, SLOT, false, &ids, 32, &eos, |_| true)?;
     let common = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
     println!("greedy ours   : {:?}\ngreedy hf fp32: {g32:?}\ngreedy hf bf16: {gbf:?}", g.out);
     let mut row = metrics::header(label, "verify", &e.core.gpu.info, &e.core.gpu.module_kind);
     row["prompt_ids"] = json!(ids);
     row["layers"] = Value::Array(layers);
     row["logits"] = lj;
+    if let Some(f) = forced { row["forced"] = f; }
     row["greedy"] = json!({"ours": g.out, "hf_fp32": g32, "hf_bf16": gbf,
         "match_prefix_vs_fp32": common(&g.out, &g32), "match_prefix_vs_bf16": common(&g.out, &gbf), "compared": g.out.len().min(g32.len())});
     metrics::append("results/accuracy.jsonl", &row)?;
@@ -211,7 +257,7 @@ fn generate(a: &[String]) -> R {
         return Err("--system, --think and --no-think need --chat".into());
     }
     let ids = tk.encode(&text)?;
-    let n = num(a, "-n", 64usize);
+    let n = num(a, "-n", 64usize)?;
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
     if has(a, "--profile") { e.core.prof.on.set(true); }
     let mut all = ids.clone();
@@ -246,7 +292,7 @@ fn profile_table(a: &[String], e: &mut Engine) -> R {
 fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str) -> R {
     let template = chat::Template::load(dir)?;
     let think = think_flag(a)?;
-    let n = num(a, "-n", 64usize);
+    let n = num(a, "-n", 64usize)?;
     let mut e = Engine::load(dir, ctx_pin(a)?, chunk_pin(a)?)?;
     if has(a, "--profile") { e.core.prof.on.set(true); }
     let model = chat::Model::new(template, |t| tk.id(t), e.core.cfg.eos)?;
@@ -429,15 +475,15 @@ fn answer(e: &mut Engine, tk: &tok::Tok, model: &Result<chat::Model, String>, re
     Ok(row)
 }
 
-/// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row.
+/// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row per prompt length:
+/// `--prompt-tokens 64,1024` loads the model once and labels the rows `<label>-p<P>`.
 fn bench(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let label = opt(a, "--label").ok_or("--label required (rows are keyed by label)")?;
-    let (p, n, reps) = (num(a, "--prompt-tokens", 128usize), num(a, "-n", 128usize), num(a, "--reps", 5usize));
-    let ctx = p + n.max(8); // the warm-up decodes 8 tokens
+    let (lens, n, reps) = (nums(a, "--prompt-tokens", &[128usize])?, num(a, "-n", 128usize)?, num(a, "--reps", 5usize)?);
+    let ctx = lens.iter().max().unwrap() + n.max(8); // the warm-up decodes 8 tokens; `split` gives at least one length
     let tk = tok::Tok::load(&dir)?;
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
-    let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
     let t_load = Instant::now();
     let mut e = Engine::load(&dir, Some(ctx), chunk_pin(a)?)?;
     let load_s = t_load.elapsed().as_secs_f64();
@@ -445,11 +491,22 @@ fn bench(a: &[String]) -> R {
     // some cards read memory faster than their clock and bus width say (issue #92): what the tuner measured is the roof then
     info.peak_bw_gbs = info.peak_bw_gbs.max(e.core.read_gbs);
     let vram_after_load = e.core.gpu.vram_used()? >> 20;
+    for &p in &lens {
+        let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
+        let label = if lens.len() > 1 { format!("{label}-p{p}") } else { label.to_string() };
+        bench_len(&mut e, &dir, &label, &prompt, (n, reps, ctx), &info, (vram_after_load, load_s))?;
+    }
+    Ok(())
+}
+
+/// One prompt length of `bench`: warm-up, the timed runs, the profiled pass, one row.
+fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32], (n, reps, ctx): (usize, usize, usize), info: &gpu::GpuInfo, (vram_after_load, load_s): (usize, f64)) -> R {
+    let p = prompt.len();
     let warm = p.min(2 * e.core.tmax);
-    run(&mut e, SLOT, false, &prompt[..warm], 8, &[], |_| true)?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
+    run(e, SLOT, false, &prompt[..warm], 8, &[], |_| true)?; // warm-up: JIT, caches, clocks; a long prompt needs no full pass for that
     let (mut pre, mut pre_enq, mut pre_span, mut dec, mut dec_enq, mut dec_span, mut dl, mut pl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for _ in 0..reps {
-        let r = run(&mut e, SLOT, false, &prompt, n, &[], |_| true)?;
+        let r = run(e, SLOT, false, prompt, n, &[], |_| true)?;
         pre.push(r.prefill_ms);
         pre_enq.push(r.prefill_enq_ms);
         pre_span.push(r.prefill_span_ms);
@@ -461,10 +518,10 @@ fn bench(a: &[String]) -> R {
     let vram_peak = e.core.gpu.vram_used()? >> 20;
     // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
     e.core.prof.on.set(true);
-    let pr = run(&mut e, SLOT, false, &prompt, n, &[], |_| true)?;
+    let pr = run(e, SLOT, false, prompt, n, &[], |_| true)?;
     e.core.prof.on.set(false);
-    let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), &info);
-    let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), &info);
+    let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), info);
+    let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), info);
     let gpu_dec_per_tok = gpu_dec / pr.decode_ms.len().max(1) as f64; // event-inflated, see FINDINGS F6
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     let dbytes = e.decode_bytes(p + n / 2);
@@ -477,7 +534,7 @@ fn bench(a: &[String]) -> R {
         match chunks.last_mut() { Some(c) if c.1 == end - pos => c.0 += 1, _ => chunks.push((1, end - pos)) }
         pos = end;
     }
-    let mut row = metrics::header(label, "bench", &info, &e.core.gpu.module_kind);
+    let mut row = metrics::header(label, "bench", info, &e.core.gpu.module_kind);
     row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": e.core.tmax, "chunk": chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
     row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
         "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
@@ -488,10 +545,10 @@ fn bench(a: &[String]) -> R {
         "kernel_ms_sum_per_tok_event_inflated": gpu_dec_per_tok,
         "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
         "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
-    row["gemm_tuning"] = tuning_json(&e);
+    row["gemm_tuning"] = tuning_json(e);
     row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
     row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
-    let warns = metrics::sanity(&row, &info);
+    let warns = metrics::sanity(&row, info);
     row["sanity_warnings"] = json!(warns);
     metrics::append("results/bench.jsonl", &row)?;
     let cut: Vec<String> = chunks.iter().map(|(n, t)| format!("{n}x{t}")).collect();
@@ -582,7 +639,7 @@ fn mtp_probe(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let tk = tok::Tok::load(&dir)?;
     let list: Vec<Value> = serde_json::from_slice(&std::fs::read(opt(a, "--prompts").unwrap_or("eval/mtp_prompts.json"))?)?;
-    let n = num(a, "-n", 256usize);
+    let n = num(a, "-n", 256usize)?;
     // the Qwen3.5 chat template with thinking off, the small models' default
     let prompts = list.iter().map(|p| -> R<(&str, Vec<u32>)> {
         let (Some(kind), Some(user)) = (p["kind"].as_str(), p["user"].as_str()) else { return Err("prompts: every entry needs kind and user".into()) };
@@ -679,7 +736,7 @@ fn autotune_cmd(a: &[String]) -> R {
 fn census(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let phase = opt(a, "--phase").unwrap_or("prefill");
-    let (p, nd) = (num(a, "--tokens", 512usize), num(a, "--decode", 16usize));
+    let (p, nd) = (num(a, "--tokens", 512usize)?, num(a, "--decode", 16usize)?);
     let tk = tok::Tok::load(&dir)?;
     let base = tk.encode(&"The quick brown fox jumps over the lazy dog while the engine measures throughput. ".repeat(64))?;
     let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
@@ -696,12 +753,17 @@ fn census(a: &[String]) -> R {
         cudarc::driver::profiler_stop()?;
         println!("census prefill: {p} tokens, {ms:.2} ms wall under the profiler, first token {tok}, {} launches", e.core.prof.launches.get());
     } else {
+        // the decode path users get: the CUDA graph (nsys: add --cuda-graph-trace=node). There is one graph per side of DEC_SPLIT_KEYS,
+        // and the warm-up above has captured only the sides of its 3 decoded tokens.
+        if p + 3 <= model::DEC_SPLIT_KEYS && p + nd > model::DEC_SPLIT_KEYS {
+            println!("warning: {p} to {} keys crosses {}, so the second decode graph is captured inside the profiled region", p + nd, model::DEC_SPLIT_KEYS);
+        }
         e.prefill(SLOT, &prompt, None)?;
         let mut tok = e.read_token()?;
         let mut pos = p;
         cudarc::driver::profiler_start()?;
         for _ in 0..nd {
-            e.forward(SLOT, &[tok], pos, true, None)?;
+            e.forward_decode(SLOT, tok, pos)?;
             pos += 1;
             tok = e.read_token()?;
         }
@@ -759,8 +821,8 @@ fn main() -> R {
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),
-        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &opt(&a, "--m").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or(vec![16, 32, 64, 96, 128, 256, 512]), &shape_list(opt(&a, "--shapes"))),
-        Some("gemv-var") => selftest::gemv_var_test(opt(&a, "--reps").and_then(|v| v.parse().ok()).unwrap_or(20)),
+        Some("gemm-tune") => selftest::gemm_tune(opt(&a, "--label").unwrap_or("gemm-tune"), &nums(&a, "--m", &[16usize, 32, 64, 96, 128, 256, 512])?, &shape_list(opt(&a, "--shapes"))),
+        Some("gemv-var") => selftest::gemv_var_test(num(&a, "--reps", 20usize)?),
         Some("gemm-var") => selftest::gemm_var_test(),
         Some("argmax-test") => selftest::argmax_test(),
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),
