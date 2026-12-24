@@ -1204,8 +1204,8 @@ impl Engine {
     pub fn take_prof(&self) -> R<BTreeMap<&'static str, Agg>> { self.core.prof.drain() }
 
     /// Run `toks` at positions pos0.. through the model. With `logits`, computes last-token logits + greedy argmax.
-    /// `cap` receives the hidden state (bf16 bits) after every layer, for verification.
-    pub fn forward(&mut self, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<u16>>>) -> R {
+    /// `cap` receives the fp32 hidden state after every layer, for verification.
+    pub fn forward(&mut self, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<f32>>>) -> R {
         if toks.is_empty() || toks.len() > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
             return Err(format!("forward: t={} pos0={pos0} out of range (tmax {}, max_ctx {})", toks.len(), self.core.tmax, self.core.max_ctx).into());
         }
@@ -1237,7 +1237,7 @@ impl Engine {
     }
 
     /// The launches of `forward`, with the token ids already on the GPU and `toks.len()` already range-checked.
-    fn forward_launches(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>) -> R {
+    fn forward_launches(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<f32>>>) -> R {
         let t = toks.len();
         let Engine { core: c, b, st, .. } = self;
         let hd = c.cfg.hidden;
@@ -1331,8 +1331,7 @@ impl Engine {
             if let Some(cap) = cap.as_deref_mut() {
                 c.gpu.stream.synchronize()?;
                 let all = c.gpu.stream.clone_dtoh(&b.h)?;
-                // capture as bf16 bits (round to nearest even) so the layer compare keeps its format
-                cap.push(all[..t * hd].iter().map(|x| { let u = x.to_bits(); ((u + 0x7fff + ((u >> 16) & 1)) >> 16) as u16 }).collect());
+                cap.push(all[..t * hd].to_vec());
                 let _ = li;
             }
         }

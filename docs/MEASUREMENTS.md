@@ -63,7 +63,7 @@ For one prompt, Ferrix is compared with HF run in fp32 (truth) and HF run in bf1
 
 | field | meaning |
 |---|---|
-| `layers[].ours_vs_fp32_rel_l2` | relative L2 error of the hidden state after each layer, Ferrix vs HF fp32. `verify` copies the state in bf16, which alone costs 0.0017, so an engine error below that does not show here; the logits are copied in fp32 |
+| `layers[].ours_vs_fp32_rel_l2` | relative L2 error of the hidden state after each layer, Ferrix vs HF fp32. `verify` copies the state as fp32, unrounded (before 2026-12-24 it rounded to bf16, which alone costs 0.0017: layer values in older rows are not comparable) |
 | `layers[].hfbf16_vs_fp32_rel_l2` | the same for HF bf16 vs HF fp32. This is the noise floor of bf16 itself; Ferrix rounds activations to fp16 and stays well below it |
 | `layers[].ours_vs_hfbf16_rel_l2` | Ferrix vs HF bf16 directly |
 | `*_max_abs` | max absolute difference |

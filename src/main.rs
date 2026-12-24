@@ -174,7 +174,7 @@ fn verify(a: &[String]) -> R {
     println!("{:<6} {:>14} {:>14} {:>14}", "layer", "ours_vs_fp32", "hfbf16_vs_fp32", "ours_vs_hfbf16");
     // reference hidden_i (i>=1) is the output of layer i-1; the last one (24) is post final norm, so skip it here
     for l in 0..cap.len().saturating_sub(1) {
-        let ours: Vec<f32> = cap[l].iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+        let ours: &[f32] = &cap[l];
         let r32 = read_f32(&format!("{refd}/fp32/hidden_{}.bin", l + 1))?;
         let rbf = read_f32(&format!("{refd}/bf16/hidden_{}.bin", l + 1))?;
         assert_eq!(ours.len(), t * hd);
