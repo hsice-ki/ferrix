@@ -10,7 +10,7 @@ mod unit_tests;
 mod weights;
 
 use gpu::R;
-use model::Engine;
+use model::{mtp::{Guess, Hits}, Engine};
 use serde_json::{json, Value};
 use std::{io::Write, path::PathBuf, time::Instant};
 
@@ -277,6 +277,123 @@ fn bench(a: &[String]) -> R {
     Ok(())
 }
 
+/// One prompt under the MTP probe: the tokens of prompt and generation, the guesses, and every position's hidden state (normed, raw).
+struct Probed {
+    ids: Vec<u32>,
+    guesses: Vec<Guess>,
+    hid: Vec<u16>,
+    raw: Vec<f32>,
+}
+
+/// Times of the decode steps under the probe, in ms: one draft of the MTP layer (wall and GPU span), one token of the model.
+#[derive(Default)]
+struct ProbeMs {
+    draft: Vec<f64>,
+    draft_span: Vec<f64>,
+    token: Vec<f64>,
+}
+
+/// Greedy generation of up to `n` tokens, as `run` does it, with the MTP layer run after every token. No guess is verified or used.
+fn probe_prompt(e: &mut Engine, prompt: &[u32], n: usize, stop: &[u32], ms: &mut ProbeMs) -> R<Probed> {
+    e.reset()?;
+    let (mut hid, mut raw, mut pos) = (Vec::new(), Vec::new(), 0);
+    for end in e.core.prefill_ends(prompt.len(), None) {
+        e.forward(&prompt[pos..end], pos, end == prompt.len(), None)?;
+        let (h, r) = e.mtp_rows(end - pos)?;
+        hid.extend(h);
+        raw.extend(r);
+        pos = end;
+    }
+    let mut ids = prompt.to_vec();
+    ids.push(e.read_token()?);
+    let hd = e.core.cfg.hidden;
+    // the layer's KV for the prompt: cell i pairs the hidden state at i with the token at i + 1
+    for i in 0..prompt.len() - 1 {
+        e.mtp_set_hidden(&hid[i * hd..(i + 1) * hd])?;
+        e.mtp_draft(ids[i + 1], i, false)?;
+    }
+    e.mtp_set_hidden(&hid[(prompt.len() - 1) * hd..])?;
+    let mut guesses = Vec::new();
+    let stream = e.core.gpu.stream.clone();
+    let ev = || stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
+    loop {
+        let pos = ids.len() - 2; // the position of the hidden state the layer reads now
+        let tok = ids[pos + 1];
+        if stop.contains(&tok) || ids.len() - prompt.len() >= n { break; }
+        stream.synchronize()?;
+        let (a, t) = (ev()?, Instant::now());
+        e.mtp_draft(tok, pos, true)?;
+        let b = ev()?;
+        stream.synchronize()?;
+        ms.draft.push(t.elapsed().as_secs_f64() * 1e3);
+        ms.draft_span.push(a.elapsed_ms(&b)? as f64);
+        let g1 = e.read_token()?;
+        let logits = e.read_logits()?;
+        let second = (0..logits.len() as u32).filter(|&i| i != g1).fold((0, f32::NEG_INFINITY), |m, i| if logits[i as usize] > m.1 { (i, logits[i as usize]) } else { m }).0;
+        e.mtp_draft(g1, pos + 1, true)?; // into cell pos + 1, which the next round writes again
+        guesses.push(Guess { pos, g1, second, g2: e.read_token()? });
+        let t = Instant::now();
+        e.forward_decode(tok, pos + 1)?;
+        ids.push(e.read_token()?);
+        ms.token.push(t.elapsed().as_secs_f64() * 1e3);
+        let (h, r) = e.mtp_rows(1)?;
+        hid.extend(h);
+        raw.extend(r);
+    }
+    Ok(Probed { ids, guesses, hid, raw })
+}
+
+/// mtp-probe <model> [--prompts FILE] [-n N] [--dump DIR]: how often the checkpoint's MTP layer guesses the next greedy tokens, and what a guess
+/// costs (D06). The first prompt of each kind is also generated without the layer (same tokens or an error) and, with --dump, written out for
+/// eval/mtp_reference.py.
+fn mtp_probe(a: &[String]) -> R {
+    let dir = PathBuf::from(&a[1]);
+    let tk = tok::Tok::load(&dir)?;
+    let list: Vec<Value> = serde_json::from_slice(&std::fs::read(opt(a, "--prompts").unwrap_or("eval/mtp_prompts.json"))?)?;
+    let n = num(a, "-n", 256usize);
+    // the Qwen3.5 chat template with thinking off, the small models' default
+    let prompts = list.iter().map(|p| -> R<(&str, Vec<u32>)> {
+        let (Some(kind), Some(user)) = (p["kind"].as_str(), p["user"].as_str()) else { return Err("prompts: every entry needs kind and user".into()) };
+        Ok((kind, tk.encode(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))?))
+    }).collect::<R<Vec<_>>>()?;
+    let ctx = prompts.iter().map(|p| p.1.len()).max().ok_or("no prompts")? + n + 2;
+    let im_end = tk.encode("<|im_end|>")?[0];
+    let mut e = Engine::load_mtp(&dir, Some(ctx), chunk_pin(a)?)?;
+    let stop = [e.core.cfg.eos, im_end];
+    let mut ms = ProbeMs::default();
+    let mut kinds = std::collections::BTreeMap::<&str, Hits>::new();
+    let mut total = Hits::default();
+    let (mut th, mut gh) = (std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new());
+    for (i, (kind, prompt)) in prompts.iter().enumerate() {
+        let p = probe_prompt(&mut e, prompt, n, &stop, &mut ms)?;
+        let out = &p.ids[prompt.len()..];
+        println!("out {kind}#{i} ({} tokens): {:?}", out.len(), tk.decode(out)?);
+        if !kinds.contains_key(kind) {
+            let plain = run(&mut e, prompt, out.len(), false, |_| {})?.out;
+            if plain != out { return Err(format!("mtp-probe: {kind}#{i} differs from generation without the MTP layer").into()); }
+            if let Some(d) = opt(a, "--dump") {
+                let g: Vec<[u32; 4]> = p.guesses.iter().map(|g| [g.pos as u32, g.g1, g.g2, g.second]).collect();
+                std::fs::write(format!("{d}/{kind}.json"), json!({"ids": p.ids, "guesses": g}).to_string())?;
+                std::fs::write(format!("{d}/{kind}.hid"), p.hid.iter().flat_map(|&u| (weights::f16_value(u) as f32).to_le_bytes()).collect::<Vec<u8>>())?;
+                std::fs::write(format!("{d}/{kind}.raw"), p.raw.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            }
+        }
+        kinds.entry(*kind).or_default().count(&p.ids, &p.guesses);
+        total.count(&p.ids, &p.guesses);
+        for &t in &p.ids { std::hash::Hasher::write_u32(&mut th, t); }
+        for g in &p.guesses { for x in [g.g1, g.second, g.g2] { std::hash::Hasher::write_u32(&mut gh, x); } }
+    }
+    let pct = |x: usize, n: usize| format!("{x}/{n} {:.1}%", 100.0 * x as f64 / n.max(1) as f64);
+    for (kind, h) in kinds.iter().map(|(k, h)| (*k, h)).chain([("all", &total)]) {
+        println!("FEATURE mtp hit kind={kind} guess1 {} | guess2 {} | both {} | second choice {} | first or second {}", pct(h.g1, h.n1), pct(h.g2, h.n2), pct(h.both, h.n2), pct(h.second, h.n1), pct(h.g1 + h.second, h.n1));
+    }
+    let (d, s, t) = (metrics::dist(&ms.draft), metrics::dist(&ms.draft_span), metrics::dist(&ms.token));
+    let p50 = |v: &Value| v["p50"].as_f64().unwrap_or(0.0);
+    println!("FEATURE mtp cost on {}: draft p50 {:.3} ms (gpu span {:.3} ms), decode p50 {:.3} ms/tok, draft / token {:.3} ({} drafts)", e.core.gpu.info.name, p50(&d), p50(&s), p50(&t), p50(&d) / p50(&t), ms.draft.len());
+    println!("HASH mtp tokens {:016x} guesses {:016x}", std::hash::Hasher::finish(&th), std::hash::Hasher::finish(&gh));
+    Ok(())
+}
+
 /// The autotune table as JSON: per (N, K, M bucket) every candidate's time in ms and the pick.
 pub fn tuning_json(e: &Engine) -> Value {
     let mut dual: Vec<(usize, Option<usize>)> = e.core.dual_pick.iter().map(|(b, v)| (*b, *v)).collect();
@@ -414,6 +531,7 @@ fn main() -> R {
         Some("kernel-info") => selftest::kernel_info(opt(&a, "--label").unwrap_or("kernel-info")),
         Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),
         Some("chunk-test") => selftest::chunk_test(&PathBuf::from(&a[1])),
+        Some("mtp-probe") => mtp_probe(&a),
         _ => probe(),
     }
 }

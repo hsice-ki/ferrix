@@ -87,6 +87,8 @@ pub fn tc_ref_index(kp: usize) -> usize {
     let name = if kp == 1 { "tc_64x64x32_s3".to_string() } else { format!("tc_64x64x32_s3_k{kp}") };
     crate::gpu::TC_VARIANTS.iter().position(|v| v.name == name).expect("reference tile of the K partition")
 }
+#[path = "mtp.rs"]
+pub mod mtp;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
 const ATTN_SCALE: f32 = 1.0 / 16.0;
@@ -372,6 +374,8 @@ pub struct Engine {
     pub core: Core,
     b: Bufs,
     st: Vec<LState>,
+    /// the checkpoint's MTP layer; loaded by `load_mtp` only
+    mtp: Option<mtp::Mtp>,
     /// decode-token graphs, [context <= DEC_SPLIT_KEYS (plain attention), longer (split-KV attention)]; captured on first use
     graphs: [Option<DecodeGraph>; 2],
     use_graph: bool,
@@ -397,6 +401,110 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
 }
 
 impl Core {
+    /// One decoder layer of `t` tokens at positions pos0..: `xn` holds the normed input. Adds the mixer to `h` and leaves the MLP output in `tmp`,
+    /// which the caller adds. Without `full` a full-attention layer stops after storing its K and V.
+    fn layer(&self, l: &Layer, ls: &mut LState, b: &mut Bufs, t: usize, pos0: usize, full: bool) -> R {
+        let (c, hd) = (self, self.cfg.hidden);
+        match (&l.mixer, ls) {
+            (Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
+                let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
+                c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
+                c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
+                // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts)
+                c.gemm("lin.in_ab", &b.xn, ab, &mut b.ab, t)?;
+                let (av, bv) = c.ab_views(&b.ab, &mut b.a, &mut b.bb, t, lh)?;
+                let (ti, ci, hi, hki) = (t as i32, cd as i32, lh as i32, c.cfg.lin_k_heads as i32);
+                let chunked = t > 1 && c.use_chunked;
+                if chunked {
+                    // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
+                    c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
+                    c.conv_state(&b.qkv, conv, t)?;
+                } else {
+                    c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
+                }
+                let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
+                if chunked {
+                    let nch = div_ceil(t, 64);
+                    let (tf, hf) = (t * lh * LIN_DK, lh);
+                    c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
+                    let vi = c.scan_pick.get(&scan_bucket(t.min(c.cap))).copied().unwrap_or(0);
+                    let (_, ns, thr) = SCAN_VARIANTS[vi];
+                    c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
+                } else {
+                    c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
+                }
+                let rows = (t * lh) as i64;
+                let eps = c.cfg.eps;
+                c.prof.timed(&c.gpu, "lin.gated_norm", (t * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(rows as usize, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
+                c.gemm("lin.out_proj", &b.gn, out, &mut b.tmp, t)?;
+            }
+            (Mixer::Attn { q, k, v, o, q_norm, k_norm }, LState::Attn { k: kc, v: vc }) => {
+                let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
+                if full { c.gemm("attn.q_proj", &b.xn, q, &mut b.qg, t)?; }
+                c.gemm("attn.k_proj", &b.xn, k, &mut b.kp, t)?;
+                c.gemm("attn.v_proj", &b.xn, v, &mut b.vp, t)?;
+                if full { c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, t * nh, D_HEAD)?; }
+                // k_norm in place: input and output are the same buffer, so go through qg-free scratch `att2`
+                c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, t * kvh, D_HEAD)?;
+                let (p0, rot, mc) = (pos0 as i32, c.cfg.rot_dim as i32, c.max_ctx as i32);
+                let (nhi, kvhi) = (nh as i32, kvh as i32);
+                if full { c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut b.q, &nhi, &p0, &c.inv_freq, &rot))?; }
+                c.prof.timed(&c.gpu, "attn.rope_k", (t * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * kvh, 1), 32, 0; &mut b.att2, &kvhi, &p0, &c.inv_freq, &rot))?;
+                c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &b.att2, &b.vp, &mut *kc, &mut *vc, &p0, &mc, &kvhi))?;
+                if !full { return Ok(()); } // the output, the MLP and the add after it would not be read
+                let ctxlen = pos0 + t;
+                // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
+                let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
+                // the simple kernel holds one score per key in shared memory, so next to the flash kernel it only gets short contexts (#31)
+                if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > DEC_SPLIT_KEYS)) {
+                    c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * nh * D_HEAD * (t * pos0 + t * (t + 1) / 2)) as u64, || c.attn_flash(&b.q, kc, vc, &mut b.att, pos0, c.max_ctx, t))?;
+                } else if c.use_fa && t == 1 && nh == 4 * kvh && ctxlen > DEC_SPLIT_KEYS {
+                    // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
+                    let splits = dec_splits(ctxlen) as i32;
+                    let ctxi = ctxlen as i32;
+                    let mut part = c.dec_partials.borrow_mut();
+                    c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, kvhi), 256, 0; &b.q, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &ATTN_SCALE))?;
+                    c.prof.timed(&c.gpu, "attn.dec_merge", (nh * splits as usize * DEC_PART * 4) as u64, 0, || launch!(c.gpu, c.k.attn_dec_merge, (nh, 1), 256, 0; &*part, &mut b.att, &splits))?;
+                } else {
+                    c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
+                }
+                c.prof.timed(&c.gpu, "attn.gate", (t * nh * D_HEAD * 6) as u64, 0, || launch!(c.gpu, c.k.sigmoid_gate, (t, 1), 256, 0; &b.att, &b.qg, &mut b.att2, &nhi))?;
+                c.gemm("attn.o_proj", &b.att2, o, &mut b.tmp, t)?;
+            }
+            _ => return Err("layer kind / state mismatch".into()),
+        }
+        c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, t, hd)?;
+        if !c.gate_up(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
+            c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
+            c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
+            let n = (t * c.cfg.inter) as i64;
+            c.prof.timed(&c.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(c.gpu, c.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))?;
+        }
+        c.gemm("mlp.down", &b.ma, &l.down, &mut b.tmp, t)
+    }
+
+    /// Final norm of the last of `t` rows of `h` (into `last_n`), logits and greedy argmax.
+    fn head(&self, b: &mut Bufs, t: usize) -> R {
+        let (c, hd) = (self, self.cfg.hidden);
+        c.rmsnorm_f("norm.final", &b.h.slice((t - 1) * hd..t * hd), &mut b.last_n, &c.final_norm, 1, hd)?;
+        c.lm_head(b)
+    }
+
+    /// Logits and greedy argmax of the normed row in `last_n`.
+    fn lm_head(&self, b: &mut Bufs) -> R {
+        let c = self;
+        // fp32 logits (not rounded): the tied embedding read once, one warp per vocab row.
+        let (nv, kv) = (c.cfg.vocab as i32, c.embed.k as i32);
+        c.prof.timed(&c.gpu, "lm_head", (c.embed.n * c.embed.k * 2) as u64, (2 * c.embed.n * c.embed.k) as u64, || {
+            // same autotuned variant as the GEMV would use for this shape, fp32 output (index 0 = reference kernel)
+            let vi = c.gemv_pick.get(&(c.embed.n, c.embed.k)).copied().unwrap_or(0);
+            let (_, warps, rpw, _) = GEMV_VARIANTS[vi];
+            launch!(c.gpu, c.k.gemv_f[vi], (div_ceil(c.embed.n, warps * rpw), 1), 32 * warps, if vi == 0 { c.embed.k * 4 } else { 0 }; &b.last_n, &c.embed.buf, &mut b.logits, &nv, &kv)
+        })?;
+        c.prof.timed(&c.gpu, "argmax", (c.cfg.vocab * 4) as u64, 0, || launch!(c.gpu, c.k.argmax, (1, 1), 1024, 0; &b.logits, &nv, &mut b.next))?;
+        Ok(())
+    }
+
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
     pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_fp16_q32k32" } else { "simple_fp32" } }
     pub fn gemm_name(&self) -> &'static str {
@@ -423,7 +531,12 @@ pub fn div_ceil(a: usize, b: usize) -> usize { a.div_ceil(b) }
 impl Engine {
     /// Load and tune. `max_ctx` is the context to allocate; None takes the model's full context, or as much of it as this card's memory holds.
     /// `chunk` pins the prefill chunk (a multiple of 64, at most TMAX_CAP); None times it at load (issue #81).
-    pub fn load(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>) -> R<Self> {
+    pub fn load(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>) -> R<Self> { Self::load_with(dir, max_ctx, chunk, false) }
+
+    /// `load`, plus the checkpoint's MTP layer (`mtp.*`) and its KV cache.
+    pub fn load_mtp(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>) -> R<Self> { Self::load_with(dir, max_ctx, chunk, true) }
+
+    fn load_with(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>, draft: bool) -> R<Self> {
         if let Some(c) = chunk {
             if c == 0 || c % 64 != 0 || c > TMAX_CAP { return Err(format!("--chunk {c}: must be a multiple of 64 and at most {TMAX_CAP}").into()); }
         }
@@ -456,9 +569,10 @@ impl Engine {
         let (hd, it, lh) = (cfg.hidden, cfg.inter, cfg.lin_heads);
         let embed = w(&format!("{p}embed_tokens.weight"), cfg.vocab, hd)?;
         let mut layers = Vec::new();
-        for i in 0..cfg.layers {
-            let l = format!("{p}layers.{i}.");
-            let mixer = if cfg.linear[i] {
+        // the MTP layer is one more full-attention layer
+        for i in 0..cfg.layers + usize::from(draft) {
+            let l = if i < cfg.layers { format!("{p}layers.{i}.") } else { "mtp.layers.0.".into() };
+            let mixer = if i < cfg.layers && cfg.linear[i] {
                 let cd = cfg.conv_dim();
                 let vd = lh * LIN_DK;
                 Mixer::Linear {
@@ -491,6 +605,12 @@ impl Engine {
             });
         }
         let final_norm = f(&format!("{p}norm.weight"))?;
+        let mtp = if draft {
+            let layer = layers.pop().ok_or("no MTP layer")?;
+            Some((layer, w("mtp.fc.weight", hd, 2 * hd)?, f("mtp.norm.weight")?, f("mtp.pre_fc_norm_embedding.weight")?, f("mtp.pre_fc_norm_hidden.weight")?))
+        } else {
+            None
+        };
         // lm_head is the tied embedding: already counted once in weight_bytes by `w`, and it is read once per token
         // inv_freq = 1 / theta^(2i/rot), computed in f32 like torch
         let half = cfg.rot_dim / 2;
@@ -530,7 +650,7 @@ impl Engine {
         s.synchronize()?;
         let flash = use_tc && use_fa;
         let smem_keys = if flash { usize::MAX } else { (gpu.smem_optin()? - ATTN_STATIC_SMEM) / 4 };
-        let kv_bytes = cfg.linear.iter().filter(|x| !**x).count() * 2 * cfg.kv_heads * D_HEAD * 2; // fp16 K and V, all full-attention layers
+        let kv_bytes = (cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft)) * 2 * cfg.kv_heads * D_HEAD * 2; // fp16 K and V, all full-attention layers
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
         let mut cap = if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
@@ -556,11 +676,15 @@ impl Engine {
                 })
             })
             .collect::<R<Vec<_>>>()?;
+        let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> {
+            let n = cfg.kv_heads * max_ctx * D_HEAD;
+            Ok(mtp::Mtp { layer, st: LState::Attn { k: z(n)?, v: z(n)? }, fc, norm, pre_emb, pre_hid })
+        }).transpose()?;
         s.synchronize()?;
         let dec_len = dec_part_len(cfg.kv_heads);
         let core = Core { gpu, k, prof: Prof::default(), cfg, embed, final_norm, inv_freq, layers, max_ctx, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
-        let mut e = Self { core, b, st: sts, graphs: [None, None], use_graph };
+        let mut e = Self { core, b, st: sts, mtp, graphs: [None, None], use_graph };
         e.tune_at_load(chunk)?;
         e.graph_identity()?;
         Ok(e)
@@ -1253,7 +1377,7 @@ impl Engine {
     /// The launches of `forward`, with the token ids already on the GPU and `toks.len()` already range-checked.
     fn forward_launches(&mut self, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<u16>>>) -> R {
         let t = toks.len();
-        let Engine { core: c, b, st, .. } = self;
+        let Engine { core: c, b, st, mtp, .. } = self;
         let hd = c.cfg.hidden;
         {
             let (d, ) = (hd as i32, );
@@ -1262,85 +1386,11 @@ impl Engine {
         for (li, (l, ls)) in c.layers.iter().zip(st.iter_mut()).enumerate() {
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
             if li == 0 { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &l.in_norm, t, hd)?; }
-            match (&l.mixer, ls) {
-                (Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
-                    let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
-                    c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
-                    c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
-                    // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts)
-                    c.gemm("lin.in_ab", &b.xn, ab, &mut b.ab, t)?;
-                    let (av, bv) = c.ab_views(&b.ab, &mut b.a, &mut b.bb, t, lh)?;
-                    let (ti, ci, hi, hki) = (t as i32, cd as i32, lh as i32, c.cfg.lin_k_heads as i32);
-                    let chunked = t > 1 && c.use_chunked;
-                    if chunked {
-                        // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
-                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
-                        c.conv_state(&b.qkv, conv, t)?;
-                    } else {
-                        c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
-                    }
-                    let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
-                    if chunked {
-                        let nch = div_ceil(t, 64);
-                        let (tf, hf) = (t * lh * LIN_DK, lh);
-                        c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
-                        let vi = c.scan_pick.get(&scan_bucket(t.min(c.cap))).copied().unwrap_or(0);
-                        let (_, ns, thr) = SCAN_VARIANTS[vi];
-                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
-                    } else {
-                        c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
-                    }
-                    let rows = (t * lh) as i64;
-                    let eps = c.cfg.eps;
-                    c.prof.timed(&c.gpu, "lin.gated_norm", (t * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(rows as usize, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
-                    c.gemm("lin.out_proj", &b.gn, out, &mut b.tmp, t)?;
-                }
-                (Mixer::Attn { q, k, v, o, q_norm, k_norm }, LState::Attn { k: kc, v: vc }) => {
-                    let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
-                    // Without logits nothing reads the last layer's output (the next call's embed overwrites h): only its K and V are kept.
-                    // A capture wants every layer's output.
-                    let full = logits || cap.is_some() || li + 1 < c.cfg.layers;
-                    if full { c.gemm("attn.q_proj", &b.xn, q, &mut b.qg, t)?; }
-                    c.gemm("attn.k_proj", &b.xn, k, &mut b.kp, t)?;
-                    c.gemm("attn.v_proj", &b.xn, v, &mut b.vp, t)?;
-                    if full { c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, t * nh, D_HEAD)?; }
-                    // k_norm in place: input and output are the same buffer, so go through qg-free scratch `att2`
-                    c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, t * kvh, D_HEAD)?;
-                    let (p0, rot, mc) = (pos0 as i32, c.cfg.rot_dim as i32, c.max_ctx as i32);
-                    let (nhi, kvhi) = (nh as i32, kvh as i32);
-                    if full { c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut b.q, &nhi, &p0, &c.inv_freq, &rot))?; }
-                    c.prof.timed(&c.gpu, "attn.rope_k", (t * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * kvh, 1), 32, 0; &mut b.att2, &kvhi, &p0, &c.inv_freq, &rot))?;
-                    c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &b.att2, &b.vp, &mut *kc, &mut *vc, &p0, &mc, &kvhi))?;
-                    if !full { break; } // the mixer's output, the MLP and the final add would not be read
-                    let ctxlen = pos0 + t;
-                    // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
-                    let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
-                    // the simple kernel holds one score per key in shared memory, so next to the flash kernel it only gets short contexts (#31)
-                    if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > DEC_SPLIT_KEYS)) {
-                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * nh * D_HEAD * (t * pos0 + t * (t + 1) / 2)) as u64, || c.attn_flash(&b.q, kc, vc, &mut b.att, pos0, c.max_ctx, t))?;
-                    } else if c.use_fa && t == 1 && nh == 4 * kvh && ctxlen > DEC_SPLIT_KEYS {
-                        // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
-                        let splits = dec_splits(ctxlen) as i32;
-                        let ctxi = ctxlen as i32;
-                        let mut part = c.dec_partials.borrow_mut();
-                        c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, kvhi), 256, 0; &b.q, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &ATTN_SCALE))?;
-                        c.prof.timed(&c.gpu, "attn.dec_merge", (nh * splits as usize * DEC_PART * 4) as u64, 0, || launch!(c.gpu, c.k.attn_dec_merge, (nh, 1), 256, 0; &*part, &mut b.att, &splits))?;
-                    } else {
-                        c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
-                    }
-                    c.prof.timed(&c.gpu, "attn.gate", (t * nh * D_HEAD * 6) as u64, 0, || launch!(c.gpu, c.k.sigmoid_gate, (t, 1), 256, 0; &b.att, &b.qg, &mut b.att2, &nhi))?;
-                    c.gemm("attn.o_proj", &b.att2, o, &mut b.tmp, t)?;
-                }
-                _ => return Err("layer kind / state mismatch".into()),
-            }
-            c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, t, hd)?;
-            if !c.gate_up(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
-                c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
-                c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
-                let n = (t * c.cfg.inter) as i64;
-                c.prof.timed(&c.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(c.gpu, c.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))?;
-            }
-            c.gemm("mlp.down", &b.ma, &l.down, &mut b.tmp, t)?;
+            // Without logits nothing reads the last layer's output (the next call's embed overwrites h): a full-attention last layer only stores its K
+            // and V. A capture and the MTP layer want every layer's output.
+            let full = logits || cap.is_some() || mtp.is_some() || li + 1 < c.cfg.layers;
+            c.layer(l, ls, b, t, pos0, full)?;
+            if !full { break; } // the final add would not be read
             if li + 1 < c.cfg.layers {
                 c.add_rms("add.mlp+norm.input", &mut b.h, &b.tmp, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;
             } else {
@@ -1354,18 +1404,7 @@ impl Engine {
                 let _ = li;
             }
         }
-        if logits {
-            c.rmsnorm_f("norm.final", &b.h.slice((t - 1) * hd..t * hd), &mut b.last_n, &c.final_norm, 1, hd)?;
-            // fp32 logits (not rounded): the tied embedding read once, one warp per vocab row.
-            let (nv, kv) = (c.cfg.vocab as i32, c.embed.k as i32);
-            c.prof.timed(&c.gpu, "lm_head", (c.embed.n * c.embed.k * 2) as u64, (2 * c.embed.n * c.embed.k) as u64, || {
-                // same autotuned variant as the GEMV would use for this shape, fp32 output (index 0 = reference kernel)
-                let vi = c.gemv_pick.get(&(c.embed.n, c.embed.k)).copied().unwrap_or(0);
-                let (_, warps, rpw, _) = GEMV_VARIANTS[vi];
-                launch!(c.gpu, c.k.gemv_f[vi], (div_ceil(c.embed.n, warps * rpw), 1), 32 * warps, if vi == 0 { c.embed.k * 4 } else { 0 }; &b.last_n, &c.embed.buf, &mut b.logits, &nv, &kv)
-            })?;
-            c.prof.timed(&c.gpu, "argmax", (c.cfg.vocab * 4) as u64, 0, || launch!(c.gpu, c.k.argmax, (1, 1), 1024, 0; &b.logits, &nv, &mut b.next))?;
-        }
+        if logits { c.head(b, t)?; }
         Ok(())
     }
 }
