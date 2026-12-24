@@ -156,6 +156,18 @@ pub const GEMV_VARIANTS: &[(&str, usize, usize, usize)] = &[
     ("gv_w8_r1_k10", 8, 1, 10), ("gv_w4_r1_k10", 4, 1, 10), ("gv_w8_r1_k16", 8, 1, 16), ("gv_w4_r1_k16", 4, 1, 16),
 ];
 
+/// Decode kernels for the quantized matrices of a GGUF file (`q_gemv_*`, `q_gemv3_*` and `q_swiglu_*` in ferrix.cu): name, warps per block at K = 2048.
+pub const Q_KERNELS: [(&str, usize); 2] = [("w8_r1", 8), ("w4_r2", 4)];
+/// What the decode tuner times for each launch of quantized matrices: name, index in Q_KERNELS, blocks per SM.
+pub const Q_VARIANTS: &[(&str, usize, usize)] = &[("q_w8_r1_x1", 0, 1), ("q_w8_r1_x2", 0, 2), ("q_w8_r1_x3", 0, 3), ("q_w8_r1_x128", 0, 128),
+    ("q_w4_r2_x1", 1, 1), ("q_w4_r2_x2", 1, 2), ("q_w4_r2_x3", 1, 3), ("q_w4_r2_x128", 1, 128)];
+/// The matrices of one `q_gemv_*` launch (QDims in ferrix.cu): ggml type (1 = fp16), rows, and the end of each one's range of blocks.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct QDims { pub ty: [i32; 3], pub n: [i32; 3], pub end: [i32; 3], pub f32: i32 }
+// SAFETY: ten i32 without padding, the layout of the C struct
+unsafe impl cudarc::driver::DeviceRepr for QDims {}
+
 /// dn_scan variants: kernel name, column slices per head, threads per block (64 / rows per thread x widest slice / 4).
 pub const SCAN_VARIANTS: &[(&str, usize, usize)] = &[("dn_scan", 4, 128), ("dn_scan_s5", 5, 112), ("dn_scan_s7", 7, 80), ("dn_scan_s8", 8, 64),
     ("dn_scan_s3", 3, 176), ("dn_scan_s6", 6, 96), ("dn_scan_s8r2", 8, 128)];

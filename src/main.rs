@@ -288,7 +288,7 @@ pub fn tuning_json(e: &Engine) -> Value {
         "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "n": r.n, "k": r.k, "m_bucket": r.bucket,
             "chosen": r.chosen, "chosen_tflops": r.chosen_tflops, "fell_back_to_baseline": r.fell_back,
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-        "gemv_choices": e.core.gemv_detail.iter().map(|r| json!({"n": r.n, "k": r.k, "instances_rotated": r.instances.min(8), "chosen": r.chosen, "gb_s": r.gb_s,
+        "gemv_choices": e.core.gemv_detail.iter().map(|r| json!({"launch": r.launch, "n": r.n, "k": r.k, "instances_rotated": r.instances.min(8), "chosen": r.chosen, "gb_s": r.gb_s,
             "candidate_us": r.cands.iter().map(|(n, t)| json!({"kernel": n, "us": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "prefill_calls": e.core.calls.iter().map(|c| json!({"tokens": c.tokens, "ms": c.ms, "ms_per_1024_depth": c.ms_per_ki})).collect::<Vec<_>>(),
         "scan_choices": e.core.scan_detail.iter().map(|r| json!({"t_bucket": r.bucket, "chosen": r.chosen, "fell_back_to_baseline": r.fell_back,
@@ -312,7 +312,7 @@ fn autotune_cmd(a: &[String]) -> R {
     for r in &e.core.gemv_detail {
         let mut c = r.cands.clone();
         c.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
-        println!("  {:>6}x{:<5} -> {:<14} {:>5.0} GB/s | {}", r.n, r.k, r.chosen, r.gb_s, c.iter().take(4).map(|(n, t)| format!("{n} {t:.1}")).collect::<Vec<_>>().join(", "));
+        println!("  {:<13} -> {:<14} {:>5.0} GB/s | {}", r.launch.clone().unwrap_or_else(|| format!("{:>6}x{}", r.n, r.k)), r.chosen, r.gb_s, c.iter().take(4).map(|(n, t)| format!("{n} {t:.1}")).collect::<Vec<_>>().join(", "));
     }
     println!("dn_scan slicing per prompt-length bucket (kernel: ms): ");
     for r in &e.core.scan_detail {
