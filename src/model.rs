@@ -72,9 +72,6 @@ pub fn plan_calls(len: usize, calls: &[CallRec]) -> Vec<usize> {
 /// so taken from the context. One slot has one KV cache, so the states that stay valid lie along one prompt: the end of a start that many prompts share, a
 /// second such start further on (a group with its own long context), the turn before and the newest turn.
 pub const SAVED_STATES: usize = 4;
-/// No state is saved after fewer tokens. A save costs the copy (0.46 ms on the 0.8B) and the cut in the DeltaNet kernels, and a state at CHUNK_STEP spares
-/// 64 tokens of reading at most: on the RTX 3050 it made a fresh 128-token prompt 1.4 ms (9%) slower (cache-test).
-pub const SAVE_FROM: usize = 2 * CHUNK_STEP;
 /// Where to resume a prompt of `len` tokens whose first `common` tokens are those held: the furthest saved state (positions in `saved`, 0: empty) inside
 /// them that leaves at least CHUNK_STEP tokens to read; 0: from the start. Resuming always pays: it spares a CHUNK_STEP of reading or more, about 3 ms on
 /// the test cards by the call times of the load, and a restore takes well under 1 ms (cache-test prints it).
@@ -83,12 +80,12 @@ pub fn resume_point(saved: &[usize], common: usize, len: usize) -> usize {
 }
 /// Positions, ascending, at which a prefill that reads a prompt of `len` tokens from `pos` on saves the state: near the end of what it shares with the prompt
 /// before it (`common`, at most `len`), where the next prompt may part from it too, and near its own end, where the next turn goes on. Each is a multiple of
-/// CHUNK_STEP, at least SAVE_FROM, with at least CHUNK_STEP of those tokens after it, so every prompt that shares them can resume there. A save adds no
-/// prefill call: only the DeltaNet kernels of the call around it are cut there. So it costs about 1 ms, well under the 3 ms of reading that even the closest
-/// state, CHUNK_STEP above the one below it, spares a later prompt.
+/// CHUNK_STEP with at least CHUNK_STEP of those tokens after it, so every prompt that shares them can resume there. A save adds no prefill call and no copy:
+/// the dn_scan of the call around it writes the state out as it passes (dn_scan_keep). Even the closest state, CHUNK_STEP above the one below it, spares a
+/// later prompt 3 ms of reading; cache-test times what saving costs.
 pub fn save_points(pos: usize, common: usize, len: usize) -> Vec<usize> {
     let below = |x: usize| x.saturating_sub(CHUNK_STEP) / CHUNK_STEP * CHUNK_STEP;
-    let mut v: Vec<usize> = [below(common), below(len)].into_iter().filter(|&p| p > pos && p >= SAVE_FROM).collect();
+    let mut v: Vec<usize> = [below(common), below(len)].into_iter().filter(|&p| p > pos).collect();
     v.dedup();
     v
 }
@@ -304,7 +301,7 @@ struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
     attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction,
     sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction,
-    count_diff: CudaFunction, conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction,
+    dn_scan_keep: CudaFunction, count_diff: CudaFunction, conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
     tcv: Vec<Option<CudaFunction>>,
     /// fused gate+up+SwiGLU variants (index = position in DUAL_VARIANTS; None if it does not fit this GPU)
@@ -433,12 +430,11 @@ impl Slot {
     }
 }
 
-/// Where a prefill call cuts its DeltaNet kernels to save the states there.
+/// The states that a prefill call saves on its way.
 struct Keep<'a> {
-    /// tokens of the call up to each cut, and the saved state that takes the states there (None: nothing is saved at the end)
-    parts: Vec<(usize, Option<usize>)>,
+    /// (tokens of the call in front of the state, saved state that takes it); at most two, save_points gives no more
+    at: Vec<(usize, usize)>,
     saved: &'a mut [Saved],
-    diff: &'a mut CudaSlice<i32>,
     /// recurrent layers so far
     lin: usize,
 }
@@ -449,7 +445,7 @@ pub struct Engine {
     slots: Vec<Slot>,
     /// the checkpoint's MTP layer; loaded by `load_mtp` only
     mtp: Option<mtp::Mtp>,
-    /// count of 32-bit words in which a saved-state copy differs from its source (count_diff)
+    /// count of 32-bit words in which a restored state differs from the saved one (count_diff)
     diff: CudaSlice<i32>,
     use_graph: bool,
     /// built at the first sampled token: greedy allocates and launches nothing for it
@@ -478,7 +474,7 @@ fn f32s(st: &Safetensors, name: &str) -> R<Vec<f32>> {
 impl Core {
     /// One decoder layer of `t` tokens at positions pos0..: `xn` holds the normed input. Adds the mixer to `h` and leaves the MLP output in `tmp`,
     /// which the caller adds. Without `full` a full-attention layer stops after storing its K and V.
-    fn layer(&self, l: &Layer, ls: &mut LState, b: &mut Bufs, t: usize, pos0: usize, full: bool, mut keep: Option<&mut Keep>) -> R {
+    fn layer(&self, l: &Layer, ls: &mut LState, b: &mut Bufs, t: usize, pos0: usize, full: bool, keep: &mut Keep) -> R {
         let (c, hd) = (self, self.cfg.hidden);
         match (&l.mixer, ls) {
             (Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
@@ -490,35 +486,33 @@ impl Core {
                 let (av, bv) = c.ab_views(&b.ab, &mut b.a, &mut b.bb, t, lh)?;
                 let (hi, hki) = (lh as i32, c.cfg.lin_k_heads as i32);
                 let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
-                if t > 1 && c.use_chunked {
-                    // Cut where a state is saved. The cut is at a multiple of CHUNK_STEP, so the bits are those of the uncut call.
-                    let mut from = 0;
-                    for (to, save) in keep.as_ref().map_or_else(|| vec![(t, None)], |k| k.parts.clone()) {
-                        let n = to - from;
-                        let (ti, nch) = (n as i32, div_ceil(n, 64));
-                        let (qkv, av, bv) = (b.qkv.slice(from * cd..to * cd), av.slice(from * lh..to * lh), bv.slice(from * lh..to * lh));
-                        // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
-                        c.prof.timed(&c.gpu, "lin.dn_conv_prep", (n * cd * 6 + n * lh * 12) as u64, (n * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (n, lh), 128, 0; &qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
-                        c.conv_state(&qkv, conv, n)?;
-                        let (tf, hf) = (n * lh * LIN_DK, lh);
-                        c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
-                        let vi = c.scan_pick.get(&scan_bucket(n.min(c.cap))).copied().unwrap_or(0);
+                let chunked = t > 1 && c.use_chunked;
+                let (ti, ci) = (t as i32, cd as i32);
+                if chunked {
+                    // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
+                    c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
+                    c.conv_state(&b.qkv.slice(0..t * cd), conv, t)?;
+                    // a saved conv state: the last inputs in front of it
+                    for &(at, i) in &keep.at { c.conv_state(&b.qkv.slice(0..at * cd), &mut keep.saved[i].st[keep.lin].0, at)?; }
+                    let nch = div_ceil(t, 64);
+                    let (tf, hf) = (t * lh * LIN_DK, lh);
+                    c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
+                    if let Some(&(at0, i0)) = keep.at.first() {
+                        // every slicing gives the same bits, so the one kernel that keeps states stands in for the tuned one
+                        let &(at1, i1) = keep.at.get(1).unwrap_or(&(0, i0));
+                        let (k0, c0, k1, c1) = (&keep.saved[i0].st[keep.lin].1, (at0 / CHUNK_STEP) as i32 - 1, &keep.saved[i1].st[keep.lin].1, (at1 / CHUNK_STEP) as i32 - 1);
+                        let (_, ns, thr) = SCAN_VARIANTS[0];
+                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.dn_scan_keep, (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi, k0, &c0, k1, &c1))?;
+                    } else {
+                        let vi = c.scan_pick.get(&scan_bucket(t.min(c.cap))).copied().unwrap_or(0);
                         let (_, ns, thr) = SCAN_VARIANTS[vi];
-                        let mut dn = b.dn.slice_mut(from * lh * LIN_DK..to * lh * LIN_DK);
-                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut dn, &ti, &hi))?;
-                        if let (Some(i), Some(k)) = (save, keep.as_mut()) {
-                            let (sc, ss) = &mut k.saved[i].st[k.lin];
-                            c.copy_counted(conv, sc, k.diff)?;
-                            c.copy_counted(s, ss, k.diff)?;
-                        }
-                        from = to;
+                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
                     }
                 } else {
-                    let ti = t as i32;
                     c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
                     c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
                 }
-                if let Some(k) = keep { k.lin += 1; }
+                keep.lin += 1;
                 let rows = (t * lh) as i64;
                 let eps = c.cfg.eps;
                 c.prof.timed(&c.gpu, "lin.gated_norm", (t * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(rows as usize, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
@@ -711,7 +705,7 @@ impl Engine {
             embed: g.func("embed_f32")?, rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
-            gemm: g.func("gemm")?, count_diff: g.func("count_diff")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
+            gemm: g.func("gemm")?, dn_scan_keep: g.func("dn_scan_keep")?, count_diff: g.func("count_diff")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
             deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gvs: [(4, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().map(|&(kc, n)| g.func(n).map(|f| (kc, f))).collect::<R<Vec<_>>>()?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
         };
         if gpu.tc_capable() {
@@ -1197,7 +1191,6 @@ impl Engine {
             }
         }
         for &(_, i) in &snaps { self.slots[slot].saved[i].pos = 0; } // empty until written
-        if !snaps.is_empty() { self.core.gpu.stream.clone().memset_zeros(&mut self.diff)?; }
         let mut at = pos;
         // the cuts are timed for a prompt that starts at position 0; deeper ones change the speed only
         for end in self.core.prefill_ends(toks.len() - pos, None) {
@@ -1207,11 +1200,6 @@ impl Engine {
             s.held.extend_from_slice(&toks[s.held.len()..end]);
             for &(p, i) in &snaps { if p > at && p <= end { s.saved[i].pos = p; } }
             at = end;
-        }
-        // The copies of this prompt are checked with one read. A state that differs from its source cannot be copied again, the source has moved on: it goes.
-        if !snaps.is_empty() && self.core.gpu.read_verified("saved state check", &self.diff)?[0] != 0 {
-            eprintln!("ferrix: a saved state differs from its source and is dropped");
-            for &(_, i) in &snaps { self.slots[slot].saved[i].pos = 0; }
         }
         Ok(pos)
     }
@@ -1235,23 +1223,12 @@ impl Engine {
         Err(format!("restored state differs from the saved one {UPLOAD_TRIES} times").into())
     }
 
-    /// Milliseconds to copy the slot's states into its first saved state and back, each with its check (for cache-test). That saved state is emptied.
-    pub fn time_state_copy(&mut self, slot: usize) -> R<(f64, f64)> {
-        self.slots[slot].saved[0].pos = 0;
+    /// Milliseconds to restore the slot's first saved state, check included (for cache-test).
+    pub fn time_restore(&mut self, slot: usize) -> R<f64> {
         self.core.gpu.stream.synchronize()?;
         let t = Instant::now();
-        self.core.gpu.stream.clone().memset_zeros(&mut self.diff)?;
-        let Slot { st, saved, .. } = &mut self.slots[slot];
-        let live = st.iter().filter_map(|l| if let LState::Lin { conv, s } = l { Some((conv, s)) } else { None });
-        for ((conv, s), (sc, ss)) in live.zip(&mut saved[0].st) {
-            self.core.copy_counted(conv, sc, &mut self.diff)?;
-            self.core.copy_counted(s, ss, &mut self.diff)?;
-        }
-        self.core.gpu.read_verified("saved state check", &self.diff)?;
-        let save = t.elapsed().as_secs_f64() * 1e3;
-        let t = Instant::now();
         self.restore(slot, 0)?;
-        Ok((save, t.elapsed().as_secs_f64() * 1e3))
+        Ok(t.elapsed().as_secs_f64() * 1e3)
     }
 
     /// Time a prefill call of every size, so that plan_calls can cut any prompt the fastest way (issues #81, #31). Deeper in a prompt only attention
@@ -1577,11 +1554,9 @@ impl Engine {
     /// The launches of `forward`, with the token ids already on the GPU and `toks.len()` already range-checked.
     fn forward_launches(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
         let t = toks.len();
-        let Engine { core: c, b, slots, mtp, diff, .. } = self;
+        let Engine { core: c, b, slots, mtp, .. } = self;
         let Slot { st, saved, .. } = &mut slots[slot];
-        let mut parts: Vec<(usize, Option<usize>)> = snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + t).map(|&(p, i)| (p - pos0, Some(i))).collect();
-        if parts.last().is_none_or(|p| p.0 < t) { parts.push((t, None)); }
-        let mut keep = Keep { parts, saved, diff, lin: 0 };
+        let mut keep = Keep { at: snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + t).map(|&(p, i)| (p - pos0, i)).collect(), saved, lin: 0 };
         let hd = c.cfg.hidden;
         {
             let (d, ) = (hd as i32, );
@@ -1593,7 +1568,7 @@ impl Engine {
             // Without logits nothing reads the last layer's output (the next call's embed overwrites h): a full-attention last layer only stores its K
             // and V. A capture and the MTP layer want every layer's output.
             let full = logits || cap.is_some() || mtp.is_some() || li + 1 < c.cfg.layers;
-            c.layer(l, ls, b, t, pos0, full, Some(&mut keep))?;
+            c.layer(l, ls, b, t, pos0, full, &mut keep)?;
             if !full { break; } // the final add would not be read
             if li + 1 < c.cfg.layers {
                 c.add_rms("add.mlp+norm.input", &mut b.h, &b.tmp, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;

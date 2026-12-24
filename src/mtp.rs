@@ -50,7 +50,7 @@ impl Engine {
         c.gemm("mtp.fc", &b.xn, &m.fc, &mut b.tmp, 1)?;
         c.gpu.stream.memset_zeros(&mut b.h.slice_mut(0..hd))?;
         c.add_rms("mtp.in", &mut b.h, &b.tmp, &mut b.xn, &m.layer.in_norm, 1, hd)?;
-        c.layer(&m.layer, &mut m.st, b, 1, pos, true, None)?;
+        c.layer(&m.layer, &mut m.st, b, 1, pos, true, &mut Keep { at: Vec::new(), saved: &mut [], lin: 0 })?;
         c.add("mtp.add", &mut b.h, &b.tmp, hd)?;
         c.rmsnorm_f("mtp.norm", &b.h.slice(0..hd), &mut b.last_n, &m.norm, 1, hd)?;
         if guess { c.lm_head(b)?; }
