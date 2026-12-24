@@ -1,7 +1,7 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::gpu::{DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
-use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
+use crate::model::{call_cap, check_weights, chunk_end, m_bucket, pick_ctx, plan_calls, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value};
 use crate::{kl, num, nums};
 
@@ -187,6 +187,15 @@ fn context_is_the_models_or_what_fits() {
     assert_eq!(pick_ctx(None, max, kv, 11 * GIB, 12_000), Ok(12_000), "no flash kernel: shared memory is the limit");
     assert!(pick_ctx(Some(12_001), max, kv, 11 * GIB, 12_000).is_err());
     assert_eq!(pick_ctx(None, max, kv, 0, usize::MAX), Ok(0), "no free memory");
+}
+
+#[test]
+fn weights_that_do_not_fit_are_refused_with_both_numbers() {
+    let (weights, reserve) = (8000 << 20, 256 << 20);
+    assert_eq!(check_weights(weights, weights + reserve), Ok(()));
+    let e = check_weights(weights, weights + reserve - 1).unwrap_err();
+    assert!(e.contains("8000 MiB") && e.contains("8255 MiB are free"), "{e}");
+    assert!(check_weights(weights, 0).is_err());
 }
 
 #[test]

@@ -99,6 +99,11 @@ pub const DEC_PART: usize = 258;
 pub const ATTN_STATIC_SMEM: usize = 1152;
 /// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
 const VRAM_RESERVE: usize = 256 << 20;
+/// Refuse a model whose `weights` bytes do not leave VRAM_RESERVE of the `free` bytes, before anything is uploaded.
+pub fn check_weights(weights: usize, free: usize) -> Result<(), String> {
+    if free >= weights + VRAM_RESERVE { return Ok(()); }
+    Err(format!("this model does not fit on this card: its weights need {} MiB, plus {} MiB for working buffers, and {} MiB are free", weights.div_ceil(1 << 20), VRAM_RESERVE >> 20, free >> 20))
+}
 /// Tokens of context to allocate: `want`, or for None the model's full context cut to what `free` bytes hold with VRAM_RESERVE kept back.
 /// `kv_bytes` is the KV cache of one token; `smem_keys` bounds the context where the flash attention kernel is not used.
 pub fn pick_ctx(want: Option<usize>, max_pos: usize, kv_bytes: usize, free: usize, smem_keys: usize) -> Result<usize, String> {
@@ -432,6 +437,9 @@ impl Engine {
         let st = Safetensors::open_model_dir(dir)?;
         let s = gpu.stream.clone();
         let p = "model.language_model.";
+        // what the uploads below take, from the file headers: matrices as bf16, vectors and the conv filter as fp32
+        let upload = st.tensors.iter().filter(|(n, _)| n.starts_with(p)).map(|(_, t)| t.numel() * if t.shape.len() == 2 { 2 } else { 4 }).sum();
+        check_weights(upload, gpu.vram_free()?)?;
         let mut weight_bytes = 0u64;
         let to_half = gpu.func("to_half")?;
         let mat = |name: &str, bytes: &[u8], n: usize, k: usize| -> R<W> {
