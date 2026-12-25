@@ -63,7 +63,7 @@ def post(port, body, leave_after=None, times=None, sent=None):
 def story(n, seed):
     """About n tokens of text that no other seed has."""
     r, out = random.Random(seed), []
-    while len(out) * 9 < n:
+    while len(out) * 14 < n:  # a sentence is about 14 tokens
         out.append(f"Room {r.randrange(900)} holds {r.choice(['maps', 'coins', 'letters', 'stones'])} from {r.randrange(1000, 1900)}.")
     return " ".join(out)
 
