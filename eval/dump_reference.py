@@ -18,8 +18,9 @@ tok = AutoTokenizer.from_pretrained(model_dir)
 ids = json.load(open(sys.argv[4])) if src == "--ids-file" else tok(src, add_special_tokens=False)["input_ids"]
 os.makedirs(out_dir, exist_ok=True)
 json.dump(ids, open(f"{out_dir}/ids.json", "w"))
-# FERRIX_REF_FP32_DEVICE=cpu runs the fp32 reference on the CPU (Qwen3.5 4B does not fit fp32 on a 12 GB card); bf16 is always on the GPU.
-DEV = {"fp32": os.environ.get("FERRIX_REF_FP32_DEVICE", "cuda"), "bf16": "cuda"}
+# FERRIX_REF_FP32_DEVICE=cpu and FERRIX_REF_BF16_DEVICE=cpu run a reference on the CPU: on a 12 GB card Qwen3.5 4B does not fit in fp32, nor in bf16 at
+# 8,192 tokens.
+DEV = {n: os.environ.get(f"FERRIX_REF_{n.upper()}_DEVICE", "cuda") for n in ("fp32", "bf16")}
 
 for name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
     dev = DEV[name]
