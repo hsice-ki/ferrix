@@ -1,6 +1,6 @@
 // Compiles kernels/ferrix.cu with nvcc (CUDA 12.x only; 13 drops Pascal): one cubin per native arch
 // plus compute_60 PTX that the driver JIT-compiles on any newer GPU not in the cubin list.
-use std::{env, fmt::Write, fs, path::PathBuf, process::Command};
+use std::{env, fmt::Write, fs, path::PathBuf, process::Command, sync::Mutex, thread};
 
 const NATIVE_ARCHS: &[u32] = &[60, 70, 75, 80, 86, 89];
 
@@ -19,13 +19,18 @@ fn main() {
         assert!(st.success(), "nvcc failed: {args:?}");
     };
     let ptx = out.join("ferrix.ptx");
-    run(&["-ptx".into(), "-O3".into(), "-arch=compute_60".into(), "-o".into(), ptx.display().to_string(), "kernels/ferrix.cu".into()]);
+    let mut todo: Vec<[String; 6]> = vec![["-ptx".into(), "-O3".into(), "-arch=compute_60".into(), "-o".into(), ptx.display().to_string(), "kernels/ferrix.cu".into()]];
     let mut code = format!("pub static PTX: &str = include_str!({:?});\npub static CUBINS: &[(u32, &[u8])] = &[\n", ptx.display().to_string());
     for &a in NATIVE_ARCHS {
         let cubin = out.join(format!("ferrix_sm{a}.cubin"));
-        run(&["-cubin".into(), "-O3".into(), format!("-arch=sm_{a}"), "-o".into(), cubin.display().to_string(), "kernels/ferrix.cu".into()]);
+        todo.push(["-cubin".into(), "-O3".into(), format!("-arch=sm_{a}"), "-o".into(), cubin.display().to_string(), "kernels/ferrix.cu".into()]);
         writeln!(code, "    ({a}, include_bytes!({:?})),", cubin.display().to_string()).unwrap();
     }
     code.push_str("];\n");
+    // side by side, at most 8 (memory): one after another they take up to ten minutes
+    let jobs = env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1).clamp(1, 8);
+    let todo = Mutex::new(todo.into_iter());
+    let next = || todo.lock().unwrap().next();
+    thread::scope(|s| for _ in 0..jobs { s.spawn(|| while let Some(args) = next() { run(&args) }); });
     fs::write(out.join("kernels_gen.rs"), code).unwrap();
 }
