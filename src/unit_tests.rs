@@ -4,7 +4,7 @@ use crate::batch::{parse, Input, Request};
 use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
-use crate::model::{card_bytes, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
+use crate::model::{card_bytes, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
 use crate::model::mtp::{Guess, Hits};
 use crate::{kl, more, num, nums};
@@ -204,6 +204,23 @@ fn context_is_the_models_or_what_fits() {
     assert_eq!(pick_ctx(None, max, kv, 11 * GIB, 12_000), Ok(12_000), "no flash kernel: shared memory is the limit");
     assert!(pick_ctx(Some(12_001), max, kv, 11 * GIB, 12_000).is_err());
     assert_eq!(pick_ctx(None, max, kv, 0, usize::MAX), Ok(0), "no free memory");
+}
+
+#[test]
+fn slots_split_the_free_memory_or_are_refused() {
+    const GIB: usize = 1 << 30;
+    let (max, kv, state, tmax) = (262_144, 12_288, 95 << 20, 4096); // Qwen3.5 0.8B
+    for want in [None, Some(1024), Some(max)] {
+        let one = pick_ctx(want, max, kv, 11 * GIB, usize::MAX).map(|c| c.max(tmax));
+        assert_eq!(slot_ctx(want, max, kv, 11 * GIB, usize::MAX, 1, state, tmax), one, "one slot is what it was");
+    }
+    let four = slot_ctx(None, max, kv, 4 * GIB, usize::MAX, 4, state, tmax).unwrap();
+    assert!(four >= tmax && 4 * (four * kv) + 3 * state <= 4 * GIB, "four contexts and their state fit");
+    assert_eq!(slot_ctx(Some(four), max, kv, 4 * GIB, usize::MAX, 4, state, tmax), Ok(four), "--ctx is the context of one slot");
+    assert!(slot_ctx(Some(four + 1), max, kv, 4 * GIB, usize::MAX, 4, state, tmax).is_err());
+    let no = slot_ctx(None, max, kv, 4 * GIB, usize::MAX, 1000, state, tmax).unwrap_err();
+    assert!(no.contains("--slots 1000 does not fit"), "{no}");
+    assert!(slot_ctx(None, max, kv, 4 * GIB, usize::MAX, usize::MAX, state, tmax).is_err(), "no overflow");
 }
 
 #[test]

@@ -1,11 +1,13 @@
-//! `serve <model> [--port N]`: an OpenAI-style HTTP API on 127.0.0.1, standard library only. One thread per connection reads a request and writes
-//! its answer; the main thread owns the GPU and takes requests from a queue, one at a time, in order. Everything of one conversation is in its
-//! `Job`, and the engine thread never waits for a client. One request per connection.
+//! `serve <model> [--port N] [--slots N]`: an OpenAI-style HTTP API on 127.0.0.1, standard library only. One thread per connection reads a request and
+//! writes its answer; the main thread owns the GPU and takes requests from a queue, in order: one at a time, or with `--slots` as many as there are
+//! slots, one decode token each per step (sched.rs). Everything of one conversation is in its `Job`, and the engine thread never waits for a client.
+//! One request per connection.
 use crate::chat::{self, Conversation, Part};
 use crate::gpu::R;
 use crate::json::J;
 use crate::model::Engine;
 use crate::sample::{self, Sampling};
+use crate::sched::{Request, Sched};
 use crate::tok::Tok;
 use serde_json::{json, Map, Value};
 use std::io::{ErrorKind, Read, Write};
@@ -268,6 +270,13 @@ struct Job {
     out: Sender<Ev>,
     /// set by the connection when its client has left
     left: Arc<AtomicBool>,
+    /// a stop string was hit, or the connection is gone
+    stopped: bool,
+    completion: usize,
+    last: Option<u32>,
+    /// when the engine took the request
+    started: Instant,
+    prompt_tokens: usize,
 }
 
 impl Job {
@@ -279,36 +288,104 @@ impl Job {
     }
 }
 
-/// Runs one job on the GPU. Returns the tokens generated and why it ended.
-fn generate(e: &mut Engine, tk: &Tok, job: &mut Job) -> R<(usize, &'static str)> {
-    let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
-    if let Decoder::Chat(c) = &mut job.decoder { c.begin(); }
-    let (ids, ends, sampling, mut stopped) = (std::mem::take(&mut job.ids), job.ends.clone(), job.sampling, false);
-    let r = crate::run(e, crate::SLOT, true, &ids, job.n, &ends, sampling.as_ref(), |t| {
-        if job.left.load(Ordering::Relaxed) { return false; }
-        if ends.contains(&t) { return true; }
-        let piece = match &mut job.decoder {
+impl Job {
+    /// Before the first token.
+    fn begin(&mut self) {
+        if let Decoder::Chat(c) = &mut self.decoder { c.begin(); }
+        (self.started, self.prompt_tokens) = (Instant::now(), self.ids.len());
+    }
+
+    /// Takes one generated token; false when the reply is over.
+    fn push(&mut self, tk: &Tok, t: u32) -> bool {
+        (self.completion, self.last) = (self.completion + 1, Some(t));
+        if self.left.load(Ordering::Relaxed) { return false; }
+        if self.ends.contains(&t) { return true; }
+        let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
+        let piece = match &mut self.decoder {
             Decoder::Raw(s) => s.push(t, &decode).map(|p| (Part::Answer, p)),
             Decoder::Chat(c) => c.push(t, &decode),
         };
-        if let Some((part, p)) = piece { stopped = !job.send(part, p); }
-        !stopped
-    })?;
-    if !stopped {
-        let rest = match &mut job.decoder {
-            Decoder::Raw(s) => s.piece(&decode, true).map(|p| (Part::Answer, p)).into_iter().collect(),
-            Decoder::Chat(c) => c.end(&decode),
-        };
-        for (part, p) in rest {
-            if !stopped { stopped = !job.send(part, p); }
+        if let Some((part, p)) = piece { self.stopped = !self.send(part, p); }
+        !self.stopped
+    }
+
+    /// Sends what is still held back and returns why the reply ended.
+    fn finish(&mut self, tk: &Tok) -> &'static str {
+        let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
+        if !self.stopped {
+            let rest = match &mut self.decoder {
+                Decoder::Raw(s) => s.piece(&decode, true).map(|p| (Part::Answer, p)).into_iter().collect(),
+                Decoder::Chat(c) => c.end(&decode),
+            };
+            for (part, p) in rest {
+                if !self.stopped { self.stopped = !self.send(part, p); }
+            }
+            if !self.stopped {
+                let held = self.stops.flush();
+                if !held.is_empty() { let _ = self.out.send(Ev::Text(Part::Answer, held)); }
+            }
         }
-        if !stopped {
-            let held = job.stops.flush();
-            if !held.is_empty() { let _ = job.out.send(Ev::Text(Part::Answer, held)); }
+        if self.stopped || self.last.is_some_and(|t| self.ends.contains(&t)) { "stop" } else { "length" }
+    }
+
+    /// Logs the request and tells its connection how it ended.
+    fn done(mut self, tk: &Tok, result: Result<(), String>) {
+        let seed = self.sampling.map_or(String::new(), |s| format!(", seed {}", s.seed));
+        match result {
+            Ok(()) => {
+                let finish = self.finish(tk);
+                let finish_note = if self.left.load(Ordering::Relaxed) { "client left" } else { finish };
+                eprintln!("ferrix: request {}: {} prompt tokens, {} generated, {finish_note}, {:.0} ms{seed}", self.id, self.prompt_tokens, self.completion, self.started.elapsed().as_secs_f64() * 1e3);
+                let _ = self.out.send(Ev::Done { finish, completion: self.completion });
+            }
+            Err(error) => {
+                eprintln!("ferrix: request {} failed: {error}{seed}", self.id);
+                let _ = self.out.send(Ev::Failed(error));
+            }
         }
     }
-    let ended = stopped || r.out.last().is_some_and(|t| ends.contains(t));
-    Ok((r.out.len(), if ended { "stop" } else { "length" }))
+}
+
+/// Runs one job on the GPU, alone.
+fn generate(e: &mut Engine, tk: &Tok, mut job: Job) {
+    job.begin();
+    let (ids, ends, sampling) = (std::mem::take(&mut job.ids), job.ends.clone(), job.sampling);
+    let r = crate::run(e, crate::SLOT, true, &ids, job.n, &ends, sampling.as_ref(), |t| job.push(tk, t));
+    if r.is_err() { e.forget(crate::SLOT); }
+    job.done(tk, r.map(|_| ()).map_err(|e| e.to_string()));
+}
+
+/// The next job that has not been given up while it waited. None: nothing waits now, or with `block` the server has stopped.
+fn waiting(jobs: &Receiver<Job>, block: bool) -> Option<Job> {
+    loop {
+        let job = if block { jobs.recv().ok()? } else { jobs.try_recv().ok()? };
+        if !job.left.load(Ordering::Relaxed) { return Some(job); }
+        eprintln!("ferrix: request {}: the client left while it waited", job.id);
+    }
+}
+
+/// The engine thread with `--slots`: at most one prefill between two decode steps.
+fn serve_slots(e: &mut Engine, tk: &Tok, jobs: &Receiver<Job>) {
+    let mut sched: Sched<Job> = Sched::new();
+    let slots = e.slots();
+    let mut on_tok = |job: &mut Job, t: u32| job.push(tk, t);
+    loop {
+        if sched.running() < slots {
+            let idle = sched.running() == 0;
+            match waiting(jobs, idle) {
+                Some(mut job) => {
+                    job.begin();
+                    let prompt = std::mem::take(&mut job.ids);
+                    let (n, stops, sampling) = (job.n, job.ends.clone(), job.sampling);
+                    let slot = sched.free_slot(e, slots, &prompt).expect("a slot is free");
+                    if let Some((job, r)) = sched.admit(e, slot, Request { job, prompt, n, stops, sampling }, &mut on_tok, None) { job.done(tk, r); }
+                }
+                None if idle => return,
+                None => {}
+            }
+        }
+        for (job, r) in sched.step(e, &mut on_tok, None) { job.done(tk, r); }
+    }
 }
 
 struct Shared {
@@ -403,7 +480,8 @@ fn job(sh: &Shared, chat: bool, body: &[u8], out: Sender<Ev>, left: Arc<AtomicBo
     }
     let id = sh.requests.fetch_add(1, Ordering::Relaxed) + 1;
     let stops = Stops::new(std::mem::take(&mut p.stop));
-    Ok((Job { id, ids, n: p.max_tokens.unwrap_or(usize::MAX), sampling: p.sampling, ends, decoder, stops, out, left }, p))
+    let job = Job { id, ids, n: p.max_tokens.unwrap_or(usize::MAX), sampling: p.sampling, ends, decoder, stops, out, left, stopped: false, completion: 0, last: None, started: Instant::now(), prompt_tokens: 0 };
+    Ok((job, p))
 }
 
 fn complete(mut s: TcpStream, sh: &Shared, chat: bool, body: &[u8]) {
@@ -488,26 +566,29 @@ fn answer(s: &mut TcpStream, sh: &Shared, chat: bool, p: &Params, id: u64, promp
 }
 
 pub fn serve(a: &[String]) -> R {
-    let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--port N]")?);
+    let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--port N] [--slots N]")?);
     let (mut port, mut ctx, mut chunk) = (PORT, None, None);
+    let slots = crate::slots_pin(a)?;
     for pair in a[2..].chunks(2) {
         let [flag, value] = pair else { return Err(format!("serve: {} needs a value", pair[0]).into()) };
         match flag.as_str() {
             "--port" => port = value.parse().map_err(|_| format!("--port {value}: expected a port number"))?,
             "--ctx" => ctx = crate::ctx_pin(a)?,
             "--chunk" => chunk = crate::chunk_pin(a)?,
-            _ => return Err(format!("serve takes --port, --ctx and --chunk, not {flag} (sampling settings come with each request)").into()),
+            "--slots" => {}
+            _ => return Err(format!("serve takes --port, --ctx, --chunk and --slots, not {flag} (sampling settings come with each request)").into()),
         }
     }
     let tk = Tok::load(&dir)?;
     let template = chat::Template::load(&dir); // an unknown template refuses only chat requests
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    let mut e = Engine::load(&dir, ctx, chunk)?;
+    let mut e = Engine::load_slots(&dir, ctx, chunk, slots)?;
     let (queue, jobs) = sync_channel::<Job>(QUEUE);
     let chat_model = template.and_then(|t| chat::Model::new(t, |t| tk.id(t), &e.core.cfg.eos));
     let name = std::fs::canonicalize(&dir)?.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
     let sh = Arc::new(Shared { tk, chat: chat_model, name, max_ctx: e.core.max_ctx, eos: e.core.cfg.eos.clone(), queue, requests: AtomicU64::new(0), open: AtomicUsize::new(0) });
-    eprintln!("ferrix: serving {} on http://{} ({} tokens of context)", sh.name, listener.local_addr()?, sh.max_ctx);
+    let each = if slots > 1 { format!(" for each of {slots} slots") } else { String::new() };
+    eprintln!("ferrix: serving {} on http://{} ({} tokens of context{each})", sh.name, listener.local_addr()?, sh.max_ctx);
     let accept = sh.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
@@ -534,25 +615,10 @@ pub fn serve(a: &[String]) -> R {
             if let Err(e) = spawned { accept.open.fetch_sub(1, Ordering::SeqCst); eprintln!("ferrix: no thread for a connection: {e}"); }
         }
     });
-    for mut job in jobs {
-        if job.left.load(Ordering::Relaxed) {
-            eprintln!("ferrix: request {}: the client left while it waited", job.id);
-            continue;
-        }
-        let (t0, prompt) = (Instant::now(), job.ids.len());
-        let seed = job.sampling.map_or(String::new(), |s| format!(", seed {}", s.seed));
-        match generate(&mut e, &sh.tk, &mut job) {
-            Ok((completion, finish)) => {
-                let finish_note = if job.left.load(Ordering::Relaxed) { "client left" } else { finish };
-                eprintln!("ferrix: request {}: {prompt} prompt tokens, {completion} generated, {finish_note}, {:.0} ms{seed}", job.id, t0.elapsed().as_secs_f64() * 1e3);
-                let _ = job.out.send(Ev::Done { finish, completion });
-            }
-            Err(error) => {
-                e.forget(crate::SLOT);
-                eprintln!("ferrix: request {} failed: {error}{seed}", job.id);
-                let _ = job.out.send(Ev::Failed(error.to_string()));
-            }
-        }
+    if slots > 1 {
+        serve_slots(&mut e, &sh.tk, &jobs);
+    } else {
+        while let Some(job) = waiting(&jobs, true) { generate(&mut e, &sh.tk, job); }
     }
     Ok(())
 }

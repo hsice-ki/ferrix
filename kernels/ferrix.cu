@@ -63,38 +63,43 @@ __global__ void rmsnorm(const half* x, long xs, half* y, long ys, const float* w
     for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = f2h(h2f(xr[i]) * inv * (1.f + w[i]));
 }
 
-// Partial RoPE in place on x [T, heads, 256]; rotates the first `rot` dims as (i, i+rot/2) pairs.
-__global__ void rope(half* x, int heads, int pos0, const float* inv_freq, int rot) {
-    int r = blockIdx.x, t = r / heads, i = threadIdx.x;
-    if (i >= rot / 2) return;
-    float ang = (float)(pos0 + t) * inv_freq[i];
+FD void rope_pair(half* p, int i, int pos, const float* inv_freq, int rot) {
+    float ang = (float)pos * inv_freq[i];
     float c = cosf(ang), s = sinf(ang);
-    half* p = x + (size_t)r * 256;
     float a = h2f(p[i]), bb = h2f(p[i + rot / 2]);
     p[i] = f2h(a * c - bb * s);
     p[i + rot / 2] = f2h(bb * c + a * s);
 }
 
-// Append K,V [T, kvheads, 256] to the fp16 cache [kvheads, maxlen, 256]. grid (T, kvheads)
-__global__ void kv_store(const half* k, const half* v, half* kc, half* vc, int pos0, int maxlen, int kvheads) {
-    int t = blockIdx.x, h = blockIdx.y;
+// Partial RoPE in place on x [T, heads, 256]; rotates the first `rot` dims as (i, i+rot/2) pairs.
+__global__ void rope(half* x, int heads, int pos0, const float* inv_freq, int rot) {
+    int r = blockIdx.x, t = r / heads, i = threadIdx.x;
+    if (i >= rot / 2) return;
+    rope_pair(x + (size_t)r * 256, i, pos0 + t, inv_freq, rot);
+}
+
+FD void kv_put(const half* k, const half* v, half* kc, half* vc, int t, int h, int pos, int maxlen, int kvheads) {
     for (int d = threadIdx.x; d < 256; d += blockDim.x) {
-        size_t dst = ((size_t)h * maxlen + pos0 + t) * 256 + d;
+        size_t dst = ((size_t)h * maxlen + pos) * 256 + d;
         size_t src = ((size_t)t * kvheads + h) * 256 + d;
         kc[dst] = __float2half_rn(h2f(k[src]));
         vc[dst] = __float2half_rn(fminf(fmaxf(h2f(v[src]), -KV_VMAX), KV_VMAX) * (1.f / KV_V));
     }
 }
 
+// Append K,V [T, kvheads, 256] to the fp16 cache [kvheads, maxlen, 256]. grid (T, kvheads)
+__global__ void kv_store(const half* k, const half* v, half* kc, half* vc, int pos0, int maxlen, int kvheads) {
+    int t = blockIdx.x, h = blockIdx.y;
+    kv_put(k, v, kc, vc, t, h, pos0 + t, maxlen, kvheads);
+}
+
 // Causal attention, one block (256 threads) per (token, head). Scores live in dynamic smem [pos0+T] floats.
 // The scores in smem cap the context it can serve; past DEC_SPLIT_KEYS (model.rs) attn_fa and the split-KV pair take over on sm_80+.
-__global__ void attn(const half* q, const half* kc, const half* vc, half* out, int pos0, int maxlen,
-                     int heads, int kvheads, float scale) {
-    extern __shared__ float sm[];
+// Row `t` of q and out, head `h`, over the first `L` keys of kc and vc.
+FD void attn_row(const half* q, const half* kc, const half* vc, half* out, int t, int h, int L, int maxlen, int heads, int kvheads, float scale, float* sm) {
     __shared__ float red[32];
     __shared__ float qs[256];
-    int t = blockIdx.x, h = blockIdx.y, kvh = h / (heads / kvheads);
-    int L = pos0 + t + 1;
+    int kvh = h / (heads / kvheads);
     qs[threadIdx.x] = h2f(q[((size_t)t * heads + h) * 256 + threadIdx.x]);
     __syncthreads();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -120,6 +125,12 @@ __global__ void attn(const half* q, const half* kc, const half* vc, half* out, i
     float acc = 0.f;
     for (int j = 0; j < L; j++) acc += sm[j] * h2f(V[(size_t)j * 256 + threadIdx.x]);
     out[((size_t)t * heads + h) * 256 + threadIdx.x] = f2h(acc / sum * KV_V);
+}
+__global__ void attn(const half* q, const half* kc, const half* vc, half* out, int pos0, int maxlen,
+                     int heads, int kvheads, float scale) {
+    extern __shared__ float sm[];
+    int t = blockIdx.x, h = blockIdx.y;
+    attn_row(q, kc, vc, out, t, h, pos0 + t + 1, maxlen, heads, kvheads, scale, sm);
 }
 
 // Split-KV decode attention for one query token (#31). Grid (splits, kv heads), block 256 = 8 warps. The 4 query heads of
@@ -148,11 +159,11 @@ FD void dec_key(uint4 ku, uint4 vu, const float (&qf)[4][8], float (&m)[4], floa
         m[hh] = mn;
     }
 }
-__global__ void __launch_bounds__(256) attn_dec_part(const half* q, const half* kc, const half* vc, float* part, int L, int maxlen,
-                                                    int splits, float scale) {
+// Split `s` of `splits` for KV head `kvh`: q and part are those of one query token.
+FD void dec_split(const half* q, const half* kc, const half* vc, float* part, int s, int kvh, int L, int maxlen, int splits, float scale) {
     __shared__ float sm_m[8][4], sm_l[8][4];
     __shared__ __align__(16) float sm_acc[8][4][256];
-    int s = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int chunk = (L + splits - 1) / splits;
     int j0 = s * chunk, j1 = min(L, j0 + chunk);
     const half* K = kc + (size_t)kvh * maxlen * 256;
@@ -212,9 +223,13 @@ __global__ void __launch_bounds__(256) attn_dec_part(const half* q, const half* 
         p[2 + d] = O;
     }
 }
+__global__ void __launch_bounds__(256) attn_dec_part(const half* q, const half* kc, const half* vc, float* part, int L, int maxlen,
+                                                    int splits, float scale) {
+    dec_split(q, kc, vc, part, blockIdx.x, blockIdx.y, L, maxlen, splits, scale);
+}
 // out[head][d] = KV_V * sum_s acc_s e^(m_s - M) / sum_s l_s e^(m_s - M). Grid (heads), block 256 (one thread per dim).
-__global__ void __launch_bounds__(256) attn_dec_merge(const float* part, half* out, int splits) {
-    int h = blockIdx.x, kvh = h / 4, hh = h % 4, d = threadIdx.x;
+FD void dec_merge_head(const float* part, half* out, int h, int splits) {
+    int kvh = h / 4, hh = h % 4, d = threadIdx.x;
     float M = -INFINITY;
     for (int s = 0; s < splits; s++) M = fmaxf(M, part[((size_t)(kvh * splits + s) * 4 + hh) * DEC_PART]);
     float Lsum = 0.f, O = 0.f;
@@ -225,6 +240,9 @@ __global__ void __launch_bounds__(256) attn_dec_merge(const float* part, half* o
         O += p[2 + d] * e;
     }
     out[(size_t)h * 256 + d] = f2h(O / Lsum * KV_V);
+}
+__global__ void __launch_bounds__(256) attn_dec_merge(const float* part, half* out, int splits) {
+    dec_merge_head(part, out, blockIdx.x, splits);
 }
 
 // out = a * sigmoid(gate) in fp16, the input of o_proj; gate is the 2nd 256 of each 512 chunk of the q_proj output [T, heads, 512].
@@ -615,7 +633,7 @@ extern "C" __global__ void count_diff(const unsigned* __restrict__ a, const unsi
 
 // Decode (T = 1): conv_silu and conv_state in one launch. Each thread owns one channel: it reads that channel's state, writes its
 // output and then the rolled state, with the same arithmetic order as the two kernels, so the result is bit-identical.
-__global__ void conv_step(const half* x, half* st, const float* w, half* out, int C) {
+FD void conv_one(const half* x, half* st, const float* w, half* out, int C) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     half s0 = st[c * 3], s1 = st[c * 3 + 1], s2 = st[c * 3 + 2], xv = x[c];
@@ -627,6 +645,7 @@ __global__ void conv_step(const half* x, half* st, const float* w, half* out, in
     out[c] = f2h(silu(acc));
     st[c * 3] = s1; st[c * 3 + 1] = s2; st[c * 3 + 2] = xv;
 }
+__global__ void conv_step(const half* x, half* st, const float* w, half* out, int C) { conv_one(x, st, w, out, C); }
 
 // Gated delta rule, recurrent form, sequential over T. grid (H, 128/VB), block VB=32 (one warp).
 // Each thread owns one value column of the 128x128 fp32 state in registers. S layout [H][k][v].
@@ -635,9 +654,9 @@ __global__ void conv_step(const half* x, half* st, const float* w, half* out, in
 // shortcut: sequential in T (no chunked algorithm) and only H*4 warps => low occupancy on prefill.
 #define DK 128
 #define VB 32
-__global__ void deltanet(const half* qkv, const half* a, const half* bt, const float* A_log,
-                         const float* dt_bias, float* S, half* out, int T, int H, int Hk) {
-    int h = blockIdx.x, lane = threadIdx.x, vc = blockIdx.y * VB + lane;
+FD void delta_cols(const half* qkv, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S, half* out, int T, int H, int Hk,
+                   int h, int cols) {
+    int lane = threadIdx.x, vc = cols * VB + lane;
     int kh = h / (H / Hk);
     __shared__ float qs[DK], ks[DK];
     float s[DK];
@@ -680,6 +699,10 @@ __global__ void deltanet(const half* qkv, const half* a, const half* bt, const f
     }
 #pragma unroll
     for (int i = 0; i < DK; i++) Sg[(size_t)i * DK + vc] = s[i];
+}
+__global__ void deltanet(const half* qkv, const half* a, const half* bt, const float* A_log,
+                         const float* dt_bias, float* S, half* out, int T, int H, int Hk) {
+    delta_cols(qkv, a, bt, A_log, dt_bias, S, out, T, H, Hk, blockIdx.x, blockIdx.y);
 }
 
 // ---- Chunked gated delta rule for prefill (chunk = 64 tokens), same math as HF torch_chunk_gated_delta_rule ----
@@ -1834,6 +1857,138 @@ GEMV_VARIANT_F(gv_w8_r1_k10, 8, 1, 10)
 GEMV_VARIANT_F(gv_w4_r1_k10, 4, 1, 10)
 GEMV_VARIANT_F(gv_w8_r1_k16, 8, 1, 16)
 GEMV_VARIANT_F(gv_w4_r1_k16, 4, 1, 16)
+// ---- Several requests in one decode step (--slots) ----
+// Row b of every buffer belongs to the request in slot `slot[b]`, whose position is `pos[b]`. Each row runs the arithmetic of the one-request kernels
+// (the same bodies, or the same element-to-lane mapping and sum order as gemv_t), so its bits do not depend on the rows next to it.
+
+// y[b][N] = W[N,K] x[b][K] for B rows: a weight is loaded once, and each row of x keeps its own sum. MATS = 2: gate and up with SwiGLU.
+template <int B, int WARPS, int G, int MATS, bool F32>
+__device__ __forceinline__ void gemv_b(const half* __restrict__ x, const half* __restrict__ W, const half* __restrict__ W2, void* __restrict__ y, int N, int K) {
+    const int KC = K >> 8;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row = blockIdx.x * WARPS + warp;
+    if (row >= N) return;
+    float acc[MATS][B];
+#pragma unroll
+    for (int r = 0; r < MATS; r++)
+#pragma unroll
+        for (int b = 0; b < B; b++) acc[r][b] = 0.f;
+#pragma unroll 1
+    for (int g0 = 0; g0 < KC; g0 += G) {
+        uint4 wv[MATS][G];
+#pragma unroll
+        for (int r = 0; r < MATS; r++)
+#pragma unroll
+            for (int j = 0; j < G; j++)
+                if (g0 + j < KC) wv[r][j] = __ldcs((const uint4*)((r ? W2 : W) + (size_t)row * K) + (g0 + j) * 32 + lane);
+#pragma unroll
+        for (int j = 0; j < G; j++) {
+            if (g0 + j >= KC) break;
+            float wf[MATS][8];
+#pragma unroll
+            for (int r = 0; r < MATS; r++) {
+                const half* we = (const half*)&wv[r][j];
+#pragma unroll
+                for (int e = 0; e < 8; e++) wf[r][e] = h2f(we[e]);
+            }
+#pragma unroll
+            for (int b = 0; b < B; b++) {
+                uint4 xc = ((const uint4*)(x + (size_t)b * K))[(g0 + j) * 32 + lane];
+                const half* xe = (const half*)&xc;
+                float xf[8];
+#pragma unroll
+                for (int e = 0; e < 8; e++) xf[e] = h2f(xe[e]);
+#pragma unroll
+                for (int r = 0; r < MATS; r++)
+#pragma unroll
+                    for (int e = 0; e < 8; e++) acc[r][b] += wf[r][e] * xf[e];
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < B; b++) {
+        float a = warp_sum(acc[0][b]);
+        if constexpr (MATS == 2) {
+            float u = warp_sum(acc[1][b]);
+            if (lane == 0) ((half*)y)[(size_t)b * N + row] = f2h(silu(rh(a)) * rh(u));
+        } else if (lane == 0) {
+            if constexpr (F32) ((float*)y)[(size_t)b * N + row] = a; else ((half*)y)[(size_t)b * N + row] = f2h(a);
+        }
+    }
+}
+// shortcut: one tile per B (4 warps, 4 chunks of weights at a time; gate and up: 8 warps, 2 chunks), within 3% of the best on each 0.8B shape of the RTX
+// 3050 and 3060 (S01 probe); time them at load when another card or model is slow
+#define GEMV_BATCH(B)                                                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(128) gvb##B(const half* __restrict__ x, const half* __restrict__ W, half* __restrict__ y, int N, int K) {    \
+        gemv_b<B, 4, 4, 1, false>(x, W, W, y, N, K);                                                                                                         \
+    }                                                                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(128) gvb##B##_f(const half* __restrict__ x, const half* __restrict__ W, float* __restrict__ y, int N, int K) { \
+        gemv_b<B, 4, 4, 1, true>(x, W, W, y, N, K);                                                                                                          \
+    }                                                                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) gvbs##B(const half* __restrict__ x, const half* __restrict__ Wg, const half* __restrict__ Wu,          \
+                                                             half* __restrict__ y, int N, int K) {                                                          \
+        gemv_b<B, 8, 2, 2, false>(x, Wg, Wu, y, N, K);                                                                                                       \
+    }
+GEMV_BATCH(2)
+GEMV_BATCH(3)
+GEMV_BATCH(4)
+GEMV_BATCH(5)
+GEMV_BATCH(6)
+GEMV_BATCH(7)
+GEMV_BATCH(8)
+
+// rope on [B, heads, 256]. grid (B * heads)
+extern "C" __global__ void rope_s(half* x, int heads, const int* pos, const float* inv_freq, int rot) {
+    int r = blockIdx.x, i = threadIdx.x;
+    if (i >= rot / 2) return;
+    rope_pair(x + (size_t)r * 256, i, pos[r / heads], inv_freq, rot);
+}
+
+// grid (B, kvheads); kc[s], vc[s]: this layer's cache of slot s
+extern "C" __global__ void kv_store_s(const half* k, const half* v, half* const* kc, half* const* vc, const int* pos, const int* slot, int maxlen, int kvheads) {
+    int b = blockIdx.x, h = blockIdx.y, s = slot[b];
+    kv_put(k, v, kc[s], vc[s], b, h, pos[b], maxlen, kvheads);
+}
+
+// Rows of up to 256 keys (the plain attention). grid (B, heads); dynamic smem: 256 floats.
+extern "C" __global__ void attn_s(const half* q, half* const* kc, half* const* vc, half* out, const int* pos, const int* slot, int maxlen, int heads,
+                                  int kvheads, float scale) {
+    extern __shared__ float sm[];
+    int b = blockIdx.x, h = blockIdx.y, L = pos[b] + 1, s = slot[b];
+    if (L > 256) return;
+    attn_row(q, kc[s], vc[s], out, b, h, L, maxlen, heads, kvheads, scale, sm);
+}
+
+// Rows of more than 256 keys (the split-KV pair): each row takes its own split count, as alone. grid (most splits of any row, B * kvheads); `len`: the floats
+// of `part` that belong to one row
+extern "C" __global__ void __launch_bounds__(256) attn_dec_part_s(const half* q, half* const* kc, half* const* vc, float* part, const int* pos,
+                                                                  const int* slot, int maxlen, int kvheads, int len, float scale) {
+    int b = blockIdx.y / kvheads, kvh = blockIdx.y % kvheads, L = pos[b] + 1, sl = slot[b];
+    int splits = min((L + 255) / 256, 64);  // dec_splits in src/model.rs
+    if (L <= 256 || (int)blockIdx.x >= splits) return;
+    dec_split(q + (size_t)b * kvheads * 4 * 256, kc[sl], vc[sl], part + (size_t)b * len, blockIdx.x, kvh, L, maxlen, splits, scale);
+}
+// grid (heads, B)
+extern "C" __global__ void __launch_bounds__(256) attn_dec_merge_s(const float* part, half* out, const int* pos, int heads, int len) {
+    int h = blockIdx.x, b = blockIdx.y, L = pos[b] + 1;
+    if (L <= 256) return;
+    dec_merge_head(part + (size_t)b * len, out + (size_t)b * heads * 256, h, min((L + 255) / 256, 64));
+}
+
+// conv_step per row; st[s]: this layer's conv state of slot s. grid (C / 256, B)
+extern "C" __global__ void conv_step_s(const half* x, half* const* st, const float* w, half* out, const int* slot, int C) {
+    int b = blockIdx.y;
+    conv_one(x + (size_t)b * C, st[slot[b]], w, out + (size_t)b * C, C);
+}
+
+// deltanet for one token per row; ab: [B][a: H, b: H]; S[s]: this layer's state of slot s. grid (H, 128 / VB * B)
+extern "C" __global__ void deltanet_s(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S, half* out,
+                                      const int* slot, int H, int Hk) {
+    int b = blockIdx.y / (DK / VB);
+    delta_cols(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * 2 * H, ab + (size_t)b * 2 * H + H, A_log, dt_bias, S[slot[b]],
+               out + (size_t)b * H * DK, 1, H, Hk, blockIdx.x, blockIdx.y % (DK / VB));
+}
+
 // Any K % 256 == 0, read at runtime (KC = K / 256). Same element-to-lane mapping and the same per-lane accumulation order as `gemv`
 // (chunks j ascending, elements e ascending), so the output is bit-identical. Weights are loaded and consumed in groups of G chunks
 // and x is read per chunk, so KC uint4 chunks never have to be live at once; the last group may be partial (KC % G chunks).

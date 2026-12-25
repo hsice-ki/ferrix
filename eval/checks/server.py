@@ -64,9 +64,20 @@ AGENTS = ["Name three colors.", "What is the capital of Italy?", "Say hello in G
 agent_answers = [generate("--chat", "--no-think", "--system", SYSTEM, "--prompt", q, "-n", "24")[0].removesuffix("\n") for q in AGENTS]
 
 # ---- the server ----
-log_path = os.path.join(OUT, "serve.log")
-with open(log_path, "w") as log_file:
-    server = subprocess.Popen([F, "serve", M, "--port", "0", "--ctx", "4096"], stderr=log_file)
+def start(name, *flags):
+    """A server process; `server`, `log_path`, NAME and PORT are those of the newest one."""
+    global server, log_path, NAME, PORT
+    log_path = os.path.join(OUT, name)
+    with open(log_path, "w") as log_file:
+        server = subprocess.Popen([F, "serve", M, "--port", "0", "--ctx", "4096", *flags], stderr=log_file)
+    for _ in range(1200):
+        found = re.search(r"serving (\S+) on http://127\.0\.0\.1:(\d+)", log())
+        if found:
+            break
+        check(server.poll() is None, "the server stopped while loading")
+        time.sleep(0.25)
+    check(found, "the server did not start in 300 s")
+    NAME, PORT = found.group(1), int(found.group(2))
 
 
 def log():
@@ -74,14 +85,7 @@ def log():
         return f.read()
 
 
-for _ in range(1200):
-    found = re.search(r"serving (\S+) on http://127\.0\.0\.1:(\d+)", log())
-    if found:
-        break
-    check(server.poll() is None, "the server stopped while loading")
-    time.sleep(0.25)
-check(found, "the server did not start in 300 s")
-NAME, PORT = found.group(1), int(found.group(2))
+start("serve.log")
 
 
 def connect():
@@ -180,22 +184,28 @@ for q, extra in [("Name three colors.", {"temperature": 0}), ("Say hello in Germ
                  ("What is the capital of Italy?", {"temperature": 1.0, "top_k": 20, "seed": 6}), (ASK, ask)]:
     jobs.append(lambda q=q, extra=extra: chat(q, **{"max_tokens": 48, **extra}))
 alone = [job() for job in jobs]
-together, errors = [None] * len(jobs), []
 
 
-def client(i):
-    try:
-        together[i] = jobs[i]()
-    except BaseException as e:  # SystemExit from fail() in a thread too
-        errors.append(repr(e))
+def at_once(calls):
+    """What each call returns when all run at the same time."""
+    out, errors = [None] * len(calls), []
+
+    def client(i):
+        try:
+            out[i] = calls[i]()
+        except BaseException as e:  # SystemExit from fail() in a thread too
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=client, args=(i,)) for i in range(len(calls))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check(not errors, "a concurrent client failed", errors, [])
+    return out
 
 
-threads = [threading.Thread(target=client, args=(i,)) for i in range(len(jobs))]
-for t in threads:
-    t.start()
-for t in threads:
-    t.join()
-check(not errors, "a concurrent client failed", errors, [])
+together = at_once(jobs)
 for i, (a, b) in enumerate(zip(alone, together)):
     check(a == b, f"client {i} got something else among 8 than alone", b, a)
 print("FEATURE server: 8 clients at once each got exactly the reply they get alone")
@@ -376,3 +386,19 @@ check(r.returncode == 0 and prefill and decode, "bench", r.stdout[-1000:] + r.st
 # the first round warms up, as in bench
 print(f"FEATURE server speed (128 in, {u['completion_tokens']} out): first token {statistics.median(first[1:]):.1f} ms (bench prefill {prefill.group(1)} ms), "
       f"{statistics.median(rate[1:]):.1f} tok/s through the server (bench {1000 / float(decode.group(1)):.1f} tok/s)")
+
+# ---- with --slots the clients share decode steps, and each still gets exactly the reply it gets alone ----
+start("serve-slots.log", "--slots", "8")
+for n in (4, 8):
+    for i, (a, b) in enumerate(zip(alone, at_once(jobs[:n]))):
+        check(a == b, f"--slots 8: client {i} got something else among {n} than alone", b, a)
+# one that stops at a stop string, and one whose client leaves in the middle, next to three that stay
+leave = start_long(True)
+got = at_once([lambda: complete(COUNT, stop=stop, **greedy)[:2], *jobs[:3]])
+leave()
+check(got == [(want, "stop"), *alone[:3]], "--slots 8: replies next to a long request", got, [(want, "stop"), *alone[:3]])
+wait_for("--slots: the engine did not log the client that left", lambda: len(left_lines()) == 1)
+check(left_lines()[0] < 3000 and complete(CAPITAL, max_tokens=32, temperature=0)[0] == capital and server.poll() is None, "--slots 8: the server after a client left", left_lines(), "under 3000")
+server.kill()
+server.wait()
+print(f"FEATURE server --slots 8: 4 and 8 clients at once each got exactly the reply they get alone; a stop string and a client that left ({left_lines()[0]} tokens) changed no other reply")
