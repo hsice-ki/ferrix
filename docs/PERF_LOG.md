@@ -793,3 +793,22 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 **Verdict.** Keep. Prefill is faster from the second call on, up to 15.9%, and ties within 0.4% where a prompt is one call. Decode code does not change.
 
 **Not run.** The 2B and the 4B.
+
+## 2026-12-25 server, chat, saved states and sampling together with the Q4 kernels
+
+**Change.** The seven features of this branch merged with the quantized-weight kernels. Two repairs came with the merge: the does-not-fit refusal counts a quantized matrix as its own bytes, and `serve` answers only requests whose `Host` and `Origin` are this machine.
+
+**Speed** against the Q4 branch without these features (`dcf3ae9`), A-B-A on each card, prefill tok/s, RTX 3050 / RTX 3060. At 64 to 512 tokens every row is within -0.4% and +1.2%, at 2,048 within -0.1% and +2.1%, and decode within -0.4% and +0.6% at every length.
+
+| model | 4,096 | 8,192 | 16,384 |
+|---|---|---|---|
+| 0.8B | +1.4% / +1.8% | +3.5% / +2.8% | +4.4% / +4.5% |
+| 2B | +2.8% / +1.6% | +3.2% / +3.7% | +3.9% / +4.4% |
+| 4B | - / +2.3% | - / +2.8% | - / +3.5% |
+| 2B Q4_K_M | +1.3% / +2.2% | - | - |
+
+**Same output.** The nine suite prompts are identical to the base on both cards (greedy 278, mean logit error 0.00228, both unchanged). The 2B, 4B and Q4 2B verify sets and the generate texts have the hashes of the runs without these features.
+
+**Context.** The 4B's largest context on a 12 GB card falls from 103,006 to 95,838 tokens: the saved states and the new buffers come out of it. The 0.8B and the 2B keep theirs.
+
+**Not run.** `verify-long-4b` at 8,192 tokens: the Hugging Face reference runs out of GPU memory there, as it did on earlier commits (at 4,096 tokens: greedy 32 of 32, logit error 0.0010). The 4B on the RTX 3050 (its weights do not fit).
