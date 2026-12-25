@@ -274,12 +274,12 @@ fn msgs(json: &str) -> Vec<J> {
 
 #[test]
 fn template_writes_qwen35_turns() {
-    let off = Template { thinks_by_default: false };
+    let off = Template { thinks_by_default: false, skips_other_arguments: false };
     let one = [message("user", "  hi\n\n")];
     let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
     assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
     assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
-    assert_eq!(Template { thinks_by_default: true }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
+    assert_eq!(Template { thinks_by_default: true, skips_other_arguments: false }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
     // an old answer loses its thinking, whether it came as a field or inside the text; an empty system turn is kept
     for answer in [r#""content":"four","reasoning_content":"2+2""#, r#""content":"<think>\n2+2\n</think>\n\nfour""#] {
         let h = msgs(&format!(r#"[{{"role":"system","content":""}},{{"role":"user","content":"a"}},{{"role":"assistant",{answer}}},{{"role":"user","content":"b"}}]"#));
@@ -294,13 +294,44 @@ fn template_writes_qwen35_turns() {
 
 #[test]
 fn template_writes_tools_calls_and_results() {
-    let t = Template { thinks_by_default: false };
+    let t = Template { thinks_by_default: false, skips_other_arguments: false };
     let tools = msgs(r#"[{"type":"function","function":{"name":"f","parameters":{"z":1,"a":"é"}}}]"#);
     let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","reasoning_content":"r","tool_calls":[{"function":{"name":"f","arguments":{"z":1.0,"a":true,"l":[1,"x"]}}},{"name":"g","arguments":{}}]},{"role":"tool","content":"one"},{"role":"tool","content":"two"}]"#);
     let out = t.render(&h, &tools, None).unwrap();
     assert!(out.starts_with("<|im_start|>system\n# Tools\n\n"));
     assert!(out.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"z\": 1, \"a\": \"é\"}}}\n</tools>"), "key order is the request's");
     assert!(out.ends_with("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=f>\n<parameter=z>\n1.0\n</parameter>\n<parameter=a>\nTrue\n</parameter>\n<parameter=l>\n[1, \"x\"]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{out}");
+}
+
+#[test]
+fn the_gguf_template_leaves_out_arguments_that_are_not_an_object() {
+    let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","tool_calls":[{"name":"s","arguments":"{}"},{"name":"n","arguments":null},{"name":"o","arguments":{"a":1}}]}]"#);
+    let gguf = Template { thinks_by_default: false, skips_other_arguments: true };
+    let out = gguf.render(&h, &[], None).unwrap();
+    assert!(out.contains("<tool_call>\n<function=s>\n</function>\n</tool_call>\n<tool_call>\n<function=n>\n</function>\n</tool_call>\n<tool_call>\n<function=o>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"), "{out}");
+    let folder = Template { thinks_by_default: false, skips_other_arguments: false };
+    assert!(folder.render(&h, &[], None).unwrap_err().contains("must be a JSON object"));
+}
+
+/// The template of a GGUF file comes from its metadata: an unknown one there is refused like an unknown file.
+#[test]
+fn a_gguf_file_brings_its_own_template() {
+    let mut f = b"GGUF".to_vec();
+    f.extend(3u32.to_le_bytes());
+    f.extend([0u64, 1].map(u64::to_le_bytes).concat());
+    for (key, value) in [("tokenizer.chat_template", "{{ messages }}")] {
+        f.extend((key.len() as u64).to_le_bytes());
+        f.extend(key.as_bytes());
+        f.extend(8u32.to_le_bytes());
+        f.extend((value.len() as u64).to_le_bytes());
+        f.extend(value.as_bytes());
+    }
+    f.resize(f.len().next_multiple_of(32), 0);
+    let path = std::env::temp_dir().join(format!("ferrix-template-{}.gguf", std::process::id()));
+    std::fs::write(&path, f).unwrap();
+    let e = Template::load(&path).unwrap_err();
+    std::fs::remove_file(&path).unwrap();
+    assert!(e.contains("hash") && e.contains("chat is refused"), "{e}");
 }
 
 #[test]
@@ -340,7 +371,7 @@ fn bytes(ids: &[u32]) -> String {
 /// (thinking, answer) of a reply made of these pieces; `<` and `>` stand for the think tags and `.` for the end of the turn.
 /// Also checks that the pieces handed out add up to the two texts.
 fn split(thinking: bool, reply: &str) -> (String, String) {
-    let model = Model::new(Template { thinks_by_default: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), &[499]).unwrap();
+    let model = Model::new(Template { thinks_by_default: false, skips_other_arguments: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), &[499]).unwrap();
     let mut c = Conversation::new(&model, Some(thinking));
     c.begin();
     let mut out = [String::new(), String::new()];
@@ -367,7 +398,7 @@ fn a_reply_splits_into_thinking_and_answer() {
     assert_eq!(split(true, "t>."), pair("t", ""));
     assert_eq!(split(true, "t>a>b"), pair("t", "ab"), "a second end tag belongs to the answer (the fake decoder writes nothing for it)");
     assert_eq!(split(true, "né€>né€"), pair("né€", "né€"), "characters split over tokens");
-    let half = Conversation::new(&Model::new(Template { thinks_by_default: true }, |_| Some(0), &[1]).unwrap(), None);
+    let half = Conversation::new(&Model::new(Template { thinks_by_default: true, skips_other_arguments: false }, |_| Some(0), &[1]).unwrap(), None);
     assert!(half.thinking, "no --think: the template decides");
 }
 
@@ -830,7 +861,7 @@ fn written(content: &str, calls: &[(&str, &str)]) -> String {
     let body = format!(r#"{{"messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":{},"tool_calls":{}}},{{"role":"tool","tool_call_id":"call_1","content":"ok"}}],"tools":{TOOL_SET}}}"#,
         serde_json::json!(content), serde_json::Value::Array(calls));
     let crate::serve::Input::Chat { messages, tools, .. } = crate::serve::params(true, body.as_bytes(), "m").unwrap().input else { panic!("not a chat") };
-    let out = Template { thinks_by_default: false }.render(&messages, &tools, None).unwrap();
+    let out = Template { thinks_by_default: false, skips_other_arguments: false }.render(&messages, &tools, None).unwrap();
     let turn = out.split_once("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n").unwrap().1;
     turn.split_once("<|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response>").unwrap().0.to_string()
 }
