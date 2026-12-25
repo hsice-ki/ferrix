@@ -846,4 +846,6 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 
 Beyond 4 requests the arithmetic is the limit, not the memory: at 8 requests the RTX 3060 gives the Q4 file and the bf16 2B the same total.
 
+**One request** against the code without slots (`199ea66`, A-B-A on each card): prefill at 64 and 512 tokens and decode are level on both cards, prefill at 4,096 tokens is level on the RTX 3060 and 0.5% lower on the RTX 3050 (mean of six runs each, 6,441 against 6,473 tok/s). There the tiles are the same, every operation's time agrees within 0.2%, and runs of one build differ by up to 0.9%.
+
 **Same output.** `batch-test` at 2, 4, 8 and 9 slots: 0 differing fp32 logit words against each request alone.
