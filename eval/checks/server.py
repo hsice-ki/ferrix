@@ -243,9 +243,10 @@ chunks, _ = stream("/v1/completions", {"prompt": COUNT, "stop": [stop], **greedy
 check(joined(chunks, "text") == want and chunks[-1]["choices"][0]["finish_reason"] == "stop", f"streamed stop {stop!r}", joined(chunks, "text"), want)
 text, finish, _ = complete(COUNT, stop=["\u0001never", full[-3:] + "\u0001"], **greedy)
 check((text, finish) == (full, "length"), "a stop string that never completes", (text, finish), (full, "length"))
-(_, listed), _, _ = chat("Name the days of the week.", max_tokens=60, temperature=0)
+# without thinking: the 4B thinks by default, and 60 tokens would all be reasoning
+(_, listed), _, _ = chat("Name the days of the week.", max_tokens=60, temperature=0, enable_thinking=False)
 mark = listed[len(listed) // 2:][:6]
-(_, cut), finish, _ = chat("Name the days of the week.", max_tokens=60, temperature=0, stop=mark)
+(_, cut), finish, _ = chat("Name the days of the week.", max_tokens=60, temperature=0, enable_thinking=False, stop=mark)
 check((cut, finish) == (listed[:listed.find(mark)], "stop"), f"chat stop {mark!r}", cut, listed[:listed.find(mark)])
 print(f"FEATURE server: stop strings cut the text, split over tokens too ({stop!r}), in completions, chat and streams; one that never completes changes nothing")
 print(f"HASH server-stop {digest([want, cut])}")
