@@ -97,7 +97,11 @@ impl<J> Sched<J> {
             e.core.read_ms(from, r.prompt.len() - from, CALL_MS)
         };
         let short = ready.map(|i| (left(i), i)).filter(|x| x.0 <= SHORT_MS).min_by(|a, b| a.0.total_cmp(&b.0));
-        match short { Some((_, i)) => Some((i, false)), None => (self.owed <= 0.0).then_some((first, true)) }
+        match short {
+            // however many short ones come, a long one is read on after some time
+            Some((_, i)) if self.owed > -10.0 * CALL_MS => Some((i, false)),
+            _ => (self.owed <= 0.0).then_some((first, true)),
+        }
     }
 
     /// Requests whose prompt is still being read and that `gone` names leave their slot. What was read of them stays there for a later prompt.
