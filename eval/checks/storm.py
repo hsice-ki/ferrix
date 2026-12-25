@@ -1,9 +1,11 @@
 """Many clients at once on `serve --slots 8`, from outside. Each reply must be the one the same request gets alone, whatever joins, leaves or is being
-read next to it, and a long prompt must not stop the clients that are being answered. Needs F, M08 and OUT_DIR. One model load, about a minute."""
+read next to it. The clients that are being answered must keep most of their speed while a long prompt is read, and clients with the same system prompt
+must not each wait for it to be read. Needs F, M08 and OUT_DIR. One model load, about a minute."""
 import http.client, json, os, random, re, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
 SLOTS, CLIENTS, ROUNDS = 8, 32, 3
+LEAST_SPEED, LONGEST_PAUSE = 0.6, 0.35  # beside a long prompt: the share of its speed that an answer keeps, and seconds without a token
 log_path = os.path.join(OUT, "storm.log")
 server = None
 
@@ -21,9 +23,9 @@ def log():
         return f.read()
 
 
-def post(port, body, leave_after=None, times=None, sent=None):
+def post(port, body, leave_after=None, times=None, sent=None, enough=None):
     """The reply of a chat or completion request as (text, finish), read as a stream; with leave_after the client closes after that many pieces (0: at
-    once, before the answer starts) and gets None. `times` collects when each piece came."""
+    once, before the answer starts) and gets None. The same once `enough` is set. `times` collects when each piece came."""
     path = "/v1/chat/completions" if "messages" in body else "/v1/completions"
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
     c.request("POST", path, json.dumps({**body, "stream": True}), {"Content-Type": "application/json"})
@@ -50,7 +52,7 @@ def post(port, body, leave_after=None, times=None, sent=None):
             text, pieces = text + piece, pieces + 1
             if times is not None:
                 times.append(time.perf_counter())
-            if pieces == leave_after:
+            if pieces == leave_after or enough and enough.is_set():
                 r.close()
                 c.close()
                 return None
@@ -150,18 +152,23 @@ def main():
         fail("no client left early: the check does not test it")
     print(f"FEATURE storm: {CLIENTS} clients on {SLOTS} slots, {kept} replies equal to alone, {left} clients left early, {took:.1f} s")
 
-    # ---- three answers go on while a long prompt is read, and a short request does not wait for its end ----
-    streams, sent, times = [threading.Event() for _ in range(3)], threading.Event(), [[] for _ in range(3)]
-    tell = {"max_tokens": 700, "temperature": 0.9, "seed": 11}
+    # ---- three answers keep their speed while a long prompt is read, and a short request does not wait for its end ----
+    lone = []
+    t = time.perf_counter()
+    post(port, {"prompt": story(long, 14), "max_tokens": 1, "temperature": 0}, times=lone)
+    lone = (lone[0] if lone else time.perf_counter()) - t
+    sent, enough, times = threading.Event(), threading.Event(), [[] for _ in range(3)]
+    tell = {"max_tokens": 4000, "temperature": 0.9, "seed": 11}
     first = {}
 
     def long_reader():
-        while min(len(t) for t in times) < 5:
+        while min(len(t) for t in times) < 80:
             time.sleep(0.01)
         first["sent"] = time.perf_counter()
         got = []
         post(port, {"prompt": story(long, 12), "max_tokens": 1, "temperature": 0}, times=got, sent=sent)
         first["long"] = got[0] if got else time.perf_counter()
+        enough.set()
 
     def short_one():
         sent.wait(60)
@@ -171,15 +178,34 @@ def main():
             fail("the short request beside a long prompt differs")
         first["short"], first["short at"] = (got[0] - t) * 1e3, got[0]
 
-    talk = [lambda i=i: post(port, {"prompt": f"Chapter {i}. The old sailor", **tell}, times=times[i], sent=streams[i]) for i in range(3)]
+    talk = [lambda i=i: post(port, {"prompt": f"Chapter {i}. The old sailor", **tell}, times=times[i], enough=enough) for i in range(3)]
     together([*talk, long_reader, short_one])
-    read = first["long"] - first["sent"]
-    inside = [[x for x in t if first["sent"] < x < first["long"]] for t in times]
-    gaps = [max(b - a for a, b in zip([first["sent"], *t], [*t, first["long"]])) if t else read for t in inside]
-    if min(map(len, inside)) < 5 or max(gaps) > read / 3 or first["short at"] > first["long"]:
-        fail("a long prompt holds up the others", f"read in {read:.2f} s, tokens meanwhile {list(map(len, inside))}, longest gaps {gaps}, short request {first}")
-    print(f"FEATURE storm: a prompt of about {long} tokens is read in {read:.2f} s beside three answers, which get {min(map(len, inside))} tokens or more meanwhile"
-          f" (longest pause {max(gaps) * 1e3:.0f} ms); a short request beside it has its first token after {first['short']:.0f} ms")
+    start, end = first["sent"], min(first["long"], *(t[-1] for t in times))  # an answer may end first
+    before = [[x for x in t if x < start] for t in times]
+    beside = [[x for x in t if start <= x <= end] for t in times]
+    speed = lambda t: (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 else 0.0
+    kept = [speed(b) / speed(a) for a, b in zip(before, beside)]
+    pause = max(b - a for t in beside for a, b in zip([start, *t], [*t, end]))
+    said = (f"a prompt of about {long} tokens is read in {first['long'] - start:.2f} s beside three answers ({lone:.2f} s alone), which keep"
+            f" {min(kept):.0%} of their speed or more ({speed(beside[0]):.0f} tokens per second each), longest pause {pause * 1e3:.0f} ms;"
+            f" a short request beside it has its first token after {first['short']:.0f} ms")
+    if min(kept) < LEAST_SPEED or pause > LONGEST_PAUSE or end - start < 0.5 * lone or first["short at"] > first["long"]:
+        fail("a long prompt holds up the others", said, f"kept {kept}, tokens beside it {list(map(len, beside))}")
+    print(f"FEATURE storm: {said}")
+
+    # ---- eight clients with the same long system prompt: one reading serves them all ----
+    rules = story(long // 4, 15)
+    ask = lambda k: {"messages": [{"role": "system", "content": rules}, {"role": "user", "content": f"What is in room {k * 7}?"}], "max_tokens": 8,
+                     "temperature": 0, "enable_thinking": False}
+    t = time.perf_counter()
+    came = [[] for _ in range(SLOTS)]
+    together([lambda k=k: post(port, ask(k), times=came[k]) for k in range(SLOTS)])
+    firsts = sorted(x[0] - t for x in came)
+    done = [(int(a), int(b)) for a, b in re.findall(r"(\d+) prompt tokens, (\d+) reused", log())[-SLOTS:]]
+    said = f"{SLOTS} clients at once with the same system prompt: of {done[0][0]} prompt tokens each, {sorted(b for _, b in done)} were not read; first tokens after {firsts[0] * 1e3:.0f} to {firsts[-1] * 1e3:.0f} ms"
+    if sorted(a - b for a, b in done)[-2] > 200:
+        fail("a shared system prompt is read more than once", said)
+    print(f"FEATURE storm: {said}")
 
     # ---- a client that leaves while its prompt is read frees the slot at once ----
     gone = r"(\d+) generated, client left, (\d+) ms"

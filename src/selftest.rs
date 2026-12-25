@@ -1145,14 +1145,48 @@ const BATCH_PROMPTS: &str = include_str!("../eval/batch_prompts.json");
 #[derive(Default)]
 struct Reply { toks: Vec<u32>, logits: Vec<Vec<f32>> }
 
-/// One run of the scheduler in `slots` slots over `reqs` (prompt, tokens, sampling): `start` requests are read before the first step, then at most one
-/// joins before each step and is read one call per step. Returns every reply, the most requests that shared a step, and the steps in which one ran while
-/// another was still being read.
-fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[(Vec<u32>, usize, Option<Sampling>)]) -> R<(Vec<Reply>, usize, usize)> {
+/// Prompt, tokens to generate, sampling.
+type Ask = (Vec<u32>, usize, Option<Sampling>);
+
+/// Each request by itself, by the path of one slot, from a zero state.
+fn alone_run(e: &mut Engine, reqs: &[Ask]) -> R<Vec<Reply>> {
+    let mut alone = Vec::new();
+    for (prompt, n, sampling) in reqs {
+        e.reset(0)?;
+        e.prefill(0, prompt, None)?;
+        let mut r = Reply::default();
+        for k in 0..*n {
+            if k > 0 { e.forward_decode(0, r.toks[k - 1], prompt.len() + k - 1)?; }
+            if let Some(s) = sampling { e.sample(s, k as u64)?; }
+            r.toks.push(e.read_token()?);
+            r.logits.push(e.read_logits()?);
+        }
+        alone.push(r);
+    }
+    for s in 0..e.slots() { e.forget(s); }
+    Ok(alone)
+}
+
+/// (steps, fp32 logits that differ, replies that differ)
+fn differ(alone: &[Reply], got: &[Reply]) -> (usize, usize, usize) {
+    let (mut steps, mut words, mut toks) = (0, 0, 0);
+    for (a, g) in alone.iter().zip(got) {
+        toks += usize::from(a.toks != g.toks);
+        steps += g.logits.len();
+        words += a.logits.len().abs_diff(g.logits.len());
+        words += a.logits.iter().zip(&g.logits).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count()).sum::<usize>();
+    }
+    (steps, words, toks)
+}
+
+/// One run of the scheduler in `slots` slots over `reqs`: `start` requests are read before the first step, then at most one
+/// joins before each step and is read beside the answers. Returns every reply, the most requests that shared a step, the steps in which one ran while
+/// another was still being read, and the prompt tokens that were not read again.
+fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[Ask]) -> R<(Vec<Reply>, usize, usize, usize)> {
     let mut replies: Vec<Reply> = reqs.iter().map(|_| Reply::default()).collect();
     let mut queue = reqs.iter().enumerate();
     let mut sched: Sched<(usize, Vec<u32>)> = Sched::new(false);
-    let (mut most, mut mixed, mut done) = (0, 0, 0);
+    let (mut most, mut mixed, mut done, mut reused) = (0, 0, 0, 0);
     let mut on_tok = |job: &mut (usize, Vec<u32>), t: u32| {
         job.1.push(t);
         true
@@ -1172,16 +1206,17 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[(Vec<u32>, usiz
             if !first || sched.reading() == 0 { break; }
         }
         first = false;
+        sched.live = true; // from here on prompts are cut by the clock, as in the server
         most = most.max(sched.running());
         mixed += usize::from(sched.running() > 0 && sched.reading() > 0);
         ended.extend(sched.step(e, &mut on_tok, Some(&mut |job: &(usize, Vec<u32>), row| replies[job.0].logits.push(row))));
         for ((i, toks), r) in ended {
-            r?;
+            reused += r?;
             replies[i].toks = toks;
             done += 1;
         }
     }
-    Ok((replies, most, mixed))
+    Ok((replies, most, mixed, reused))
 }
 
 /// Total decode tokens per second of `b` requests with prompts of `len` tokens, after WARM steps: STEPS steps timed. With `profile`, then the GPU time of
@@ -1272,7 +1307,8 @@ pub fn batch_speed_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
 
 /// batch-test <model>: what a request gets must not depend on what runs next to it (--slots). The nine suite prompts and one of 7,000 tokens, which takes
 /// several prefill calls with decode steps of the others between them, run alone, then together in 2, 4, 8 and 9 slots (9: a step in two groups), joining
-/// between decode steps and ending at different lengths, every second one sampled: every token and every step's fp32 logits must be those of the run alone, bit for bit. Then the total decode speed of 1, 2, 4 and 8 requests (batch_speeds).
+/// between decode steps and ending at different lengths, every second one sampled: every token and every step's fp32 logits must be those of the run alone, bit for bit.
+/// The same for prompts with a common start, which only one of them may read. Then the total decode speed of 1, 2, 4 and 8 requests (batch_speeds).
 pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     let file: Value = serde_json::from_str(BATCH_PROMPTS)?;
     let mut reqs = ["fr", "p1", "p2", "p3", "p4", "med", "p5", "p6", "long"].iter().enumerate().map(|(i, name)| -> R<_> {
@@ -1285,21 +1321,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     reqs.push((deep, 14, Some(Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 109 })));
     let (mut e, most_slots) = load_most(dir, start_at)?;
 
-    // alone: the path of one slot, from a zero state
-    let mut alone = Vec::new();
-    for (prompt, n, sampling) in &reqs {
-        e.reset(0)?;
-        e.prefill(0, prompt, None)?;
-        let mut r = Reply::default();
-        for k in 0..*n {
-            if k > 0 { e.forward_decode(0, r.toks[k - 1], prompt.len() + k - 1)?; }
-            if let Some(s) = sampling { e.sample(s, k as u64)?; }
-            r.toks.push(e.read_token()?);
-            r.logits.push(e.read_logits()?);
-        }
-        alone.push(r);
-    }
-    e.forget(0);
+    let alone = alone_run(&mut e, &reqs)?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     for r in &alone { for row in &r.logits { for x in row { std::hash::Hasher::write_u32(&mut hash, x.to_bits()); } } }
     println!("HASH batch-test-alone {:016x}", std::hash::Hasher::finish(&hash));
@@ -1308,20 +1330,32 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     let mut runs: Vec<(usize, usize)> = [(2, 2), (4, 2), (8, 8), (9, 5)].into_iter().filter(|r| r.0 <= most_slots).collect();
     if runs.last().is_some_and(|r| r.0 < most_slots) { runs.push((most_slots, most_slots.min(5))); }
     for (slots, start) in runs {
-        let (got, most, mixed) = batch_run(&mut e, slots, start, &reqs)?;
-        let (mut words, mut steps, mut toks) = (0usize, 0usize, 0usize);
-        for (a, g) in alone.iter().zip(&got) {
-            toks += usize::from(a.toks != g.toks);
-            steps += g.logits.len();
-            words += a.logits.len().abs_diff(g.logits.len()) * e.core.cfg.vocab;
-            words += a.logits.iter().zip(&g.logits).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count()).sum::<usize>();
-        }
+        let (got, most, mixed, _) = batch_run(&mut e, slots, start, &reqs)?;
+        let (steps, words, toks) = differ(&alone, &got);
         let ok = words == 0 && toks == 0 && most == slots.min(reqs.len()) && mixed > 0;
         failed += usize::from(!ok);
         println!("FEATURE batch-test {slots} slots: {} requests, up to {most} in a step, {mixed} steps beside a prompt still being read, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", got.len(), if ok { "" } else { " FAIL" });
     }
 
+    // twelve prompts with the same first 3,000 tokens: only the first of them reads those, the others copy them from its slot, whether it is still reading,
+    // answering or done
+    const SHARED: usize = 3000;
+    let text = &reqs[8].0;
+    let same: Vec<Ask> = (0..12).map(|i| {
+        let own = (0..90 + 40 * i).map(|j| text[(i * 37 + j) % text.len()]);
+        ((0..SHARED).map(|j| text[j * 7 % text.len()]).chain(own).collect(), 6 + i, None)
+    }).collect();
+    let alone = alone_run(&mut e, &same)?;
+    for (slots, start) in [(2, 2), (4, 1), (8, 8)].into_iter().filter(|r| r.0 <= most_slots) {
+        for s in 0..e.slots() { e.forget(s); }
+        let (got, _, _, reused) = batch_run(&mut e, slots, start, &same)?;
+        let (steps, words, toks) = differ(&alone, &got);
+        let ok = words == 0 && toks == 0 && reused >= (same.len() - 1) * (SHARED - 2 * crate::model::CHUNK_STEP);
+        failed += usize::from(!ok);
+        println!("FEATURE batch-test {slots} slots: {} prompts with the same first {SHARED} tokens, {reused} tokens copied and not read, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", same.len(), if ok { "" } else { " FAIL" });
+    }
+
     let speed = batch_speeds(&mut e, most_slots, &reqs[8].0);
-    if failed > 0 { return Err(format!("batch-test: {failed} slot counts differ from alone").into()); }
+    if failed > 0 { return Err(format!("batch-test: {failed} runs failed").into()); }
     speed
 }
