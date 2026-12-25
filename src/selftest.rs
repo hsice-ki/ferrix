@@ -1145,13 +1145,14 @@ const BATCH_PROMPTS: &str = include_str!("../eval/batch_prompts.json");
 #[derive(Default)]
 struct Reply { toks: Vec<u32>, logits: Vec<Vec<f32>> }
 
-/// One run of the scheduler in `slots` slots over `reqs` (prompt, tokens, sampling): `start` requests are admitted before the first step, then at most
-/// one before each step. Returns every reply and the most requests that shared a step.
-fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[(Vec<u32>, usize, Option<Sampling>)]) -> R<(Vec<Reply>, usize)> {
+/// One run of the scheduler in `slots` slots over `reqs` (prompt, tokens, sampling): `start` requests are read before the first step, then at most one
+/// joins before each step and is read one call per step. Returns every reply, the most requests that shared a step, and the steps in which one ran while
+/// another was still being read.
+fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[(Vec<u32>, usize, Option<Sampling>)]) -> R<(Vec<Reply>, usize, usize)> {
     let mut replies: Vec<Reply> = reqs.iter().map(|_| Reply::default()).collect();
     let mut queue = reqs.iter().enumerate();
     let mut sched: Sched<(usize, Vec<u32>)> = Sched::new();
-    let (mut most, mut done) = (0, 0);
+    let (mut most, mut mixed, mut done) = (0, 0, 0);
     let mut on_tok = |job: &mut (usize, Vec<u32>), t: u32| {
         job.1.push(t);
         true
@@ -1160,14 +1161,19 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[(Vec<u32>, usiz
     while done < reqs.len() {
         let mut ended = Vec::new();
         for _ in 0..if first { start } else { 1 } {
-            if sched.running() >= slots { break; }
+            if sched.busy() >= slots { break; }
             let Some((i, (prompt, n, sampling))) = queue.next() else { break };
             let slot = sched.free_slot(e, slots, prompt).ok_or("batch-test: no free slot")?;
             let r = Request { job: (i, Vec::new()), prompt: prompt.clone(), n: *n, stops: Vec::new(), sampling: *sampling };
-            ended.extend(sched.admit(e, slot, r, &mut on_tok, Some(&mut replies[i].logits)));
+            ended.extend(sched.admit(e, slot, r));
+        }
+        loop {
+            ended.extend(sched.read(e, &mut on_tok, Some(&mut |job: &(usize, Vec<u32>), row| replies[job.0].logits.push(row))));
+            if !first || sched.reading() == 0 { break; }
         }
         first = false;
         most = most.max(sched.running());
+        mixed += usize::from(sched.running() > 0 && sched.reading() > 0);
         ended.extend(sched.step(e, &mut on_tok, Some(&mut |job: &(usize, Vec<u32>), row| replies[job.0].logits.push(row))));
         for ((i, toks), r) in ended {
             r?;
@@ -1175,7 +1181,7 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[(Vec<u32>, usiz
             done += 1;
         }
     }
-    Ok((replies, most))
+    Ok((replies, most, mixed))
 }
 
 /// Total decode tokens per second of `b` requests with prompts of `len` tokens, after `warm` steps: `steps` steps timed.
@@ -1189,7 +1195,10 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize) -> R<f64> {
         // each request its own text, so that no two read the same cache lines of the KV cache
         let prompt: Vec<u32> = (0..len).map(|j| text[(i * 37 + j) % text.len()]).collect();
         let r = Request { job: (), prompt, n: 1 + WARM + STEPS, stops: Vec::new(), sampling: None };
-        if let Some((_, r)) = sched.admit(e, i, r, &mut on_tok, None) { r?; return Err("batch-test: a speed request ended at its first token".into()); }
+        if let Some((_, r)) = sched.admit(e, i, r) { r?; }
+    }
+    while sched.reading() > 0 {
+        if let Some((_, r)) = sched.read(e, &mut on_tok, None) { r?; return Err("batch-test: a speed request ended at its first token".into()); }
     }
     let mut run = |e: &mut Engine, sched: &mut Sched<()>, steps: usize| -> R {
         for _ in 0..steps {
@@ -1204,19 +1213,21 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize) -> R<f64> {
     Ok((b * STEPS) as f64 / t.elapsed().as_secs_f64())
 }
 
-/// batch-test <model>: what a request gets must not depend on what runs next to it (--slots). The nine suite prompts run alone, then together in 2, 4, 8
-/// and 9 slots (9: a step in two groups), joining between decode steps and ending at different lengths, every second one sampled: every token and every
-/// step's fp32 logits must be those of the run alone, bit for bit. Then the total decode speed of 1, 2, 4 and 8 requests.
+/// batch-test <model>: what a request gets must not depend on what runs next to it (--slots). The nine suite prompts and one of 7,000 tokens, which takes
+/// several prefill calls with decode steps of the others between them, run alone, then together in 2, 4, 8 and 9 slots (9: a step in two groups), joining
+/// between decode steps and ending at different lengths, every second one sampled: every token and every step's fp32 logits must be those of the run alone, bit for bit. Then the total decode speed of 1, 2, 4 and 8 requests.
 pub fn batch_test(dir: &std::path::Path) -> R {
     const SLOTS: usize = 9;
     let file: Value = serde_json::from_str(BATCH_PROMPTS)?;
-    let reqs = ["fr", "p1", "p2", "p3", "p4", "med", "p5", "p6", "long"].iter().enumerate().map(|(i, name)| -> R<_> {
+    let mut reqs = ["fr", "p1", "p2", "p3", "p4", "med", "p5", "p6", "long"].iter().enumerate().map(|(i, name)| -> R<_> {
         let ids: Vec<u32> = serde_json::from_value(file[name].clone())?;
         let sampling = (i % 2 == 1).then(|| Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 100 + i as u64 });
         // different lengths, so requests leave at different steps; the fifth (245 tokens) passes 256 keys, where the attention kernel changes, on the way
         Ok((ids, 14 + 5 * ((i * 4) % 9), sampling))
     }).collect::<R<Vec<_>>>()?;
-    let mut e = Engine::load_slots(dir, Some(4096), None, SLOTS)?;
+    let deep = (0..7000).map(|i| reqs[8].0[i % reqs[8].0.len()]).collect();
+    reqs.push((deep, 14, Some(Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 109 })));
+    let mut e = Engine::load_slots(dir, Some(8192), None, SLOTS)?;
 
     // alone: the path of one slot, from a zero state
     let mut alone = Vec::new();
@@ -1239,7 +1250,7 @@ pub fn batch_test(dir: &std::path::Path) -> R {
 
     let mut failed = 0;
     for (slots, start) in [(2, 2), (4, 2), (8, 8), (9, 5)] {
-        let (got, most) = batch_run(&mut e, slots, start, &reqs)?;
+        let (got, most, mixed) = batch_run(&mut e, slots, start, &reqs)?;
         let (mut words, mut steps, mut toks) = (0usize, 0usize, 0usize);
         for (a, g) in alone.iter().zip(&got) {
             toks += usize::from(a.toks != g.toks);
@@ -1247,9 +1258,9 @@ pub fn batch_test(dir: &std::path::Path) -> R {
             words += a.logits.len().abs_diff(g.logits.len()) * e.core.cfg.vocab;
             words += a.logits.iter().zip(&g.logits).map(|(x, y)| x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count()).sum::<usize>();
         }
-        let ok = words == 0 && toks == 0 && most == slots.min(reqs.len());
+        let ok = words == 0 && toks == 0 && most == slots.min(reqs.len()) && mixed > 0;
         failed += usize::from(!ok);
-        println!("FEATURE batch-test {slots} slots: {} requests, up to {most} in a step, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", got.len(), if ok { "" } else { " FAIL" });
+        println!("FEATURE batch-test {slots} slots: {} requests, up to {most} in a step, {mixed} steps beside a prompt still being read, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", got.len(), if ok { "" } else { " FAIL" });
     }
 
     let text = &reqs[8].0;

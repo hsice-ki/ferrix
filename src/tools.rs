@@ -105,12 +105,14 @@ fn typed(raw: &str, schema: Option<&J>) -> J {
 /// The answer of a request with tools, while it is written: text that could belong to a call is held until the reply ends.
 pub struct Hold {
     tools: Vec<J>,
+    /// most calls a reply may bring (`parallel_tool_calls` false: one)
+    most: usize,
     text: String,
     sent: usize,
 }
 
 impl Hold {
-    pub fn new(tools: Vec<J>) -> Self { Self { tools, text: String::new(), sent: 0 } }
+    pub fn new(tools: Vec<J>, most: usize) -> Self { Self { tools, most, text: String::new(), sent: 0 } }
 
     /// The text that may go out after `piece`. Blank space in front of a call is not part of the text, so it waits too.
     pub fn push(&mut self, piece: &str) -> String {
@@ -125,7 +127,8 @@ impl Hold {
 
     /// The reply has ended: the text not sent yet, and the calls.
     pub fn end(self) -> (String, Vec<Call>) {
-        let (text, calls) = parse(&self.text, &self.tools);
+        let (text, mut calls) = parse(&self.text, &self.tools);
+        calls.truncate(self.most);
         (text.get(self.sent..).unwrap_or("").to_string(), calls)
     }
 }
