@@ -3,7 +3,7 @@ read next to it, and a long prompt must not stop the clients that are being answ
 import http.client, json, os, random, re, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
-SLOTS, CLIENTS, ROUNDS, LONG = 8, 32, 3, 24000
+SLOTS, CLIENTS, ROUNDS, LONG = 8, 32, 3, 30000
 log_path = os.path.join(OUT, "storm.log")
 server = None
 
@@ -162,7 +162,7 @@ def main():
 
     def short_one():
         sent.wait(60)
-        time.sleep(0.3)
+        time.sleep(0.1)
         t, got = time.perf_counter(), []
         if post(port, reqs[0], times=got) != alone[0]:
             fail("the short request beside a long prompt differs")
