@@ -817,17 +817,17 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 
 ## 2026-12-25 several requests in one decode step (--slots), and prompts read one call at a time
 
-**Change.** With `--slots N` a decode step runs the next token of every request at once: a weight is loaded once and used for all rows. A prompt is read one prefill call at a time, in turn with the decode steps, so the others go on while a long prompt is read. The server runs one loop for every number of slots.
+**Change.** With `--slots N` a decode step runs the next token of every request at once: a weight is loaded once and used for all rows. A prompt is read one prefill call at a time, between the decode steps. The server runs one loop for every number of slots.
 
-**Decode** (`batch-test`, total tok/s by requests, 128 / 1,024 tokens of context, commit cbccc48, the 0.8B on the RTX 3060 at c1b5fad, same engine code):
+**Decode** (`batch-test`, total tok/s by requests, 128 / 1,024 tokens of context, commit 160bc86, the 0.8B on the RTX 3050 at 51f4eb8, same engine code):
 
 | model, card | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| 0.8B, RTX 3060 | 192.8 / 191.8 | 371.2 / 369.9 | 676.7 / 662.2 | 1,149.7 / 1,106.1 |
-| 0.8B, RTX 3050 | 126.8 / 126.0 | 244.5 / 242.7 | 455.7 / 445.7 | 776.7 / 746.5 |
-| 2B, RTX 3060 | 84.5 / 84.2 | 165.7 / 165.3 | 314.7 / 311.3 | 565.1 / 555.0 |
-| 2B, RTX 3050 | 53.8 / 53.9 | 105.9 / 105.7 | 204.9 / 203.0 | 376.8 / 369.4 |
-| 4B, RTX 3060 | 38.6 / 38.5 | 75.5 / 75.0 | 144.9 / 143.0 | not measured |
+| 0.8B, RTX 3060 | 194.3 / 192.7 | 374.3 / 371.9 | 687.0 / 669.4 | 1,177.7 / 1,130.8 |
+| 0.8B, RTX 3050 | 126.6 / 125.3 | 244.8 / 242.5 | 458.3 / 447.3 | 786.5 / 752.4 |
+| 2B, RTX 3060 | 84.3 / 83.9 | 165.6 / 165.3 | 315.5 / 312.1 | 569.9 / 559.1 |
+| 2B, RTX 3050 | 53.9 / 53.9 | 106.1 / 105.7 | 205.7 / 203.4 | 379.2 / 371.1 |
+| 4B, RTX 3060 | 38.6 / 38.5 | 75.6 / 75.0 | 145.2 / 143.4 | not measured |
 
 **Same output.** Ten requests, one of 7,000 tokens, that join and end at different steps: 0 differing fp32 logit words against each request alone at 2, 4, 8 and 9 slots (the 4B: 2 and 4) on every card and model above.
 
@@ -837,21 +837,46 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 
 ## 2026-12-25 the Q4_K_M file with --slots
 
-**Change.** `--slots` above 1 runs on the 2B's Q4_K_M file: batched kernels for `q_gemv` (K = 2,048), `q_gemv3` (K = 6,144), `q_swiglu` and the three-matrix launches. A weight is loaded and unpacked once for all rows. The first try read x as it lies for every group of 16 weights and was slower than separate launches (0.55 to 0.95 of them at 4 rows): each lane of a warp read another cache line. A small launch (`q_xt`) now writes x as fp32 in the order the warps read it. `chat` and tool calls take the file's own chat template.
+**Problem.** A quantized file has to gain as much from several requests as the bf16 file does. The first kernels for it did not: eight requests on the 2B's Q4_K_M reached 563 tok/s on the RTX 3060, 33% of eight times one request, where the bf16 2B reaches 84%. Those kernels unpacked a weight once and then multiplied it with every row on the CUDA cores, so beyond 4 requests the arithmetic was the limit and not the memory.
 
-**Kernel probe** (RTX 3050, random Q4_K weights, 0 differing output values in every run). Speed of 4 rows against 4 single launches with the chosen tile (8 warps, 2 rows of W a warp, 2 blocks per SM): `o_proj` 2.2x, gate and up 2.2x, `down` 2.7x, `lm_head` 3.3x.
+**Change.** `qt_gemv` (K = 2,048), `qt_gemv3` (K = 6,144, up to three matrices) and `qt_swiglu` (gate and up) multiply on the tensor cores. One `mma` takes 16 rows of W, 16 columns and eight requests, so eight cost little more than one. The integer weights go in as they are: their bits, read as an fp16, are the subnormal number q x 2^-24, which is exact, and the sums are fp32. The scales are applied to the sums. The first kernels are deleted.
 
-**Decode** (`batch-test`, total tok/s of the 2B Q4_K_M by requests, commit cbccc48):
+**Decode** (`batch-test`, total tok/s of the 2B Q4_K_M by requests, in brackets the share of as many times one request, commit 160bc86, the RTX 3060 at 51f4eb8, same engine code):
 
 | card, tokens of context | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| RTX 3050, 128 | 142.2 | 246.1 | 385.9 | 423.9 |
-| RTX 3050, 1,024 | 141.4 | 244.2 | 378.7 | 411.7 |
-| RTX 3060, 128 | 209.9 | 350.3 | 528.2 | 562.5 |
-| RTX 3060, 1,024 | 208.4 | 348.3 | 519.7 | 548.1 |
+| RTX 3060, 128 | 200.3 | 391.9 (98%) | 728.9 (91%) | 1,255.5 (78%) |
+| RTX 3060, 1,024 | 198.6 | 388.6 (98%) | 711.1 (90%) | 1,208.8 (76%) |
+| RTX 3050, 128 | 137.1 | 265.0 (97%) | 495.1 (90%) | 870.3 (79%) |
+| RTX 3050, 1,024 | 135.6 | 262.0 (97%) | 484.3 (89%) | 832.3 (77%) |
 
-Beyond 4 requests the arithmetic is the limit, not the memory: at 8 requests the RTX 3060 gives the Q4 file and the bf16 2B the same total.
+`batch-test` now fails when the most requests reach less than 70%.
 
-**One request** against the code without slots (`199ea66`, A-B-A on each card): prefill at 64 and 512 tokens and decode are level on both cards, prefill at 4,096 tokens is level on the RTX 3060 and 0.5% lower on the RTX 3050 (mean of six runs each, 6,441 against 6,473 tok/s). There the tiles are the same, every operation's time agrees within 0.2%, and runs of one build differ by up to 0.9%.
+**One request.** With `--slots 1` the file is decoded by the kernels from before, at the speed from before (210 and 142 tok/s). With more slots every step runs the new ones, also when only one request is there, so that a request gets the same bits whatever runs beside it. One request alone is then 4 to 5% slower (200 against 210 tok/s on the RTX 3060, 137 against 142 on the RTX 3050). In a probe with one kernel the new ones are as fast; in a whole token they are not, because the DeltaNet leaves about 1 MB a layer in the L2 cache that still has to be written back, and the new kernels, which have less of W on its way at a time, wait for it longer. Launching `down` alone took 34.0 us, and 38.8 us behind the DeltaNet.
 
-**Same output.** `batch-test` at 2, 4, 8 and 9 slots: 0 differing fp32 logit words against each request alone.
+**Accuracy.** Against Hugging Face fp32 on the same weights the last token's logits differ by 0.00132 with the new kernels, by 0.00125 with the old ones and by 0.00166 when the prefill kernels compute them (mean of nine prompts, `verify --slots 2` and `verify`).
+
+**Same output.** `batch-test` at 2, 4, 8 and 9 slots: 0 differing fp32 logit words against each request alone, on both cards.
+
+## 2026-12-25 a long prompt beside running answers, and starts that slots share
+
+**Problem.** Answers fell to 5 to 13 tok/s each while a long prompt was read, because prefill calls of up to 2,048 tokens and decode steps took turns one for one. And each slot read a common system prompt for itself.
+
+**Change, time.** `serve` gives the answers 70% of the time while a long prompt is read (`ANSWER_SHARE` in `src/sched.rs`). A call beside running answers is cut to about 50 ms (`CALL_MS`), by the call times measured at load, and the next one waits until the answers had their share. A prompt with no more than 150 ms left (`SHORT_MS`) is read at once. `batch` reads at full speed.
+
+**Change, sharing.** A slot whose prompt starts like what another slot holds copies the KV entries and the saved recurrent state from there, on the card, and compares them afterwards. A prompt that starts like one being read waits until that one has passed the common start. The state is saved at the end of the first message, so many requests with one system prompt share it even when they arrive together.
+
+**Measured** (`storm`, a server with 8 slots; a prompt of 30,000 tokens beside three answers; then 8 clients at once with the same system prompt, 7,464 prompt tokens each, of which seven clients copy 7,360; the 2B on the RTX 3050 has room for a prompt of 14,000 and 3,491 tokens a client, 3,392 of them copied):
+
+| model, card | speed the answers keep | longest pause | long prompt read in (alone) | first token of a short request beside it | first tokens of the 8 clients |
+|---|---|---|---|---|---|
+| 0.8B, RTX 3060 | 69% (116 tok/s each) | 55 ms | 7.6 s (2.1 s) | 27 ms | 439 to 613 ms |
+| 0.8B, RTX 3050 | 70% (77 tok/s each) | 59 ms | 10.9 s (2.9 s) | 31 ms | 604 to 834 ms |
+| 2B, RTX 3060 | 70% (55 tok/s each) | 63 ms | 14.7 s (3.7 s) | 46 ms | 855 to 1,151 ms |
+| 2B, RTX 3050 | 71% (36 tok/s each) | 67 ms | 8.3 s (2.2 s) | 27 ms | 571 to 932 ms |
+| 2B Q4_K_M, RTX 3060 | 69% (122 tok/s each) | 56 ms | 16.1 s (4.0 s) | 16 ms | 917 to 1,160 ms |
+| 2B Q4_K_M, RTX 3050 | 70% (84 tok/s each) | 59 ms | 21.2 s (5.2 s) | 20 ms | 1,182 to 1,487 ms |
+
+The long prompt takes 3.5 to 4.1 times as long as on an idle server: that is the price of the share.
+
+**Same output.** All 76 replies of `storm` equal the ones the same requests get alone. `batch-test` also runs 12 prompts with the same first 3,000 tokens at 2, 4 and 8 slots: 28,800 to 31,680 tokens are copied and not read, 0 differing fp32 logit words.
