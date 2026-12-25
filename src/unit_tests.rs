@@ -496,7 +496,7 @@ fn draw_is_splitmix64_of_seed_and_position() {
 fn http_requests_are_read_within_limits() {
     use crate::serve::{read_request, MAX_BODY};
     let read = |text: &[u8]| read_request(&mut &text[..], std::time::Instant::now() + std::time::Duration::from_secs(5), || {});
-    let r = read(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\ncontent-length: 4\r\n\r\n{\"a\"rest").unwrap().unwrap();
+    let r = read(b"POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-length: 4\r\n\r\n{\"a\"rest").unwrap().unwrap();
     assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice()), ("POST", "/v1/completions", &b"{\"a\""[..]));
     assert!(read(b"GET /v1/models HTTP/1.1\r\n\r\n").unwrap().is_some());
     assert!(read(b"").unwrap().is_none());
@@ -510,6 +510,13 @@ fn http_requests_are_read_within_limits() {
     ];
     for (text, status) in cases {
         assert_eq!(read(text).unwrap_err().status, status, "{:?}", String::from_utf8_lossy(&text[..text.len().min(80)]));
+    }
+    // a web page of another site, also one whose name was rebound to 127.0.0.1
+    for head in ["Host: evil.example", "Host: evil.example:8000", "Host: 127.0.0.1.evil.example", "Origin: http://evil.example", "Origin: null"] {
+        assert_eq!(read(format!("GET /v1/models HTTP/1.1\r\n{head}\r\n\r\n").as_bytes()).unwrap_err().status, 403, "{head}");
+    }
+    for head in ["Host: 127.0.0.1", "Host: LocalHost:8000", "Host: [::1]:8000", "Origin: http://localhost:3000"] {
+        assert!(read(format!("GET /v1/models HTTP/1.1\r\n{head}\r\n\r\n").as_bytes()).is_ok(), "{head}");
     }
 }
 

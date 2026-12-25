@@ -47,6 +47,12 @@ fn refusal(status: u16, message: impl Into<String>) -> Refusal { Refusal { statu
 /// A 400 that names the field.
 fn field(name: &str, message: impl std::fmt::Display) -> Refusal { Refusal { status: 400, message: format!("{name}: {message}"), param: Some(name.into()) } }
 
+/// `host[:port]` names this machine. A browser names the site the page came from, so a web page cannot pass this through DNS rebinding.
+fn loopback(authority: &str) -> bool {
+    let host = match authority.rsplit_once(':') { Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h, _ => authority };
+    host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost")
+}
+
 /// Reads one request. The input is hostile: every size is bounded, the whole request has a deadline, and a length that cannot be trusted is
 /// refused. `go_on` runs before the body of a client that asked for `100-continue`. None: the client left without asking anything.
 pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut()) -> Result<Option<Http>, Refusal> {
@@ -90,6 +96,10 @@ pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut(
             return Err(refusal(411, "Transfer-Encoding (chunked bodies) is not supported: send Content-Length"));
         } else if name.eq_ignore_ascii_case("expect") {
             wants_continue = value.eq_ignore_ascii_case("100-continue");
+        } else if name.eq_ignore_ascii_case("host") && !loopback(value) {
+            return Err(refusal(403, "Host must be 127.0.0.1 or localhost"));
+        } else if name.eq_ignore_ascii_case("origin") && !value.split_once("://").is_some_and(|(_, a)| loopback(a)) {
+            return Err(refusal(403, "requests from the pages of other sites are refused (Origin)"));
         }
     }
     let length = match length {

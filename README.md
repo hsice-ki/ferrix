@@ -71,7 +71,7 @@ The context is the model's full length (262,144 tokens) when it fits in the card
 
 `generate` takes the most likely token at every step. `--temperature T` (above 0) samples instead, with `--top-k N`, `--top-p P` and `--min-p P` filtering in the order Hugging Face applies them (all off unless given) and `--seed N` to repeat a run; without `--seed` the seed used is printed.
 
-`cargo run --release -- serve /path/to/Qwen3.5-0.8B` answers the OpenAI API (`/v1/models`, `/v1/completions`, `/v1/chat/completions`) on `http://127.0.0.1:8000`; `--port N` picks another port.
+`cargo run --release -- serve /path/to/Qwen3.5-0.8B` answers the OpenAI API (`/v1/models`, `/v1/completions`, `/v1/chat/completions`) on `http://127.0.0.1:8000`; `--port N` picks another port. A request whose `Host` or `Origin` is not this machine (`127.0.0.1`, `localhost`, `[::1]`) is refused with 403, so a web page cannot reach the server; a proxy in front must send such a `Host`.
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
 

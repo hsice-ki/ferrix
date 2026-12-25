@@ -316,13 +316,15 @@ def exchange(payload, shut=False):
 
 
 def request(path, body, method="POST"):
-    return f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+    return f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
 
 
 C, CH = "/v1/completions", "/v1/chat/completions"
 idle = socket.create_connection(("127.0.0.1", PORT))  # a client that never finishes its headers must not hold up the others
 idle.sendall(b"POST /v1/compl")
 bad = [
+    (b"GET /v1/models HTTP/1.1\r\nHost: evil.example\r\n\r\n", 403, None),
+    (b"POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\nContent-Length: 2\r\n\r\n{}", 403, None),
     (b"garbage\r\n\r\n", 400, None), (b"POST /v1/completions HTTP/1.1\r\n\r\n", 411, None),
     (b"POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", 411, None),
     (b"POST /v1/completions HTTP/1.1\r\nContent-Length: abc\r\n\r\n", 400, None),
