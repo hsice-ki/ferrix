@@ -27,14 +27,14 @@ Tokens per second at batch 1 with bf16 weights, and in brackets the difference t
 | 65,536 | 128.8 (+18.2%) | 83.6 (+11.4%) | 68.8 (+1.5%) | 44.1 (+1.5%) | 30.7 (-0.2%) |
 | 262,016 | 65.1 (+11.0%) | 41.8 (+6.0%) | 45.3 (+2.5%) | 28.9 (llama.cpp does not fit) | does not fit |
 
-The 2B from a Q4_K_M GGUF file (Unsloth's), and in brackets the difference to llama.cpp on the same file:
+The 2B from a Q4_K_M GGUF file (Unsloth's), and in brackets the difference to the best of 24 llama.cpp runs on the same file:
 
 | | RTX 3060 | RTX 3050 |
 |---|---|---|
-| Prefill, 64 tokens | 4,932 (+6%) | 3,798 (+2%) |
-| Prefill, 512 tokens | 7,672 (+10%) | 5,603 (+8%) |
-| Prefill, 4,096 tokens | 8,410 (+7%) | 6,349 (+9%) |
-| Decode | 210.6 (+9%) | 142.1 (+6%) |
+| Prefill, 64 tokens | 4,936 (+6%) | 3,797 (+1%) |
+| Prefill, 512 tokens | 7,679 (level) | 5,609 (level) |
+| Prefill, 4,096 tokens | 8,400 (+5%) | 6,338 (+9%) |
+| Decode | 210.5 (+9%) | 141.8 (+6%) |
 
 The mean logit error against the exact result of that file is 0.0017 for Ferrix and 0.025 for llama.cpp.
 

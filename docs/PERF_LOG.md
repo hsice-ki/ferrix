@@ -717,14 +717,16 @@ Output bits do not change.
 
 ## 2026-12-24 Qwen3.5 2B Q4_K_M: kernels that read the quantized weights
 
-The file is Unsloth's `Qwen3.5-2B-Q4_K_M.gguf`. "Unpacked to fp16" is the first version of the GGUF loader, which made fp16 weights at load (prefill measured again with the new `add_rmsnorm_f32`). The last column of each card reads the Q4_K, Q5_K and Q6_K weights in the kernels; its difference to llama.cpp is in brackets. Ferrix's numbers are the mean of two runs. llama.cpp runs the same file with flash attention, and its numbers are the best of all its runs at ubatch 512 and 2,048. At 64 tokens that is the median of 40 samples, because its first sample is slow and pulls down the mean of five.
+The file is Unsloth's `Qwen3.5-2B-Q4_K_M.gguf`. "Unpacked to fp16" is the first version of the GGUF loader, which made fp16 weights at load (prefill measured again with the new `add_rmsnorm_f32`). The last column of each card reads the Q4_K, Q5_K and Q6_K weights in the kernels; its difference to llama.cpp is in brackets. Ferrix's numbers are the mean of four runs. llama.cpp runs the same file with flash attention, and its numbers are the best of 24 processes per card at ubatch 512 and 2,048. At 64 tokens that is the median of 40 samples, because the first sample is slow and pulls down the mean of five.
 
 | tok/s | llama.cpp, RTX 3060 | unpacked to fp16 | quantized kernels | llama.cpp, RTX 3050 | unpacked to fp16 | quantized kernels |
 |---|---|---|---|---|---|---|
-| Prefill, 64 tokens | 4,650 | 4,429 | 4,932 (+6%) | 3,741 | 3,203 | 3,798 (+2%) |
-| Prefill, 512 tokens | 6,992 | 8,283 | 7,672 (+10%) | 5,181 | 6,309 | 5,603 (+8%) |
-| Prefill, 4,096 tokens | 7,830 | 8,997 | 8,410 (+7%) | 5,799 | 6,551 | 6,349 (+9%) |
-| Decode | 193.8 | 83.0 | 210.6 (+9%) | 133.5 | 53.0 | 142.1 (+6%) |
+| Prefill, 64 tokens | 4,650 | 4,429 | 4,936 (+6%) | 3,741 | 3,203 | 3,797 (+1%) |
+| Prefill, 512 tokens | 7,742 | 8,283 | 7,679 (level) | 5,588 | 6,309 | 5,609 (level) |
+| Prefill, 4,096 tokens | 7,970 | 8,997 | 8,400 (+5%) | 5,799 | 6,551 | 6,338 (+9%) |
+| Decode | 193.9 | 83.0 | 210.5 (+9%) | 133.5 | 53.0 | 141.8 (+6%) |
+
+**llama.cpp has two states at 512 tokens.** In 22 of 24 processes per card a prompt takes 78 to 80 ms (RTX 3060) or 103 to 105 ms (RTX 3050). In the others it takes 66 and 91.6 ms, and one process changed state in the middle of its samples. The gap is 12 to 13 ms on both cards, and also at 4,096 tokens on the RTX 3060, so it is host time and not GPU time. Both fast processes with stored samples ran within seconds of a memory test starting on the same CPU, whose clocks are low when idle; that this wakes the CPU is a guess. Ferrix takes 66.6 and 91.2 ms in every run. Compare with the fast state: the table does.
 
 **Memory.** 1,758 MiB on the RTX 3050 and 1,780 on the RTX 3060 in the 64- and 512-token rows, against 4,126 and 4,148 for the bf16 model. The full context of 262,144 tokens still works on both cards: a planted fact is found in prompts of 30,000, 120,000 and 240,000 tokens.
 
@@ -733,6 +735,26 @@ The file is Unsloth's `Qwen3.5-2B-Q4_K_M.gguf`. "Unpacked to fp16" is the first 
 **Prefill.** The tiles unpack the next weight tile while they multiply the current one (F47). qkv, z and ab share a launch, and so do q, k and v. That saves 0.7 ms of a 64-token call (4 to 5%), 0.4 to 0.8 ms at 512 tokens and about 1 ms at 4,096 (0.2%). Against the fp16 weights a 64-token call is 11% (RTX 3060) and 19% (RTX 3050) faster, because it waits for memory. Prompts of 512 tokens are 7% and 11% slower and those of 4,096 are 7% and 3% slower: there the unpacking costs more than the smaller reads save. That is the price of not keeping 2.6 GiB of fp16 weights.
 
 **Same output.** Quantized prefill gives the logits and tokens of the fp16 path bit for bit: on random weights for every tile, and on the nine prompts of the real file. The mean logit error against the exact result of the file is 0.00166 (llama.cpp: 0.025), and the first token is right on nine of nine prompts (llama.cpp: eight). The bf16 models keep their output: the hashes of the 2B and 4B prompt sets and of the 0.8B suite did not change.
+
+**The bf16 models against main.** Measured main, branch, main up to 16,384 tokens and main, branch above, every run twice. Decode is faster in all 63 cells, by 0.2 to 1.9%:
+
+| Decode, prompt tokens | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
+|---|---|---|---|---|---|
+| 64 | 191.9 to 194.2 (+1.2%) | 125.5 to 126.1 (+0.5%) | 83.2 to 84.6 (+1.7%) | 53.5 to 54.0 (+1.0%) | 38.2 to 38.6 (+1.2%) |
+| 4,096 | 185.8 to 188.2 (+1.3%) | 122.1 to 123.2 (+0.9%) | 82.4 to 83.6 (+1.5%) | 52.9 to 53.4 (+1.0%) | 37.5 to 38.0 (+1.1%) |
+| 16,384 | 169.3 to 171.5 (+1.3%) | 111.0 to 112.1 (+1.0%) | 78.9 to 80.2 (+1.6%) | 50.7 to 51.0 (+0.7%) | 35.8 to 36.2 (+1.1%) |
+| 65,536 | 128.7 to 129.9 (+1.0%) | 83.3 to 83.7 (+0.4%) | 68.7 to 69.5 (+1.2%) | 44.0 to 44.4 (+0.8%) | 30.7 to 30.9 (+0.7%) |
+| 262,016 | 65.0 to 65.2 (+0.3%) | 41.8 to 42.0 (+0.5%) | 45.2 to 45.6 (+0.9%) | 28.9 to 29.0 (+0.3%) | does not fit |
+
+Prefill is level: -0.6 to +0.8% over 63 cells. Of the 148 kernels of main, 145 have the same machine code here; the others are `add_rmsnorm_f32` and two tiles. Three cells are 0.5% or more slower, and in all three the tuner made another choice between candidates that are almost equal in its short timing:
+
+- 2B, 128 tokens, RTX 3060 (-0.6%): another tile for `mlp.down`, 5% slower in the real call.
+- 0.8B, 131,072 tokens, RTX 3060 (-0.5%): another cut of the prompt, with more calls of 1,792 tokens, on which attention is 1 to 2% slower at that depth.
+- 0.8B, 64 tokens, RTX 3050 (-0.6%): another tile for `lin.in_qkv`; the next launch, `lin.in_z`, takes longer. With two fresh tunings of each build main gives 5,500 to 5,523 tok/s and this branch 5,515 to 5,526.
+
+**Without tensor cores.** With the CUDA-core kernels forced on both cards (`FERRIX_GEMM=fp32`) the Q4 file gives the same greedy matches on the nine prompts and the same generated text, with a mean logit error of 0.0012. The context is limited to 25,056 tokens there, as before.
+
+**Context.** The added kernels take 2 MiB, so the 4B's largest context on 12 GB goes from 103,134 to 103,006 tokens.
 
 **First launch.** Tuning takes 38 s on the RTX 3060 and 51 s on the RTX 3050; later launches load in 2 s.
 
