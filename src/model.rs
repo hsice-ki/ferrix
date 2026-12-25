@@ -540,6 +540,9 @@ struct Keep<'a> {
 
 /// Rows of the largest batched kernel: more requests than this decode in groups.
 pub const BATCH_MAX: usize = 8;
+/// The one tile of the batched kernels for quantized matrices: Q_BATCH_WARPS of ferrix.cu, and blocks per SM.
+const Q_BATCH_WARPS: u32 = 8;
+const Q_BATCH_PER_SM: usize = 2;
 
 /// One request's next decode token: `tok` at position `pos` of slot `slot`; with `sampling`, its settings and the position of the drawn token in the answer.
 #[derive(Clone, Copy)]
@@ -562,6 +565,11 @@ struct Batch {
     tabs: Vec<(CudaSlice<u64>, CudaSlice<u64>)>,
     /// batched GEMV by rows - 2: [fp16 out, fp32 out, gate and up with SwiGLU]
     gemv: Vec<[CudaFunction; 3]>,
+    /// the same for quantized matrices: [K = 2048, K = 6144, gate and up with SwiGLU]
+    q: Vec<[CudaFunction; 3]>,
+    /// x of a quantized launch as its kernel reads it (q_xt in ferrix.cu), and the kernel that writes it
+    xt: CudaSlice<f32>,
+    q_xt: CudaFunction,
     rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction, dec_part: CudaFunction, dec_merge: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction,
     last_n: CudaSlice<u16>, logits: CudaSlice<f32>, next: CudaSlice<i32>, part: CudaSlice<f32>,
     /// one graph per number of rows, rows - 2; captured on first use
@@ -595,6 +603,16 @@ pub fn q_split(bytes: &[usize], blocks: usize) -> Vec<usize> {
     let mut n: Vec<usize> = bytes.iter().map(|b| ((blocks * b + total / 2) / total).max(1)).collect();
     n[0] = blocks.saturating_sub(n[1..].iter().sum()).max(1);
     n.iter().scan(0, |end, n| { *end += n; Some(*end) }).collect()
+}
+
+/// What a decode launch of quantized matrices is told: their types and rows, and where each one's blocks end among `blocks` (gate and up share all). T: the
+/// type of y.
+fn q_dims<T>(ws: &[&W], swiglu: bool, blocks: usize) -> QDims {
+    let ends = if swiglu { vec![blocks] } else { q_split(&ws.iter().map(|w| w.bytes()).collect::<Vec<_>>(), blocks) };
+    let mut d = QDims { f32: (std::mem::size_of::<T>() == 4) as i32, end: [*ends.last().unwrap() as i32; 3], ..Default::default() };
+    for (i, w) in ws.iter().enumerate() { (d.ty[i], d.n[i]) = (w.dtype.ggml(), w.n as i32); }
+    for (i, &e) in ends.iter().enumerate() { d.end[i] = e as i32; }
+    d
 }
 
 /// `n` values in [-1, 1) as fp16 bits: the activations the tuners multiply with.
@@ -713,19 +731,59 @@ impl Core {
         if !c.gate_up(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
             c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
             c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
-            let n = (t * c.cfg.inter) as i64;
-            c.prof.timed(&c.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(c.gpu, c.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))?;
+            c.swiglu(b, t)?;
         }
         c.gemm("mlp.down", &b.ma, &l.down, &mut b.tmp, t)
     }
 
+    /// ma = silu(mg) * mu for `t` rows.
+    fn swiglu(&self, b: &mut Bufs, t: usize) -> R {
+        let n = (t * self.cfg.inter) as i64;
+        self.prof.timed(&self.gpu, "mlp.swiglu", (n * 6) as u64, 0, || launch!(self.gpu, self.k.swiglu, (div_ceil(n as usize, 256).min(4096), 1), 256, 0; &b.mg, &b.mu, &mut b.ma, &n))
+    }
+
+    /// h = the embedding rows of the `t` tokens in `tok`, as fp32.
+    fn embed_rows(&self, b: &mut Bufs, t: usize) -> R {
+        let d = self.cfg.hidden as i32;
+        self.prof.timed(&self.gpu, "embed", (t * self.cfg.hidden * 4) as u64, 0, || {
+            if !self.embed.quantized() { return launch!(self.gpu, self.k.embed, (t, 1), 256, 0; &self.embed.buf, &b.tok, &mut b.h, &d); }
+            let (n, ty) = (self.embed.n as i32, self.embed.dtype.ggml());
+            launch!(self.gpu, self.k.embed_q, (t, 1), 32, 0; &self.embed.buf, &b.tok, &mut b.h, &n, &d, &ty)
+        })
+    }
+
     /// y[n rows][N] = x[n rows][K] W^T with the batched GEMV: the bits of the decode GEMV on each row. `f32`: y holds fp32 (the logits).
     fn gemv_batch<T: cudarc::driver::DeviceRepr>(&self, name: &'static str, bt: &Batch, n: usize, f32: bool, x: &CudaSlice<u16>, w: &W, y: &CudaSlice<T>) -> R {
-        if w.quantized() || w.k % 256 != 0 { return Err(format!("batched GEMV: {name} is {:?} with K = {}", w.dtype, w.k).into()); }
+        if w.quantized() { return self.q_batch(name, bt, n, false, x, &[w], &[y]); }
+        if w.k % 256 != 0 { return Err(format!("batched GEMV: {name} has K = {}", w.k).into()); }
         let (ni, ki) = (w.n as i32, w.k as i32);
         let f = &bt.gemv[n - 2][usize::from(f32)];
         // y is only written; the launch builder takes its address
         self.prof.timed(&self.gpu, name, (w.n * w.k * 2) as u64, (2 * n * w.n * w.k) as u64, || launch!(self.gpu, f, (div_ceil(w.n, 4), 1), 128, 0; x, &w.buf, y, &ni, &ki))
+    }
+
+    /// `gemv_q` for `n` rows: the bits of the one-request launch on each row. ys[i] holds [n rows][N of matrix i].
+    #[allow(clippy::too_many_arguments)]
+    fn q_batch<T: cudarc::driver::DeviceRepr>(&self, name: &'static str, bt: &Batch, n: usize, swiglu: bool, x: &CudaSlice<u16>, ws: &[&W], ys: &[&CudaSlice<T>]) -> R {
+        let f = &bt.q[n - 2][if swiglu { 2 } else { usize::from(ws[0].k == 6144) }];
+        let d = q_dims::<T>(ws, swiglu, self.gpu.info.sms as usize * Q_BATCH_PER_SM);
+        let (rows, bytes): (usize, usize) = (ws.iter().map(|w| w.n).sum(), ws.iter().map(|w| w.bytes()).sum());
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (d.end[2] as u32, 1, 1), block_dim: (32 * Q_BATCH_WARPS, 1, 1), shared_mem_bytes: 0 };
+        let units = n * ws[0].k / 2048;
+        // xt is only written; the launch builder takes its address
+        self.prof.timed(&self.gpu, "q.xt", (n * ws[0].k * 6) as u64, 0, || launch!(self.gpu, bt.q_xt, (units, 1), 32, 0; x, &bt.xt))?;
+        self.prof.timed(&self.gpu, name, bytes as u64, (2 * n * rows * ws[0].k) as u64, || {
+            let null = 0u64;
+            let mut lb = self.gpu.stream.launch_builder(f);
+            lb.arg(x);
+            for i in 0..3 { match ws.get(i) { Some(w) => lb.arg(&w.buf), None => lb.arg(&null) }; }
+            // the outputs are only written; the launch builder takes their addresses
+            for i in 0..3 { match ys.get(i) { Some(&y) => lb.arg(y), None => lb.arg(&null) }; }
+            lb.arg(&d);
+            lb.arg(&bt.xt);
+            unsafe { lb.launch(cfg)?; }
+            Ok(())
+        })
     }
 
     /// `layer` for one token of each of `n` requests (rows). `li`: the layer's index, for the slots' state addresses.
@@ -735,9 +793,14 @@ impl Core {
         match &l.mixer {
             Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out } => {
                 let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
-                c.gemv_batch("lin.in_qkv", bt, n, false, &b.xn, qkv, &b.qkv)?;
-                c.gemv_batch("lin.in_z", bt, n, false, &b.xn, z, &b.z)?;
-                c.gemv_batch("lin.in_ab", bt, n, false, &b.xn, ab, &b.ab)?;
+                // the launches of the one-request path: three quantized matrices that read the same x go in one
+                if qkv.quantized() {
+                    c.q_batch("lin.in", bt, n, false, &b.xn, &[qkv, z, ab], &[&b.qkv, &b.z, &b.ab])?;
+                } else {
+                    c.gemv_batch("lin.in_qkv", bt, n, false, &b.xn, qkv, &b.qkv)?;
+                    c.gemv_batch("lin.in_z", bt, n, false, &b.xn, z, &b.z)?;
+                    c.gemv_batch("lin.in_ab", bt, n, false, &b.xn, ab, &b.ab)?;
+                }
                 let (conv, st) = (&bt.tabs[li].0, &bt.tabs[li].1);
                 let ci = cd as i32;
                 c.prof.timed(&c.gpu, "lin.conv", (n * cd * 12) as u64, (n * cd * 8) as u64, || launch!(c.gpu, bt.conv_step, (div_ceil(cd, 256), n), 256, 0; &b.qkv, conv, conv_w, &mut b.conv, &slot, &ci))?;
@@ -751,9 +814,13 @@ impl Core {
             }
             Mixer::Attn { q, k, v, o, q_norm, k_norm } => {
                 let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
-                c.gemv_batch("attn.q_proj", bt, n, false, &b.xn, q, &b.qg)?;
-                c.gemv_batch("attn.k_proj", bt, n, false, &b.xn, k, &b.kp)?;
-                c.gemv_batch("attn.v_proj", bt, n, false, &b.xn, v, &b.vp)?;
+                if q.quantized() {
+                    c.q_batch("attn.qkv_proj", bt, n, false, &b.xn, &[q, k, v], &[&b.qg, &b.kp, &b.vp])?;
+                } else {
+                    c.gemv_batch("attn.q_proj", bt, n, false, &b.xn, q, &b.qg)?;
+                    c.gemv_batch("attn.k_proj", bt, n, false, &b.xn, k, &b.kp)?;
+                    c.gemv_batch("attn.v_proj", bt, n, false, &b.xn, v, &b.vp)?;
+                }
                 c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, n * nh, D_HEAD)?;
                 c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, n * kvh, D_HEAD)?;
                 let (rot, mc, nhi, kvhi) = (c.cfg.rot_dim as i32, c.max_ctx as i32, nh as i32, kvh as i32);
@@ -773,10 +840,18 @@ impl Core {
             }
         }
         c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, n, hd)?;
-        if l.gate.quantized() || l.up.quantized() || l.gate.n != l.up.n || l.gate.k % 256 != 0 { return Err("batched gate and up: unsupported matrices".into()); }
-        let (ni, ki) = (l.gate.n as i32, l.gate.k as i32);
-        let f = &bt.gemv[n - 2][2];
-        c.prof.timed(&c.gpu, "mlp.gate_up_swiglu", (2 * l.gate.n * l.gate.k * 2) as u64, (4 * n * l.gate.n * l.gate.k) as u64, || launch!(c.gpu, f, (div_ceil(l.gate.n, 8), 1), 256, 0; &b.xn, &l.gate.buf, &l.up.buf, &mut b.ma, &ni, &ki))?;
+        if l.gate.swiglu_q4(&l.up) {
+            c.q_batch("mlp.gate_up_swiglu", bt, n, true, &b.xn, &[&l.gate, &l.up], &[&b.ma])?;
+        } else if l.gate.quantized() || l.up.quantized() {
+            c.gemv_batch("mlp.gate", bt, n, false, &b.xn, &l.gate, &b.mg)?;
+            c.gemv_batch("mlp.up", bt, n, false, &b.xn, &l.up, &b.mu)?;
+            c.swiglu(b, n)?;
+        } else {
+            if l.gate.n != l.up.n || l.gate.k % 256 != 0 { return Err("batched gate and up: unsupported matrices".into()); }
+            let (ni, ki) = (l.gate.n as i32, l.gate.k as i32);
+            let f = &bt.gemv[n - 2][2];
+            c.prof.timed(&c.gpu, "mlp.gate_up_swiglu", (2 * l.gate.n * l.gate.k * 2) as u64, (4 * n * l.gate.n * l.gate.k) as u64, || launch!(c.gpu, f, (div_ceil(l.gate.n, 8), 1), 256, 0; &b.xn, &l.gate.buf, &l.up.buf, &mut b.ma, &ni, &ki))?;
+        }
         c.gemv_batch("mlp.down", bt, n, false, &b.ma, &l.down, &b.tmp)
     }
 
@@ -843,10 +918,6 @@ impl Engine {
         if nslots == 0 { return Err("--slots 0: at least one".into()); }
         let st = Weights::open(dir)?;
         let cfg = Cfg::load(dir, &st)?;
-        // shortcut: the batched decode kernels read fp16 matrices only; the quantized ones need their own before a GGUF file can take slots
-        if nslots > 1 && st.tensors.values().any(|t| !matches!(t.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)) {
-            return Err(format!("--slots {nslots}: quantized weights run with one slot only").into());
-        }
         let gpu = Gpu::select()?;
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
@@ -1008,6 +1079,9 @@ impl Engine {
             Some(Batch {
                 tabs: Vec::new(),
                 gemv: (2..=rows).map(|b| -> R<_> { Ok([gpu.func(&format!("gvb{b}"))?, gpu.func(&format!("gvb{b}_f"))?, gpu.func(&format!("gvbs{b}"))?]) }).collect::<R<Vec<_>>>()?,
+                q: (2..=rows).map(|b| -> R<_> { Ok([gpu.func(&format!("qvb{b}"))?, gpu.func(&format!("qvb3_{b}"))?, gpu.func(&format!("qvbs{b}"))?]) }).collect::<R<Vec<_>>>()?,
+                // up to 3 units of 2048 columns a row, 17 float4 per unit and lane
+                xt: s.alloc_zeros::<f32>(rows * 3 * 17 * 32 * 4)?, q_xt: gpu.func("q_xt")?,
                 rope: gpu.func("rope_s")?, kv_store: gpu.func("kv_store_s")?, attn: gpu.func("attn_s")?, dec_part: gpu.func("attn_dec_part_s")?,
                 dec_merge: gpu.func("attn_dec_merge_s")?, conv_step: gpu.func("conv_step_s")?, deltanet: gpu.func("deltanet_s")?,
                 last_n: z(rows * hd)?, logits: s.alloc_zeros::<f32>(rows * cfg.vocab)?, next: s.alloc_zeros::<i32>(rows)?,
@@ -1928,8 +2002,7 @@ impl Engine {
         let Engine { core: c, b, batch, .. } = self;
         let bt = batch.as_mut().ok_or("step: one slot")?;
         let hd = c.cfg.hidden;
-        let d = hd as i32;
-        c.prof.timed(&c.gpu, "embed", (n * hd * 4) as u64, 0, || launch!(c.gpu, c.k.embed, (n, 1), 256, 0; &c.embed.buf, &b.tok, &mut b.h, &d))?;
+        c.embed_rows(b, n)?;
         c.rmsnorm_f("norm.input", &b.h.slice(0..n * hd), &mut b.xn, &c.layers[0].in_norm, n, hd)?;
         for (li, l) in c.layers.iter().enumerate() {
             c.layer_batch(l, li, bt, b, n)?;
@@ -1957,14 +2030,7 @@ impl Engine {
         let Slot { st, saved, .. } = &mut slots[slot];
         let mut keep = Keep { at: snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + t).map(|&(p, i)| (p - pos0, i)).collect(), saved, lin: 0 };
         let hd = c.cfg.hidden;
-        {
-            let (d, ) = (hd as i32, );
-            c.prof.timed(&c.gpu, "embed", (t * hd * 4) as u64, 0, || {
-                if !c.embed.quantized() { return launch!(c.gpu, c.k.embed, (t, 1), 256, 0; &c.embed.buf, &b.tok, &mut b.h, &d); }
-                let (n, ty) = (c.embed.n as i32, c.embed.dtype.ggml());
-                launch!(c.gpu, c.k.embed_q, (t, 1), 32, 0; &c.embed.buf, &b.tok, &mut b.h, &n, &d, &ty)
-            })?;
-        }
+        c.embed_rows(b, t)?;
         for (li, (l, ls)) in c.layers.iter().zip(st.iter_mut()).enumerate() {
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
             if li == 0 { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &l.in_norm, t, hd)?; }
@@ -2187,14 +2253,10 @@ impl Core {
         use cudarc::driver::PushKernelArg;
         let (_, ki, per_sm) = Q_VARIANTS[vi];
         let (units, warps) = (ws[0].k / 2048, Q_KERNELS[ki].1);
-        let blocks = self.gpu.info.sms as usize * per_sm;
-        let ends = if swiglu { vec![blocks] } else { q_split(&ws.iter().map(|w| w.bytes()).collect::<Vec<_>>(), blocks) };
-        let mut d = QDims { f32: (std::mem::size_of::<T>() == 4) as i32, end: [*ends.last().unwrap() as i32; 3], ..Default::default() };
-        for (i, w) in ws.iter().enumerate() { (d.ty[i], d.n[i]) = (w.dtype.ggml(), w.n as i32); }
-        for (i, &e) in ends.iter().enumerate() { d.end[i] = e as i32; }
+        let d = q_dims::<T>(ws, swiglu, self.gpu.info.sms as usize * per_sm);
         // K = 6144: a warp per 2048 columns, whose sums meet in shared memory
-        let (f, warps, smem) = if swiglu { (&self.k.q[ki][2], warps, 0) } else if units == 3 { (&self.k.q[ki][1], warps * 3 / 2, (ws[0].n / ends[0] + 1) * units * 4) } else { (&self.k.q[ki][0], warps, 0) };
-        let cfg = cudarc::driver::LaunchConfig { grid_dim: (*ends.last().unwrap() as u32, 1, 1), block_dim: (32 * warps as u32, 1, 1), shared_mem_bytes: smem as u32 };
+        let (f, warps, smem) = if swiglu { (&self.k.q[ki][2], warps, 0) } else if units == 3 { (&self.k.q[ki][1], warps * 3 / 2, (ws[0].n / d.end[0] as usize + 1) * units * 4) } else { (&self.k.q[ki][0], warps, 0) };
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (d.end[2] as u32, 1, 1), block_dim: (32 * warps as u32, 1, 1), shared_mem_bytes: smem as u32 };
         let null = 0u64;
         let mut lb = self.gpu.stream.launch_builder(f);
         lb.arg(x);

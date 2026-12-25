@@ -1227,7 +1227,17 @@ pub fn batch_test(dir: &std::path::Path) -> R {
     }).collect::<R<Vec<_>>>()?;
     let deep = (0..7000).map(|i| reqs[8].0[i % reqs[8].0.len()]).collect();
     reqs.push((deep, 14, Some(Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 109 })));
-    let mut e = Engine::load_slots(dir, Some(8192), None, SLOTS)?;
+    // a large model on a small card holds fewer slots (the 4B on 12 GB): the most that fit
+    let mut most_slots = SLOTS;
+    let mut e = loop {
+        match Engine::load_slots(dir, Some(8192), None, most_slots) {
+            Err(m) if most_slots > 2 && m.to_string().contains("does not fit") => {
+                println!("FEATURE batch-test {most_slots} slots are not tested: {m}");
+                most_slots -= 1;
+            }
+            e => break e?,
+        }
+    };
 
     // alone: the path of one slot, from a zero state
     let mut alone = Vec::new();
@@ -1249,7 +1259,9 @@ pub fn batch_test(dir: &std::path::Path) -> R {
     println!("HASH batch-test-alone {:016x}", std::hash::Hasher::finish(&hash));
 
     let mut failed = 0;
-    for (slots, start) in [(2, 2), (4, 2), (8, 8), (9, 5)] {
+    let mut runs: Vec<(usize, usize)> = [(2, 2), (4, 2), (8, 8), (9, 5)].into_iter().filter(|r| r.0 <= most_slots).collect();
+    if runs.last().is_some_and(|r| r.0 < most_slots) { runs.push((most_slots, most_slots.min(5))); }
+    for (slots, start) in runs {
         let (got, most, mixed) = batch_run(&mut e, slots, start, &reqs)?;
         let (mut words, mut steps, mut toks) = (0usize, 0usize, 0usize);
         for (a, g) in alone.iter().zip(&got) {
@@ -1266,7 +1278,7 @@ pub fn batch_test(dir: &std::path::Path) -> R {
     let text = &reqs[8].0;
     for len in [128usize, 1024] {
         let mut line = Vec::new();
-        for b in [1, 2, 4, 8] {
+        for b in [1, 2, 4, 8].into_iter().filter(|&b| b <= most_slots) {
             let tps = batch_speed(&mut e, b, text, len)?;
             line.push(format!("{b}: {tps:.1} ({:.1} each)", tps / b as f64));
         }

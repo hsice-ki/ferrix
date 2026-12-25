@@ -2119,9 +2119,8 @@ template <int T, int G> FD float q_sum(const QLane<T>& q, const float* x) {
     }
     return s;
 }
-// Dot product of the lane's weights and x; xs is the sum of x in each group. The scales are applied to sums, not to single weights.
-template <int T> FD float q_dot(const QLane<T>& q, int lane, const float* x, const float* xs) {
-    const float s[4] = {q_sum<T, 0>(q, x), q_sum<T, 1>(q, x), q_sum<T, 2>(q, x), q_sum<T, 3>(q, x)};
+// The scales applied to the sum of the lane's weights times x in each group (s), and to the sum of x in it (xs): not to single weights.
+template <int T> FD float q_scaled(const QLane<T>& q, int lane, const float* s, const float* xs) {
     if constexpr (T == 14) {
         float a = 0.f;
 #pragma unroll
@@ -2133,6 +2132,11 @@ template <int T> FD float q_dot(const QLane<T>& q, int lane, const float* x, con
         const float z = (float)(mn & 255u) * (xs[0] + xs[1]) + (float)(mn >> 8) * (xs[2] + xs[3]);
         return q_half(q.hdr.x) * p - q_half(q.hdr.x >> 16) * z;
     }
+}
+// Dot product of the lane's weights and x
+template <int T> FD float q_dot(const QLane<T>& q, int lane, const float* x, const float* xs) {
+    const float s[4] = {q_sum<T, 0>(q, x), q_sum<T, 1>(q, x), q_sum<T, 2>(q, x), q_sum<T, 3>(q, x)};
+    return q_scaled<T>(q, lane, s, xs);
 }
 FD void q_x(const half* x, int u, int lane, float* xf, float* xs) {
 #pragma unroll
@@ -2266,6 +2270,165 @@ extern "C" __global__ void __launch_bounds__(32) embed_q(const char* table, cons
     else if (type == 13) q_embed<13>(table, tok[blockIdx.x], out, N, D);
     else q_embed<14>(table, tok[blockIdx.x], out, N, D);
 }
+
+// ---- Decode with quantized weights for several requests (--slots) ----
+// Row b of x belongs to request b. A weight is loaded and unpacked once and multiplied with each request's x, with the sums of q_dot: per group of 16 weights,
+// then the scales on the sums. Eight rows of q_x do not fit in registers, and in x as it is every lane of a warp reads another cache line. So q_xt first writes,
+// for each of the B x U units of x, what q_x gives each lane in the order the warps read it: xt[unit][17][lane], 16 x four values and then the four sums.
+// y[b * N + row].
+extern "C" __global__ void __launch_bounds__(32) q_xt(const half* x, float4* xt) {  // grid (B * U), 32 threads
+    const int lane = threadIdx.x;
+    float xf[64], xs[4]; q_x(x, blockIdx.x, lane, xf, xs);
+    float4* out = xt + (size_t)blockIdx.x * 17 * 32 + lane;
+#pragma unroll
+    for (int k = 0; k < 16; k++) out[k * 32] = make_float4(xf[k * 4], xf[k * 4 + 1], xf[k * 4 + 2], xf[k * 4 + 3]);
+    out[16 * 32] = make_float4(xs[0], xs[1], xs[2], xs[3]);
+}
+// s[r][b][G] = the sum of q_sum for weight row r and request b; `x`: the lane's first word of this unit of request 0
+template <int T, int G, int U, int B, int R> FD void q_sum_b(const QLane<T>* q, const float4* x, float (&s)[R][B][4]) {
+    float w[R][16];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint v = q_four<T, G>(q[r], i);
+#pragma unroll
+            for (int e = 0; e < 4; e++) w[r][i * 4 + e] = (float)(unsigned char)(v >> (8 * e));
+        }
+#pragma unroll
+    for (int b = 0; b < B; b++) {
+        float a[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) a[r] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const float4 v = x[(b * U * 17 + G * 4 + i) * 32];
+#pragma unroll
+            for (int r = 0; r < R; r++) { a[r] += w[r][i * 4] * v.x; a[r] += w[r][i * 4 + 1] * v.y; a[r] += w[r][i * 4 + 2] * v.z; a[r] += w[r][i * 4 + 3] * v.w; }
+        }
+#pragma unroll
+        for (int r = 0; r < R; r++) s[r][b][G] = a[r];
+    }
+}
+// acc[r][b] = the dot of the lane's weights of unit u of row r with request b (u = 0 starts the sum, so the units are added in their order, as in q_rows)
+template <int T, int U, int B, int R> FD void q_unit_b(const QLane<T>* q, const float4* xt, int u, int lane, float (&acc)[R][B]) {
+    float s[R][B][4];
+    const float4* x = xt + u * 17 * 32 + lane;
+    q_sum_b<T, 0, U, B, R>(q, x, s); q_sum_b<T, 1, U, B, R>(q, x, s); q_sum_b<T, 2, U, B, R>(q, x, s); q_sum_b<T, 3, U, B, R>(q, x, s);
+#pragma unroll
+    for (int b = 0; b < B; b++) {
+        const float4 v = x[(b * U * 17 + 16) * 32];
+        const float xs[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const float a = warp_sum(q_scaled<T>(q[r], lane, s[r][b], xs));
+            acc[r][b] = u == 0 ? a : acc[r][b] + a;
+        }
+    }
+}
+// Rows [lo, hi) of MATS matrices of N rows and U units (MATS = 2: gate and up with SwiGLU). The block's warps take groups of R rows in turn. A warp does all
+// units of its rows in turn and loads the next unit while it computes the current one.
+template <int T, int W, int U, int B, int R, int MATS> FD void q_rows_b(const float4* xt, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi) {
+    const int lane = threadIdx.x & 31;
+    int row = lo + (threadIdx.x >> 5) * R, u = 0;
+    if (row >= hi) return;
+    const QMat m0 = q_mat<T>(w0, (size_t)N * U * 8), m1 = q_mat<T>(MATS == 2 ? w1 : w0, (size_t)N * U * 8);
+    QLane<T> q[MATS][R], ahead[MATS][R];
+    float acc[MATS][R][B];
+    q_group<T, R>(q[0], m0, row, hi, U * 8, 0, lane);
+    if constexpr (MATS == 2) q_group<T, R>(q[1], m1, row, hi, U * 8, 0, lane);
+#pragma unroll 1
+    for (;;) {
+        const int nu = u + 1 < U ? u + 1 : 0, next = u + 1 < U ? row : row + W * R;
+        if (next < hi) {
+            q_group<T, R>(ahead[0], m0, next, hi, U * 8, nu, lane);
+            if constexpr (MATS == 2) q_group<T, R>(ahead[1], m1, next, hi, U * 8, nu, lane);
+        }
+        q_unit_b<T, U, B, R>(q[0], xt, u, lane, acc[0]);
+        if constexpr (MATS == 2) q_unit_b<T, U, B, R>(q[1], xt, u, lane, acc[1]);
+        if (nu == 0 && lane == 0) {
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                if (row + r >= hi) break;
+#pragma unroll
+                for (int b = 0; b < B; b++) {
+                    if constexpr (MATS == 2) ((half*)y)[(size_t)b * N + row + r] = f2h(silu(rh(acc[0][r][b])) * rh(acc[1][r][b]));
+                    else q_put(y, f32, b * N + row + r, acc[0][r][b]);
+                }
+            }
+        }
+        if (next >= hi) return;
+#pragma unroll
+        for (int m = 0; m < MATS; m++)
+#pragma unroll
+            for (int r = 0; r < R; r++) q[m][r] = ahead[m][r];
+        u = nu;
+        row = next;
+    }
+}
+// The same for an fp16 matrix: the loop of q_rows_fp16 with a sum for each request.
+template <int W, int U, int B> FD void q_rows_fp16_b(const half* x, const half* w, void* y, int f32, int N, int lo, int hi) {
+    const int lane = threadIdx.x & 31;
+    for (int row = lo + (threadIdx.x >> 5); row < hi; row += W) {
+        float a[B];
+#pragma unroll
+        for (int b = 0; b < B; b++) a[b] = 0.f;
+        for (int j = lane; j < U * 256; j += 32) {
+            const uint4 p = __ldcs((const uint4*)w + (size_t)row * U * 256 + j);
+#pragma unroll
+            for (int b = 0; b < B; b++) {
+                const uint4 q = ((const uint4*)(x + (size_t)b * U * 2048))[j];
+#pragma unroll
+                for (int e = 0; e < 8; e++) a[b] += h2f(((const half*)&p)[e]) * h2f(((const half*)&q)[e]);
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < B; b++) {
+            const float v = warp_sum(a[b]);
+            if (lane == 0) q_put(y, f32, b * N + row, v);
+        }
+    }
+}
+// q_gemv for B requests: up to three matrices that read the same x
+template <int W, int U, int B, int R> FD void q_gemv_b(const half* x, const char* w0, const char* w1, const char* w2, void* y0, void* y1, void* y2, const QDims& d, const float4* xt) {
+    const int b = blockIdx.x, i = b < d.end[0] ? 0 : b < d.end[1] ? 1 : 2;
+    const int N = i == 0 ? d.n[0] : i == 1 ? d.n[1] : d.n[2], type = i == 0 ? d.type[0] : i == 1 ? d.type[1] : d.type[2];
+    const int first = i == 0 ? 0 : i == 1 ? d.end[0] : d.end[1], blocks = (i == 0 ? d.end[0] : i == 1 ? d.end[1] : d.end[2]) - first;
+    const int lo = (int)((long)N * (b - first) / blocks), hi = (int)((long)N * (b - first + 1) / blocks);
+    const char* w = i == 0 ? w0 : i == 1 ? w1 : w2;
+    void* y = i == 0 ? y0 : i == 1 ? y1 : y2;
+    if (type == 12) q_rows_b<12, W, U, B, R, 1>(xt, w, w, y, d.f32, N, lo, hi);
+    else if (type == 13) q_rows_b<13, W, U, B, R, 1>(xt, w, w, y, d.f32, N, lo, hi);
+    else if (type == 14) q_rows_b<14, W, U, B, R, 1>(xt, w, w, y, d.f32, N, lo, hi);
+    else q_rows_fp16_b<W, U, B>(x, (const half*)w, y, d.f32, N, lo, hi);
+}
+// q_swiglu for B requests
+template <int W, int B, int R> FD void q_swiglu_b(const float4* xt, const char* wg, const char* wu, half* y, int N) {
+    const int lo = (int)((long)N * blockIdx.x / gridDim.x), hi = (int)((long)N * (blockIdx.x + 1) / gridDim.x);
+    q_rows_b<12, W, 1, B, R, 2>(xt, wg, wu, y, 0, N, lo, hi);
+}
+// shortcut: one tile for every B (Q_BATCH_WARPS warps and Q_BATCH_ROWS rows of W per warp here, Q_BATCH_PER_SM blocks per SM in src/model.rs), picked on the
+// RTX 3050 with a probe; time them at load, as Q_VARIANTS, when another card or model is slow
+#define Q_BATCH_WARPS 8
+#define Q_BATCH_ROWS 2
+#define Q_BATCH_ARGS Q_ARGS, const float4* xt
+#define Q_BATCH(B)                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(32 * Q_BATCH_WARPS) qvb##B(Q_BATCH_ARGS) {                                   \
+        q_gemv_b<Q_BATCH_WARPS, 1, B, Q_BATCH_ROWS>(x, w0, w1, w2, y0, y1, y2, d, xt);                                        \
+    }                                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(32 * Q_BATCH_WARPS) qvb3_##B(Q_BATCH_ARGS) {                                 \
+        q_gemv_b<Q_BATCH_WARPS, 3, B, Q_BATCH_ROWS>(x, w0, w1, w2, y0, y1, y2, d, xt);                                        \
+    }                                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(32 * Q_BATCH_WARPS) qvbs##B(Q_BATCH_ARGS) {                                  \
+        q_swiglu_b<Q_BATCH_WARPS, B, Q_BATCH_ROWS>(xt, w0, w1, (half*)y0, d.n[0]);                                            \
+    }
+Q_BATCH(2)
+Q_BATCH(3)
+Q_BATCH(4)
+Q_BATCH(5)
+Q_BATCH(6)
+Q_BATCH(7)
+Q_BATCH(8)
 
 // ---- Prefill with the quantized weights of a GGUF file (sm_80+) ----
 // The tiles of gemm_tc_t and gemm_dual_t with W read from the planes above. The unit of work of a thread is a chunk: 32 weights of one row, from the 16
