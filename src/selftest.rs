@@ -1216,7 +1216,7 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize) -> R<f64> {
 /// batch-test <model>: what a request gets must not depend on what runs next to it (--slots). The nine suite prompts and one of 7,000 tokens, which takes
 /// several prefill calls with decode steps of the others between them, run alone, then together in 2, 4, 8 and 9 slots (9: a step in two groups), joining
 /// between decode steps and ending at different lengths, every second one sampled: every token and every step's fp32 logits must be those of the run alone, bit for bit. Then the total decode speed of 1, 2, 4 and 8 requests.
-pub fn batch_test(dir: &std::path::Path) -> R {
+pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     const SLOTS: usize = 9;
     let file: Value = serde_json::from_str(BATCH_PROMPTS)?;
     let mut reqs = ["fr", "p1", "p2", "p3", "p4", "med", "p5", "p6", "long"].iter().enumerate().map(|(i, name)| -> R<_> {
@@ -1227,8 +1227,9 @@ pub fn batch_test(dir: &std::path::Path) -> R {
     }).collect::<R<Vec<_>>>()?;
     let deep = (0..7000).map(|i| reqs[8].0[i % reqs[8].0.len()]).collect();
     reqs.push((deep, 14, Some(Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 109 })));
-    // a large model on a small card holds fewer slots (the 4B on 12 GB): the most that fit
-    let mut most_slots = SLOTS;
+    // a large model on a small card holds fewer slots (the 4B on 12 GB): the most that fit, from `start_at` down (a count that fits loads once)
+    let mut most_slots = start_at.unwrap_or(SLOTS).clamp(2, SLOTS);
+    if most_slots < SLOTS { println!("FEATURE batch-test more than {most_slots} slots are not tested here"); }
     let mut e = loop {
         match Engine::load_slots(dir, Some(8192), None, most_slots) {
             Err(m) if most_slots > 2 && m.to_string().contains("does not fit") => {

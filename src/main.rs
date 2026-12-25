@@ -919,7 +919,7 @@ fn main() -> R {
         Some("render") => render(&a),
         Some("chat") => chat_cmd(&a),
         Some("batch") => batch_cmd(&a),
-        Some("batch-test") => selftest::batch_test(&PathBuf::from(&a[1])),
+        Some("batch-test") => selftest::batch_test(&PathBuf::from(&a[1]), a.get(2).map(|s| s.parse()).transpose()?),
         Some("serve") => serve::serve(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
