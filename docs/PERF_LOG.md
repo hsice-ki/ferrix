@@ -829,6 +829,10 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 
 **Same output.** Ten requests, one of 7,000 tokens, that join and end at different steps: 0 differing fp32 logit words against each request alone at 2, 4, 8 and 9 slots (the 4B: 2 and 4) on every card and model above.
 
+**One request** (one slot) is as fast as before. Against `199ea66`, the code without slots: on the 0.8B every length from 64 to 262,016 tokens is within -0.5% and +1.3% in prefill on both cards. The 2B, run back to back on the RTX 3060, is within 0.4% in prefill from 64 to 16,384 tokens and equal in decode. The 2B on the RTX 3050 (but for the length below) and the 4B on the RTX 3060, compared with runs of another hour, are within -0.7% and +0.4%. Through the server the 0.8B decodes 193.1 and 126.3 tok/s, against 193.6 and 126.5 in `bench`.
+
+**Found on the way, not changed.** On the RTX 3050 the 2B read 2,048 tokens 1.8% slower than in the run before, because the new tune table cuts them into one call and the old one into 1,408 and 640. By the table the two cuts tie within 0.2%. The tuner times calls without the output of the last layer, but the last call of a prompt does compute it, so a short last call is better than the tuner knows. Counting that would settle such ties.
+
 ## 2026-12-25 the Q4_K_M file with --slots
 
 **Change.** `--slots` above 1 runs on the 2B's Q4_K_M file: batched kernels for `q_gemv` (K = 2,048), `q_gemv3` (K = 6,144), `q_swiglu` and the three-matrix launches. A weight is loaded and unpacked once for all rows. The first try read x as it lies for every group of 16 weights and was slower than separate launches (0.55 to 0.95 of them at 4 rows): each lane of a warp read another cache line. A small launch (`q_xt`) now writes x as fp32 in the order the warps read it. `chat` and tool calls take the file's own chat template.
