@@ -52,4 +52,8 @@ impl Tok {
     pub fn decode(&self, ids: &[u32]) -> Result<String, Box<dyn std::error::Error>> {
         Ok(self.0.decode(ids, false).map_err(|e| e.to_string())?)
     }
+    /// The id of a token written as text, e.g. a marker such as `<|im_end|>`.
+    pub fn id(&self, token: &str) -> Option<u32> {
+        self.0.token_to_id(token)
+    }
 }

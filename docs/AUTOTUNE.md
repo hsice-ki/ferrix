@@ -77,7 +77,7 @@ The engine is developed on cards with 20 and 28 SMs. Nothing in it is chosen fro
 | every `results/bench.jsonl` row | `gemm_tuning`: autotune time and, per shape and bucket, the chosen tile and the time of every candidate; `config.gemm` is `mma_fp16_autotuned` |
 | `scan_choices` in the same rows / `autotune` output | the dn_scan slicing per prompt-length bucket with every candidate's time |
 | `ferrix gemm-tune --m 64,128,300,512,1024` | offline sweep of all variants on the model's shapes at the M values given, with accuracy vs an f64 reference (`results/kernels.jsonl`) |
-| `ferrix bench <model> --prompt-tokens P --chunk N\|auto` | one model load and one row per run (`--label`), with 1 warm-up and `--reps` timed runs; run once per prompt length. It prints the calls of the prompt (`chunks 3x640 1x128`) and stores them in `config.chunk` |
+| `ferrix bench <model> --prompt-tokens P --chunk N\|auto` | one model load and one row per run (`--label`), with 1 warm-up and `--reps` timed runs; `--prompt-tokens` takes a comma list (one load, one row per length, labelled `<label>-p<P>`). It prints the calls of the prompt (`chunks 3x640 1x128`) and stores them in `config.chunk` |
 | `ferrix kernel-info` | registers, spills, shared memory and resident blocks per SM for every tuned kernel |
 
 Dev overrides for A-B-A and profiling runs (not user settings): `FERRIX_GEMM=tc64` pins the baseline tile and skips tuning, `FERRIX_GEMM=fp32` uses the CUDA-core kernel, `FERRIX_TUNE_FILE=results/autotune.jsonl` replays the last recorded table for this GPU instead of timing (use it under Nsight, which changes what the tuner would pick, FINDINGS F31).

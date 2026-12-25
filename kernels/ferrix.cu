@@ -606,6 +606,13 @@ __global__ void conv_state(const half* x, half* st, int T, int C) {
     for (int i = 0; i < 3; i++) st[c * 3 + i] = nw[i];
 }
 
+// Saved states (C03): add to *diff the number of 32-bit words in which a and b differ, so a device copy is checked without a byte leaving the card.
+extern "C" __global__ void count_diff(const unsigned* __restrict__ a, const unsigned* __restrict__ b, long n, int* diff) {
+    int d = 0;
+    for (long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) d += a[i] != b[i];
+    if (d) atomicAdd(diff, d);
+}
+
 // Decode (T = 1): conv_silu and conv_state in one launch. Each thread owns one channel: it reads that channel's state, writes its
 // output and then the rolled state, with the same arithmetic order as the two kernels, so the result is bit-identical.
 __global__ void conv_step(const half* x, half* st, const float* w, half* out, int C) {
@@ -904,13 +911,18 @@ __global__ void lm_head_f32(const half* x, const half* W, float* y, int N, int K
 }
 
 // Greedy token on fp32 logits = lowest index of the max. Single block of 1024 threads.
+// A NaN or +inf logit gives -1: it enters as (+inf, -1), which wins the reduction and which nothing replaces. -inf is a masked token.
 __global__ void argmax_f32(const float* x, int n, int* out) {
     __shared__ float sv[1024];
     __shared__ int si[1024];
     int tid = threadIdx.x;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
-    for (int i = tid; i < n; i += 1024) { float v = x[i]; if (v > bv) { bv = v; bi = i; } }
+    for (int i = tid; i < n; i += 1024) {
+        float v = x[i];
+        if (!(v < INFINITY)) { bv = INFINITY; bi = -1; }
+        else if (v > bv) { bv = v; bi = i; }
+    }
     sv[tid] = bv; si[tid] = bi;
     __syncthreads();
     for (int s = 512; s > 0; s >>= 1) {
@@ -921,6 +933,220 @@ __global__ void argmax_f32(const float* x, int n, int* out) {
         __syncthreads();
     }
     if (tid == 0) *out = si[0];
+}
+
+// ---- Sampling (src/sample.rs). One row of V fp32 logits per request; every kernel takes grid y = rows ----
+// Hugging Face order: temperature, top-k, top-p, min-p, then one draw. A token weighs exp((x - max) / T) in fixed point (2^-44 of the best
+// token's weight), so every sum is an exact integer: the kept set and the drawn token do not depend on sum order, block count or card. A weight is
+// cut off below 2^-44, at most V * 2^-44 = 1.4e-8 of all mass, which is why src/sample.rs refuses a top-p that close to 1.
+// top-k and top-p find their cut among all V logits by radix select: 4 passes of 8 key bits (smp_hist, then smp_step).
+#define SMP_CHUNK 4096            // tokens per block in the last two passes: 256 threads x 16
+#define SMP_UNDER_MINP (1ull << 63)  // weight flag: counts for top-p (which runs first) but is never drawn
+
+struct SmpRow { double temperature, top_p, min_p; unsigned long long r; unsigned int top_k, pad; };
+// kkey: smallest key top-k keeps. vkey: key at which top-p cuts, of whose tokens the keep_ties lowest ids stay (0: no cut).
+struct SmpState { unsigned int top, kkey, prefix, vkey; unsigned long long above, need, keep_ties, tie_w, total, target; unsigned int chunk, tie_before; };
+static_assert(sizeof(SmpRow) == 40 && sizeof(SmpState) == 72, "layout shared with src/sample.rs");
+
+// top of a row with a NaN or +inf logit (a broken forward pass): smp_pick writes -1 for it, never a token. -inf is a masked token.
+#define SMP_BROKEN 0xffffffffu
+// Order-preserving key of a logit; 0 for NaN and infinities, which are never kept.
+FD unsigned int smp_key(float x) {
+    if (!(fabsf(x) <= 3.4028234e38f)) return 0;
+    unsigned int u = __float_as_uint(x + 0.f);  // -0 and +0 tie
+    return (u >> 31) ? ~u : u | 0x80000000u;
+}
+FD float smp_value(unsigned int key) { return __uint_as_float((key >> 31) ? key & 0x7fffffffu : ~key); }
+FD unsigned long long smp_weight(float x, float best, const SmpRow& p) {
+    double d = (double)x - (double)best;
+    double z = d == 0.0 ? 0.0 : d * (1.0 / p.temperature);  // a multiply per token, not an fp64 divide; 1/T is infinite for the tiniest T
+    // below 2^-44 the weight is 0 whatever exp says, so most of the vocabulary needs no fp64 exp (a min-p that small still has to compare)
+    if (z < -30.5 && (p.min_p == 0.0 || p.min_p >= 1e-13)) return p.min_p > 0.0 ? SMP_UNDER_MINP : 0ull;
+    double w = exp(z);
+    return (unsigned long long)(w * 17592186044416.0) | (w < p.min_p ? SMP_UNDER_MINP : 0ull);  // 2^44
+}
+// Draw weight of a token: 0 unless every filter keeps it. `rank` counts the tokens of the top-p cut key in id order.
+FD unsigned long long smp_draw(unsigned int key, unsigned long long q, const SmpState& s, unsigned long long& rank) {
+    if (!key || key < s.kkey || key < s.vkey) return 0;
+    if (key == s.vkey && rank++ >= s.keep_ties) return 0;
+    return (q & SMP_UNDER_MINP) ? 0 : q;
+}
+FD unsigned long long smp_block_sum(unsigned long long v, unsigned long long* sh) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    __syncthreads();
+    if (l == 0) sh[w] = v;
+    __syncthreads();
+    v = l < (int)(blockDim.x >> 5) ? sh[l] : 0ull;
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__global__ void smp_max(const float* x, int V, SmpState* st) {
+    int row = blockIdx.y;
+    unsigned int m = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x) {
+        float v = x[(size_t)row * V + i];
+        m = max(m, !(v < INFINITY) ? SMP_BROKEN : smp_key(v));
+    }
+    for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) atomicMax(&st[row].top, m);
+}
+
+__global__ void smp_weights(const float* x, int V, const SmpRow* rows, const SmpState* st, unsigned long long* q) {
+    int row = blockIdx.y;
+    SmpRow p = rows[row];
+    float best = smp_value(st[row].top);
+    size_t base = (size_t)row * V;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x)
+        q[base + i] = st[row].top != SMP_BROKEN && smp_key(x[base + i]) ? smp_weight(x[base + i], best, p) : 0ull;
+}
+
+// Per key byte at `shift`, among the kept keys under the prefix found so far: token count, and with `mass` the sum of weights. 256 threads.
+__global__ void smp_hist(const float* x, int V, const unsigned long long* q, const SmpState* st, unsigned long long* hist, int shift, int mass) {
+    __shared__ unsigned long long sc[256], sm[256];
+    int row = blockIdx.y, tid = threadIdx.x;
+    sc[tid] = 0; sm[tid] = 0;
+    unsigned int kkey = st[row].kkey, prefix = st[row].prefix;
+    size_t base = (size_t)row * V;
+    __syncthreads();
+    for (int i = blockIdx.x * blockDim.x + tid; i < V; i += gridDim.x * blockDim.x) {
+        unsigned int key = smp_key(x[base + i]);
+        if (!key || key < kkey || (shift < 24 && (key >> (shift + 8)) != prefix)) continue;
+        unsigned int b = (key >> shift) & 255;
+        atomicAdd(&sc[b], 1ull);
+        if (mass) atomicAdd(&sm[b], q[base + i] & ~SMP_UNDER_MINP);
+    }
+    __syncthreads();
+    unsigned long long* h = hist + (size_t)row * 512;
+    if (sc[tid]) { atomicAdd(&h[tid], sc[tid]); atomicAdd(&h[256 + tid], sm[tid]); }
+}
+
+// Take the next key byte of the cut from the histogram (highest byte first) and clear it. 256 threads.
+__global__ void smp_step(const SmpRow* rows, SmpState* st, unsigned long long* hist, int shift, int topp) {
+    __shared__ unsigned long long sh[512];
+    int row = blockIdx.y, tid = threadIdx.x;
+    unsigned long long* h = hist + (size_t)row * 512;
+    for (int i = tid; i < 512; i += 256) { sh[i] = h[i]; h[i] = 0; }
+    __syncthreads();
+    if (tid) return;
+    const unsigned long long *cnt = sh, *mass = sh + 256;
+    SmpRow p = rows[row];
+    SmpState s = st[row];
+    if (!topp) {
+        if (shift == 24) {
+            unsigned long long n = 0;
+            for (int b = 0; b < 256; b++) n += cnt[b];
+            if (p.top_k == 0 || p.top_k >= n) { st[row].kkey = 1; return; }  // top-k keeps every finite logit
+        }
+        if (s.kkey) return;
+        int b = 255;
+        for (; b > 0 && s.above + cnt[b] < p.top_k; b--) s.above += cnt[b];
+        s.prefix = s.prefix << 8 | b;
+        if (shift == 0) { s.kkey = s.prefix; s.prefix = 0; s.above = 0; }  // ties with the k-th logit all stay, as in Hugging Face
+    } else {
+        if (p.top_p >= 1.0) return;
+        if (shift == 24) {
+            unsigned long long total = 0;
+            for (int b = 0; b < 256; b++) total += mass[b];
+            if (!total) return;  // no finite logit: s.need stays 0
+            unsigned long long need = (unsigned long long)ceil(p.top_p * (double)total);
+            s.need = need < 1 ? 1 : need > total ? total : need;  // at least one token stays
+        }
+        if (!s.need) return;
+        int b = 255;
+        for (; b > 0 && s.above + mass[b] < s.need; b--) s.above += mass[b];
+        s.prefix = s.prefix << 8 | b;
+        if (shift == 0) {  // one key: all its tokens weigh the same, and a token stays while the mass before it is below `need`
+            s.vkey = s.prefix;
+            unsigned long long w = mass[b] / cnt[b];
+            s.keep_ties = (s.need - s.above + w - 1) / w;
+        }
+    }
+    st[row] = s;
+}
+
+// Per chunk: how many tokens have the cut key, and the draw mass of the kept tokens above it. 256 threads.
+__global__ void smp_chunk(const float* x, int V, const unsigned long long* q, const SmpState* st, unsigned long long* part) {
+    __shared__ unsigned long long sh[8];
+    int row = blockIdx.y;
+    SmpState s = st[row];
+    size_t base = (size_t)row * V;
+    unsigned long long ties = 0, m = 0;
+    for (int i = blockIdx.x * SMP_CHUNK + threadIdx.x * 16, end = min(V, i + 16); i < end; i++) {
+        unsigned int key = smp_key(x[base + i]);
+        if (key && key >= s.kkey && key == s.vkey) ties++;
+        else if (key > s.vkey) { unsigned long long r = 0; m += smp_draw(key, q[base + i], s, r); }
+    }
+    ties = smp_block_sum(ties, sh);
+    m = smp_block_sum(m, sh);
+    if (threadIdx.x == 0) {
+        unsigned long long* o = part + ((size_t)row * gridDim.x + blockIdx.x) * 2;
+        o[0] = ties; o[1] = m;
+    }
+}
+
+// Total draw mass, the drawn point in it, and the chunk that holds that point. 256 threads, dynamic smem: 16 bytes per chunk.
+__global__ void smp_total(int chunks, const SmpRow* rows, SmpState* st, const unsigned long long* part) {
+    extern __shared__ unsigned long long sh[];
+    int row = blockIdx.y;
+    for (int i = threadIdx.x; i < 2 * chunks; i += blockDim.x) sh[i] = part[(size_t)row * chunks * 2 + i];
+    __syncthreads();
+    if (threadIdx.x) return;
+    SmpRow p = rows[row];
+    SmpState s = st[row];
+    s.tie_w = 0;
+    if (s.vkey) { unsigned long long w = smp_weight(smp_value(s.vkey), smp_value(s.top), p); s.tie_w = (w & SMP_UNDER_MINP) ? 0 : w; }
+    // pass 0 sums the mass, pass 1 finds the chunk
+    for (int pass = 0; pass < 2; pass++) {
+        unsigned long long cum = 0, before = 0;
+        for (int c = 0; c < chunks; c++) {
+            unsigned long long ties = sh[2 * c], left = s.keep_ties > before ? s.keep_ties - before : 0;
+            unsigned long long m = sh[2 * c + 1] + (ties < left ? ties : left) * s.tie_w;
+            if (pass && cum + m > s.target) { s.chunk = c; s.target -= cum; s.tie_before = (unsigned int)before; break; }
+            cum += m; before += ties;
+        }
+        if (!pass) { s.total = cum; s.target = __umul64hi(p.r, cum); }  // floor(r / 2^64 * total)
+    }
+    st[row] = s;
+}
+
+// The drawn token: the first in id order whose running draw mass passes the target. 256 threads, 16 tokens each.
+__global__ void smp_pick(const float* x, int V, const unsigned long long* q, const SmpState* st, int* out) {
+    __shared__ unsigned long long sh[256];
+    __shared__ int found;
+    __shared__ unsigned long long rest;
+    int row = blockIdx.y, tid = threadIdx.x;
+    SmpState s = st[row];
+    if (s.top == SMP_BROKEN) { if (!tid) out[row] = -1; return; }
+    if (!s.total) { if (!tid) out[row] = 0x7fffffff; return; }  // only -inf logits, as argmax_f32 reports it
+    size_t base = (size_t)row * V;
+    int lo = s.chunk * SMP_CHUNK + tid * 16, end = min(V, lo + 16);
+    unsigned long long ties = 0;
+    for (int i = lo; i < end; i++) ties += s.vkey && smp_key(x[base + i]) == s.vkey;
+    sh[tid] = ties;
+    __syncthreads();
+    if (!tid) { unsigned long long n = s.tie_before; for (int t = 0; t < 256; t++) { unsigned long long c = sh[t]; sh[t] = n; n += c; } }
+    __syncthreads();
+    const unsigned long long rank0 = sh[tid];
+    unsigned long long rank = rank0, m = 0;
+    for (int i = lo; i < end; i++) m += smp_draw(smp_key(x[base + i]), q[base + i], s, rank);
+    __syncthreads();
+    sh[tid] = m;
+    __syncthreads();
+    if (!tid) {
+        unsigned long long cum = 0;
+        found = -1;
+        for (int t = 0; t < 256; t++) { if (cum + sh[t] > s.target) { found = t; rest = s.target - cum; break; } cum += sh[t]; }
+    }
+    __syncthreads();
+    if (tid != found) return;
+    rank = rank0;
+    unsigned long long cum = 0;
+    for (int i = lo; i < end; i++) {
+        cum += smp_draw(smp_key(x[base + i]), q[base + i], s, rank);
+        if (cum > rest) { out[row] = i; return; }
+    }
 }
 
 }  // extern "C"
@@ -1274,7 +1500,8 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                                              const float* __restrict__ u, const float* __restrict__ w,
                                              const float* __restrict__ Aq, const float* __restrict__ cumo,
                                              const float* __restrict__ clast, float* __restrict__ S,
-                                             half* __restrict__ out, int T, int H) {
+                                             half* __restrict__ out, int T, int H,
+                                             float* k0 = nullptr, int c0 = -1, float* k1 = nullptr, int c1 = -1) {
     constexpr int MW = scan_mw(NS), RG = 64 / RT, NT = RG * MW / 4, NJ = (512 + NT - 1) / NT;
     int h = blockIdx.x, sl = blockIdx.y, tid = threadIdx.x;
     int W = scan_w(NS, sl), col0 = 0;
@@ -1433,6 +1660,13 @@ __device__ __forceinline__ void dn_scan_body(const float* __restrict__ qn, const
                 if (m == SC_NT - 1) {
 #pragma unroll
                     for (int r = 0; r < 2 * RT; r++) *(float4*)&Ss[rg * 2 * RT + r][cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
+                    // dn_scan_keep: the state after chunk c0 or c1 also goes to k0 or k1
+                    float* keep = ch == c0 ? k0 : ch == c1 ? k1 : nullptr;
+                    if (keep) {
+#pragma unroll
+                        for (int r = 0; r < 2 * RT; r++)
+                            *(float4*)&keep[((size_t)h * DK + rg * 2 * RT + r) * DK + col0 + cg * 4] = make_float4(sa[r][0], sa[r][1], sa[r][2], sa[r][3]);
+                    }
                 }
             }
         }
@@ -1457,6 +1691,16 @@ SCAN_VARIANT(dn_scan_s8, 8, 4)
 SCAN_VARIANT(dn_scan_s3, 3, 4)
 SCAN_VARIANT(dn_scan_s6, 6, 4)
 SCAN_VARIANT(dn_scan_s8r2, 8, 2)
+
+// dn_scan that also keeps the state after up to two chunks (saved states, C03). The call is not cut and nothing is copied; its output and state are those of
+// every SCAN_VARIANT, bit for bit (cache-test).
+extern "C" __global__ void __launch_bounds__(64 / 4 * scan_mw(4) / 4) dn_scan_keep(
+    const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ u,
+    const float* __restrict__ w, const float* __restrict__ Aq, const float* __restrict__ cumo,
+    const float* __restrict__ clast, float* __restrict__ S, half* __restrict__ out, int T, int H,
+    float* k0, int c0, float* k1, int c1) {
+    dn_scan_body<4, 4>(qn, kn, u, w, Aq, cumo, clast, S, out, T, H, k0, c0, k1, c1);
+}
 
 // ---- GEMV family for decode (t = 1): y[N] = W[N,K] x[K], fp16 in, fp32 accumulate ----
 // The v0 kernel (`gemv`) stages x in shared memory and syncs before streaming W, and each launch pays about 6.5 us of ramp,

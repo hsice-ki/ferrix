@@ -56,11 +56,26 @@ cargo run --release -- generate /path/to/Qwen3.5-0.8B --prompt "The capital of F
 cargo run --release -- generate /path/to/Qwen3.5-2B-Q4_K_M.gguf --prompt "The capital of France is" -n 32
 ```
 
-The context is the model's full length (262,144 tokens) when it fits in the card's free memory, and the longest that fits otherwise; `--ctx N` allocates less. `--prompt-file F` reads the prompt from a file, for prompts too long for a command line.
+Chat (Qwen3.5 0.8B, 2B and 4B; a model with another chat template is refused):
+
+- One answer: `ferrix generate <model> --chat --prompt "Why is the sky blue?" [--system TEXT] [--think | --no-think]`
+- A conversation: `ferrix chat <model> [--system TEXT] [--think | --no-think]`, one message per line; `/clear` forgets, `/exit` ends.
+- A file of requests: `ferrix batch <model> --input in.jsonl --output out.jsonl [-n 64]`, each line `{"custom_id", "prompt" or "messages", "max_tokens", "tools", "enable_thinking"}`.
+- The prompt a chat request becomes, with its token ids and no GPU: `ferrix render <model> cases.jsonl`, each line `{"messages", "tools", "enable_thinking"}`.
+
+`chat`, `batch` and `serve` do not read again what the request before already covered: a turn reads the new text plus at most a few hundred tokens of the old, and requests that share a long start (a system prompt) resume at its end from the third one on. The bits are those of reading everything, and no first token is slower for it. For this Ferrix keeps four copies of its recurrent state on the GPU (75 MiB on the 0.8B and 2B, 197 MiB on the 4B), taken from the context.
+
+Answers go to stdout, thinking to stderr. Without `--think` or `--no-think` the model's template decides (0.8B and 2B: no thinking; 4B: thinking). As with Hugging Face, a marker such as `<|im_end|>` typed inside a message becomes that special token.
+
+The context is the model's full length (262,144 tokens) when it fits in the card's free memory, and the longest that fits otherwise; `--ctx N` allocates less. The 4B gets 95,838 tokens on a 12 GB card, about 7,000 fewer than without the saved states and their buffers. `--prompt-file F` reads the prompt from a file, for prompts too long for a command line.
+
+`generate` takes the most likely token at every step. `--temperature T` (above 0) samples instead, with `--top-k N`, `--top-p P` and `--min-p P` filtering in the order Hugging Face applies them (all off unless given) and `--seed N` to repeat a run; without `--seed` the seed used is printed.
+
+`cargo run --release -- serve /path/to/Qwen3.5-0.8B` answers the OpenAI API (`/v1/models`, `/v1/completions`, `/v1/chat/completions`) on `http://127.0.0.1:8000`; `--port N` picks another port. A request whose `Host` or `Origin` is not this machine (`127.0.0.1`, `localhost`, `[::1]`) is refused with 403, so a web page cannot reach the server; a proxy in front must send such a `Host`.
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
 
-Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `kernel-info`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
+Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `sample-test`, `kernel-info`, `cache-test <model>`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
 ## Which GPUs work
 

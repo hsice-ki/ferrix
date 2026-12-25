@@ -54,7 +54,7 @@ macro_rules! tcv { ($n:literal, $bm:expr, $bn:expr, $bk:expr, $st:expr, $wm:expr
 pub const SPLITK_WS_FLOATS: usize = 4 * crate::model::TMAX * 2048;
 
 /// Upload attempts before a weight is reported as corrupt (Gpu::upload_verified).
-const UPLOAD_TRIES: usize = 3;
+pub const UPLOAD_TRIES: usize = 3;
 
 /// The bytes of a plain-data slice, for the bitwise compare in Gpu::upload_verified.
 fn as_bytes<T: cudarc::driver::DeviceRepr>(v: &[T]) -> &[u8] {
@@ -456,20 +456,6 @@ impl Gpu {
             eprintln!("ferrix: token ids read back wrong (try {attempt} of {UPLOAD_TRIES})");
         }
         Err(format!("token ids: upload read back wrong {UPLOAD_TRIES} times").into())
-    }
-
-    /// Copy `n` values of `src` from `off` into `dst` and check the copy against the source. A device-to-device copy can flip one
-    /// bit (issue #64), so a mismatch is copied again, up to UPLOAD_TRIES times.
-    pub fn copy_row_verified(&self, src: &cudarc::driver::CudaSlice<u16>, off: usize, n: usize, dst: &mut cudarc::driver::CudaSlice<u16>) -> R {
-        for attempt in 1..=UPLOAD_TRIES {
-            self.stream.memcpy_dtod(&src.slice(off..off + n), dst)?;
-            self.stream.synchronize()?;
-            let want = self.stream.clone_dtoh(&src.slice(off..off + n))?;
-            let got = self.stream.clone_dtoh(&*dst)?;
-            if want == got { return Ok(()); }
-            eprintln!("ferrix: last hidden state copy differs from its source (try {attempt} of {UPLOAD_TRIES})");
-        }
-        Err(format!("last hidden state: copy differs from its source {UPLOAD_TRIES} times").into())
     }
 
     pub fn vram_used(&self) -> R<usize> {

@@ -759,3 +759,58 @@ Prefill is level: -0.6 to +0.8% over 63 cells. Of the 148 kernels of main, 145 h
 **First launch.** Tuning takes 38 s on the RTX 3060 and 51 s on the RTX 3050; later launches load in 2 s.
 
 **Verdict.** Keep.
+
+## 2026-12-24 prefill skips the unread output of the last layer
+
+**Change.** Every prefill call but the last of a prompt ran the whole last layer, and nothing read the result: the next call starts again from the embedding. Such a call now stops the last layer (full attention) after it has stored its K and V. The query, attention, output projection, MLP and final add are skipped. The tuner times this shorter call and counts one attention layer less in what depth costs a call. Saved tune tables are timed again.
+
+Output bits do not change.
+
+**Protocol.** As in the entry above: every grid ran twice and the tables hold the means. "Before" is main with PR #103. The two builds ran on the same card, one after the other; only the long grids on the RTX 3050 had about 25 minutes and other tests between them.
+
+| Prefill, prompt tokens | 0.8B, RTX 3060 | 0.8B, RTX 3050 |
+|---|---|---|
+| 64 | 7,604 to 7,600 (-0.1%) | 5,528 to 5,540 (+0.2%) |
+| 128 | 11,263 to 11,241 (-0.2%) | 8,722 to 8,696 (-0.3%) |
+| 256 | 14,154 to 14,098 (-0.4%) | 10,541 to 10,508 (-0.3%) |
+| 512 | 16,584 to 16,581 (-0.0%) | 12,047 to 12,067 (+0.2%) |
+| 1,024 | 17,650 to 17,676 (+0.1%) | 12,700 to 12,701 (+0.0%) |
+| 2,048 | 18,334 to 18,329 (-0.0%) | 13,128 to 13,154 (+0.2%) |
+| 4,096 | 18,203 to 18,485 (+1.5%) | 12,966 to 13,160 (+1.5%) |
+| 8,192 | 17,220 to 17,776 (+3.2%) | 12,423 to 12,905 (+3.9%) |
+| 16,384 | 15,636 to 16,366 (+4.7%) | 11,289 to 11,843 (+4.9%) |
+| 32,768 | 13,250 to 14,165 (+6.9%) | 9,611 to 10,264 (+6.8%) |
+| 65,536 | 10,018 to 11,056 (+10.4%) | 7,353 to 8,083 (+9.9%) |
+| 131,072 | 6,776 to 7,644 (+12.8%) | 4,997 to 5,650 (+13.1%) |
+| 262,016 | 4,079 to 4,727 (+15.9%) | 3,049 to 3,520 (+15.4%) |
+
+Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot gain.
+
+**Where the gain comes from.** At 8,192 tokens four of five calls skip. The kernel time of the profiled prefill falls by 3.6% on the RTX 3050 and 3.1% on the RTX 3060, of which the last layer's attention is 1.5 and 1.6 points and its matrix multiplies and element-wise kernels are the rest. The attention share of a prompt grows with length (main, RTX 3060: 11.8% at 8,192 tokens, 32.4% at 32,768, 78.3% at 262,016), and one of the six attention layers no longer scores in all calls but one. On the RTX 3050 at 262,016 tokens the attention kernel time falls from 66.4 to 55.4 s, 12.8% of the prefill.
+
+**Same output.** `chunk-test` now also compares the last layer's K and V after four calls with and without the skip: 0 differing values on both cards. The full-context check (planted facts at 30,000 to 240,000 tokens, logits at 32,773 and 49,157 tokens) has the same output hash as main's code on both cards.
+
+**Verdict.** Keep. Prefill is faster from the second call on, up to 15.9%, and ties within 0.4% where a prompt is one call. Decode code does not change.
+
+**Not run.** The 2B and the 4B.
+
+## 2026-12-25 server, chat, saved states and sampling together with the Q4 kernels
+
+**Change.** The seven features of this branch merged with the quantized-weight kernels. Two repairs came with the merge: the does-not-fit refusal counts a quantized matrix as its own bytes, and `serve` answers only requests whose `Host` and `Origin` are this machine.
+
+**Speed** against the Q4 branch without these features (`dcf3ae9`), A-B-A on each card, prefill tok/s, RTX 3050 / RTX 3060. At 64 to 512 tokens every row is within -0.4% and +1.2%, at 2,048 within -0.1% and +2.1%, and decode within -0.4% and +0.6% at every length.
+
+| model | 4,096 | 8,192 | 16,384 |
+|---|---|---|---|
+| 0.8B | +1.4% / +1.8% | +3.5% / +2.8% | +4.4% / +4.5% |
+| 2B | +2.8% / +1.6% | +3.2% / +3.7% | +3.9% / +4.4% |
+| 4B | - / +2.3% | - / +2.8% | - / +3.5% |
+| 2B Q4_K_M | +1.3% / +2.2% | - | - |
+
+**Same output.** The nine suite prompts are identical to the base on both cards (greedy 278, mean logit error 0.00228, both unchanged). The 2B, 4B and Q4 2B verify sets and the generate texts have the hashes of the runs without these features.
+
+**Context.** The 4B's largest context on a 12 GB card falls from 103,006 to 95,838 tokens: the saved states and the new buffers come out of it. The 0.8B and the 2B keep theirs.
+
+**4B at 4,096 and 8,192 tokens** (`verify-long-4b`, RTX 3060): greedy 32 of 32 against Hugging Face fp32 at both, logit error 0.0010 at both, against 0.010 and 0.018 for Hugging Face's own bf16. The 8,192-token half never ran before: the reference script kept 1.4 GB of hidden states on the card while it generated, and now frees them.
+
+**Not run.** The 4B on the RTX 3050 (its weights do not fit).

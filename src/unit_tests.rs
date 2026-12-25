@@ -1,8 +1,13 @@
 //! Unit tests. `cargo test --release` runs the table checks (no GPU needed). The `#[ignore]` tests launch kernels and need a
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
+use crate::batch::{parse, Input, Request};
+use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
-use crate::model::{call_cap, chunk_end, m_bucket, pick_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
+use crate::json::J;
+use crate::model::{card_bytes, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
+use crate::model::mtp::{Guess, Hits};
+use crate::{kl, more, num, nums};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
 /// largest dynamic shared memory per block on sm_86 with the opt-in (99 KB)
@@ -202,6 +207,15 @@ fn context_is_the_models_or_what_fits() {
 }
 
 #[test]
+fn weights_that_do_not_fit_are_refused_with_both_numbers() {
+    let (weights, reserve) = (8000 << 20, 256 << 20);
+    assert_eq!(check_weights(weights, weights + reserve), Ok(()));
+    let e = check_weights(weights, weights + reserve - 1).unwrap_err();
+    assert!(e.contains("8000 MiB") && e.contains("8255 MiB are free"), "{e}");
+    assert!(check_weights(weights, 0).is_err());
+}
+
+#[test]
 fn fp16_conversion_rounds_to_nearest_even() {
     for u in 0..0x7c00u16 { // every finite magnitude, and the midpoint to the next one (after 65504: 65520, the first value that becomes infinity)
         let (x, next) = (f16_value(u) as f32, if u == 0x7bff { 65536.0 } else { f16_value(u + 1) as f32 });
@@ -237,6 +251,123 @@ fn a_prompt_never_ends_in_a_short_chunk() {
     }
 }
 
+fn msgs(json: &str) -> Vec<J> {
+    match J::parse(json).unwrap() { J::Arr(a) => a, v => panic!("not a list: {v:?}") }
+}
+
+#[test]
+fn template_writes_qwen35_turns() {
+    let off = Template { thinks_by_default: false };
+    let one = [message("user", "  hi\n\n")];
+    let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
+    assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
+    assert_eq!(Template { thinks_by_default: true }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
+    // an old answer loses its thinking, whether it came as a field or inside the text; an empty system turn is kept
+    for answer in [r#""content":"four","reasoning_content":"2+2""#, r#""content":"<think>\n2+2\n</think>\n\nfour""#] {
+        let h = msgs(&format!(r#"[{{"role":"system","content":""}},{{"role":"user","content":"a"}},{{"role":"assistant",{answer}}},{{"role":"user","content":"b"}}]"#));
+        assert_eq!(off.render(&h, &[], None).unwrap(), "<|im_start|>system\n<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nfour<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    }
+    for (bad, why) in [("[]", "No messages provided."), (r#"[{"role":"system","content":"s"}]"#, "No user query found in messages."),
+        (r#"[{"role":"user","content":"u"},{"role":"system","content":"s"}]"#, "System message must be at the beginning."),
+        (r#"[{"role":"user","content":"u"},{"role":"robot","content":"s"}]"#, "Unexpected message role.")] {
+        assert_eq!(off.render(&msgs(bad), &[], None).unwrap_err(), why);
+    }
+}
+
+#[test]
+fn template_writes_tools_calls_and_results() {
+    let t = Template { thinks_by_default: false };
+    let tools = msgs(r#"[{"type":"function","function":{"name":"f","parameters":{"z":1,"a":"é"}}}]"#);
+    let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","reasoning_content":"r","tool_calls":[{"function":{"name":"f","arguments":{"z":1.0,"a":true,"l":[1,"x"]}}},{"name":"g","arguments":{}}]},{"role":"tool","content":"one"},{"role":"tool","content":"two"}]"#);
+    let out = t.render(&h, &tools, None).unwrap();
+    assert!(out.starts_with("<|im_start|>system\n# Tools\n\n"));
+    assert!(out.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"z\": 1, \"a\": \"é\"}}}\n</tools>"), "key order is the request's");
+    assert!(out.ends_with("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=f>\n<parameter=z>\n1.0\n</parameter>\n<parameter=a>\nTrue\n</parameter>\n<parameter=l>\n[1, \"x\"]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{out}");
+}
+
+#[test]
+fn json_prints_as_python_does() {
+    let v = J::parse(r#"{"b":[1, -0, 1.50, 1e-5, 0.0001, 1e16, 1.0e2, -0.0, 12345678901234567890123],"a":"\u00e9\u001f\n\"","b2":null}"#).unwrap();
+    let mut s = String::new();
+    v.dump(&mut s);
+    assert_eq!(s, r#"{"b": [1, 0, 1.5, 1e-05, 0.0001, 1e+16, 100.0, -0.0, 12345678901234567890123], "a": "é\u001f\n\"", "b2": null}"#);
+    assert!(J::parse("{\"a\":1,}").is_err());
+}
+
+#[test]
+fn an_unknown_template_is_refused() {
+    let dir = std::env::temp_dir().join(format!("ferrix-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("chat_template.jinja"), "{{ messages }}").unwrap();
+    let e = Template::load(&dir).unwrap_err();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(e.contains("chat is refused"), "{e}");
+}
+
+#[test]
+fn decoding_stops_on_any_stop_id_or_limit() {
+    let stops = [7, 9];
+    assert!(more(true, 1, &stops, 1, 8, 1, 8));
+    assert!(more(true, 7, &[], 1, 8, 1, 8), "no stop ids: go on");
+    assert!(!more(true, 7, &stops, 1, 8, 1, 8) && !more(true, 9, &stops, 1, 8, 1, 8));
+    assert!(!more(false, 1, &stops, 1, 8, 1, 8), "the caller has left");
+    assert!(!more(true, 1, &stops, 8, 8, 1, 8) && !more(true, 1, &stops, 1, 8, 8, 8));
+}
+
+/// Ids below 256 are bytes, so a character can arrive over several tokens; 500 ends the turn, 501 and 502 are the think tags.
+fn bytes(ids: &[u32]) -> String {
+    String::from_utf8_lossy(&ids.iter().filter(|&&i| i < 256).map(|&i| i as u8).collect::<Vec<_>>()).into_owned()
+}
+
+/// (thinking, answer) of a reply made of these pieces; `<` and `>` stand for the think tags and `.` for the end of the turn.
+/// Also checks that the pieces handed out add up to the two texts.
+fn split(thinking: bool, reply: &str) -> (String, String) {
+    let model = Model::new(Template { thinks_by_default: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), &[499]).unwrap();
+    let mut c = Conversation::new(&model, Some(thinking));
+    c.begin();
+    let mut out = [String::new(), String::new()];
+    let mut add = |(p, s): (Part, String)| out[(p == Part::Answer) as usize] += &s;
+    for id in reply.bytes().map(|b| match b { b'<' => 501, b'>' => 502, b'.' => 500, b => b as u32 }) {
+        if let Some(piece) = c.push(id, &bytes) { add(piece); }
+    }
+    c.end(&bytes).into_iter().for_each(&mut add);
+    let (t, a) = c.reply();
+    assert_eq!([t, a], [out[0].as_str(), out[1].as_str()], "{reply}");
+    assert_eq!(c.messages[0].get("reasoning_content").and_then(J::str), Some(t));
+    (t.into(), a.into())
+}
+
+#[test]
+fn a_reply_splits_into_thinking_and_answer() {
+    let pair = |t: &str, a: &str| (t.to_string(), a.to_string());
+    assert_eq!(split(true, "why\n>\n\nyes."), pair("why", "yes"));
+    assert_eq!(split(true, "<\nwhy\n>\n\nyes"), pair("why", "yes"), "the model wrote the tag itself");
+    assert_eq!(split(false, "<\nwhy\n>\n\nyes"), pair("why", "yes"));
+    assert_eq!(split(false, "\n\nplain\n\ntext\n"), pair("", "plain\n\ntext"));
+    assert_eq!(split(true, "cut off by the lim"), pair("cut off by the lim", ""));
+    assert_eq!(split(true, ">\n\nonly"), pair("", "only"));
+    assert_eq!(split(true, "t>."), pair("t", ""));
+    assert_eq!(split(true, "t>a>b"), pair("t", "ab"), "a second end tag belongs to the answer (the fake decoder writes nothing for it)");
+    assert_eq!(split(true, "né€>né€"), pair("né€", "né€"), "characters split over tokens");
+    let half = Conversation::new(&Model::new(Template { thinks_by_default: true }, |_| Some(0), &[1]).unwrap(), None);
+    assert!(half.thinking, "no --think: the template decides");
+}
+
+#[test]
+fn a_bad_batch_line_keeps_its_place() {
+    let file = b"{\"custom_id\":\"a\",\"prompt\":\"hi\",\"max_tokens\":3}\n\nnot json\r\n{\"custom_id\":\"c\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":true}\r\n{\"custom_id\":\"a\",\"prompt\":\"again\"}\n{\"custom_id\":\"e\",\"prompt\":\"p\",\"temperature\":1}\n\xff\n";
+    let jobs = parse(file);
+    assert_eq!(jobs.iter().map(|j| j.line).collect::<Vec<_>>(), [1, 3, 4, 5, 6, 7]);
+    assert_eq!(jobs.iter().map(|j| j.request.is_ok()).collect::<Vec<_>>(), [true, false, true, false, false, false]);
+    assert!(matches!(&jobs[0].request, Ok(Request { input: Input::Prompt(p), max_tokens: Some(3) }) if p == "hi"));
+    assert!(matches!(&jobs[2].request, Ok(Request { input: Input::Chat { messages, think: Some(true), .. }, max_tokens: None }) if messages.len() == 1));
+    assert_eq!((jobs[2].id.as_str(), jobs[4].id.as_str()), (Some("c"), Some("e")));
+    for bad in ["[1]", "{}", r#"{"prompt":"p","messages":[]}"#, r#"{"prompt":1}"#, r#"{"prompt":"p","max_tokens":0}"#, r#"{"prompt":"p","tools":[]}"#, r#"{"messages":"x"}"#] {
+        assert!(parse(bad.as_bytes())[0].request.is_err(), "{bad}");
+    }
+}
+
 /// GPU: every tile variant gives the same bits as the plain reference tile at every M bucket.
 #[test]
 #[ignore = "needs a CUDA card"]
@@ -249,6 +380,218 @@ fn gpu_gemm_variants_are_bit_identical() {
 #[ignore = "needs a CUDA card"]
 fn gpu_gemv_variants_are_bit_identical() {
     crate::selftest::gemv_var_test(2).unwrap();
+}
+
+/// GPU: the greedy-token kernel matches a host argmax and reports a NaN or +inf logit.
+#[test]
+#[ignore = "needs a CUDA card"]
+fn gpu_argmax_reports_a_broken_logit() {
+    crate::selftest::argmax_test().unwrap();
+}
+
+/// mtp-probe's counting: cell pos guesses the token at pos + 2 (g1, second choice) and, fed g1, the one at pos + 3 (g2).
+#[test]
+fn mtp_hits_score_the_tokens_two_and_three_ahead() {
+    let ids = [10u32, 11, 12, 13, 14];
+    let g = |pos, g1, second, g2| Guess { pos, g1, second, g2 };
+    let mut h = Hits::default();
+    // both right; g1 wrong but the second choice right (g2 right alone); the last cell has no token at pos + 3; no token at pos + 2
+    h.count(&ids, &[g(0, 12, 0, 13), g(1, 0, 13, 14), g(2, 14, 0, 14), g(3, 14, 14, 14)]);
+    assert_eq!(h, Hits { n1: 3, g1: 2, second: 1, n2: 2, g2: 2, both: 1 });
+}
+
+/// What a slot does with one prompt after another, positions only; returns where it resumed.
+fn session(saved: &mut [usize; SAVED_STATES], common: usize, len: usize) -> usize {
+    let pos = resume_point(saved, common, len);
+    for s in saved.iter_mut() { if *s > pos { *s = 0; } }
+    for at in save_points(pos, common, len) {
+        assert!(at % CHUNK_STEP == 0 && at > pos && at + CHUNK_STEP <= len, "save at {at}, read from {pos} of {len}");
+        if let Some(i) = save_over(saved, at) { saved[i] = at; }
+    }
+    pos
+}
+
+#[test]
+fn saved_states_keep_a_shared_start_and_the_newest_turn() {
+    let (mut saved, shared) = ([0; SAVED_STATES], 5000);
+    assert_eq!(session(&mut saved, 0, shared + 300), 0);
+    // the second agent reads everything: only now is it known where the shared start ends
+    assert_eq!(session(&mut saved, shared, shared + 500), 0);
+    assert_eq!(session(&mut saved, shared, shared + 40), 4928);
+    // one agent goes on for many turns: each resumes near the end of the turn before, and the shared start stays
+    let mut len = shared + 40;
+    for turn in 0..50 {
+        let next = len + 100 + turn * 13 % 300;
+        let pos = session(&mut saved, len - 4, next);
+        assert!(len - pos < 2 * CHUNK_STEP, "turn {turn}: resumed at {pos} after {len} tokens");
+        len = next;
+    }
+    assert_eq!(session(&mut saved, shared, shared + 100), 4928);
+    // a prompt that shares nothing starts again, and nothing of the old one is left
+    assert_eq!(session(&mut saved, 3, 700), 0);
+    assert_eq!(saved.iter().filter(|&&p| p > 0).collect::<Vec<_>>(), [&576]);
+}
+
+#[test]
+fn saved_state_choice() {
+    assert_eq!(resume_point(&[128, 0, 512, 320], 511, 1000), 320);
+    assert_eq!(resume_point(&[128, 0, 512, 320], 600, 575), 320); // 512 would leave 63 tokens
+    assert_eq!(resume_point(&[128, 0, 512, 320], 100, 1000), 0);
+    assert_eq!(save_points(0, 0, 127), Vec::<usize>::new());
+    assert_eq!(save_points(0, 0, 128), [64]);
+    assert_eq!(save_points(0, 1000, 2000), [896, 1920]);
+    assert_eq!(save_points(1920, 2000, 2000), Vec::<usize>::new());
+    assert_eq!(save_over(&[64, 0, 0, 0], 64), None);
+    assert_eq!(save_over(&[64, 0, 0, 0], 128), Some(1));
+    // full: the closest after the one below goes, never the furthest
+    assert_eq!(save_over(&[1920, 2240, 2304, 2900], 3200), Some(2));
+    assert_eq!(save_over(&[1920, 2240, 2600, 2900], 2944), Some(3));
+    assert_eq!(save_over(&[1920, 2240, 2600, 2900], 1984), None);
+}
+
+#[test]
+fn a_numeric_flag_is_read_or_refused() {
+    let a: Vec<String> = ["--p", "64,1024", "--n", "8", "--bad", "64,abc", "--end"].map(String::from).to_vec();
+    assert_eq!(nums(&a, "--p", &[128usize]).unwrap(), [64, 1024]);
+    assert_eq!(nums(&a, "--absent", &[128usize]).unwrap(), [128]);
+    assert_eq!((num(&a, "--n", 1usize).unwrap(), num(&a, "--absent", 1usize).unwrap()), (8, 1));
+    assert!(nums(&a, "--bad", &[1usize]).unwrap_err().to_string().contains("'abc' is not a number"));
+    assert!(num(&a, "--p", 1usize).is_err(), "a list where one number is wanted");
+    assert!(num(&a, "--end", 1usize).is_err(), "a flag without a value");
+}
+
+#[test]
+fn kl_of_two_logit_rows() {
+    let p = [0.0f32, 0.0];
+    assert_eq!(kl(&p, &p), 0.0);
+    assert_eq!(kl(&p, &[5.0, 5.0]), 0.0, "a shift of every logit is the same distribution");
+    // (1/2, 1/2) against (3/4, 1/4): ln(4/3) / 2
+    assert!((kl(&p, &[3f32.ln(), 0.0]) - (4f64 / 3.0).ln() / 2.0).abs() < 1e-7);
+    assert!(kl(&[1000.0, 0.0], &[999.0, 0.0]).abs() < 1e-12, "large logits do not overflow");
+}
+
+#[test]
+fn sampling_settings_are_honoured_or_refused() {
+    let parse = |s: &str| crate::sample::Sampling::parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    for greedy in ["", "--temperature 0", "-n 5 --temperature 0.0"] { assert_eq!(parse(greedy), Ok(None), "{greedy}"); }
+    let s = parse("--temperature 0.8 --top-k 300000 --top-p 0.9 --min-p 0.05 --seed 18446744073709551615").unwrap().unwrap();
+    assert_eq!((s.temperature, s.top_k, s.top_p, s.min_p, s.seed), (0.8, 300_000, 0.9, 0.05, u64::MAX));
+    let d = parse("--temperature 2 --seed 3").unwrap().unwrap();
+    assert_eq!((d.top_k, d.top_p, d.min_p), (0, 1.0, 0.0));
+    for bad in ["--temperature -1", "--temperature nan", "--temperature inf", "--temperature", "--temperature x", "--temperature 1 --top-k -3",
+                "--temperature 1 --top-k 1.5", "--temperature 1 --top-p 1.1", "--temperature 1 --top-p 0.99999999", "--temperature 1 --min-p -0.1", "--temperature 1 --seed -1",
+                "--temperature 1 --seed", "--top-k 5", "--top-p 0.9", "--min-p 0.1", "--seed 4", "--temperature 0 --top-k 5"] {
+        assert!(parse(bad).is_err(), "{bad} was accepted");
+    }
+}
+
+#[test]
+fn draw_is_splitmix64_of_seed_and_position() {
+    // the first two outputs of splitmix64 from state 0
+    assert_eq!(crate::sample::draw(0, 0), 0xE220_A839_7B1D_CDAF);
+    assert_eq!(crate::sample::draw(0, 1), 0x6E78_9E6A_A1B9_65F4);
+}
+
+#[test]
+fn http_requests_are_read_within_limits() {
+    use crate::serve::{read_request, MAX_BODY};
+    let read = |text: &[u8]| read_request(&mut &text[..], std::time::Instant::now() + std::time::Duration::from_secs(5), || {});
+    let r = read(b"POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-length: 4\r\n\r\n{\"a\"rest").unwrap().unwrap();
+    assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice()), ("POST", "/v1/completions", &b"{\"a\""[..]));
+    assert!(read(b"GET /v1/models HTTP/1.1\r\n\r\n").unwrap().is_some());
+    assert!(read(b"").unwrap().is_none());
+    let too_long = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1);
+    let big_head = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "y".repeat(20_000));
+    let cases: [(&[u8], u16); 12] = [
+        (b"nonsense\r\n\r\n", 400), (b"GET / HTTP/2\r\n\r\n", 400), (b"GET / HTTP/1.1\r\nbad header\r\n\r\n", 400), (b"GET / HTTP/1.1\r\n", 400),
+        (b"POST / HTTP/1.1\r\n\r\n", 411), (b"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", 400), (b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxx", 400),
+        (b"POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n", 413), (b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 411),
+        (b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort", 400), (too_long.as_bytes(), 413), (big_head.as_bytes(), 431),
+    ];
+    for (text, status) in cases {
+        assert_eq!(read(text).unwrap_err().status, status, "{:?}", String::from_utf8_lossy(&text[..text.len().min(80)]));
+    }
+    // a web page of another site, also one whose name was rebound to 127.0.0.1
+    for head in ["Host: evil.example", "Host: evil.example:8000", "Host: 127.0.0.1.evil.example", "Origin: http://evil.example", "Origin: null"] {
+        assert_eq!(read(format!("GET /v1/models HTTP/1.1\r\n{head}\r\n\r\n").as_bytes()).unwrap_err().status, 403, "{head}");
+    }
+    for head in ["Host: 127.0.0.1", "Host: LocalHost:8000", "Host: [::1]:8000", "Origin: http://localhost:3000"] {
+        assert!(read(format!("GET /v1/models HTTP/1.1\r\n{head}\r\n\r\n").as_bytes()).is_ok(), "{head}");
+    }
+}
+
+#[test]
+fn stop_strings_are_cut_even_when_split() {
+    let run = |stops: &[&str], pieces: &[&str]| {
+        let mut s = crate::serve::Stops::new(stops.iter().map(|x| x.to_string()).collect());
+        let mut out = String::new();
+        for p in pieces {
+            let (text, hit) = s.push(p);
+            out += &text;
+            if hit { return (out, true); }
+        }
+        (out + &s.flush(), false)
+    };
+    assert_eq!(run(&["END"], &["a END b"]), ("a ".into(), true));
+    assert_eq!(run(&["END"], &["a E", "N", "D b"]), ("a ".into(), true));
+    assert_eq!(run(&["END"], &["a E", "Nx"]), ("a ENx".into(), false));
+    assert_eq!(run(&["END"], &["tail EN"]), ("tail EN".into(), false));
+    assert_eq!(run(&["cd", "bc"], &["abcd"]), ("a".into(), true));
+    assert_eq!(run(&["ü€"], &["xü", "€y"]), ("x".into(), true));
+    assert_eq!(run(&[], &["any", "thing"]), ("anything".into(), false));
+    // nothing that could become the stop string leaves early
+    let mut s = crate::serve::Stops::new(vec!["\n\nUser:".into()]);
+    assert_eq!(s.push("hi\n"), ("hi".into(), false));
+    assert_eq!(s.push("\nUs"), ("".into(), false));
+}
+
+#[test]
+fn request_fields_are_honoured_or_named() {
+    use crate::serve::{params, Input};
+    let p = |chat, body: &str| params(chat, body.as_bytes(), "m");
+    let ok = p(false, r#"{"model":"m","prompt":"hi","max_tokens":5,"temperature":0.5,"top_k":3,"top_p":0.9,"min_p":0.1,"seed":9,"stop":"x","stream":true,"stream_options":{"include_usage":true},"n":1,"logprobs":false}"#).unwrap();
+    let s = ok.sampling.unwrap();
+    assert_eq!((ok.max_tokens, s.temperature, s.top_k, s.top_p, s.min_p, s.seed, ok.stop, ok.stream, ok.usage), (Some(5), 0.5, 3, 0.9, 0.1, 9, vec!["x".to_string()], true, true));
+    assert!(p(false, r#"{"prompt":"hi","temperature":0,"top_p":0.5,"seed":1}"#).unwrap().sampling.is_none(), "temperature 0 is greedy");
+    assert_eq!(p(false, r#"{"prompt":"hi","max_tokens":null}"#).unwrap().sampling.unwrap().temperature, 1.0, "the API default");
+    let chat = p(true, r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a"}]}],"enable_thinking":true,"max_completion_tokens":7}"#).unwrap();
+    assert!(matches!(chat.input, Input::Chat { think: Some(true), .. }) && chat.max_tokens == Some(7));
+    for (chat, body, named) in [
+        (false, r#"{"prompt":"a","model":"other"}"#, "model"), (false, r#"{"prompt":["a","b"]}"#, "prompt"), (false, r#"{}"#, "prompt"),
+        (false, r#"{"prompt":"a","temperature":-1}"#, "temperature"), (false, r#"{"prompt":"a","top_p":2}"#, "top_p"), (false, r#"{"prompt":"a","top_k":-1}"#, "top_k"),
+        (false, r#"{"prompt":"a","min_p":"x"}"#, "min_p"), (false, r#"{"prompt":"a","seed":-1}"#, "seed"), (false, r#"{"prompt":"a","max_tokens":0}"#, "max_tokens"),
+        (false, r#"{"prompt":"a","stop":[""]}"#, "stop"), (false, r#"{"prompt":"a","stop":5}"#, "stop"), (false, r#"{"prompt":"a","n":2}"#, "n"),
+        (false, r#"{"prompt":"a","logit_bias":{}}"#, "logit_bias"), (false, r#"{"prompt":"a","stream_options":{"include_usage":true}}"#, "stream_options"),
+        (false, r#"{"prompt":"a","stream":true,"stream_options":{"other":1}}"#, "stream_options"), (false, r#"{"prompt":"a","messages":[]}"#, "messages"),
+        (true, r#"{"messages":[],"tools":[]}"#, "tools"), (true, r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}"#, "messages"),
+        (true, r#"{"messages":[{"role":"user","content":"a","name":"x"}]}"#, "messages"), (true, r#"{"messages":[1]}"#, "messages"),
+        (true, r#"{"messages":[],"max_tokens":1,"max_completion_tokens":2}"#, "max_completion_tokens"),
+    ] {
+        let r = p(chat, body).unwrap_err();
+        assert_eq!((r.status, r.param.as_deref()), (400, Some(named)), "{body}: {}", r.message);
+    }
+    for body in [&b"{"[..], b"[1]", b"\xff\xfe", "[".repeat(100_000).as_bytes()] {
+        assert_eq!(params(false, body, "m").unwrap_err().status, 400);
+    }
+}
+
+#[test]
+fn events_are_one_line_of_data() {
+    assert_eq!(crate::serve::event(&serde_json::json!({"text": "a\nb\r\n\ndata: x"})), "data: {\"text\":\"a\\nb\\r\\n\\ndata: x\"}\n\n");
+}
+
+/// The does-not-fit refusal counts a quantized matrix as its own bytes, not as bf16.
+#[test]
+fn a_quantized_matrix_counts_as_its_own_bytes() {
+    let (n, k) = (2048usize, 6144usize);
+    let q4 = Dtype::Q4K.bytes(n * k);
+    assert!(q4 < n * k);
+    assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q4K, &[n, k], true), q4);
+    assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q4K, &[n, k], false), q4 + n * k * 2);
+    assert_eq!(card_bytes("embed_tokens.weight", Dtype::Q4K, &[n, k], false), q4);
+    assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Bf16, &[n, k], true), n * k * 2);
+    assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q4K, &[n, 512], true), n * 512 * 2);
+    assert_eq!(card_bytes("norm.weight", Dtype::F32, &[k], true), k * 4);
 }
 
 /// A GGUF file with one string, one array and a 2 x 256 Q4_K tensor, written to a temporary file.
