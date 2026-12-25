@@ -35,7 +35,8 @@ def generate(*args):
 
 
 def raw(out):
-    return out.rsplit("\n---\nprompt ", 1)[0].removesuffix("<|endoftext|>")
+    # generate prints the token that ended the text; which ids end one is the model's own list
+    return out.rsplit("\n---\nprompt ", 1)[0].removesuffix("<|endoftext|>").removesuffix("<|im_end|>")
 
 
 POEM, CAPITAL, ASK = "Write a short poem about the sea.", "The capital of France is", "What is 7 times 8? Reply with the number only."
@@ -365,7 +366,9 @@ print(f"FEATURE server: {len(bad) + 1} bad requests refused with the right statu
 # ---- speed: through the server against bench, 128 prompt tokens and 128 generated ----
 from transformers import AutoTokenizer
 
-tok = AutoTokenizer.from_pretrained(M)
+# a GGUF file has no tokenizer folder: the 2B's gives the same ids and, for tool calls with object arguments, the same prompts
+TOK = os.environ["HF_2B"] if os.environ.get("MODEL_KIND") == "2b-q4" else M
+tok = AutoTokenizer.from_pretrained(TOK)
 ids = tok("The quick brown fox jumps over the lazy dog while the engine measures throughput. " * 64, add_special_tokens=False).input_ids[:128]
 first, rate = [], []
 for _ in range(4):
@@ -388,17 +391,19 @@ print(f"FEATURE server speed (128 in, {u['completion_tokens']} out): first token
       f"{statistics.median(rate[1:]):.1f} tok/s through the server (bench {1000 / float(decode.group(1)):.1f} tok/s)")
 
 # ---- with --slots the clients share decode steps, and each still gets exactly the reply it gets alone ----
-start("serve-slots.log", "--slots", "8")
-for n in (4, 8):
+# the 4B's 8 slots of 4,096 tokens and their saved states do not fit on 12 GB next to its weights
+SLOTS = 4 if os.environ.get("MODEL_KIND") == "4b" else 8
+start("serve-slots.log", "--slots", str(SLOTS))
+for n in (SLOTS // 2, SLOTS):
     for i, (a, b) in enumerate(zip(alone, at_once(jobs[:n]))):
-        check(a == b, f"--slots 8: client {i} got something else among {n} than alone", b, a)
+        check(a == b, f"--slots {SLOTS}: client {i} got something else among {n} than alone", b, a)
 # one that stops at a stop string, and one whose client leaves in the middle, next to three that stay
 leave = start_long(True)
 got = at_once([lambda: complete(COUNT, stop=stop, **greedy)[:2], *jobs[:3]])
 leave()
-check(got == [(want, "stop"), *alone[:3]], "--slots 8: replies next to a long request", got, [(want, "stop"), *alone[:3]])
+check(got == [(want, "stop"), *alone[:3]], f"--slots {SLOTS}: replies next to a long request", got, [(want, "stop"), *alone[:3]])
 wait_for("--slots: the engine did not log the client that left", lambda: len(left_lines()) == 1)
-check(left_lines()[0] < 3000 and complete(CAPITAL, max_tokens=32, temperature=0)[0] == capital and server.poll() is None, "--slots 8: the server after a client left", left_lines(), "under 3000")
+check(left_lines()[0] < 3000 and complete(CAPITAL, max_tokens=32, temperature=0)[0] == capital and server.poll() is None, f"--slots {SLOTS}: the server after a client left", left_lines(), "under 3000")
 server.kill()
 server.wait()
-print(f"FEATURE server --slots 8: 4 and 8 clients at once each got exactly the reply they get alone; a stop string and a client that left ({left_lines()[0]} tokens) changed no other reply")
+print(f"FEATURE server --slots {SLOTS}: {SLOTS // 2} and {SLOTS} clients at once each got exactly the reply they get alone; a stop string and a client that left ({left_lines()[0]} tokens) changed no other reply")

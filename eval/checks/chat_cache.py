@@ -37,7 +37,9 @@ def u(c): return {"role": "user", "content": c}
 def a(c): return {"role": "assistant", "content": c, "reasoning_content": ""}
 
 
-tok = AutoTokenizer.from_pretrained(M)
+# a GGUF file has no tokenizer folder: the 2B's gives the same ids and, for tool calls with object arguments, the same prompts
+TOK = os.environ["HF_2B"] if os.environ.get("MODEL_KIND") == "2b-q4" else M
+tok = AutoTokenizer.from_pretrained(TOK)
 facts = []
 while len(tok("".join(facts)).input_ids) < 8192:
     facts += [f"Box {i} in the store room holds {i * 37 % 101} glass marbles. " for i in range(len(facts), len(facts) + 50)]
