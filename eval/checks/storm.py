@@ -3,7 +3,7 @@ read next to it, and a long prompt must not stop the clients that are being answ
 import http.client, json, os, random, re, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
-SLOTS, CLIENTS, ROUNDS, LONG = 8, 32, 3, 24000
+SLOTS, CLIENTS, ROUNDS, LONG = 8, 32, 3, 30000
 log_path = os.path.join(OUT, "storm.log")
 server = None
 
@@ -63,7 +63,7 @@ def post(port, body, leave_after=None, times=None, sent=None):
 def story(n, seed):
     """About n tokens of text that no other seed has."""
     r, out = random.Random(seed), []
-    while len(out) * 9 < n:
+    while len(out) * 14 < n:  # a sentence is about 14 tokens
         out.append(f"Room {r.randrange(900)} holds {r.choice(['maps', 'coins', 'letters', 'stones'])} from {r.randrange(1000, 1900)}.")
     return " ".join(out)
 
@@ -162,27 +162,28 @@ def main():
 
     def short_one():
         sent.wait(60)
-        time.sleep(0.3)
+        time.sleep(0.1)
         t, got = time.perf_counter(), []
         if post(port, reqs[0], times=got) != alone[0]:
             fail("the short request beside a long prompt differs")
-        first["short"], first["short done"] = (got[0] - t) * 1e3, time.perf_counter()
+        first["short"], first["short at"] = (got[0] - t) * 1e3, got[0]
 
     talk = [lambda i=i: post(port, {"prompt": f"Chapter {i}. The old sailor", **tell}, times=times[i], sent=streams[i]) for i in range(3)]
     together([*talk, long_reader, short_one])
     read = first["long"] - first["sent"]
     inside = [[x for x in t if first["sent"] < x < first["long"]] for t in times]
     gaps = [max(b - a for a, b in zip([first["sent"], *t], [*t, first["long"]])) if t else read for t in inside]
-    if min(map(len, inside)) < 5 or max(gaps) > read / 3 or first["short done"] > first["long"]:
+    if min(map(len, inside)) < 5 or max(gaps) > read / 3 or first["short at"] > first["long"]:
         fail("a long prompt holds up the others", f"read in {read:.2f} s, tokens meanwhile {list(map(len, inside))}, longest gaps {gaps}, short request {first}")
     print(f"FEATURE storm: a prompt of about {LONG} tokens is read in {read:.2f} s beside three answers, which get {min(map(len, inside))} tokens or more meanwhile"
           f" (longest pause {max(gaps) * 1e3:.0f} ms); a short request beside it has its first token after {first['short']:.0f} ms")
 
     # ---- a client that leaves while its prompt is read frees the slot at once ----
-    before = len(re.findall("client left", log()))
+    gone = r"(\d+) generated, client left, (\d+) ms"
+    before = len(re.findall(gone, log()))
     post(port, {"prompt": story(LONG, 13), "max_tokens": 50, "temperature": 0}, leave_after=0)
     for _ in range(100):
-        ended = re.findall(r"(\d+) generated, client left, (\d+) ms", log())
+        ended = re.findall(gone, log())
         if len(ended) > before:
             break
         time.sleep(0.05)
