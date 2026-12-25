@@ -172,10 +172,10 @@ pub struct Model {
 }
 
 impl Model {
-    /// `id` looks a marker up in the tokenizer; `eos` is the model's own end id (config.json), which also ends a turn.
-    pub fn new(template: Template, id: impl Fn(&str) -> Option<u32>, eos: u32) -> Result<Self, String> {
+    /// `id` looks a marker up in the tokenizer; `eos` are the model's own end ids (config or GGUF file), which also end a turn.
+    pub fn new(template: Template, id: impl Fn(&str) -> Option<u32>, eos: &[u32]) -> Result<Self, String> {
         let id = |t: &str| id(t).ok_or_else(|| format!("the tokenizer has no {t}"));
-        Ok(Self { think: id("<think>")?, end_think: id("</think>")?, stops: vec![eos, id("<|im_end|>")?], template })
+        Ok(Self { think: id("<think>")?, end_think: id("</think>")?, stops: [eos, &[id("<|im_end|>")?]].concat(), template })
     }
 }
 

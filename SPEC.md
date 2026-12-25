@@ -20,8 +20,8 @@ Ferrix is an LLM inference engine written in Rust and CUDA, with no Python in th
 
 1. Model: Qwen3.5-0.8B first (bf16 safetensors), then other Qwen3.5 sizes (see issue #24).
 2. Qwen3.5 architecture: 24 layers, a 3:1 mix of linear-attention (Gated DeltaNet, conv kernel 4) and full-attention layers (gated output, head_dim 256, 8 heads, 2 KV heads), partial RoPE (0.25) with interleaved mrope, tied embeddings, vocab 248320. Text path only.
-3. Weights: safetensors. GGUF is planned.
-4. Precision: weights are read as bf16 and run as fp16 (exact except for values below 2^-17). Activations and the KV cache are fp16; the residual stream, every total and the final logits are fp32. No quantized kernels yet.
+3. Weights: safetensors, or one GGUF file for Qwen3.5 2B Q4_K_M (Q4_K, Q5_K, Q6_K and Q8_0 tensors). Config and tokenizer come from the GGUF file.
+4. Precision: weights are read as bf16 and run as fp16 (exact except for values below 2^-17). Activations and the KV cache are fp16; the residual stream, every total and the final logits are fp32. Q4_K, Q5_K and Q6_K weights stay quantized on the GPU: decode multiplies them in fp32 and prefill unpacks them to fp16 tile by tile. The two Q8_0 matrices are unpacked to fp16 at load, and so is every matrix on a card without tensor cores.
 5. Tokenizer in Rust, matching the model's `tokenizer.json`.
 6. Custom CUDA kernels called from Rust through `cudarc`.
 7. KV cache for the full-attention layers and recurrent state for the linear-attention layers.
@@ -30,7 +30,7 @@ Ferrix is an LLM inference engine written in Rust and CUDA, with no Python in th
 
 ## Not yet built
 
-Tracked as GitHub issues: GGUF loading, quantized kernels, sampling beyond greedy, tensor/expert/pipeline/context parallelism, multi-GPU and mixed-generation setups, an HTTP server, MoE models, multimodal input, speculative decoding.
+Tracked as GitHub issues: other GGUF models and quantizations, sampling beyond greedy, tensor/expert/pipeline/context parallelism, multi-GPU and mixed-generation setups, an HTTP server, MoE models, multimodal input, speculative decoding.
 
 ## Stack
 

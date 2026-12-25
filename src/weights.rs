@@ -1,23 +1,34 @@
-//! Minimal safetensors reader: 8-byte LE header length, JSON header, raw data. mmap, zero copy.
+//! Model weights, mapped with no copy: safetensors (8-byte LE header length, JSON header, raw data) or one GGUF file (gguf.rs).
+use crate::gguf::{self, Meta};
 use memmap2::Mmap;
 use std::{collections::BTreeMap, fs::File, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dtype { Bf16, F16, F32 }
+pub enum Dtype { Bf16, F16, F32, Q8_0, Q4K, Q5K, Q6K }
 
 impl Dtype {
-    pub fn size(self) -> usize { match self { Dtype::Bf16 | Dtype::F16 => 2, Dtype::F32 => 4 } }
+    /// (values, bytes) of one block
+    pub fn block(self) -> (usize, usize) {
+        match self { Dtype::Bf16 | Dtype::F16 => (1, 2), Dtype::F32 => (1, 4), Dtype::Q8_0 => (32, 34), Dtype::Q4K => (256, 144), Dtype::Q5K => (256, 176), Dtype::Q6K => (256, 210) }
+    }
+    pub fn bytes(self, values: usize) -> usize { values / self.block().0 * self.block().1 }
+    /// ggml's number for the type, as GGUF files and the `unpack` kernel use it
+    pub fn ggml(self) -> i32 { match self { Dtype::F32 => 0, Dtype::F16 => 1, Dtype::Q8_0 => 8, Dtype::Q4K => 12, Dtype::Q5K => 13, Dtype::Q6K => 14, Dtype::Bf16 => 30 } }
+    pub fn from_ggml(ty: u32) -> Option<Self> {
+        [Dtype::F32, Dtype::F16, Dtype::Q8_0, Dtype::Q4K, Dtype::Q5K, Dtype::Q6K, Dtype::Bf16].into_iter().find(|d| d.ggml() as u32 == ty)
+    }
 }
 
 #[derive(Debug, Clone)]
-pub struct TensorInfo { pub dtype: Dtype, pub shape: Vec<usize>, start: usize, end: usize, shard: usize }
+pub struct TensorInfo { pub dtype: Dtype, pub shape: Vec<usize>, pub(crate) start: usize, pub(crate) end: usize, pub(crate) shard: usize }
 
 impl TensorInfo {
     pub fn numel(&self) -> usize { self.shape.iter().product() }
 }
 
 /// The weights of a model: one mapped file per shard (`(mmap, data_start)`), and every tensor with the shard it lives in.
-pub struct Safetensors { shards: Vec<(Mmap, usize)>, pub tensors: BTreeMap<String, TensorInfo> }
+/// `meta` is the metadata of a GGUF file; a Hugging Face folder has none here.
+pub struct Weights { shards: Vec<(Mmap, usize)>, pub tensors: BTreeMap<String, TensorInfo>, pub meta: Option<Meta> }
 
 type Err = Box<dyn std::error::Error>;
 
@@ -39,9 +50,13 @@ pub fn f16_value(u: u16) -> f64 {
     if u & 0x8000 != 0 { -v } else { v }
 }
 
-impl Safetensors {
-    /// The model's weights: `model.safetensors` when the folder has it, else every shard named in `model.safetensors.index.json`.
-    pub fn open_model_dir(dir: &Path) -> Result<Self, Err> {
+impl Weights {
+    /// The model's weights: a GGUF file, or in a folder `model.safetensors` when it is there, else every shard named in `model.safetensors.index.json`.
+    pub fn open(dir: &Path) -> Result<Self, Err> {
+        if dir.is_file() {
+            let (map, start, found, meta) = gguf::parse(dir)?;
+            return Ok(Self { shards: vec![(map, start)], tensors: found.into_iter().collect(), meta: Some(meta) });
+        }
         let single = dir.join("model.safetensors");
         if single.exists() { return Self::open_files(&[single]); }
         let index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
@@ -64,7 +79,7 @@ impl Safetensors {
             }
             shards.push((mmap, data_start));
         }
-        Ok(Self { shards, tensors })
+        Ok(Self { shards, tensors, meta: None })
     }
 
     /// One safetensors file: its map, the start of its data, and its tensors (the caller sets the shard index).
@@ -85,7 +100,7 @@ impl Safetensors {
             let off = v["data_offsets"].as_array().ok_or("data_offsets")?;
             let (start, end) = (off[0].as_u64().ok_or("offset")? as usize, off[1].as_u64().ok_or("offset")? as usize);
             let info = TensorInfo { dtype, shape, start, end, shard: 0 };
-            if end < start || data_start + end > mmap.len() || info.numel() * dtype.size() != end - start {
+            if end < start || data_start + end > mmap.len() || dtype.bytes(info.numel()) != end - start {
                 return Err(format!("{name}: offsets/shape inconsistent").into());
             }
             found.push((name.clone(), info));

@@ -306,7 +306,7 @@ struct Shared {
     chat: Result<chat::Model, String>,
     name: String,
     max_ctx: usize,
-    eos: u32,
+    eos: Vec<u32>,
     queue: SyncSender<Job>,
     requests: AtomicU64,
     open: AtomicUsize,
@@ -374,7 +374,7 @@ fn connection(mut s: TcpStream, sh: &Shared) {
 fn job(sh: &Shared, chat: bool, body: &[u8], out: Sender<Ev>, left: Arc<AtomicBool>) -> Result<(Job, Params), Refusal> {
     let mut p = params(chat, body, &sh.name)?;
     let (text, decoder, ends) = match std::mem::replace(&mut p.input, Input::Prompt(String::new())) {
-        Input::Prompt(t) => (t, Decoder::Raw(chat::Stream::raw()), vec![sh.eos]),
+        Input::Prompt(t) => (t, Decoder::Raw(chat::Stream::raw()), sh.eos.clone()),
         Input::Chat { messages, think } => {
             let model = sh.chat.as_ref().map_err(|e| refusal(400, e.clone()))?;
             let mut c = Conversation::new(model, think);
@@ -494,9 +494,9 @@ pub fn serve(a: &[String]) -> R {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let mut e = Engine::load(&dir, ctx, chunk)?;
     let (queue, jobs) = sync_channel::<Job>(QUEUE);
-    let chat_model = template.and_then(|t| chat::Model::new(t, |t| tk.id(t), e.core.cfg.eos));
+    let chat_model = template.and_then(|t| chat::Model::new(t, |t| tk.id(t), &e.core.cfg.eos));
     let name = std::fs::canonicalize(&dir)?.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
-    let sh = Arc::new(Shared { tk, chat: chat_model, name, max_ctx: e.core.max_ctx, eos: e.core.cfg.eos, queue, requests: AtomicU64::new(0), open: AtomicUsize::new(0) });
+    let sh = Arc::new(Shared { tk, chat: chat_model, name, max_ctx: e.core.max_ctx, eos: e.core.cfg.eos.clone(), queue, requests: AtomicU64::new(0), open: AtomicUsize::new(0) });
     eprintln!("ferrix: serving {} on http://{} ({} tokens of context)", sh.name, listener.local_addr()?, sh.max_ctx);
     let accept = sh.clone();
     std::thread::spawn(move || {

@@ -2,6 +2,7 @@ mod batch;
 mod chat;
 #[macro_use]
 mod gpu;
+mod gguf;
 mod graph;
 mod json;
 mod metrics;
@@ -222,7 +223,7 @@ fn verify(a: &[String]) -> R {
         "hfbf16_vs_fp32": {"rel_l2": rel_l2(&lbf, &l32), "max_abs": max_abs(&lbf, &l32), "cos": cos_sim(&lbf, &l32), "top1_match": top1(&lbf) == top1(&l32)},
     });
     println!("logits: {lj}");
-    let eos = [e.core.cfg.eos];
+    let eos = e.core.cfg.eos.clone();
     let gref = |n: &str| -> R<Vec<u32>> { Ok(serde_json::from_slice(&std::fs::read(format!("{refd}/{n}/greedy.json"))?)?) };
     let (g32, gbf) = (gref("fp32")?, gref("bf16")?);
     // a line of its own: eval/suite.sh and the runner compare the `logits:` line between builds
@@ -277,7 +278,7 @@ fn generate(a: &[String]) -> R {
     let mut all = ids.clone();
     let mut printed = String::new();
     let tk2 = &tk;
-    let eos = [e.core.cfg.eos];
+    let eos = e.core.cfg.eos.clone();
     let r = run(&mut e, SLOT, false, &ids, n, &eos, sampling.as_ref(), |t| {
         all.push(t);
         if let Ok(s) = tk2.decode(&all[ids.len()..]) {
@@ -309,7 +310,7 @@ fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str,
     let n = num(a, "-n", 64usize)?;
     let mut e = Engine::load(dir, ctx_pin(a)?, chunk_pin(a)?)?;
     if has(a, "--profile") { e.core.prof.on.set(true); }
-    let model = chat::Model::new(template, |t| tk.id(t), e.core.cfg.eos)?;
+    let model = chat::Model::new(template, |t| tk.id(t), &e.core.cfg.eos)?;
     let mut conv = chat::Conversation::new(&model, think);
     conv.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
     conv.messages.push(chat::message("user", text));
@@ -338,7 +339,7 @@ fn chat_cmd(a: &[String]) -> R {
     let sampling = Sampling::parse(a)?;
     announce(sampling.as_ref());
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
-    let model = chat::Model::new(template, |t| tk.id(t), e.core.cfg.eos)?;
+    let model = chat::Model::new(template, |t| tk.id(t), &e.core.cfg.eos)?;
     let fresh = || {
         let mut c = chat::Conversation::new(&model, think);
         c.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
@@ -437,8 +438,8 @@ fn batch_cmd(a: &[String]) -> R {
     let tk = tok::Tok::load(&dir)?;
     let template = chat::Template::load(&dir); // an unknown template fails only the lines that need it
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
-    let eos = e.core.cfg.eos;
-    let model = template.and_then(|t| chat::Model::new(t, |t| tk.id(t), eos));
+    let eos = e.core.cfg.eos.clone();
+    let model = template.and_then(|t| chat::Model::new(t, |t| tk.id(t), &eos));
     let mut out = std::fs::File::create(output)?;
     // requests in, results out by position: a later version can run several at once
     let total = jobs.len();
@@ -473,7 +474,7 @@ fn answer(e: &mut Engine, tk: &tok::Tok, model: &Result<chat::Model, String>, re
     let ids = tk.encode(&text)?;
     if ids.is_empty() { return Err("empty prompt".into()); }
     if ids.len() > e.core.max_ctx { return Err(format!("prompt of {} tokens, context of {}", ids.len(), e.core.max_ctx).into()); }
-    let stops = conv.as_ref().map_or_else(|| vec![e.core.cfg.eos], |c| c.stops.clone());
+    let stops = conv.as_ref().map_or_else(|| e.core.cfg.eos.clone(), |c| c.stops.clone());
     let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
     if let Some(c) = &mut conv { c.begin(); }
     // requests that start alike share what was read for the one before: the bits are those of reading each in full
@@ -555,7 +556,7 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
         pos = end;
     }
     let mut row = metrics::header(label, "bench", info, &e.core.gpu.module_kind);
-    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": e.core.tmax, "chunk": chunks, "precision": "bf16", "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
+    row["config"] = json!({"model": dir.file_name().and_then(|s| s.to_str()), "prompt_tokens": p, "gen_tokens": n, "reps": reps, "ctx": ctx, "tmax": e.core.tmax, "chunk": chunks, "precision": e.core.cfg.precision, "gemm": e.core.gemm_name(), "deltanet": e.core.deltanet_name(), "attn": e.core.attn_name()});
     row["prefill"] = json!({"ms": metrics::dist(&pre), "tok_s": p as f64 / mean(&pre) * 1e3, "launches": pl,
         "host_enqueue_ms": metrics::dist(&pre_enq), "gpu_span_ms": metrics::dist(&pre_span),
         "wall_minus_gpu_span_ms": mean(&pre) - mean(&pre_span), "kernel_ms_sum_event_inflated": gpu_pre});
@@ -668,7 +669,7 @@ fn mtp_probe(a: &[String]) -> R {
     let ctx = prompts.iter().map(|p| p.1.len()).max().ok_or("no prompts")? + n + 2;
     let im_end = tk.encode("<|im_end|>")?[0];
     let mut e = Engine::load_mtp(&dir, Some(ctx), chunk_pin(a)?)?;
-    let stop = [e.core.cfg.eos, im_end];
+    let stop = [e.core.cfg.eos.as_slice(), &[im_end]].concat();
     let mut ms = ProbeMs::default();
     let mut kinds = std::collections::BTreeMap::<&str, Hits>::new();
     let mut total = Hits::default();
@@ -710,10 +711,10 @@ pub fn tuning_json(e: &Engine) -> Value {
     let dual_name = |v: &Option<usize>| v.map(|i| crate::gpu::DUAL_VARIANTS[i].name).unwrap_or("unfused");
     json!({"autotune_ms": e.core.tune_ms,
         "dual_choices": dual.iter().map(|(b, v)| json!({"m_bucket": b, "chosen": dual_name(v)})).collect::<Vec<_>>(),
-        "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "n": r.n, "k": r.k, "m_bucket": r.bucket,
+        "choices": e.core.tune_detail.iter().map(|r| json!({"shape": format!("{}x{}@M{}", r.n, r.k, r.bucket), "launch": r.launch, "n": r.n, "k": r.k, "m_bucket": r.bucket,
             "chosen": r.chosen, "chosen_tflops": r.chosen_tflops, "fell_back_to_baseline": r.fell_back,
             "candidate_ms": r.cands.iter().map(|(n, t)| json!({"tile": n, "ms": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-        "gemv_choices": e.core.gemv_detail.iter().map(|r| json!({"n": r.n, "k": r.k, "instances_rotated": r.instances.min(8), "chosen": r.chosen, "gb_s": r.gb_s,
+        "gemv_choices": e.core.gemv_detail.iter().map(|r| json!({"launch": r.launch, "n": r.n, "k": r.k, "instances_rotated": r.instances.min(8), "chosen": r.chosen, "gb_s": r.gb_s,
             "candidate_us": r.cands.iter().map(|(n, t)| json!({"kernel": n, "us": t})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "prefill_calls": e.core.calls.iter().map(|c| json!({"tokens": c.tokens, "ms": c.ms, "ms_per_1024_depth": c.ms_per_ki})).collect::<Vec<_>>(),
         "scan_choices": e.core.scan_detail.iter().map(|r| json!({"t_bucket": r.bucket, "chosen": r.chosen, "fell_back_to_baseline": r.fell_back,
@@ -730,14 +731,14 @@ fn autotune_cmd(a: &[String]) -> R {
     for r in &e.core.tune_detail {
         let mut c = r.cands.clone();
         c.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
-        println!("{:<14} {:>6} | {:<18} {:>8.1} | {}", format!("{}x{}", r.n, r.k), r.bucket, r.chosen.trim_start_matches("tc_"), r.chosen_tflops,
+        println!("{:<14} {:>6} | {:<18} {:>8.1} | {}", r.launch.clone().unwrap_or_else(|| format!("{}x{}", r.n, r.k)), r.bucket, r.chosen.trim_start_matches("tc_"), r.chosen_tflops,
             c.iter().take(4).map(|(n, t)| format!("{} {:.3}", n.trim_start_matches("tc_"), t)).collect::<Vec<_>>().join(", "));
     }
     println!("decode GEMV per matrix (rotating {} weights; us per call):", 8);
     for r in &e.core.gemv_detail {
         let mut c = r.cands.clone();
         c.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
-        println!("  {:>6}x{:<5} -> {:<14} {:>5.0} GB/s | {}", r.n, r.k, r.chosen, r.gb_s, c.iter().take(4).map(|(n, t)| format!("{n} {t:.1}")).collect::<Vec<_>>().join(", "));
+        println!("  {:<13} -> {:<14} {:>5.0} GB/s | {}", r.launch.clone().unwrap_or_else(|| format!("{:>6}x{}", r.n, r.k)), r.chosen, r.gb_s, c.iter().take(4).map(|(n, t)| format!("{n} {t:.1}")).collect::<Vec<_>>().join(", "));
     }
     println!("dn_scan slicing per prompt-length bucket (kernel: ms): ");
     for r in &e.core.scan_detail {
@@ -813,8 +814,8 @@ fn main() -> R {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
         Some("info") => {
-            let st = weights::Safetensors::open_model_dir(&PathBuf::from(&a[1]))?;
-            let total: usize = st.tensors.values().map(|t| t.numel() * t.dtype.size()).sum();
+            let st = weights::Weights::open(&PathBuf::from(&a[1]))?;
+            let total: usize = st.tensors.values().map(|t| t.dtype.bytes(t.numel())).sum();
             println!("{} tensors, {} bytes", st.tensors.len(), total);
             let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
             for (n, t) in &st.tensors {
