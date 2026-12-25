@@ -179,7 +179,7 @@ print(f"HASH server-text {digest([poem, capital, thinking_ref, seeded_ref])}")
 jobs = []
 for i, (p, extra) in enumerate([(POEM, SAMPLED), (CAPITAL, {"temperature": 0}), ("def fibonacci(n):", {"temperature": 1.2, "top_p": 0.9, "seed": 3}),
                                  ("Once upon a time,", {"temperature": 0.8, "min_p": 0.05, "seed": 4})]):
-    jobs.append(lambda p=p, extra=extra: complete(p, max_tokens=40 + i, **extra))
+    jobs.append(lambda p=p, extra=extra, n=40 + i: complete(p, max_tokens=n, **extra))  # n bound now: `i` is reused below
 for q, extra in [("Name three colors.", {"temperature": 0}), ("Say hello in German.", {"temperature": 0.7, "seed": 5}),
                  ("What is the capital of Italy?", {"temperature": 1.0, "top_k": 20, "seed": 6}), (ASK, ask)]:
     jobs.append(lambda q=q, extra=extra: chat(q, **{"max_tokens": 48, **extra}))
