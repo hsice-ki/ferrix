@@ -2266,11 +2266,14 @@ template <int W, int R> FD void q_swiglu(const half* x, const char* wg, const ch
         row = next;
     }
 }
-// The decode kernels of a card without tensor cores, one launch per request (qt_* below on the others): 8 warps per block, 12 for K = 6144.
+// Kernel names: warps per block (K = 2048) and rows per group. All of them give the same bits.
 #define Q_ARGS const half* x, const char* w0, const char* w1, const char* w2, void* y0, void* y1, void* y2, QDims d
-extern "C" __global__ void __launch_bounds__(256) q_gemv(Q_ARGS) { q_gemv<8, 1, 1>(x, w0, w1, w2, y0, y1, y2, d); }
-extern "C" __global__ void __launch_bounds__(384) q_gemv3(Q_ARGS) { q_gemv<12, 3, 1>(x, w0, w1, w2, y0, y1, y2, d); }
-extern "C" __global__ void __launch_bounds__(256) q_swiglu(Q_ARGS) { q_swiglu<8, 1>(x, w0, w1, (half*)y0, d.n[0]); }
+#define Q_VARIANT(NAME, W, R)                                                                                                       \
+    extern "C" __global__ void __launch_bounds__(32 * W) q_gemv_##NAME(Q_ARGS) { q_gemv<W, 1, R>(x, w0, w1, w2, y0, y1, y2, d); }   \
+    extern "C" __global__ void __launch_bounds__(48 * W) q_gemv3_##NAME(Q_ARGS) { q_gemv<W * 3 / 2, 3, R>(x, w0, w1, w2, y0, y1, y2, d); } \
+    extern "C" __global__ void __launch_bounds__(32 * W) q_swiglu_##NAME(Q_ARGS) { q_swiglu<W, R>(x, w0, w1, (half*)y0, d.n[0]); }
+Q_VARIANT(w8_r1, 8, 1)
+Q_VARIANT(w4_r2, 4, 2)
 // h = the embedding rows of the tokens, unpacked to fp32: one warp per token.
 template <int T> FD void q_embed(const char* table, int tok, float* out, int N, int D) {
     const int lane = threadIdx.x, S = D / 256;
@@ -2288,10 +2291,11 @@ extern "C" __global__ void __launch_bounds__(32) embed_q(const char* table, cons
     else q_embed<14>(table, tok[blockIdx.x], out, N, D);
 }
 
-// ---- Decode with quantized weights on tensor cores (sm_80+), for B = 1 to 8 requests in one launch ----
+// ---- Decode with quantized weights on tensor cores (sm_80+), for B = 1 to 8 requests in one launch (--slots above 1) ----
 // Row b of x belongs to request b. One mma multiplies 16 rows of W x 16 columns with eight rows of x, so eight requests cost little more than one: the time
 // goes into reading W. Rows of x that are not there repeat row 0 and are not written. Every B runs the same instructions, so a request gets the same bits
-// whatever runs beside it.
+// whatever runs beside it. They are not the bits of q_gemv, which sums in another order and is 4% faster for one request in a whole token (less of W is on
+// its way at a time here, which the write-back of the DeltaNet states slows down): an engine with one slot runs that one.
 // The weights go into the mma as integers: the bits of q, taken as an fp16, are the subnormal q * 2^-24, exact, and the products with x are summed in fp32.
 // A high nibble stays where it is and counts 16 times. The scales are applied to the sums, as in q_scaled.
 struct QPanel { uint4 nib[4], hi[2], hdr[2]; uint d[2]; };  // a lane's part of 16 rows x 256 columns

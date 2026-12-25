@@ -193,9 +193,12 @@ pub const Q_TILES: &[QTile] = &[
     QTile { name: "iq_192x128x32_s2w8", mats: 3, bm: 192, bn: 128, bk: 32, st: 2, wm: 4, wn: 2 },
 ];
 
-/// What the decode tuner times for each launch of quantized matrices on tensor cores (`qt_*` in ferrix.cu): name, blocks per SM.
-pub const Q_VARIANTS: [(&str, usize); 2] = [("qt_x1", 1), ("qt_x2", 2)];
-/// The matrices of one `q_gemv` or `qt_gemv` launch (QDims in ferrix.cu): ggml type (1 = fp16), rows, and the end of each one's range of blocks.
+/// Decode kernels for the quantized matrices of a GGUF file (`q_gemv_*`, `q_gemv3_*` and `q_swiglu_*` in ferrix.cu): name, warps per block at K = 2048.
+pub const Q_KERNELS: [(&str, usize); 2] = [("w8_r1", 8), ("w4_r2", 4)];
+/// What the decode tuner times for each launch of quantized matrices: name, index in Q_KERNELS, blocks per SM.
+pub const Q_VARIANTS: &[(&str, usize, usize)] = &[("q_w8_r1_x1", 0, 1), ("q_w8_r1_x2", 0, 2), ("q_w8_r1_x3", 0, 3), ("q_w8_r1_x128", 0, 128),
+    ("q_w4_r2_x1", 1, 1), ("q_w4_r2_x2", 1, 2), ("q_w4_r2_x3", 1, 3), ("q_w4_r2_x128", 1, 128)];
+/// The matrices of one `q_gemv_*` or `qt_gemv*` launch (QDims in ferrix.cu): ggml type (1 = fp16), rows, and the end of each one's range of blocks.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct QDims { pub ty: [i32; 3], pub n: [i32; 3], pub end: [i32; 3], pub f32: i32 }
