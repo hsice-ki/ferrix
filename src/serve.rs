@@ -9,6 +9,7 @@ use crate::model::Engine;
 use crate::sample::{self, Sampling};
 use crate::sched::{Request, Sched};
 use crate::tok::Tok;
+use crate::tools::{Call, Hold};
 use serde_json::{json, Map, Value};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -149,7 +150,8 @@ impl Stops {
 #[derive(Debug)]
 pub enum Input {
     Prompt(String),
-    Chat { messages: Vec<J>, think: Option<bool> },
+    /// `tools` is empty when the request has none, or has `tool_choice` "none"
+    Chat { messages: Vec<J>, think: Option<bool>, tools: Vec<J> },
 }
 
 /// What a POST body asks for.
@@ -163,9 +165,23 @@ pub struct Params {
     pub usage: bool,
 }
 
+/// One of an assistant message's `tool_calls`, as the chat template takes it: the arguments as an object, not the API's string.
+fn tool_call(c: &Value) -> Result<J, Refusal> {
+    let only = |v: &Value, keys: &[&str]| v.as_object().is_some_and(|o| o.keys().all(|k| keys.contains(&k.as_str())));
+    let f = &c["function"];
+    let ok = only(c, &["id", "type", "function", "index"]) && (c["type"].is_null() || c["type"] == "function") && only(f, &["name", "arguments"]);
+    let name = f["name"].as_str().filter(|n| ok && !n.is_empty());
+    let args = f["arguments"].as_str().and_then(|a| if a.is_empty() { Some(J::Obj(Vec::new())) } else { J::parse(a).ok().filter(|a| matches!(a, J::Obj(_))) });
+    let (Some(name), Some(args)) = (name, args) else {
+        return Err(field("messages", "a tool call must be {\"id\", \"type\": \"function\", \"function\": {\"name\", \"arguments\": a JSON object written as a string}}"));
+    };
+    Ok(J::Obj(vec![("function".into(), J::Obj(vec![("name".into(), J::Str(name.into())), ("arguments".into(), args)]))]))
+}
+
 /// One message of `messages`, as the chat template takes it.
 fn message(m: &Value) -> Result<J, Refusal> {
     let m = m.as_object().ok_or_else(|| field("messages", "every message must be an object"))?;
+    let role = m.get("role").and_then(Value::as_str);
     let mut out = Vec::new();
     for (k, v) in m {
         let text = |v: &Value| v.as_str().map(|s| J::Str(s.into()));
@@ -182,6 +198,9 @@ fn message(m: &Value) -> Result<J, Refusal> {
                 Some(J::Arr(list))
             }
             ("content", v) => text(v),
+            ("tool_calls", Value::Array(calls)) if role == Some("assistant") => Some(J::Arr(calls.iter().map(tool_call).collect::<Result<_, _>>()?)),
+            // the template does not write which call a result answers: their order says it
+            ("tool_call_id" | "name", Value::String(_)) if role == Some("tool") => continue,
             _ => return Err(field("messages", format!("the message field {k} is not supported"))),
         };
         out.push((k.clone(), value.ok_or_else(|| field("messages", format!("{k} must be text")))?));
@@ -203,7 +222,16 @@ pub fn params(chat: bool, body: &[u8], model: &str) -> Result<Params, Refusal> {
     let input = if chat {
         let messages = take(f, "messages", "a list", |v| v.as_array().cloned())?.ok_or_else(|| field("messages", "required"))?;
         let think = take(f, "enable_thinking", "true or false", Value::as_bool)?;
-        Input::Chat { messages: messages.iter().map(message).collect::<Result<_, _>>()?, think }
+        let listed = take(f, "tools", "a list of at least one {\"type\": \"function\", \"function\": {\"name\": ...}}", |v| {
+            v.as_array().filter(|a| !a.is_empty() && a.iter().all(|t| t["type"] == "function" && t["function"]["name"].as_str().is_some_and(|n| !n.is_empty()))).map(|_| ())
+        })?;
+        let choice = take(f, "tool_choice", "\"auto\" or \"none\": this server cannot force a call (\"required\" or a named function)", |v| v.as_str().filter(|c| matches!(*c, "auto" | "none")).map(String::from))?;
+        let mut tools = Vec::new();
+        // the prompt writes the definitions with their keys in the order sent, which `Value` does not keep
+        if listed.is_some() && choice.as_deref() != Some("none") {
+            if let Some(J::Arr(a)) = J::parse(text).map_err(|e| field("tools", e))?.get("tools") { tools = a.clone(); }
+        }
+        Input::Chat { messages: messages.iter().map(message).collect::<Result<_, _>>()?, think, tools }
     } else {
         Input::Prompt(take(f, "prompt", "one string", |v| v.as_str().map(String::from))?.ok_or_else(|| field("prompt", "required"))?)
     };
@@ -248,6 +276,7 @@ pub fn event(data: &Value) -> String { format!("data: {data}\n\n") }
 /// What the engine tells the connection of one request.
 enum Ev {
     Text(Part, String),
+    Call(Call),
     Done { finish: &'static str, completion: usize },
     Failed(String),
 }
@@ -267,6 +296,8 @@ struct Job {
     ends: Vec<u32>,
     decoder: Decoder,
     stops: Stops,
+    /// with tools: the answer is read for calls
+    hold: Option<Hold>,
     out: Sender<Ev>,
     /// set by the connection when its client has left
     left: Arc<AtomicBool>,
@@ -282,7 +313,8 @@ struct Job {
 impl Job {
     /// Sends answer text through the stop strings; false when the reply is over.
     fn send(&mut self, part: Part, piece: String) -> bool {
-        let (piece, hit) = if part == Part::Answer { self.stops.push(&piece) } else { (piece, false) };
+        let (mut piece, hit) = if part == Part::Answer { self.stops.push(&piece) } else { (piece, false) };
+        if let (Part::Answer, Some(h)) = (part, &mut self.hold) { piece = h.push(&piece); }
         if !piece.is_empty() && self.out.send(Ev::Text(part, piece)).is_err() { return false; }
         !hit
     }
@@ -321,9 +353,17 @@ impl Job {
                 if !self.stopped { self.stopped = !self.send(part, p); }
             }
             if !self.stopped {
-                let held = self.stops.flush();
+                let mut held = self.stops.flush();
+                if let Some(h) = &mut self.hold { held = h.push(&held); }
                 if !held.is_empty() { let _ = self.out.send(Ev::Text(Part::Answer, held)); }
             }
+        }
+        if let Some(h) = self.hold.take() {
+            let (rest, calls) = h.end();
+            let called = !calls.is_empty();
+            if !rest.is_empty() { let _ = self.out.send(Ev::Text(Part::Answer, rest)); }
+            for c in calls { let _ = self.out.send(Ev::Call(c)); }
+            if called { return "tool_calls"; }
         }
         if self.stopped || self.last.is_some_and(|t| self.ends.contains(&t)) { "stop" } else { "length" }
     }
@@ -460,12 +500,15 @@ fn connection(mut s: TcpStream, sh: &Shared) {
 /// Turns a request body into a job: tokenizes, checks the lengths.
 fn job(sh: &Shared, chat: bool, body: &[u8], out: Sender<Ev>, left: Arc<AtomicBool>) -> Result<(Job, Params), Refusal> {
     let mut p = params(chat, body, &sh.name)?;
+    let mut hold = None;
     let (text, decoder, ends) = match std::mem::replace(&mut p.input, Input::Prompt(String::new())) {
         Input::Prompt(t) => (t, Decoder::Raw(chat::Stream::raw()), sh.eos.clone()),
-        Input::Chat { messages, think } => {
+        Input::Chat { messages, think, tools } => {
             let model = sh.chat.as_ref().map_err(|e| refusal(400, e.clone()))?;
             let mut c = Conversation::new(model, think);
             c.messages = messages;
+            c.tools = tools;
+            if !c.tools.is_empty() { hold = Some(Hold::new(c.tools.clone())); }
             let text = c.prompt(model).map_err(|e| field("messages", e))?;
             let ends = c.stops.clone();
             (text, Decoder::Chat(Box::new(c)), ends)
@@ -480,7 +523,7 @@ fn job(sh: &Shared, chat: bool, body: &[u8], out: Sender<Ev>, left: Arc<AtomicBo
     }
     let id = sh.requests.fetch_add(1, Ordering::Relaxed) + 1;
     let stops = Stops::new(std::mem::take(&mut p.stop));
-    let job = Job { id, ids, n: p.max_tokens.unwrap_or(usize::MAX), sampling: p.sampling, ends, decoder, stops, out, left, stopped: false, completion: 0, last: None, started: Instant::now(), prompt_tokens: 0 };
+    let job = Job { id, ids, n: p.max_tokens.unwrap_or(usize::MAX), sampling: p.sampling, ends, decoder, stops, hold, out, left, stopped: false, completion: 0, last: None, started: Instant::now(), prompt_tokens: 0 };
     Ok((job, p))
 }
 
@@ -518,6 +561,7 @@ fn answer(s: &mut TcpStream, sh: &Shared, chat: bool, p: &Params, id: u64, promp
         if chat { s.write_all(chunk(delta(json!({"role": "assistant"}), Value::Null), None).as_bytes())?; }
     }
     let (mut content, mut reasoning) = (String::new(), String::new());
+    let mut calls: Vec<Value> = Vec::new();
     let mut looked = Instant::now();
     loop {
         // a client that has left is noticed while its request waits, prefills or runs without streaming
@@ -541,6 +585,16 @@ fn answer(s: &mut TcpStream, sh: &Shared, chat: bool, p: &Params, id: u64, promp
             }
             Ev::Text(Part::Thinking, text) => reasoning += &text,
             Ev::Text(Part::Answer, text) => content += &text,
+            Ev::Call(c) => {
+                let mut arguments = String::new();
+                c.args.dump(&mut arguments);
+                let mut call = json!({"id": format!("call_{id}_{}", calls.len()), "type": "function", "function": {"name": c.name, "arguments": arguments}});
+                if p.stream {
+                    call["index"] = json!(calls.len());
+                    s.write_all(chunk(delta(json!({"tool_calls": [call]}), Value::Null), None).as_bytes())?;
+                }
+                calls.push(call);
+            }
             Ev::Done { finish, completion } if p.stream => {
                 let last = if chat { delta(json!({}), json!(finish)) } else { piece("", json!(finish)) };
                 s.write_all(chunk(last, None).as_bytes())?;
@@ -551,6 +605,10 @@ fn answer(s: &mut TcpStream, sh: &Shared, chat: bool, p: &Params, id: u64, promp
                 let choice = if chat {
                     let mut message = json!({"role": "assistant", "content": content});
                     if !reasoning.is_empty() { message["reasoning_content"] = json!(reasoning); }
+                    if !calls.is_empty() {
+                        if content.is_empty() { message["content"] = Value::Null; }
+                        message["tool_calls"] = json!(calls);
+                    }
                     json!({"index": 0, "message": message, "finish_reason": finish})
                 } else {
                     json!({"index": 0, "text": content, "logprobs": null, "finish_reason": finish})

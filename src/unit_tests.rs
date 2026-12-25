@@ -814,3 +814,138 @@ fn gpu_quantized_gemv_matches_fp64() {
         for (n, k) in [(37, 2048), (21, 6144)] { run(n, k, dtype, &mut rnd).unwrap(); }
     }
 }
+
+// ---- tool calls ----
+const TOOL_SET: &str = r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string"},"t":{"type":"string"},"i":{"type":"integer"},"x":{"type":"number"},"b":{"type":"boolean"},"z":{"type":"null"},"o":{"type":"object"},"a":{"type":"array"},"m":{"anyOf":[{"type":"integer"},{"type":"null"}]},"u":{"type":["string","null"]}}}}},{"type":"function","function":{"name":"g"}}]"#;
+
+fn dumped(v: &J) -> String {
+    let mut s = String::new();
+    v.dump(&mut s);
+    s
+}
+
+/// The assistant turn the model's template writes for calls sent back over the API: what the model learned to write.
+fn written(content: &str, calls: &[(&str, &str)]) -> String {
+    let calls: Vec<_> = calls.iter().map(|(name, args)| serde_json::json!({"id": "call_1", "type": "function", "function": {"name": name, "arguments": args}})).collect();
+    let body = format!(r#"{{"messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":{},"tool_calls":{}}},{{"role":"tool","tool_call_id":"call_1","content":"ok"}}],"tools":{TOOL_SET}}}"#,
+        serde_json::json!(content), serde_json::Value::Array(calls));
+    let crate::serve::Input::Chat { messages, tools, .. } = crate::serve::params(true, body.as_bytes(), "m").unwrap().input else { panic!("not a chat") };
+    let out = Template { thinks_by_default: false }.render(&messages, &tools, None).unwrap();
+    let turn = out.split_once("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n").unwrap().1;
+    turn.split_once("<|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response>").unwrap().0.to_string()
+}
+
+#[test]
+fn tool_calls_survive_the_template_and_the_parser() {
+    let tools = msgs(TOOL_SET);
+    let sets = [
+        r#"{}"#, r#"{"s":""}"#, r#"{"s":"Paris"}"#, r#"{"s":"line one\nline two\n\nline four"}"#, r#"{"s":"ends in a newline\n"}"#, r#"{"s":"\nstarts with one"}"#,
+        r#"{"s":"\n\n"}"#, r#"{"s":"  spaced  "}"#, r#"{"s":"héllo 日本語 🎉 \" \\ \t"}"#, r#"{"s":"a < b && c > d <b>"}"#, r#"{"s":"x</parameter>y","t":"</function>"}"#,
+        r#"{"s":"<tool_call>\n<function=g>\n</function>\n</tool_call>"}"#, r#"{"s":"null","t":"true"}"#, r#"{"s":"None","t":"123"}"#, r#"{"s":"{\"k\": 1}"}"#,
+        r#"{"i":0}"#, r#"{"i":-42}"#, r#"{"i":9007199254740993}"#, r#"{"x":1.5}"#, r#"{"x":-0.25}"#, r#"{"x":1e-7}"#, r#"{"x":3}"#, r#"{"x":1.0}"#,
+        r#"{"b":true}"#, r#"{"b":false}"#, r#"{"z":null}"#, r#"{"m":null}"#, r#"{"m":7}"#, r#"{"u":null}"#, r#"{"u":"text"}"#,
+        r#"{"o":{"k":{"n":[1,2,{"q":null}]},"é":"\n"}}"#, r#"{"o":{}}"#, r#"{"a":[]}"#, r#"{"a":[1,"two",true,null,[3.5]]}"#,
+        r#"{"s":"first","i":2,"b":true,"a":[0],"t":"last"}"#, r#"{"not_declared":"5"}"#,
+    ];
+    for set in sets {
+        let text = written("", &[("f", set)]);
+        let (content, calls) = crate::tools::parse(&text, &tools);
+        assert_eq!((content, calls.len()), ("", 1), "{set}: {text:?}");
+        assert_eq!((calls[0].name.as_str(), dumped(&calls[0].args)), ("f", dumped(&J::parse(set).unwrap())), "{set}: {text:?}");
+    }
+    let text = written("Let me look.", &[("f", r#"{"s":"a","i":1}"#), ("g", "{}"), ("f", r#"{"b":false}"#)]);
+    let (content, calls) = crate::tools::parse(&text, &tools);
+    assert_eq!(content, "Let me look.");
+    assert_eq!(calls.iter().map(|c| (c.name.as_str(), dumped(&c.args))).collect::<Vec<_>>(), [("f", r#"{"s": "a", "i": 1}"#.to_string()), ("g", "{}".to_string()), ("f", r#"{"b": false}"#.to_string())]);
+}
+
+#[test]
+fn a_reply_that_is_not_a_well_formed_call_stays_text() {
+    let tools = msgs(TOOL_SET);
+    let good = "<tool_call>\n<function=f>\n<parameter=s>\nParis\n</parameter>\n</function>\n</tool_call>";
+    for bad in [
+        "", "plain text", "</tool_call>", "<tool_call>", "<tool_call>\n</tool_call>", "<function=f>\n</function>", "<tool_call>\n{\"name\": \"f\"}\n</tool_call>",
+        "<tool_call>\n<function=>\n</function>\n</tool_call>", "<tool_call>\n<function=f\n</function>\n</tool_call>", "<tool_call>\n<function=f>\n</tool_call>",
+        "<tool_call>\n<function=f>\n<parameter=s>\nParis\n</parameter>\n</function>\n", "<tool_call>\n<function=f>\n<parameter=s>\nParis\n",
+        "<tool_call>\n<function=f>\n<parameter=s>\nParis\n</function>\n</tool_call>", "<tool_call>\n<function=f>\n<parameter=s>\n1\n<parameter=t>\n2\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\nwords\n</function>\n</tool_call>", &format!("{good} That is all."), &format!("{good}\nand\n<tool_call>\n</tool_call>"),
+    ] {
+        assert_eq!(crate::tools::parse(bad, &tools), (bad, Vec::new()), "{bad:?}");
+    }
+    // forms the template does not write but that still say one thing; a value that is not of its type stays text
+    for (text, args) in [
+        ("<tool_call><function=f><parameter=s>Paris</parameter></function></tool_call>", r#"{"s": "Paris"}"#),
+        ("<tool_call>\n<function=f>\n<parameter=s>\n</parameter>\n</function>\n</tool_call>\n\n", r#"{"s": ""}"#),
+        ("<tool_call>\n<function=f>\n<parameter=i>\nfive\n</parameter>\n<parameter=x>\n1e999\n</parameter>\n<parameter=b>\nyes\n</parameter>\n</function>\n</tool_call>", r#"{"i": "five", "x": "1e999", "b": "yes"}"#),
+        ("<tool_call>\n<function=f>\n<parameter=i>\n1.5\n</parameter>\n<parameter=o>\n[1]\n</parameter>\n<parameter=b>\ntrue\n</parameter>\n</function>\n</tool_call>", r#"{"i": "1.5", "o": "[1]", "b": true}"#),
+        ("<tool_call>\n<function=f>\n<parameter=i>\n1\n</parameter>\n<parameter=i>\n2\n</parameter>\n</function>\n</tool_call>", r#"{"i": 2}"#),
+        ("<tool_call>\n<function=unknown>\n<parameter=i>\n1\n</parameter>\n</function>\n</tool_call>", r#"{"i": "1"}"#),
+    ] {
+        let (content, calls) = crate::tools::parse(text, &tools);
+        assert_eq!((content, calls.len()), ("", 1), "{text:?}");
+        assert_eq!(dumped(&calls[0].args), args, "{text:?}");
+    }
+    // text that opens a call and does not finish it, in front of a whole one
+    let (content, calls) = crate::tools::parse("I write <tool_call> blocks.\n\n<tool_call>\n<function=g>\n</function>\n</tool_call>", &tools);
+    assert_eq!((content, calls.len()), ("I write <tool_call> blocks.", 1));
+}
+
+#[test]
+fn a_streamed_reply_holds_back_what_could_be_a_call() {
+    let tools = msgs(TOOL_SET);
+    let good = "<tool_call>\n<function=f>\n<parameter=s>\né\n</parameter>\n</function>\n</tool_call>";
+    let replies = [
+        good.to_string(), format!("Sure.\n\n{good}"), format!("Two: {good}\n{good}"), format!("{good} no"), format!("é <tool_call> é\n\n{good}"),
+        "a < b <tool_cal and <tool\n\n".into(), "<tool_call>\n<function=f>\n<parameter=s>\ncut off".into(), "ünï  <".into(), "  \n ".into(), String::new(),
+    ];
+    for reply in &replies {
+        let (content, calls) = crate::tools::parse(reply, &tools);
+        let cuts: Vec<usize> = (0..=reply.len()).filter(|&i| reply.is_char_boundary(i)).collect();
+        // every split into three pieces, which holds every split into two; then one character at a time
+        let mut splits: Vec<Vec<usize>> = cuts.iter().flat_map(|&a| cuts.iter().filter(move |&&b| b >= a).map(move |&b| vec![0, a, b, reply.len()])).collect();
+        splits.push(cuts.clone());
+        for split in splits {
+            let mut hold = crate::tools::Hold::new(tools.clone());
+            let mut sent = String::new();
+            for w in split.windows(2) { sent += &hold.push(&reply[w[0]..w[1]]); }
+            assert!(!sent.contains("<tool_call>") && content.starts_with(&sent), "{reply:?} split {split:?}: sent {sent:?} of {content:?}");
+            let (rest, got) = hold.end();
+            assert_eq!((sent + &rest, &got), (content.to_string(), &calls), "{reply:?} split {split:?}");
+        }
+    }
+    let mut hold = crate::tools::Hold::new(tools);
+    assert_eq!((hold.push("Hi a < b"), hold.push(" x\n"), hold.push("<tool"), hold.push("s>")), ("Hi a < b".into(), " x".into(), "".into(), "\n<tools>".into()));
+}
+
+#[test]
+fn tool_fields_are_honoured_or_named() {
+    use crate::serve::{params, Input};
+    let tool = r#"{"type":"function","function":{"name":"f","parameters":{"z":1,"a":2}}}"#;
+    let ask = r#"{"role":"user","content":"u"}"#;
+    let tools_of = |more: &str| match params(true, format!(r#"{{"messages":[{ask}]{more}}}"#).as_bytes(), "m").unwrap().input { Input::Chat { tools, .. } => tools, i => panic!("{i:?}") };
+    for more in [format!(r#","tools":[{tool}]"#), format!(r#","tools":[{tool}],"tool_choice":"auto""#)] {
+        assert_eq!(tools_of(&more).iter().map(dumped).collect::<Vec<_>>(), [r#"{"type": "function", "function": {"name": "f", "parameters": {"z": 1, "a": 2}}}"#], "key order is the request's");
+    }
+    for more in ["".to_string(), format!(r#","tools":[{tool}],"tool_choice":"none""#), r#","tool_choice":"auto""#.into(), r#","tools":null"#.into()] {
+        assert!(tools_of(&more).is_empty(), "{more}");
+    }
+    for (more, named) in [
+        (r#""tool_choice":"required""#.to_string(), "tool_choice"), (r#""tool_choice":{"type":"function","function":{"name":"f"}}"#.into(), "tool_choice"),
+        (r#""tools":[]"#.into(), "tools"), (r#""tools":{}"#.into(), "tools"), (r#""tools":[1]"#.into(), "tools"), (r#""tools":[{"type":"function","function":{}}]"#.into(), "tools"),
+        (r#""tools":[{"function":{"name":"f"}}]"#.into(), "tools"),
+    ] {
+        let e = params(true, format!(r#"{{"messages":[{ask}],{more}}}"#).as_bytes(), "m").unwrap_err();
+        assert_eq!((e.status, e.param.as_deref()), (400, Some(named)), "{more}: {}", e.message);
+        if named == "tool_choice" { assert!(e.message.contains("cannot force a call"), "{}", e.message); }
+    }
+    assert_eq!(params(false, br#"{"prompt":"a","tools":[]}"#, "m").unwrap_err().param.as_deref(), Some("tools"));
+    for message in [
+        r#"{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{}}}]}"#, r#"{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"[1]"}}]}"#,
+        r#"{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"{"}}]}"#, r#"{"role":"assistant","tool_calls":[{"function":{"arguments":"{}"}}]}"#,
+        r#"{"role":"assistant","tool_calls":[{"type":"custom","function":{"name":"f","arguments":"{}"}}]}"#, r#"{"role":"assistant","tool_calls":[1]}"#,
+        r#"{"role":"assistant","tool_calls":"f"}"#, r#"{"role":"user","content":"u","tool_calls":[]}"#, r#"{"role":"user","content":"u","tool_call_id":"1"}"#,
+    ] {
+        let e = params(true, format!(r#"{{"messages":[{message}]}}"#).as_bytes(), "m").unwrap_err();
+        assert_eq!((e.status, e.param.as_deref()), (400, Some("messages")), "{message}: {}", e.message);
+    }
+}

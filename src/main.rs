@@ -12,6 +12,7 @@ mod sched;
 mod selftest;
 mod serve;
 mod tok;
+mod tools;
 #[cfg(test)]
 mod unit_tests;
 mod weights;
