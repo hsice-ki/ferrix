@@ -1338,7 +1338,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     }
 
     // twelve prompts with the same first 3,000 tokens: only the first of them reads those, the others copy them from its slot, whether it is still reading,
-    // answering or done
+    // answering or done. When it is read before another one is there, the second reads them too: only then is it known where the shared part ends.
     const SHARED: usize = 3000;
     let text = &reqs[8].0;
     let same: Vec<Ask> = (0..12).map(|i| {
@@ -1350,7 +1350,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
         for s in 0..e.slots() { e.forget(s); }
         let (got, _, _, reused) = batch_run(&mut e, slots, start, &same)?;
         let (steps, words, toks) = differ(&alone, &got);
-        let ok = words == 0 && toks == 0 && reused >= (same.len() - 1) * (SHARED - 2 * crate::model::CHUNK_STEP);
+        let ok = words == 0 && toks == 0 && reused >= (same.len() - if start > 1 { 1 } else { 2 }) * (SHARED - 2 * crate::model::CHUNK_STEP);
         failed += usize::from(!ok);
         println!("FEATURE batch-test {slots} slots: {} prompts with the same first {SHARED} tokens, {reused} tokens copied and not read, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", same.len(), if ok { "" } else { " FAIL" });
     }
