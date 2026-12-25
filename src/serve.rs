@@ -401,7 +401,7 @@ struct Shared {
 
 fn status_line(status: u16) -> &'static str {
     match status {
-        200 => "200 OK", 400 => "400 Bad Request", 404 => "404 Not Found", 405 => "405 Method Not Allowed", 408 => "408 Request Timeout",
+        200 => "200 OK", 400 => "400 Bad Request", 403 => "403 Forbidden", 404 => "404 Not Found", 405 => "405 Method Not Allowed", 408 => "408 Request Timeout",
         411 => "411 Length Required", 413 => "413 Content Too Large", 431 => "431 Request Header Fields Too Large", 503 => "503 Service Unavailable",
         _ => "500 Internal Server Error",
     }
