@@ -905,7 +905,7 @@ fn a_streamed_reply_holds_back_what_could_be_a_call() {
         let mut splits: Vec<Vec<usize>> = cuts.iter().flat_map(|&a| cuts.iter().filter(move |&&b| b >= a).map(move |&b| vec![0, a, b, reply.len()])).collect();
         splits.push(cuts.clone());
         for split in splits {
-            let mut hold = crate::tools::Hold::new(tools.clone());
+            let mut hold = crate::tools::Hold::new(tools.clone(), usize::MAX);
             let mut sent = String::new();
             for w in split.windows(2) { sent += &hold.push(&reply[w[0]..w[1]]); }
             assert!(!sent.contains("<tool_call>") && content.starts_with(&sent), "{reply:?} split {split:?}: sent {sent:?} of {content:?}");
@@ -913,7 +913,7 @@ fn a_streamed_reply_holds_back_what_could_be_a_call() {
             assert_eq!((sent + &rest, &got), (content.to_string(), &calls), "{reply:?} split {split:?}");
         }
     }
-    let mut hold = crate::tools::Hold::new(tools);
+    let mut hold = crate::tools::Hold::new(tools, usize::MAX);
     assert_eq!((hold.push("Hi a < b"), hold.push(" x\n"), hold.push("<tool"), hold.push("s>")), ("Hi a < b".into(), " x".into(), "".into(), "\n<tools>".into()));
 }
 
@@ -948,4 +948,28 @@ fn tool_fields_are_honoured_or_named() {
         let e = params(true, format!(r#"{{"messages":[{message}]}}"#).as_bytes(), "m").unwrap_err();
         assert_eq!((e.status, e.param.as_deref()), (400, Some("messages")), "{message}: {}", e.message);
     }
+}
+
+/// Every refusal in serve.rs goes out under its own code: a 403 once went out as 500, because `status_line` did not know it.
+#[test]
+fn every_refusal_has_its_status_line() {
+    let source = include_str!("serve.rs");
+    let codes: std::collections::BTreeSet<u16> = source.split("refusal(").skip(1).filter_map(|s| s.get(..3)?.parse().ok()).collect();
+    assert!(codes.len() > 5 && codes.contains(&403), "{codes:?}");
+    for c in codes { assert!(crate::serve::status_line(c).starts_with(&format!("{c} ")), "{c} goes out as {}", crate::serve::status_line(c)); }
+}
+
+#[test]
+fn parallel_tool_calls_false_brings_one_call() {
+    let tool = r#"{"type":"function","function":{"name":"f","parameters":{"properties":{"x":{"type":"string"}}}}}"#;
+    let ask = |more: &str| crate::serve::params(true, format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{tool}]{more}}}"#).as_bytes(), "m");
+    let call = "<tool_call>\n<function=f>\n<parameter=x>\na\n</parameter>\n</function>\n</tool_call>";
+    for (more, calls) in [("", 2), (r#","parallel_tool_calls":true"#, 2), (r#","parallel_tool_calls":false"#, 1)] {
+        let crate::serve::Input::Chat { tools, most_calls, .. } = ask(more).unwrap().input else { panic!("not a chat") };
+        let mut hold = crate::tools::Hold::new(tools, most_calls);
+        assert_eq!(hold.push(&format!("{call}\n{call}")), "");
+        let (text, got) = hold.end();
+        assert_eq!((text.as_str(), got.len()), ("", calls), "{more}");
+    }
+    assert!(ask(r#","parallel_tool_calls":1"#).is_err());
 }

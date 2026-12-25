@@ -1,9 +1,12 @@
-//! The scheduler of `--slots`: a waiting request is admitted into a free slot and prefilled, every running one takes one decode token per step, and
-//! it leaves at its stop id, its token limit, the end of the context or when its caller wants no more. No preemption: a request that found no slot
-//! waits. What a request gets is what it gets alone (Engine::step); the prefill and the rules of when it ends are those of `run`.
+//! The scheduler of `--slots`: a waiting request is admitted into a free slot, its prompt is read one prefill call at a time, every running one takes one
+//! decode token per step, and it leaves at its stop id, its token limit, the end of the context or when its caller wants no more. The caller runs one
+//! `read` and one `step` in turn, so a long prompt holds up nobody for longer than one call, and prompts that are read at the same time take turns.
+//! No preemption: a request that found no slot waits. What a request gets is what it gets alone (Engine::step); the prefill and the rules of when it
+//! ends are those of `run`.
 use crate::gpu::R;
-use crate::model::{Engine, Lane};
+use crate::model::{Engine, Lane, Reading};
 use crate::sample::Sampling;
+use std::collections::VecDeque;
 
 /// One request to run: `job` is the caller's, the rest is what `run` takes.
 pub struct Request<J> {
@@ -13,6 +16,9 @@ pub struct Request<J> {
     pub stops: Vec<u32>,
     pub sampling: Option<Sampling>,
 }
+
+/// `logits` in `read`: takes the logits of a request's first token.
+pub type FirstLogits<'a, J> = Option<&'a mut dyn FnMut(&J, Vec<f32>)>;
 
 struct Running<J> {
     job: J,
@@ -26,40 +32,74 @@ struct Running<J> {
 pub type Ended<J> = (J, Result<(), String>);
 
 pub struct Sched<J> {
+    /// requests whose prompt is not read to its end, the next to read first
+    reading: VecDeque<(usize, Request<J>, Reading)>,
     running: Vec<Running<J>>,
 }
 
 impl<J> Sched<J> {
-    pub fn new() -> Self { Self { running: Vec::new() } }
+    pub fn new() -> Self { Self { reading: VecDeque::new(), running: Vec::new() } }
 
     pub fn running(&self) -> usize { self.running.len() }
 
+    pub fn reading(&self) -> usize { self.reading.len() }
+
+    /// Slots that are taken.
+    pub fn busy(&self) -> usize { self.reading.len() + self.running.len() }
+
     /// The free slot for `prompt`: the one that holds the longest start of it, else the one with the least to lose. None: all `slots` are taken.
     pub fn free_slot(&self, e: &Engine, slots: usize, prompt: &[u32]) -> Option<usize> {
-        (0..slots).filter(|&s| !self.running.iter().any(|r| r.lane.slot == s)).max_by_key(|&s| {
+        let taken = |s: usize| self.running.iter().any(|r| r.lane.slot == s) || self.reading.iter().any(|r| r.0 == s);
+        (0..slots).filter(|&s| !taken(s)).max_by_key(|&s| {
             let (common, held) = e.held(s, prompt);
             (common, std::cmp::Reverse((held, s)))
         })
     }
 
-    /// Prefill a request into `slot` and hand its first token to `on_tok`, which returns false to end the reply. A request that ends here is returned.
-    /// `logits` takes the first token's logits.
-    pub fn admit(&mut self, e: &mut Engine, slot: usize, r: Request<J>, on_tok: &mut impl FnMut(&mut J, u32) -> bool, logits: Option<&mut Vec<Vec<f32>>>) -> Option<Ended<J>> {
-        let Request { mut job, prompt, n, stops, sampling } = r;
-        let first = (|| -> R<u32> {
-            e.prefill_session(slot, &prompt)?;
-            if let Some(s) = &sampling { e.sample(s, 0)?; }
-            let tok = e.read_token()?;
-            if let Some(l) = logits { l.push(e.read_logits()?); }
-            Ok(tok)
-        })();
-        let tok = match first {
-            Ok(t) => t,
+    /// Give a request the free slot `slot`; `read` reads its prompt. A request that fails here is returned.
+    pub fn admit(&mut self, e: &mut Engine, slot: usize, r: Request<J>) -> Option<Ended<J>> {
+        match e.read_begin(slot, &r.prompt) {
+            Ok(reading) => {
+                self.reading.push_back((slot, r, reading));
+                None
+            }
             Err(error) => {
                 e.forget(slot);
-                return Some((job, Err(error.to_string())));
+                Some((r.job, Err(error.to_string())))
+            }
+        }
+    }
+
+    /// Requests whose prompt is still being read and that `gone` names leave their slot. What was read of them stays there for a later prompt.
+    pub fn drop_reading(&mut self, gone: impl Fn(&J) -> bool) -> Vec<J> {
+        let (left, stay): (VecDeque<_>, _) = std::mem::take(&mut self.reading).into_iter().partition(|(_, r, _)| gone(&r.job));
+        self.reading = stay;
+        left.into_iter().map(|(_, r, _)| r.job).collect()
+    }
+
+    /// One prefill call for the request whose turn it is. After its last one the first token goes to `on_tok`, which returns false to end the reply. A
+    /// request that ends here is returned.
+    pub fn read(&mut self, e: &mut Engine, on_tok: &mut impl FnMut(&mut J, u32) -> bool, logits: FirstLogits<J>) -> Option<Ended<J>> {
+        let (slot, r, mut reading) = self.reading.pop_front()?;
+        let first = (|| -> R<Option<u32>> {
+            if !e.read_call(slot, &r.prompt, &mut reading)? { return Ok(None); }
+            if let Some(s) = &r.sampling { e.sample(s, 0)?; }
+            let tok = e.read_token()?;
+            if let Some(f) = logits { f(&r.job, e.read_logits()?); }
+            Ok(Some(tok))
+        })();
+        let tok = match first {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                self.reading.push_back((slot, r, reading));
+                return None;
+            }
+            Err(error) => {
+                e.forget(slot);
+                return Some((r.job, Err(error.to_string())));
             }
         };
+        let Request { mut job, prompt, n, stops, sampling } = r;
         let wanted = on_tok(&mut job, tok);
         let pos = prompt.len();
         if !crate::more(wanted, tok, &stops, 1, n, pos, e.core.max_ctx) { return Some((job, Ok(()))); }

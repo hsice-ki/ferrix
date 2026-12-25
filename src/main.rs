@@ -484,17 +484,18 @@ fn batch_cmd(a: &[String]) -> R {
     };
     while written < total {
         let mut ended = Vec::new();
-        if sched.running() < slots {
+        if sched.busy() < slots {
             if let Some((i, job)) = queue.next() {
                 match job.request.and_then(|r| Line::new(&e, &tk, &model, r, n, think).map_err(|e| e.to_string())) {
                     Ok((line, prompt, n, stops)) => {
                         let slot = sched.free_slot(&e, slots, &prompt).expect("a slot is free");
-                        ended.extend(sched.admit(&mut e, slot, sched::Request { job: (i, line), prompt, n, stops, sampling }, &mut on_tok, None));
+                        ended.extend(sched.admit(&mut e, slot, sched::Request { job: (i, line), prompt, n, stops, sampling }));
                     }
                     Err(error) => rows[i] = Some(failed(job.line, error)),
                 }
             }
         }
+        ended.extend(sched.read(&mut e, &mut on_tok, None));
         ended.extend(sched.step(&mut e, &mut on_tok, None));
         for ((i, line), r) in ended {
             rows[i] = Some(match r.map_err(Into::into).and_then(|()| line.row(&tk)) {

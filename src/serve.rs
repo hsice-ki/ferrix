@@ -1,6 +1,6 @@
 //! `serve <model> [--port N] [--slots N]`: an OpenAI-style HTTP API on 127.0.0.1, standard library only. One thread per connection reads a request and
-//! writes its answer; the main thread owns the GPU and takes requests from a queue, in order: one at a time, or with `--slots` as many as there are
-//! slots, one decode token each per step (sched.rs). Everything of one conversation is in its `Job`, and the engine thread never waits for a client.
+//! writes its answer; the main thread owns the GPU and takes requests from a queue, in order, as many at once as there are
+//! `--slots` (default 1): one decode token each per step, and new prompts are read between the steps (sched.rs). Everything of one conversation is in its `Job`, and the engine thread never waits for a client.
 //! One request per connection.
 use crate::chat::{self, Conversation, Part};
 use crate::gpu::R;
@@ -150,8 +150,8 @@ impl Stops {
 #[derive(Debug)]
 pub enum Input {
     Prompt(String),
-    /// `tools` is empty when the request has none, or has `tool_choice` "none"
-    Chat { messages: Vec<J>, think: Option<bool>, tools: Vec<J> },
+    /// `tools` is empty when the request has none, or has `tool_choice` "none"; `most_calls` is 1 with `parallel_tool_calls` false
+    Chat { messages: Vec<J>, think: Option<bool>, tools: Vec<J>, most_calls: usize },
 }
 
 /// What a POST body asks for.
@@ -226,12 +226,13 @@ pub fn params(chat: bool, body: &[u8], model: &str) -> Result<Params, Refusal> {
             v.as_array().filter(|a| !a.is_empty() && a.iter().all(|t| t["type"] == "function" && t["function"]["name"].as_str().is_some_and(|n| !n.is_empty()))).map(|_| ())
         })?;
         let choice = take(f, "tool_choice", "\"auto\" or \"none\": this server cannot force a call (\"required\" or a named function)", |v| v.as_str().filter(|c| matches!(*c, "auto" | "none")).map(String::from))?;
+        let parallel = take(f, "parallel_tool_calls", "true or false", Value::as_bool)?.unwrap_or(true);
         let mut tools = Vec::new();
         // the prompt writes the definitions with their keys in the order sent, which `Value` does not keep
         if listed.is_some() && choice.as_deref() != Some("none") {
             if let Some(J::Arr(a)) = J::parse(text).map_err(|e| field("tools", e))?.get("tools") { tools = a.clone(); }
         }
-        Input::Chat { messages: messages.iter().map(message).collect::<Result<_, _>>()?, think, tools }
+        Input::Chat { messages: messages.iter().map(message).collect::<Result<_, _>>()?, think, tools, most_calls: if parallel { usize::MAX } else { 1 } }
     } else {
         Input::Prompt(take(f, "prompt", "one string", |v| v.as_str().map(String::from))?.ok_or_else(|| field("prompt", "required"))?)
     };
@@ -386,15 +387,6 @@ impl Job {
     }
 }
 
-/// Runs one job on the GPU, alone.
-fn generate(e: &mut Engine, tk: &Tok, mut job: Job) {
-    job.begin();
-    let (ids, ends, sampling) = (std::mem::take(&mut job.ids), job.ends.clone(), job.sampling);
-    let r = crate::run(e, crate::SLOT, true, &ids, job.n, &ends, sampling.as_ref(), |t| job.push(tk, t));
-    if r.is_err() { e.forget(crate::SLOT); }
-    job.done(tk, r.map(|_| ()).map_err(|e| e.to_string()));
-}
-
 /// The next job that has not been given up while it waited. None: nothing waits now, or with `block` the server has stopped.
 fn waiting(jobs: &Receiver<Job>, block: bool) -> Option<Job> {
     loop {
@@ -404,26 +396,28 @@ fn waiting(jobs: &Receiver<Job>, block: bool) -> Option<Job> {
     }
 }
 
-/// The engine thread with `--slots`: at most one prefill between two decode steps.
-fn serve_slots(e: &mut Engine, tk: &Tok, jobs: &Receiver<Job>) {
+/// The engine thread: whatever waits takes the free slots, then one prefill call and one decode step in turn.
+fn work(e: &mut Engine, tk: &Tok, jobs: &Receiver<Job>) {
     let mut sched: Sched<Job> = Sched::new();
     let slots = e.slots();
     let mut on_tok = |job: &mut Job, t: u32| job.push(tk, t);
     loop {
-        if sched.running() < slots {
-            let idle = sched.running() == 0;
+        while sched.busy() < slots {
+            let idle = sched.busy() == 0;
             match waiting(jobs, idle) {
                 Some(mut job) => {
                     job.begin();
                     let prompt = std::mem::take(&mut job.ids);
                     let (n, stops, sampling) = (job.n, job.ends.clone(), job.sampling);
                     let slot = sched.free_slot(e, slots, &prompt).expect("a slot is free");
-                    if let Some((job, r)) = sched.admit(e, slot, Request { job, prompt, n, stops, sampling }, &mut on_tok, None) { job.done(tk, r); }
+                    if let Some((job, r)) = sched.admit(e, slot, Request { job, prompt, n, stops, sampling }) { job.done(tk, r); }
                 }
                 None if idle => return,
-                None => {}
+                None => break,
             }
         }
+        for job in sched.drop_reading(|j| j.left.load(Ordering::Relaxed)) { job.done(tk, Ok(())); }
+        if let Some((job, r)) = sched.read(e, &mut on_tok, None) { job.done(tk, r); }
         for (job, r) in sched.step(e, &mut on_tok, None) { job.done(tk, r); }
     }
 }
@@ -439,7 +433,7 @@ struct Shared {
     open: AtomicUsize,
 }
 
-fn status_line(status: u16) -> &'static str {
+pub fn status_line(status: u16) -> &'static str {
     match status {
         200 => "200 OK", 400 => "400 Bad Request", 403 => "403 Forbidden", 404 => "404 Not Found", 405 => "405 Method Not Allowed", 408 => "408 Request Timeout",
         411 => "411 Length Required", 413 => "413 Content Too Large", 431 => "431 Request Header Fields Too Large", 503 => "503 Service Unavailable",
@@ -503,12 +497,12 @@ fn job(sh: &Shared, chat: bool, body: &[u8], out: Sender<Ev>, left: Arc<AtomicBo
     let mut hold = None;
     let (text, decoder, ends) = match std::mem::replace(&mut p.input, Input::Prompt(String::new())) {
         Input::Prompt(t) => (t, Decoder::Raw(chat::Stream::raw()), sh.eos.clone()),
-        Input::Chat { messages, think, tools } => {
+        Input::Chat { messages, think, tools, most_calls } => {
             let model = sh.chat.as_ref().map_err(|e| refusal(400, e.clone()))?;
             let mut c = Conversation::new(model, think);
             c.messages = messages;
             c.tools = tools;
-            if !c.tools.is_empty() { hold = Some(Hold::new(c.tools.clone())); }
+            if !c.tools.is_empty() { hold = Some(Hold::new(c.tools.clone(), most_calls)); }
             let text = c.prompt(model).map_err(|e| field("messages", e))?;
             let ends = c.stops.clone();
             (text, Decoder::Chat(Box::new(c)), ends)
@@ -673,10 +667,6 @@ pub fn serve(a: &[String]) -> R {
             if let Err(e) = spawned { accept.open.fetch_sub(1, Ordering::SeqCst); eprintln!("ferrix: no thread for a connection: {e}"); }
         }
     });
-    if slots > 1 {
-        serve_slots(&mut e, &sh.tk, &jobs);
-    } else {
-        while let Some(job) = waiting(&jobs, true) { generate(&mut e, &sh.tk, job); }
-    }
+    work(&mut e, &sh.tk, &jobs);
     Ok(())
 }

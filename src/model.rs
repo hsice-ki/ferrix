@@ -545,6 +545,17 @@ pub const BATCH_MAX: usize = 8;
 #[derive(Clone, Copy)]
 pub struct Lane { pub slot: usize, pub tok: u32, pub pos: usize, pub sampling: Option<(Sampling, u64)> }
 
+/// A prompt on its way into a slot (Engine::read_begin, read_call).
+pub struct Reading {
+    /// tokens taken from what the slot held
+    pub reused: usize,
+    at: usize,
+    /// where the calls that are left end
+    ends: std::collections::VecDeque<usize>,
+    /// (position, saved state that takes it)
+    snaps: Vec<(usize, usize)>,
+}
+
 /// What a decode step of several requests needs beside the engine's buffers (--slots above 1).
 struct Batch {
     /// per layer, the device address of each slot's (conv state, DeltaNet state) or (K, V), in slot order
@@ -1442,6 +1453,13 @@ impl Engine {
     /// are those of `reset` and `prefill`, bit for bit: a saved state sits at a multiple of CHUNK_STEP, where the calls of any cut give the same bits.
     /// The calls are those of a prompt of the tokens left to read, whatever is saved. Returns the number of tokens taken from the slot.
     pub fn prefill_session(&mut self, slot: usize, toks: &[u32]) -> R<usize> {
+        let mut r = self.read_begin(slot, toks)?;
+        while !self.read_call(slot, toks, &mut r)? {}
+        Ok(r.reused)
+    }
+
+    /// `prefill_session` up to its first call; `read_call` runs the calls. Other slots may read or decode between two calls.
+    pub fn read_begin(&mut self, slot: usize, toks: &[u32]) -> R<Reading> {
         self.fits(toks.len())?;
         // Where the load could not show that the cut leaves the bits alone (no tensor cores, or autotune_calls found a difference), nothing is reused.
         // A pinned chunk is timed by no load; chunk-test covers every pinned size. The recurrent dev path (FERRIX_DELTANET=seq) saves nothing.
@@ -1466,17 +1484,20 @@ impl Engine {
             }
         }
         for &(_, i) in &snaps { self.slots[slot].saved[i].pos = 0; } // empty until written
-        let mut at = pos;
         // the cuts are timed for a prompt that starts at position 0; deeper ones change the speed only
-        for end in self.core.prefill_ends(toks.len() - pos, None) {
-            let end = pos + end;
-            self.forward_saving(slot, &toks[at..end], at, end == toks.len(), None, &snaps)?;
-            let s = &mut self.slots[slot];
-            s.held.extend_from_slice(&toks[s.held.len()..end]);
-            for &(p, i) in &snaps { if p > at && p <= end { s.saved[i].pos = p; } }
-            at = end;
-        }
-        Ok(pos)
+        let ends = self.core.prefill_ends(toks.len() - pos, None).into_iter().map(|e| pos + e).collect();
+        Ok(Reading { reused: pos, at: pos, ends, snaps })
+    }
+
+    /// The next prefill call of the prompt `toks` that `read_begin` started. True: that was the last, and the logits are there.
+    pub fn read_call(&mut self, slot: usize, toks: &[u32], r: &mut Reading) -> R<bool> {
+        let Some(end) = r.ends.pop_front() else { return Ok(true) };
+        self.forward_saving(slot, &toks[r.at..end], r.at, end == toks.len(), None, &r.snaps)?;
+        let s = &mut self.slots[slot];
+        s.held.extend_from_slice(&toks[s.held.len()..end]);
+        for &(p, i) in &r.snaps { if p > r.at && p <= end { s.saved[i].pos = p; } }
+        r.at = end;
+        Ok(r.ends.is_empty())
     }
 
     /// Drop everything the slot holds: after a request that failed, its states may be what made it fail.
