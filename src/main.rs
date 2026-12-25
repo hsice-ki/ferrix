@@ -919,6 +919,7 @@ fn main() -> R {
         Some("render") => render(&a),
         Some("chat") => chat_cmd(&a),
         Some("batch") => batch_cmd(&a),
+        Some("batch-speed") => selftest::batch_speed_test(&PathBuf::from(&a[1]), a.get(2).map(|s| s.parse()).transpose()?),
         Some("batch-test") => selftest::batch_test(&PathBuf::from(&a[1]), a.get(2).map(|s| s.parse()).transpose()?),
         Some("serve") => serve::serve(&a),
         Some("bench") => bench(&a),
