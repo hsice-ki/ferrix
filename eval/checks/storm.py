@@ -3,7 +3,7 @@ read next to it, and a long prompt must not stop the clients that are being answ
 import http.client, json, os, random, re, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
-SLOTS, CLIENTS, ROUNDS, LONG = 8, 32, 3, 30000
+SLOTS, CLIENTS, ROUNDS = 8, 32, 3
 log_path = os.path.join(OUT, "storm.log")
 server = None
 
@@ -12,7 +12,7 @@ def fail(what, *more):
     print("FEATURE FAIL storm:", what, *more, sep="\n", flush=True)
     if server:
         server.kill()
-    print(open(log_path).read()[-3000:])
+    print(open(log_path).read()[-3000:], flush=True)
     os._exit(1)
 
 
@@ -107,14 +107,17 @@ def together(calls):
 
 def main():
     global server
-    with open(log_path, "w") as f:
-        server = subprocess.Popen([F, "serve", M, "--port", "0", "--slots", str(SLOTS), "--ctx", "32768"], stderr=f)
-    found = None
-    for _ in range(1200):
-        found = re.search(r"serving \S+ on http://127\.0\.0\.1:(\d+)", log())
-        if found or server.poll() is not None:
+    for ctx, long in ((32768, 30000), (16384, 14000)):  # the bf16 2B on 8 GB has no room for 8 slots of 32,768 tokens
+        with open(log_path, "w") as f:
+            server = subprocess.Popen([F, "serve", M, "--port", "0", "--slots", str(SLOTS), "--ctx", str(ctx)], stderr=f)
+        found = None
+        for _ in range(1200):
+            found = re.search(r"serving \S+ on http://127\.0\.0\.1:(\d+)", log())
+            if found or server.poll() is not None:
+                break
+            time.sleep(0.25)
+        if found or "does not fit" not in log():
             break
-        time.sleep(0.25)
     if not found:
         fail("the server did not start")
     port = int(found.group(1))
@@ -157,7 +160,7 @@ def main():
             time.sleep(0.01)
         first["sent"] = time.perf_counter()
         got = []
-        post(port, {"prompt": story(LONG, 12), "max_tokens": 1, "temperature": 0}, times=got, sent=sent)
+        post(port, {"prompt": story(long, 12), "max_tokens": 1, "temperature": 0}, times=got, sent=sent)
         first["long"] = got[0] if got else time.perf_counter()
 
     def short_one():
@@ -175,13 +178,13 @@ def main():
     gaps = [max(b - a for a, b in zip([first["sent"], *t], [*t, first["long"]])) if t else read for t in inside]
     if min(map(len, inside)) < 5 or max(gaps) > read / 3 or first["short at"] > first["long"]:
         fail("a long prompt holds up the others", f"read in {read:.2f} s, tokens meanwhile {list(map(len, inside))}, longest gaps {gaps}, short request {first}")
-    print(f"FEATURE storm: a prompt of about {LONG} tokens is read in {read:.2f} s beside three answers, which get {min(map(len, inside))} tokens or more meanwhile"
+    print(f"FEATURE storm: a prompt of about {long} tokens is read in {read:.2f} s beside three answers, which get {min(map(len, inside))} tokens or more meanwhile"
           f" (longest pause {max(gaps) * 1e3:.0f} ms); a short request beside it has its first token after {first['short']:.0f} ms")
 
     # ---- a client that leaves while its prompt is read frees the slot at once ----
     gone = r"(\d+) generated, client left, (\d+) ms"
     before = len(re.findall(gone, log()))
-    post(port, {"prompt": story(LONG, 13), "max_tokens": 50, "temperature": 0}, leave_after=0)
+    post(port, {"prompt": story(long, 13), "max_tokens": 50, "temperature": 0}, leave_after=0)
     for _ in range(100):
         ended = re.findall(gone, log())
         if len(ended) > before:
