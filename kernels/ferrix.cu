@@ -2485,9 +2485,9 @@ template <int W, int KB> FD void qt_gemv_t(const half* x, const char* w0, const 
     else q_rows_fp16<W, W * KB / 8>(x, (const half*)p.w, p.y, d.f32, p.N, p.lo, p.hi, B);
 }
 // The rows of every matrix are a multiple of 16 (keeps_planes in src/model.rs).
-extern "C" __global__ void __launch_bounds__(128) qt_gemv(Q_ARGS, int B) {  // K = 2048
-    __shared__ __align__(16) unsigned char sm[QT_SMEM(14, 4, 2, 1)];
-    qt_gemv_t<4, 2>(x, w0, w1, w2, y0, y1, y2, d, B, sm);
+extern "C" __global__ void __launch_bounds__(256) qt_gemv(Q_ARGS, int B) {  // K = 2048
+    __shared__ __align__(16) unsigned char sm[QT_SMEM(14, 8, 1, 1)];
+    qt_gemv_t<8, 1>(x, w0, w1, w2, y0, y1, y2, d, B, sm);
 }
 extern "C" __global__ void __launch_bounds__(256) qt_gemv3(Q_ARGS, int B) {  // K = 6144
     __shared__ __align__(16) unsigned char sm[QT_SMEM(14, 8, 3, 1)];

@@ -826,8 +826,8 @@ fn gpu_quantized_gemv_matches_fp64() {
                 let swiglu = dtype == Dtype::Q4K && k == 2048;
                 let [y0, y1, y2] = &mut y;
                 if tc {
-                    let (g, threads) = if k == 2048 { (f("qt_gemv"), 128) } else { (f("qt_gemv3"), 256) };
-                    launch!(gpu, g, (blocks * 2 + 1, 1), threads, 0; &dx, &planes, &planes, &half, y0, y1, y2, &d, &ri)?;
+                    let g = f(if k == 2048 { "qt_gemv" } else { "qt_gemv3" });
+                    launch!(gpu, g, (blocks * 2 + 1, 1), 256, 0; &dx, &planes, &planes, &half, y0, y1, y2, &d, &ri)?;
                     if swiglu { let g = f("qt_swiglu"); launch!(gpu, g, (blocks, 1), 128, 0; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d, &ri)?; }
                 } else {
                     let (g, threads, smem) = if k == 2048 { (f("q_gemv"), 256, 0) } else { (f("q_gemv3"), 384, n * 12) };

@@ -2219,7 +2219,7 @@ impl Core {
         let (s, wide) = (&self.gpu.stream, ws[0].k == 6144);
         let d = q_dims::<T>(ws, swiglu, self.gpu.info.sms as usize * Q_VARIANTS[vi].1);
         // without tensor cores a K of 6144 takes a warp per 2048 columns, whose sums meet in shared memory
-        let (threads, smem) = match (self.use_tc, wide) { (true, false) => (128, 0), (true, true) | (false, false) => (256, 0), (false, true) => (384, (ws[0].n / d.end[0] as usize + 1) * 12) };
+        let (threads, smem) = if !self.use_tc && wide { (384, (ws[0].n / d.end[0] as usize + 1) * 12) } else if self.use_tc && swiglu { (128, 0) } else { (256, 0) };
         let cfg = cudarc::driver::LaunchConfig { grid_dim: (d.end[2] as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem as u32 };
         let (null, rows) = (0u64, n as i32);
         let from = x.device_ptr(s).0 + (row * ws[0].k * 2) as u64;
@@ -2285,7 +2285,7 @@ impl Core {
             }
             let same: Vec<bool> = outs.iter().map(|o| *o == outs[0]).collect();
             differ += same.iter().filter(|s| !**s).count();
-            let vi = (0..us.len()).filter(|&vi| same[vi]).min_by(|&a, &b| us[a].total_cmp(&us[b])).unwrap();
+            let vi = Some(pick_stable(&us, Some(0))).filter(|&vi| same[vi]).unwrap_or(0);
             let ws = &rot[0];
             detail.push(GemvRec { launch: Some(label.clone()), n: ws.iter().map(|w| w.n).sum(), k: ws[0].k, instances: insts.len(), chosen: Q_VARIANTS[vi].0,
                 gb_s: ws.iter().map(|w| w.bytes()).sum::<usize>() as f64 / us[vi] / 1e3, cands: Q_VARIANTS.iter().zip(&us).map(|(v, &t)| (v.0, t)).collect() });
