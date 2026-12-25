@@ -813,17 +813,37 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 
 **Not run.** `verify-long-4b` at 8,192 tokens: the Hugging Face reference runs out of GPU memory there, as it did on earlier commits (at 4,096 tokens: greedy 32 of 32, logit error 0.0010). The 4B on the RTX 3050 (its weights do not fit).
 
+## 2026-12-25 several requests in one decode step (--slots), and prompts read one call at a time
+
+**Change.** With `--slots N` a decode step runs the next token of every request at once: a weight is loaded once and used for all rows. A prompt is read one prefill call at a time, in turn with the decode steps, so the others go on while a long prompt is read. The server runs one loop for every number of slots.
+
+**Decode** (`batch-test`, total tok/s by requests, 128 / 1,024 tokens of context, commit cbccc48, the 0.8B on the RTX 3060 at c1b5fad, same engine code):
+
+| model, card | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 0.8B, RTX 3060 | 192.8 / 191.8 | 371.2 / 369.9 | 676.7 / 662.2 | 1,149.7 / 1,106.1 |
+| 0.8B, RTX 3050 | 126.8 / 126.0 | 244.5 / 242.7 | 455.7 / 445.7 | 776.7 / 746.5 |
+| 2B, RTX 3060 | 84.5 / 84.2 | 165.7 / 165.3 | 314.7 / 311.3 | 565.1 / 555.0 |
+| 2B, RTX 3050 | 53.8 / 53.9 | 105.9 / 105.7 | 204.9 / 203.0 | 376.8 / 369.4 |
+| 4B, RTX 3060 | 38.6 / 38.5 | 75.5 / 75.0 | 144.9 / 143.0 | not measured |
+
+**Same output.** Ten requests, one of 7,000 tokens, that join and end at different steps: 0 differing fp32 logit words against each request alone at 2, 4, 8 and 9 slots (the 4B: 2 and 4) on every card and model above.
+
 ## 2026-12-25 the Q4_K_M file with --slots
 
 **Change.** `--slots` above 1 runs on the 2B's Q4_K_M file: batched kernels for `q_gemv` (K = 2,048), `q_gemv3` (K = 6,144), `q_swiglu` and the three-matrix launches. A weight is loaded and unpacked once for all rows. The first try read x as it lies for every group of 16 weights and was slower than separate launches (0.55 to 0.95 of them at 4 rows): each lane of a warp read another cache line. A small launch (`q_xt`) now writes x as fp32 in the order the warps read it. `chat` and tool calls take the file's own chat template.
 
 **Kernel probe** (RTX 3050, random Q4_K weights, 0 differing output values in every run). Speed of 4 rows against 4 single launches with the chosen tile (8 warps, 2 rows of W a warp, 2 blocks per SM): `o_proj` 2.2x, gate and up 2.2x, `down` 2.7x, `lm_head` 3.3x.
 
-**Decode** (RTX 3050, `batch-test`, total tok/s of the 2B Q4_K_M by requests, commit cbccc48):
+**Decode** (`batch-test`, total tok/s of the 2B Q4_K_M by requests, commit cbccc48):
 
-| tokens of context | 1 | 2 | 4 | 8 |
+| card, tokens of context | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| 128 | 142.2 | 246.1 | 385.9 | 423.9 |
-| 1,024 | 141.4 | 244.2 | 378.7 | 411.7 |
+| RTX 3050, 128 | 142.2 | 246.1 | 385.9 | 423.9 |
+| RTX 3050, 1,024 | 141.4 | 244.2 | 378.7 | 411.7 |
+| RTX 3060, 128 | 209.9 | 350.3 | 528.2 | 562.5 |
+| RTX 3060, 1,024 | 208.4 | 348.3 | 519.7 | 548.1 |
+
+Beyond 4 requests the arithmetic is the limit, not the memory: at 8 requests the RTX 3060 gives the Q4 file and the bf16 2B the same total.
 
 **Same output.** `batch-test` at 2, 4, 8 and 9 slots: 0 differing fp32 logit words against each request alone.

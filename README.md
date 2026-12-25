@@ -75,7 +75,16 @@ The context is the model's full length (262,144 tokens) when it fits in the card
 
 Chat requests take `tools` with `tool_choice` `auto` or `none`: a reply that is a well-formed call comes back as `tool_calls` (streamed, each call whole in one chunk) with arguments typed by the tool's schema, and the calls and their `role: "tool"` results can be sent back as history. A malformed call stays text. `required` or a named function is refused: nothing forces the model to call. With `parallel_tool_calls` false a reply brings its first call only.
 
-`serve` and `batch` take `--slots N` (default 1) to run N requests at once: each decode step reads the weights once for all of them (more than 8 run in groups of 8), so the total tokens per second rise while each request gets somewhat fewer. Every request gets the bits it gets alone. A slot has its own state and context, `--ctx` is the context of one slot, and the free memory is split between them; a number that does not fit is refused. New prompts are read between decode steps, at most 2,048 tokens (4,096 on cards with more than 28 SMs) at a time and in turn, so a long prompt slows the others but does not stop them. A GGUF file takes slots too: the 2B Q4_K_M file on an RTX 3050 decodes 142 tokens per second for one request, 386 in total for 4 and 424 for 8 (128 tokens of context).
+`serve` and `batch` take `--slots N` (default 1) to run N requests at once: each decode step reads the weights once for all of them (more than 8 run in groups of 8), so the total tokens per second rise while each request gets somewhat fewer. Every request gets the bits it gets alone. A slot has its own state and context, `--ctx` is the context of one slot, and the free memory is split between them; a number that does not fit is refused. New prompts are read between decode steps, at most 2,048 tokens (4,096 on cards with more than 28 SMs) at a time and in turn, so a long prompt slows the others but does not stop them (to about 5 to 13 tokens per second each on the cards below). Slots do not share a common start of their prompts with each other. A GGUF file takes slots too.
+
+Decode, tokens per second of all requests together at 128 tokens of context, RTX 3060 / RTX 3050:
+
+| requests at once | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 0.8B | 193 / 127 | 371 / 245 | 677 / 456 | 1,150 / 777 |
+| 2B | 85 / 54 | 166 / 106 | 315 / 205 | 565 / 377 |
+| 2B Q4_K_M | 210 / 142 | 350 / 246 | 528 / 386 | 563 / 424 |
+| 4B | 39 / does not fit | 76 / - | 145 / - | not measured |
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
 
