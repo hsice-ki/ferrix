@@ -1,5 +1,5 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
-use crate::gpu::{Agg, Gpu, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_TILES, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS, UPLOAD_TRIES};
+use crate::gpu::{Agg, Gpu, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_TILES, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS, UPLOAD_TRIES};
 use crate::graph::{DecodeGraph, Kernels};
 use crate::sample::{Sampler, Sampling};
 use crate::weights::{f16_bits, Dtype, Weights};
@@ -142,14 +142,14 @@ pub fn check_weights(weights: usize, free: usize) -> Result<(), String> {
     Err(format!("this model does not fit on this card: its weights need {} MiB, plus {} MiB for working buffers, and {} MiB are free", weights.div_ceil(1 << 20), VRAM_RESERVE >> 20, free >> 20))
 }
 /// Quantized matrices that the kernels read as they are; every other matrix is held as fp16.
-fn keeps_planes(dtype: Dtype, k: usize) -> bool { matches!(dtype, Dtype::Q4K | Dtype::Q5K | Dtype::Q6K) && (k == 2048 || k == 6144) }
+fn keeps_planes(dtype: Dtype, n: usize, k: usize) -> bool { matches!(dtype, Dtype::Q4K | Dtype::Q5K | Dtype::Q6K) && (k == 2048 || k == 6144) && n % 16 == 0 }
 /// A matrix that is kept quantized also needs an fp16 copy for the CUDA-core prefill kernel; the embedding never goes through a prefill GEMM.
 fn needs_half(name: &str, use_tc: bool) -> bool { !use_tc && !name.ends_with("embed_tokens.weight") }
 /// What one tensor of the file takes on the card: matrices as fp16 or as their quantized bytes, vectors and the conv filter as fp32.
 pub fn card_bytes(name: &str, dtype: Dtype, shape: &[usize], use_tc: bool) -> usize {
     let n = shape.iter().product::<usize>();
     match *shape {
-        [_, k] if keeps_planes(dtype, k) => dtype.bytes(n) + if needs_half(name, use_tc) { n * 2 } else { 0 },
+        [rows, k] if keeps_planes(dtype, rows, k) => dtype.bytes(n) + if needs_half(name, use_tc) { n * 2 } else { 0 },
         [_, _] => n * 2,
         _ => n * 4,
     }
@@ -399,8 +399,8 @@ struct Kern {
     gvs: Vec<(usize, CudaFunction)>,
     /// prefill tiles for quantized matrices (Gpu::load_q_tiles), index = position in Q_TILES, then type; None if it does not fit this GPU
     qt: Vec<[Option<CudaFunction>; 3]>,
-    /// decode kernels for quantized matrices, index = position in Q_KERNELS: q_gemv (K = 2048), q_gemv3 (K = 6144), q_swiglu
-    q: Vec<[CudaFunction; 3]>,
+    /// decode kernels for quantized matrices, for K = 2048, K = 6144, and gate and up with SwiGLU: on tensor cores (qt_*), or without (q_*)
+    q: [CudaFunction; 3],
     embed_q: CudaFunction,
     dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction, gemv_f: Vec<CudaFunction>, rmsnorm_f: CudaFunction, split_cols: CudaFunction,
 }
@@ -540,9 +540,6 @@ struct Keep<'a> {
 
 /// Rows of the largest batched kernel: more requests than this decode in groups.
 pub const BATCH_MAX: usize = 8;
-/// The one tile of the batched kernels for quantized matrices: Q_BATCH_WARPS of ferrix.cu, and blocks per SM.
-const Q_BATCH_WARPS: u32 = 8;
-const Q_BATCH_PER_SM: usize = 2;
 
 /// One request's next decode token: `tok` at position `pos` of slot `slot`; with `sampling`, its settings and the position of the drawn token in the answer.
 #[derive(Clone, Copy)]
@@ -565,11 +562,6 @@ struct Batch {
     tabs: Vec<(CudaSlice<u64>, CudaSlice<u64>)>,
     /// batched GEMV by rows - 2: [fp16 out, fp32 out, gate and up with SwiGLU]
     gemv: Vec<[CudaFunction; 3]>,
-    /// the same for quantized matrices: [K = 2048, K = 6144, gate and up with SwiGLU]
-    q: Vec<[CudaFunction; 3]>,
-    /// x of a quantized launch as its kernel reads it (q_xt in ferrix.cu), and the kernel that writes it
-    xt: CudaSlice<f32>,
-    q_xt: CudaFunction,
     rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction, dec_part: CudaFunction, dec_merge: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction,
     last_n: CudaSlice<u16>, logits: CudaSlice<f32>, next: CudaSlice<i32>, part: CudaSlice<f32>,
     /// one graph per number of rows, rows - 2; captured on first use
@@ -754,36 +746,12 @@ impl Core {
 
     /// y[n rows][N] = x[n rows][K] W^T with the batched GEMV: the bits of the decode GEMV on each row. `f32`: y holds fp32 (the logits).
     fn gemv_batch<T: cudarc::driver::DeviceRepr>(&self, name: &'static str, bt: &Batch, n: usize, f32: bool, x: &CudaSlice<u16>, w: &W, y: &CudaSlice<T>) -> R {
-        if w.quantized() { return self.q_batch(name, bt, n, false, x, &[w], &[y]); }
+        if w.quantized() { return self.gemv_q(name, false, x, &[w], &[y], n); }
         if w.k % 256 != 0 { return Err(format!("batched GEMV: {name} has K = {}", w.k).into()); }
         let (ni, ki) = (w.n as i32, w.k as i32);
         let f = &bt.gemv[n - 2][usize::from(f32)];
         // y is only written; the launch builder takes its address
         self.prof.timed(&self.gpu, name, (w.n * w.k * 2) as u64, (2 * n * w.n * w.k) as u64, || launch!(self.gpu, f, (div_ceil(w.n, 4), 1), 128, 0; x, &w.buf, y, &ni, &ki))
-    }
-
-    /// `gemv_q` for `n` rows: the bits of the one-request launch on each row. ys[i] holds [n rows][N of matrix i].
-    #[allow(clippy::too_many_arguments)]
-    fn q_batch<T: cudarc::driver::DeviceRepr>(&self, name: &'static str, bt: &Batch, n: usize, swiglu: bool, x: &CudaSlice<u16>, ws: &[&W], ys: &[&CudaSlice<T>]) -> R {
-        let f = &bt.q[n - 2][if swiglu { 2 } else { usize::from(ws[0].k == 6144) }];
-        let d = q_dims::<T>(ws, swiglu, self.gpu.info.sms as usize * Q_BATCH_PER_SM);
-        let (rows, bytes): (usize, usize) = (ws.iter().map(|w| w.n).sum(), ws.iter().map(|w| w.bytes()).sum());
-        let cfg = cudarc::driver::LaunchConfig { grid_dim: (d.end[2] as u32, 1, 1), block_dim: (32 * Q_BATCH_WARPS, 1, 1), shared_mem_bytes: 0 };
-        let units = n * ws[0].k / 2048;
-        // xt is only written; the launch builder takes its address
-        self.prof.timed(&self.gpu, "q.xt", (n * ws[0].k * 6) as u64, 0, || launch!(self.gpu, bt.q_xt, (units, 1), 32, 0; x, &bt.xt))?;
-        self.prof.timed(&self.gpu, name, bytes as u64, (2 * n * rows * ws[0].k) as u64, || {
-            let null = 0u64;
-            let mut lb = self.gpu.stream.launch_builder(f);
-            lb.arg(x);
-            for i in 0..3 { match ws.get(i) { Some(w) => lb.arg(&w.buf), None => lb.arg(&null) }; }
-            // the outputs are only written; the launch builder takes their addresses
-            for i in 0..3 { match ys.get(i) { Some(&y) => lb.arg(y), None => lb.arg(&null) }; }
-            lb.arg(&d);
-            lb.arg(&bt.xt);
-            unsafe { lb.launch(cfg)?; }
-            Ok(())
-        })
     }
 
     /// `layer` for one token of each of `n` requests (rows). `li`: the layer's index, for the slots' state addresses.
@@ -795,7 +763,7 @@ impl Core {
                 let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
                 // the launches of the one-request path: three quantized matrices that read the same x go in one
                 if qkv.quantized() {
-                    c.q_batch("lin.in", bt, n, false, &b.xn, &[qkv, z, ab], &[&b.qkv, &b.z, &b.ab])?;
+                    c.gemv_q("lin.in", false, &b.xn, &[qkv, z, ab], &[&b.qkv, &b.z, &b.ab], n)?;
                 } else {
                     c.gemv_batch("lin.in_qkv", bt, n, false, &b.xn, qkv, &b.qkv)?;
                     c.gemv_batch("lin.in_z", bt, n, false, &b.xn, z, &b.z)?;
@@ -815,7 +783,7 @@ impl Core {
             Mixer::Attn { q, k, v, o, q_norm, k_norm } => {
                 let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
                 if q.quantized() {
-                    c.q_batch("attn.qkv_proj", bt, n, false, &b.xn, &[q, k, v], &[&b.qg, &b.kp, &b.vp])?;
+                    c.gemv_q("attn.qkv_proj", false, &b.xn, &[q, k, v], &[&b.qg, &b.kp, &b.vp], n)?;
                 } else {
                     c.gemv_batch("attn.q_proj", bt, n, false, &b.xn, q, &b.qg)?;
                     c.gemv_batch("attn.k_proj", bt, n, false, &b.xn, k, &b.kp)?;
@@ -841,7 +809,7 @@ impl Core {
         }
         c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, n, hd)?;
         if l.gate.swiglu_q4(&l.up) {
-            c.q_batch("mlp.gate_up_swiglu", bt, n, true, &b.xn, &[&l.gate, &l.up], &[&b.ma])?;
+            c.gemv_q("mlp.gate_up_swiglu", true, &b.xn, &[&l.gate, &l.up], &[&b.ma], n)?;
         } else if l.gate.quantized() || l.up.quantized() {
             c.gemv_batch("mlp.gate", bt, n, false, &b.xn, &l.gate, &b.mg)?;
             c.gemv_batch("mlp.up", bt, n, false, &b.xn, &l.up, &b.mu)?;
@@ -867,7 +835,7 @@ impl Core {
         let c = self;
         // fp32 logits (not rounded): the tied embedding read once, one warp per vocab row.
         let (nv, kv) = (c.cfg.vocab as i32, c.embed.k as i32);
-        if c.embed.quantized() { c.gemv_q("lm_head", false, &b.last_n, &[&c.embed], &mut [&mut b.logits])?; }
+        if c.embed.quantized() { c.gemv_q("lm_head", false, &b.last_n, &[&c.embed], &[&b.logits], 1)?; }
         else { c.prof.timed(&c.gpu, "lm_head", (c.embed.n * c.embed.k * 2) as u64, (2 * c.embed.n * c.embed.k) as u64, || {
             // same autotuned variant as the GEMV would use for this shape, fp32 output (index 0 = reference kernel)
             let vi = c.gemv_pick.get(&(c.embed.n, c.embed.k)).copied().unwrap_or(0);
@@ -936,7 +904,7 @@ impl Engine {
             let ty = dtype.ggml();
             // shortcut: the quantized kernels cover these three types at K = 2048 and 6144 (the 2B), everything else becomes fp16; extend q_gemv for models of
             // another width
-            let planes = keeps_planes(dtype, k);
+            let planes = keeps_planes(dtype, n, k);
             let half = if planes && !needs_half(name, use_tc) { None } else {
                 let mut half = s.alloc_zeros::<u8>(n * k * 2)?;
                 launch!(gpu, unpack, (blocks, 1), 256, 0; &raw, &mut half, &len, &ty)?;
@@ -1022,7 +990,7 @@ impl Engine {
         let k = Kern {
             embed: g.func("embed_f32")?, embed_q: g.func("embed_q")?,
             qt: g.load_q_tiles()?,
-            q: Q_KERNELS.iter().map(|v| Ok([g.func(&format!("q_gemv_{}", v.0))?, g.func(&format!("q_gemv3_{}", v.0))?, g.func(&format!("q_swiglu_{}", v.0))?])).collect::<R<Vec<_>>>()?,
+            q: if use_tc { [g.func("qt_gemv")?, g.func("qt_gemv3")?, g.func("qt_swiglu")?] } else { [g.func("q_gemv")?, g.func("q_gemv3")?, g.func("q_swiglu")?] },
             rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
@@ -1079,9 +1047,6 @@ impl Engine {
             Some(Batch {
                 tabs: Vec::new(),
                 gemv: (2..=rows).map(|b| -> R<_> { Ok([gpu.func(&format!("gvb{b}"))?, gpu.func(&format!("gvb{b}_f"))?, gpu.func(&format!("gvbs{b}"))?]) }).collect::<R<Vec<_>>>()?,
-                q: (2..=rows).map(|b| -> R<_> { Ok([gpu.func(&format!("qvb{b}"))?, gpu.func(&format!("qvb3_{b}"))?, gpu.func(&format!("qvbs{b}"))?]) }).collect::<R<Vec<_>>>()?,
-                // up to 3 units of 2048 columns a row, 17 float4 per unit and lane
-                xt: s.alloc_zeros::<f32>(rows * 3 * 17 * 32 * 4)?, q_xt: gpu.func("q_xt")?,
                 rope: gpu.func("rope_s")?, kv_store: gpu.func("kv_store_s")?, attn: gpu.func("attn_s")?, dec_part: gpu.func("attn_dec_part_s")?,
                 dec_merge: gpu.func("attn_dec_merge_s")?, conv_step: gpu.func("conv_step_s")?, deltanet: gpu.func("deltanet_s")?,
                 last_n: z(rows * hd)?, logits: s.alloc_zeros::<f32>(rows * cfg.vocab)?, next: s.alloc_zeros::<i32>(rows)?,
@@ -2014,13 +1979,8 @@ impl Engine {
         }
         c.rmsnorm_f("norm.final", &b.h.slice(0..n * hd), &mut bt.last_n, &c.final_norm, n, hd)?;
         c.gemv_batch("lm_head", bt, n, true, &bt.last_n, &c.embed, &bt.logits)?;
-        let nv = c.cfg.vocab;
-        for r in 0..n {
-            let (x, nvi) = (bt.logits.slice(r * nv..(r + 1) * nv), nv as i32);
-            let mut y = bt.next.slice_mut(r..r + 1);
-            c.prof.timed(&c.gpu, "argmax", (nv * 4) as u64, 0, || launch!(c.gpu, c.k.argmax, (1, 1), 1024, 0; &x, &nvi, &mut y))?;
-        }
-        Ok(())
+        let nv = c.cfg.vocab as i32;
+        c.prof.timed(&c.gpu, "argmax", (n * c.cfg.vocab * 4) as u64, 0, || launch!(c.gpu, c.k.argmax, (n, 1), 1024, 0; &bt.logits, &nv, &mut bt.next))
     }
 
     /// The launches of `forward`, with the token ids already on the GPU and `toks.len()` already range-checked.
@@ -2128,7 +2088,7 @@ impl Core {
     /// Decode (t = 1): gate GEMV, up GEMV and SwiGLU in one launch. Returns false when no kernel covers this K.
     fn gate_up_gemv(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
         if t != 1 || gate.n != up.n || gate.k != up.k || gate.k % 256 != 0 { return Ok(false); }
-        if gate.swiglu_q4(up) { return self.gemv_q("mlp.gate_up_swiglu", true, x, &[gate, up], &mut [y]).map(|_| true); }
+        if gate.swiglu_q4(up) { return self.gemv_q("mlp.gate_up_swiglu", true, x, &[gate, up], &[&*y], 1).map(|_| true); }
         if gate.quantized() || up.quantized() { return Ok(false); }
         let Some((_, f)) = self.k.gvs.iter().find(|(kc, _)| *kc * 256 == gate.k) else { return Ok(false) };
         let n = gate.n as i32;
@@ -2139,7 +2099,7 @@ impl Core {
 
     /// Three matrices that read the same x, the first of them quantized, in one launch.
     fn same_x_q(&self, name: &'static str, x: &CudaSlice<u16>, ws: [&W; 3], mut ys: [&mut CudaSlice<u16>; 3], t: usize) -> R {
-        if t == 1 { self.gemv_q(name, false, x, &ws, &mut ys) } else { self.gemm_q(name, x, &ws, &mut ys, t) }
+        if t == 1 { self.gemv_q(name, false, x, &ws, &ys.each_ref().map(|y| &**y), 1) } else { self.gemm_q(name, x, &ws, &mut ys, t) }
     }
 
     /// Prefill of `t` rows: Y = X W^T for a quantized matrix or for each of three, or gate and up with SwiGLU for two.
@@ -2240,30 +2200,36 @@ impl Core {
         Ok(pick)
     }
 
-    /// Decode: y_i = W_i x for up to three matrices, one of them quantized at least, in one launch. y is fp16, or fp32 where T has 4 bytes. With
-    /// `swiglu`, W is gate and up and there is one y, their SwiGLU in fp16.
-    fn gemv_q<T>(&self, name: &'static str, swiglu: bool, x: &CudaSlice<u16>, ws: &[&W], ys: &mut [&mut CudaSlice<T>]) -> R {
+    /// Decode for `n` requests: y_i[n][N_i] = x[n][K] W_i^T for up to three matrices, one of them quantized at least, in one launch. y is fp16, or fp32 where T
+    /// has 4 bytes. With `swiglu`, W is gate and up and there is one y, their SwiGLU in fp16. A row gets the same bits for every `n`.
+    fn gemv_q<T>(&self, name: &'static str, swiglu: bool, x: &CudaSlice<u16>, ws: &[&W], ys: &[&CudaSlice<T>], n: usize) -> R {
         let vi = self.q_pick.get(&q_label(ws, swiglu)).copied().unwrap_or(0);
-        let (n, bytes): (usize, usize) = (ws.iter().map(|w| w.n).sum(), ws.iter().map(|w| w.bytes()).sum());
-        self.prof.timed(&self.gpu, name, bytes as u64, (2 * n * ws[0].k) as u64, || self.launch_q(vi, swiglu, x, ws, ys))
+        let (rows, bytes): (usize, usize) = (ws.iter().map(|w| w.n).sum(), ws.iter().map(|w| w.bytes()).sum());
+        // shortcut: without tensor cores each request reads the weights for itself; add a batched q_gemv if such a card has to serve several from a GGUF file
+        for (row, n) in if self.use_tc { vec![(0, n)] } else { (0..n).map(|r| (r, 1)).collect() } {
+            self.prof.timed(&self.gpu, name, bytes as u64, (2 * n * rows * ws[0].k) as u64, || self.launch_q(vi, swiglu, x, ws, ys, row, n))?;
+        }
+        Ok(())
     }
 
-    /// The launch of `gemv_q` with entry `vi` of Q_VARIANTS.
-    fn launch_q<T>(&self, vi: usize, swiglu: bool, x: &CudaSlice<u16>, ws: &[&W], ys: &mut [&mut CudaSlice<T>]) -> R {
+    /// The launch of `gemv_q` for rows `row`..`row + n`, with entry `vi` of Q_VARIANTS.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_q<T>(&self, vi: usize, swiglu: bool, x: &CudaSlice<u16>, ws: &[&W], ys: &[&CudaSlice<T>], row: usize, n: usize) -> R {
         use cudarc::driver::PushKernelArg;
-        let (_, ki, per_sm) = Q_VARIANTS[vi];
-        let (units, warps) = (ws[0].k / 2048, Q_KERNELS[ki].1);
-        let d = q_dims::<T>(ws, swiglu, self.gpu.info.sms as usize * per_sm);
-        // K = 6144: a warp per 2048 columns, whose sums meet in shared memory
-        let (f, warps, smem) = if swiglu { (&self.k.q[ki][2], warps, 0) } else if units == 3 { (&self.k.q[ki][1], warps * 3 / 2, (ws[0].n / d.end[0] as usize + 1) * units * 4) } else { (&self.k.q[ki][0], warps, 0) };
-        let cfg = cudarc::driver::LaunchConfig { grid_dim: (d.end[2] as u32, 1, 1), block_dim: (32 * warps as u32, 1, 1), shared_mem_bytes: smem as u32 };
-        let null = 0u64;
-        let mut lb = self.gpu.stream.launch_builder(f);
-        lb.arg(x);
+        let (s, wide) = (&self.gpu.stream, ws[0].k == 6144);
+        let d = q_dims::<T>(ws, swiglu, self.gpu.info.sms as usize * Q_VARIANTS[vi].1);
+        // without tensor cores a K of 6144 takes a warp per 2048 columns, whose sums meet in shared memory
+        let (threads, smem) = match (self.use_tc, wide) { (true, false) => (128, 0), (true, true) | (false, false) => (256, 0), (false, true) => (384, (ws[0].n / d.end[0] as usize + 1) * 12) };
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (d.end[2] as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: smem as u32 };
+        let (null, rows) = (0u64, n as i32);
+        let from = x.device_ptr(s).0 + (row * ws[0].k * 2) as u64;
+        let to: Vec<u64> = ys.iter().zip(ws).map(|(y, w)| y.device_ptr(s).0 + (row * w.n * std::mem::size_of::<T>()) as u64).collect();
+        let mut lb = s.launch_builder(&self.k.q[if swiglu { 2 } else { usize::from(wide) }]);
+        lb.arg(&from);
         for i in 0..3 { match ws.get(i) { Some(w) => lb.arg(&w.buf), None => lb.arg(&null) }; }
-        let mut ys = ys.iter_mut();
-        for _ in 0..3 { match ys.next() { Some(y) => lb.arg(&mut **y), None => lb.arg(&null) }; }
+        for i in 0..3 { lb.arg(to.get(i).unwrap_or(&null)); }
         lb.arg(&d);
+        if self.use_tc { lb.arg(&rows); }
         unsafe { lb.launch(cfg)?; }
         Ok(())
     }
@@ -2296,11 +2262,11 @@ impl Core {
         let Some(maxn) = launches.iter().flat_map(|l| &l.2[0]).map(|w| w.n).max() else { return Ok(pick) };
         let mut seed = 0xD1B54A32D192ED03u64;
         let x = s.clone_htod(&noise_f16(&mut seed, launches.iter().map(|l| l.2[0][0].k).max().unwrap()))?;
-        let (mut y0, mut y1, mut y2) = (s.alloc_zeros::<u32>(maxn)?, s.alloc_zeros::<u32>(maxn)?, s.alloc_zeros::<u32>(maxn)?);
+        let y = [s.alloc_zeros::<u32>(maxn)?, s.alloc_zeros::<u32>(maxn)?, s.alloc_zeros::<u32>(maxn)?];
         let mut differ = 0;
         for (label, swiglu, insts) in launches {
             let rot = &insts[..insts.len().min(8)];
-            let mut run = |vi: usize, ws: &[&W]| self.launch_q(vi, swiglu, &x, ws, &mut [&mut y0, &mut y1, &mut y2][..if swiglu { 1 } else { ws.len() }]);
+            let run = |vi: usize, ws: &[&W]| self.launch_q(vi, swiglu, &x, ws, &y.each_ref()[..if swiglu { 1 } else { ws.len() }], 0, 1);
             let mut us = vec![f64::MAX; Q_VARIANTS.len()];
             for vi in 0..Q_VARIANTS.len() { run(vi, &rot[0])?; } // warm-up
             for _ in 0..4 {
@@ -2314,8 +2280,8 @@ impl Core {
             }
             let mut outs = Vec::new();
             for vi in 0..Q_VARIANTS.len() {
-                self.launch_q(vi, swiglu, &x, &rot[0], &mut [&mut y0, &mut y1, &mut y2][..if swiglu { 1 } else { rot[0].len() }])?;
-                outs.push([s.clone_dtoh(&y0)?, s.clone_dtoh(&y1)?, s.clone_dtoh(&y2)?]);
+                run(vi, &rot[0])?;
+                outs.push([s.clone_dtoh(&y[0])?, s.clone_dtoh(&y[1])?, s.clone_dtoh(&y[2])?]);
             }
             let same: Vec<bool> = outs.iter().map(|o| *o == outs[0]).collect();
             differ += same.iter().filter(|s| !**s).count();
@@ -2330,7 +2296,7 @@ impl Core {
     }
 
     fn gemm(&self, name: &'static str, x: &CudaSlice<u16>, w: &W, y: &mut CudaSlice<u16>, t: usize) -> R {
-        if t == 1 && w.quantized() { return self.gemv_q(name, false, x, &[w], &mut [y]); }
+        if t == 1 && w.quantized() { return self.gemv_q(name, false, x, &[w], &[&*y], 1); }
         if self.use_tc && w.quantized() { return self.gemm_q(name, x, &[w], &mut [y], t); }
         let (m, n, k) = (t as i32, w.n as i32, w.k as i32);
         let bytes = (w.n * w.k * 2 + t * w.k * 2 + t * w.n * 2) as u64;

@@ -2,7 +2,7 @@
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::batch::{parse, Input, Request};
 use crate::chat::{message, Conversation, Model, Part, Template};
-use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
+use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
 use crate::model::{card_bytes, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
@@ -103,9 +103,8 @@ fn gemv_names_match_fields() {
 }
 
 #[test]
-fn quantized_decode_table_matches_the_kernels() {
-    for (name, warps) in Q_KERNELS { assert!(CU.contains(&format!("\nQ_VARIANT({name}, {warps}, ")), "{name}"); }
-    for (name, k, per_sm) in Q_VARIANTS { assert_eq!(*name, format!("q_{}_x{per_sm}", Q_KERNELS[*k].0)); }
+fn quantized_tables_match_the_kernels() {
+    for (name, per_sm) in Q_VARIANTS { assert_eq!(name, format!("qt_x{per_sm}")); }
     for v in Q_TILES {
         assert!(CU.contains(&format!("\nQ_{}({}, {}, {}, {}, {}, {}, {}, ", ["TILE", "DUAL_TILE", "TRIPLE_TILE"][v.mats - 1], v.name, v.bm, v.bn, v.bk, v.st, v.wm, v.wn)), "{}", v.name);
         assert!(v.smem() <= SMEM_SM86 && v.threads() <= 1024 && v.bm % (16 * v.wm) == 0 && v.bn % (16 * v.wn) == 0, "{}", v.name);
@@ -784,8 +783,8 @@ fn gpu_quantized_tiles_match_the_fp16_ones() {
     }
 }
 
-/// GPU: the planes that decode reads hold the values of the file, every q_gemv and q_swiglu kernel gives the same bits for any number of blocks, and
-/// the products are those of a sum in fp64.
+/// GPU: the planes that decode reads hold the values of the file, and the q_* and qt_* kernels give the products of a sum in fp64. Each kernel gives the
+/// same bits for any number of blocks, and on tensor cores for any number of requests.
 #[test]
 #[ignore = "needs a CUDA card"]
 fn gpu_quantized_gemv_matches_fp64() {
@@ -808,41 +807,52 @@ fn gpu_quantized_gemv_matches_fp64() {
         let (w, h) = (s.clone_dtoh(&w)?, s.clone_dtoh(&half)?);
         assert!(w.iter().zip(&h).all(|(w, &h)| f16_bits(*w) == h), "{dtype:?} {n}x{k}: planes and file differ");
 
-        let x: Vec<u16> = (0..k).map(|_| f16_bits(rnd() as i32 as f32 / i32::MAX as f32)).collect();
-        // y = W x and the sum of |w x|, which bounds the rounding error
+        const B: usize = 8;
+        let x: Vec<u16> = (0..B * k).map(|_| f16_bits(rnd() as i32 as f32 / i32::MAX as f32)).collect();
+        // y = x W^T and the sum of |w x|, which bounds the rounding error
         let sums = |w: &dyn Fn(usize) -> f64| -> Vec<(f64, f64)> {
-            (0..n).map(|r| (0..k).map(|j| w(r * k + j) * f16_value(x[j])).fold((0.0, 0.0), |a, p| (a.0 + p, a.1 + p.abs()))).collect()
+            (0..B * n).map(|i| (0..k).map(|j| w(i % n * k + j) * f16_value(x[i / n * k + j])).fold((0.0, 0.0), |a, p| (a.0 + p, a.1 + p.abs()))).collect()
         };
         let (want, want_half) = (sums(&|i| w[i] as f64), sums(&|i| f16_value(h[i])));
         let dx = s.clone_htod(&x)?;
-        let mut first: Option<Vec<Vec<u32>>> = None;
-        for (name, warps) in Q_KERNELS {
-            for blocks in [1i32, 3, 40] {
+        for tc in [false, true] {
+            if tc && (!gpu.tc_capable() || n % 16 != 0) { continue; }
+            let mut first: Option<Vec<Vec<u32>>> = None; // of all rows
+            for (rows, blocks) in if tc { vec![(8usize, 1i32), (8, 3), (8, 40), (5, 3), (1, 3), (1, 40)] } else { vec![(1, 1), (1, 3), (1, 40)] } {
                 // the matrix twice and its fp16 copy, as in_qkv, in_z and in_ab share a launch
-                let mut y = [s.alloc_zeros::<f32>(n)?, s.alloc_zeros::<f32>(n)?, s.alloc_zeros::<f32>(n)?];
+                let mut y = [s.alloc_zeros::<f32>(rows * n)?, s.alloc_zeros::<f32>(rows * n)?, s.alloc_zeros::<f32>(rows * n)?];
                 let d = QDims { ty: [ty, ty, 1], n: [ni; 3], end: [blocks, blocks + 1, blocks * 2 + 1], f32: 1 };
-                let (g, threads, smem) = if k == 2048 { (f(&format!("q_gemv_{name}")), 32 * warps, 0) } else { (f(&format!("q_gemv3_{name}")), 48 * warps, n * 12) };
+                let (mut act, zero, ri) = (s.alloc_zeros::<u16>(rows * n)?, 0u64, rows as i32);
+                let swiglu = dtype == Dtype::Q4K && k == 2048;
                 let [y0, y1, y2] = &mut y;
-                launch!(gpu, g, (blocks * 2 + 1, 1), threads, smem; &dx, &planes, &planes, &half, y0, y1, y2, &d)?;
+                if tc {
+                    let (g, threads) = if k == 2048 { (f("qt_gemv"), 128) } else { (f("qt_gemv3"), 256) };
+                    launch!(gpu, g, (blocks * 2 + 1, 1), threads, 0; &dx, &planes, &planes, &half, y0, y1, y2, &d, &ri)?;
+                    if swiglu { let g = f("qt_swiglu"); launch!(gpu, g, (blocks, 1), 128, 0; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d, &ri)?; }
+                } else {
+                    let (g, threads, smem) = if k == 2048 { (f("q_gemv"), 256, 0) } else { (f("q_gemv3"), 384, n * 12) };
+                    launch!(gpu, g, (blocks * 2 + 1, 1), threads, smem; &dx, &planes, &planes, &half, y0, y1, y2, &d)?;
+                    if swiglu { let g = f("q_swiglu"); launch!(gpu, g, (blocks, 1), 256, 0; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d)?; }
+                }
+                let what = format!("{dtype:?} {n}x{k} tensor cores {tc}, {rows} requests, {blocks} blocks");
                 let y = y.iter().map(|y| Ok(s.clone_dtoh(y)?)).collect::<crate::gpu::R<Vec<Vec<f32>>>>()?;
                 for (y, want) in [(&y[0], &want), (&y[1], &want), (&y[2], &want_half)] {
-                    for (r, (y, w)) in y.iter().zip(want).enumerate() { assert!((*y as f64 - w.0).abs() <= 1e-6 * w.1, "{dtype:?} {n}x{k} {name} row {r}: {y} for {}", w.0); }
+                    for (r, (y, w)) in y.iter().zip(want).enumerate() { assert!((*y as f64 - w.0).abs() <= 1e-6 * w.1, "{what}, value {r}: {y} for {}", w.0); }
                 }
                 let bits: Vec<Vec<u32>> = y.iter().map(|y| y.iter().map(|v| v.to_bits()).collect()).collect();
-                assert!(*first.get_or_insert_with(|| bits.clone()) == bits, "{dtype:?} {n}x{k}: {name} with {blocks} blocks gives other bits");
-                if dtype != Dtype::Q4K || k != 2048 { continue; }
-                let (g, mut act, zero) = (f(&format!("q_swiglu_{name}")), s.alloc_zeros::<u16>(n)?, 0u64);
-                launch!(gpu, g, (blocks, 1), 32 * warps, 0; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d)?;
+                let first = first.get_or_insert_with(|| bits.clone());
+                assert!(first.iter().zip(&bits).all(|(a, b)| a[..b.len()] == b[..]), "{what}: other bits");
+                if !swiglu { continue; }
                 for (r, (&a, y)) in s.clone_dtoh(&act)?.iter().zip(&y[0]).enumerate() {
                     let v = f16_value(f16_bits(*y)) as f32;
-                    assert_eq!(a, f16_bits(v / (1.0 + (-v).exp()) * v), "{name} swiglu row {r}");
+                    assert_eq!(a, f16_bits(v / (1.0 + (-v).exp()) * v), "{what}: swiglu value {r}");
                 }
             }
         }
         Ok(())
     };
     for dtype in [Dtype::Q4K, Dtype::Q5K, Dtype::Q6K] {
-        for (n, k) in [(37, 2048), (21, 6144)] { run(n, k, dtype, &mut rnd).unwrap(); }
+        for (n, k) in [(37, 2048), (21, 6144), (112, 2048), (64, 6144)] { run(n, k, dtype, &mut rnd).unwrap(); }
     }
 }
 
