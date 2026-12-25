@@ -18,9 +18,8 @@ tok = AutoTokenizer.from_pretrained(model_dir)
 ids = json.load(open(sys.argv[4])) if src == "--ids-file" else tok(src, add_special_tokens=False)["input_ids"]
 os.makedirs(out_dir, exist_ok=True)
 json.dump(ids, open(f"{out_dir}/ids.json", "w"))
-# FERRIX_REF_FP32_DEVICE=cpu and FERRIX_REF_BF16_DEVICE=cpu run a reference on the CPU: on a 12 GB card Qwen3.5 4B does not fit in fp32, nor in bf16 at
-# 8,192 tokens.
-DEV = {n: os.environ.get(f"FERRIX_REF_{n.upper()}_DEVICE", "cuda") for n in ("fp32", "bf16")}
+# FERRIX_REF_FP32_DEVICE=cpu runs the fp32 reference on the CPU (Qwen3.5 4B does not fit fp32 on a 12 GB card); bf16 is always on the GPU.
+DEV = {"fp32": os.environ.get("FERRIX_REF_FP32_DEVICE", "cuda"), "bf16": "cuda"}
 
 for name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
     dev = DEV[name]
@@ -32,12 +31,14 @@ for name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
         for i, h in enumerate(o.hidden_states):
             h[0].float().cpu().numpy().astype("<f4").tofile(f"{d}/hidden_{i}.bin")
         o.logits[0, -1].float().cpu().numpy().astype("<f4").tofile(f"{d}/logits_last.bin")
+        layers = len(o.hidden_states)
+        del o, h  # 1.4 GB on the card for the 4B at 8,192 tokens, which generate needs
         g = m.generate(x, max_new_tokens=32, do_sample=False)[0, len(ids):].tolist()
     json.dump(g, open(f"{d}/greedy.json", "w"))
     if name == "fp32": forced = ids + g[:31]
     with torch.no_grad():
         f = m(torch.tensor([forced], device=dev), logits_to_keep=len(forced) - len(ids) + 1).logits[0]
         f.float().cpu().numpy().astype("<f4").tofile(f"{d}/logits_forced.bin")
-    print(name, "layers+1 hidden states:", len(o.hidden_states), "greedy:", tok.decode(g)[:80].replace("\n", " "))
+    print(name, "layers+1 hidden states:", layers, "greedy:", tok.decode(g)[:80].replace("\n", " "))
     del m
     if dev == "cuda": torch.cuda.empty_cache()
