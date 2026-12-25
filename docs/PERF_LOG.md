@@ -812,3 +812,18 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 **Context.** The 4B's largest context on a 12 GB card falls from 103,006 to 95,838 tokens: the saved states and the new buffers come out of it. The 0.8B and the 2B keep theirs.
 
 **Not run.** `verify-long-4b` at 8,192 tokens: the Hugging Face reference runs out of GPU memory there, as it did on earlier commits (at 4,096 tokens: greedy 32 of 32, logit error 0.0010). The 4B on the RTX 3050 (its weights do not fit).
+
+## 2026-12-25 the Q4_K_M file with --slots
+
+**Change.** `--slots` above 1 runs on the 2B's Q4_K_M file: batched kernels for `q_gemv` (K = 2,048), `q_gemv3` (K = 6,144), `q_swiglu` and the three-matrix launches. A weight is loaded and unpacked once for all rows. The first try read x as it lies for every group of 16 weights and was slower than separate launches (0.55 to 0.95 of them at 4 rows): each lane of a warp read another cache line. A small launch (`q_xt`) now writes x as fp32 in the order the warps read it. `chat` and tool calls take the file's own chat template.
+
+**Kernel probe** (RTX 3050, random Q4_K weights, 0 differing output values in every run). Speed of 4 rows against 4 single launches with the chosen tile (8 warps, 2 rows of W a warp, 2 blocks per SM): `o_proj` 2.2x, gate and up 2.2x, `down` 2.7x, `lm_head` 3.3x.
+
+**Decode** (RTX 3050, `batch-test`, total tok/s of the 2B Q4_K_M by requests, commit cbccc48):
+
+| tokens of context | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 128 | 142.2 | 246.1 | 385.9 | 423.9 |
+| 1,024 | 141.4 | 244.2 | 378.7 | 411.7 |
+
+**Same output.** `batch-test` at 2, 4, 8 and 9 slots: 0 differing fp32 logit words against each request alone.
