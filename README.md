@@ -73,9 +73,11 @@ The context is the model's full length (262,144 tokens) when it fits in the card
 
 `cargo run --release -- serve /path/to/Qwen3.5-0.8B` answers the OpenAI API (`/v1/models`, `/v1/completions`, `/v1/chat/completions`) on `http://127.0.0.1:8000`; `--port N` picks another port. A request whose `Host` or `Origin` is not this machine (`127.0.0.1`, `localhost`, `[::1]`) is refused with 403, so a web page cannot reach the server; a proxy in front must send such a `Host`.
 
+`serve` and `batch` take `--slots N` (default 1) to run N requests at once: each decode step reads the weights once for all of them (more than 8 run in groups of 8), so the total tokens per second rise while each request gets somewhat fewer. Every request gets the bits it gets alone. A slot has its own state and context, `--ctx` is the context of one slot, and the free memory is split between them; a number that does not fit is refused. Prompts are read one at a time, between decode steps. Quantized GGUF weights run with one slot only.
+
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
 
-Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `sample-test`, `kernel-info`, `cache-test <model>`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
+Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `sample-test`, `kernel-info`, `cache-test <model>`, `batch-test <model>`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
 ## Which GPUs work
 
