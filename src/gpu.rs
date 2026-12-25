@@ -156,6 +156,55 @@ pub const GEMV_VARIANTS: &[(&str, usize, usize, usize)] = &[
     ("gv_w8_r1_k10", 8, 1, 10), ("gv_w4_r1_k10", 4, 1, 10), ("gv_w8_r1_k16", 8, 1, 16), ("gv_w4_r1_k16", 4, 1, 16),
 ];
 
+/// Prefill tile for the quantized matrices of a GGUF file (kernels `<name>_q4`, `_q5` and `_q6` in ferrix.cu, for sm_80+): block tile bm x bn x bk with
+/// `st` stages of x and two of the unpacked weights. `mats` is 1, 2 for gate and up with SwiGLU (Q4_K only), or 3 for up to three matrices of any type
+/// that read the same x (one kernel, without the suffix).
+pub struct QTile { pub name: &'static str, pub mats: usize, pub bm: usize, pub bn: usize, pub bk: usize, pub st: usize, pub wm: usize, pub wn: usize }
+impl QTile {
+    pub fn threads(&self) -> usize { 32 * self.wm * self.wn }
+    pub fn smem(&self) -> usize { (self.st * self.bm + if self.mats == 2 { 4 } else { 2 } * self.bn) * (self.bk + 8) * 2 }
+}
+/// The first entry of each `mats` is the reference that the others must match bit for bit.
+pub const Q_TILES: &[QTile] = &[
+    QTile { name: "tq_64x128x64_s2w8", mats: 1, bm: 64, bn: 128, bk: 64, st: 2, wm: 2, wn: 4 },
+    QTile { name: "tq_64x96x64_s2w12", mats: 1, bm: 64, bn: 96, bk: 64, st: 2, wm: 4, wn: 3 },
+    QTile { name: "tq_64x64x64_s2w4", mats: 1, bm: 64, bn: 64, bk: 64, st: 2, wm: 2, wn: 2 },
+    QTile { name: "tq_64x128x32_s2w8", mats: 1, bm: 64, bn: 128, bk: 32, st: 2, wm: 2, wn: 4 },
+    QTile { name: "tq_64x64x32_s3w4", mats: 1, bm: 64, bn: 64, bk: 32, st: 3, wm: 2, wn: 2 },
+    QTile { name: "tq_128x64x32_s2w4", mats: 1, bm: 128, bn: 64, bk: 32, st: 2, wm: 2, wn: 2 },
+    QTile { name: "tq_128x128x64_s2w8", mats: 1, bm: 128, bn: 128, bk: 64, st: 2, wm: 2, wn: 4 },
+    QTile { name: "tq_128x128x32_s2w8", mats: 1, bm: 128, bn: 128, bk: 32, st: 2, wm: 2, wn: 4 },
+    QTile { name: "tq_192x128x64_s2w8", mats: 1, bm: 192, bn: 128, bk: 64, st: 2, wm: 4, wn: 2 },
+    QTile { name: "tq_192x128x32_s2w8", mats: 1, bm: 192, bn: 128, bk: 32, st: 2, wm: 4, wn: 2 },
+    QTile { name: "tq_256x128x32_s3w8", mats: 1, bm: 256, bn: 128, bk: 32, st: 3, wm: 4, wn: 2 },
+    QTile { name: "dq_64x64x32_s2w4", mats: 2, bm: 64, bn: 64, bk: 32, st: 2, wm: 2, wn: 2 },
+    QTile { name: "dq_64x48x32_s2w6", mats: 2, bm: 64, bn: 48, bk: 32, st: 2, wm: 2, wn: 3 },
+    QTile { name: "dq_64x64x64_s2w8", mats: 2, bm: 64, bn: 64, bk: 64, st: 2, wm: 2, wn: 4 },
+    QTile { name: "dq_128x64x32_s2w8", mats: 2, bm: 128, bn: 64, bk: 32, st: 2, wm: 2, wn: 4 },
+    QTile { name: "dq_128x96x64_s2w12", mats: 2, bm: 128, bn: 96, bk: 64, st: 2, wm: 4, wn: 3 },
+    QTile { name: "dq_192x64x64_s2w8", mats: 2, bm: 192, bn: 64, bk: 64, st: 2, wm: 4, wn: 2 },
+    QTile { name: "dq_192x64x32_s2w8", mats: 2, bm: 192, bn: 64, bk: 32, st: 2, wm: 4, wn: 2 },
+    QTile { name: "iq_64x128x64_s2w8", mats: 3, bm: 64, bn: 128, bk: 64, st: 2, wm: 2, wn: 4 },
+    QTile { name: "iq_64x64x64_s2w4", mats: 3, bm: 64, bn: 64, bk: 64, st: 2, wm: 2, wn: 2 },
+    QTile { name: "iq_128x64x32_s2w4", mats: 3, bm: 128, bn: 64, bk: 32, st: 2, wm: 2, wn: 2 },
+    QTile { name: "iq_128x128x64_s2w8", mats: 3, bm: 128, bn: 128, bk: 64, st: 2, wm: 2, wn: 4 },
+    QTile { name: "iq_128x128x32_s2w8", mats: 3, bm: 128, bn: 128, bk: 32, st: 2, wm: 2, wn: 4 },
+    QTile { name: "iq_192x128x64_s2w8", mats: 3, bm: 192, bn: 128, bk: 64, st: 2, wm: 4, wn: 2 },
+    QTile { name: "iq_192x128x32_s2w8", mats: 3, bm: 192, bn: 128, bk: 32, st: 2, wm: 4, wn: 2 },
+];
+
+/// Decode kernels for the quantized matrices of a GGUF file (`q_gemv_*`, `q_gemv3_*` and `q_swiglu_*` in ferrix.cu): name, warps per block at K = 2048.
+pub const Q_KERNELS: [(&str, usize); 2] = [("w8_r1", 8), ("w4_r2", 4)];
+/// What the decode tuner times for each launch of quantized matrices: name, index in Q_KERNELS, blocks per SM.
+pub const Q_VARIANTS: &[(&str, usize, usize)] = &[("q_w8_r1_x1", 0, 1), ("q_w8_r1_x2", 0, 2), ("q_w8_r1_x3", 0, 3), ("q_w8_r1_x128", 0, 128),
+    ("q_w4_r2_x1", 1, 1), ("q_w4_r2_x2", 1, 2), ("q_w4_r2_x3", 1, 3), ("q_w4_r2_x128", 1, 128)];
+/// The matrices of one `q_gemv_*` launch (QDims in ferrix.cu): ggml type (1 = fp16), rows, and the end of each one's range of blocks.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct QDims { pub ty: [i32; 3], pub n: [i32; 3], pub end: [i32; 3], pub f32: i32 }
+// SAFETY: ten i32 without padding, the layout of the C struct
+unsafe impl cudarc::driver::DeviceRepr for QDims {}
+
 /// dn_scan variants: kernel name, column slices per head, threads per block (64 / rows per thread x widest slice / 4).
 pub const SCAN_VARIANTS: &[(&str, usize, usize)] = &[("dn_scan", 4, 128), ("dn_scan_s5", 5, 112), ("dn_scan_s7", 7, 80), ("dn_scan_s8", 8, 64),
     ("dn_scan_s3", 3, 176), ("dn_scan_s6", 6, 96), ("dn_scan_s8r2", 8, 128)];
@@ -286,6 +335,47 @@ impl Gpu {
                 Ok(Some(f))
             })
             .collect()
+    }
+
+    /// The kernels of every Q_TILES entry that fits this GPU, for Q4_K, Q5_K and Q6_K; a tile of three matrices has one kernel, in the first place.
+    pub fn load_q_tiles(&self) -> R<Vec<[Option<CudaFunction>; 3]>> {
+        let optin = self.ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
+        let one = |v: &QTile, ty: &str| -> R<Option<CudaFunction>> {
+            if !self.tc_capable() || v.smem() > optin || (v.mats > 1 && ty != "q4") { return Ok(None); }
+            let f = self.func(&if v.mats == 3 { v.name.to_string() } else { format!("{}_{ty}", v.name) })?;
+            f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v.smem() as i32)?;
+            Ok(Some(f))
+        };
+        Q_TILES.iter().map(|v| Ok([one(v, "q4")?, one(v, "q5")?, one(v, "q6")?])).collect()
+    }
+
+    /// Launch quantized tile `v`: Y[m,n] = X[m,k] W[n,k]^T, or silu(X W^T) * (X Wu^T) for a tile of two matrices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q_tile(&self, f: &CudaFunction, v: &QTile, x: &cudarc::driver::CudaSlice<u16>, w: &cudarc::driver::CudaSlice<u8>, wu: &cudarc::driver::CudaSlice<u8>,
+                         y: &mut cudarc::driver::CudaSlice<u16>, m: usize, n: usize, k: usize) -> R<()> {
+        let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (n.div_ceil(v.bn) as u32, m.div_ceil(v.bm) as u32, 1), block_dim: (v.threads() as u32, 1, 1), shared_mem_bytes: v.smem() as u32 };
+        use cudarc::driver::PushKernelArg;
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(x).arg(w).arg(wu).arg(&mut *y).arg(&mi).arg(&ni).arg(&ki);
+        unsafe { lb.launch(cfg)?; }
+        Ok(())
+    }
+
+    /// Launch quantized tile `v` of three matrices: ys[i] = X[m,k] ws[i]^T, with their ggml types and rows in `d` (its `end` is set here).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_q3_tile(&self, f: &CudaFunction, v: &QTile, x: &cudarc::driver::CudaSlice<u16>, ws: [&cudarc::driver::CudaSlice<u8>; 3], ys: [&mut cudarc::driver::CudaSlice<u16>; 3],
+                          mut d: QDims, m: usize, k: usize) -> R<()> {
+        use cudarc::driver::PushKernelArg;
+        let (mi, ki, mut blocks) = (m as i32, k as i32, 0);
+        for i in 0..3 { blocks += (d.n[i] as usize).div_ceil(v.bn) as i32; d.end[i] = blocks; }
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (blocks as u32, m.div_ceil(v.bm) as u32, 1), block_dim: (v.threads() as u32, 1, 1), shared_mem_bytes: v.smem() as u32 };
+        let mut lb = self.stream.launch_builder(f);
+        lb.arg(x).arg(ws[0]).arg(ws[1]).arg(ws[2]);
+        for y in ys { lb.arg(y); }
+        lb.arg(&mi).arg(&ki).arg(&d);
+        unsafe { lb.launch(cfg)?; }
+        Ok(())
     }
 
     /// Launch fused gate+up variant `v`: Y[m,n] = silu(X Wg^T) * (X Wu^T) with n = intermediate size and k = hidden size.

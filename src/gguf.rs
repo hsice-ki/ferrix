@@ -1,0 +1,127 @@
+//! Minimal GGUF v3 reader for Qwen3.5: header, metadata and tensor table; the data stays in the map. Tensors get their Hugging Face names and shapes.
+use crate::weights::{Dtype, TensorInfo};
+use memmap2::Mmap;
+use serde_json::Value;
+use std::{collections::HashMap, fs::File, path::Path};
+
+type Err = Box<dyn std::error::Error>;
+pub type Meta = HashMap<String, Value>;
+
+/// (Hugging Face name, GGUF name) of the tensors in a layer, without `layers.N.` and `blk.N.`.
+const LAYER_NAMES: &[(&str, &str)] = &[
+    ("input_layernorm.weight", "attn_norm.weight"),
+    ("post_attention_layernorm.weight", "post_attention_norm.weight"),
+    ("mlp.gate_proj.weight", "ffn_gate.weight"),
+    ("mlp.up_proj.weight", "ffn_up.weight"),
+    ("mlp.down_proj.weight", "ffn_down.weight"),
+    ("linear_attn.in_proj_qkv.weight", "attn_qkv.weight"),
+    ("linear_attn.in_proj_z.weight", "attn_gate.weight"),
+    ("linear_attn.in_proj_a.weight", "ssm_alpha.weight"),
+    ("linear_attn.in_proj_b.weight", "ssm_beta.weight"),
+    ("linear_attn.conv1d.weight", "ssm_conv1d.weight"),
+    ("linear_attn.A_log", "ssm_a"),
+    ("linear_attn.dt_bias", "ssm_dt.bias"),
+    ("linear_attn.norm.weight", "ssm_norm.weight"),
+    ("linear_attn.out_proj.weight", "ssm_out.weight"),
+    ("self_attn.q_proj.weight", "attn_q.weight"),
+    ("self_attn.k_proj.weight", "attn_k.weight"),
+    ("self_attn.v_proj.weight", "attn_v.weight"),
+    ("self_attn.o_proj.weight", "attn_output.weight"),
+    ("self_attn.q_norm.weight", "attn_q_norm.weight"),
+    ("self_attn.k_norm.weight", "attn_k_norm.weight"),
+];
+
+fn hf_name(gguf: &str) -> Option<String> {
+    let rest = match gguf {
+        "token_embd.weight" => "embed_tokens.weight".into(),
+        "output_norm.weight" => "norm.weight".into(),
+        _ => {
+            let (layer, name) = gguf.strip_prefix("blk.")?.split_once('.')?;
+            format!("layers.{layer}.{}", LAYER_NAMES.iter().find(|(_, g)| *g == name)?.0)
+        }
+    };
+    Some(format!("model.language_model.{rest}"))
+}
+
+/// The value the Hugging Face model has where the GGUF converter stored `x`: norm weights + 1 (not the DeltaNet norm), and -exp(A_log).
+pub fn hf_value(name: &str, x: f32) -> f32 {
+    if name.ends_with(".A_log") { (-x).ln() }
+    else if name.ends_with("norm.weight") && !name.ends_with("linear_attn.norm.weight") { x - 1.0 }
+    else { x }
+}
+
+struct Cursor<'a> { b: &'a [u8], at: usize }
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Err> {
+        let end = self.at.checked_add(n).filter(|&e| e <= self.b.len()).ok_or("GGUF: the file ends inside its header")?;
+        let s = &self.b[self.at..end];
+        self.at = end;
+        Ok(s)
+    }
+    fn u32(&mut self) -> Result<u32, Err> { Ok(u32::from_le_bytes(self.take(4)?.try_into()?)) }
+    fn u64(&mut self) -> Result<u64, Err> { Ok(u64::from_le_bytes(self.take(8)?.try_into()?)) }
+    fn string(&mut self) -> Result<String, Err> {
+        let n = self.u64()? as usize;
+        Ok(std::str::from_utf8(self.take(n)?)?.to_string())
+    }
+    fn value(&mut self, ty: u32) -> Result<Value, Err> {
+        Ok(match ty {
+            0 => self.take(1)?[0].into(),
+            1 => (self.take(1)?[0] as i8).into(),
+            2 => u16::from_le_bytes(self.take(2)?.try_into()?).into(),
+            3 => i16::from_le_bytes(self.take(2)?.try_into()?).into(),
+            4 => self.u32()?.into(),
+            5 => (self.u32()? as i32).into(),
+            6 => f32::from_bits(self.u32()?).into(),
+            7 => (self.take(1)?[0] != 0).into(),
+            8 => self.string()?.into(),
+            9 => {
+                let (of, n) = (self.u32()?, self.u64()?);
+                if of == 9 { return Err("GGUF: an array of arrays".into()); }
+                (0..n).map(|_| self.value(of)).collect::<Result<Vec<_>, _>>()?.into()
+            }
+            10 => self.u64()?.into(),
+            11 => (self.u64()? as i64).into(),
+            12 => f64::from_bits(self.u64()?).into(),
+            _ => return Err(format!("GGUF: unknown metadata type {ty}").into()),
+        })
+    }
+}
+
+/// The map of the file, the start of its data, its tensors, and its metadata.
+pub fn parse(path: &Path) -> Result<(Mmap, usize, Vec<(String, TensorInfo)>, Meta), Err> {
+    let map = unsafe { Mmap::map(&File::open(path)?)? };
+    let mut c = Cursor { b: &map, at: 0 };
+    if c.take(4)? != b"GGUF" { return Err(format!("{}: not a GGUF file", path.display()).into()); }
+    let version = c.u32()?;
+    if version != 3 { return Err(format!("GGUF version {version}: only version 3 is supported").into()); }
+    let (tensors, keys) = (c.u64()?, c.u64()?);
+    let mut meta = Meta::new();
+    for _ in 0..keys {
+        let (key, ty) = (c.string()?, c.u32()?);
+        meta.insert(key, c.value(ty)?);
+    }
+    let mut table = Vec::new();
+    for _ in 0..tensors {
+        let name = c.string()?;
+        let dims = (0..c.u32()?).map(|_| Ok(c.u64()? as usize)).collect::<Result<Vec<_>, Err>>()?;
+        let (ty, offset) = (c.u32()?, c.u64()? as usize);
+        let hf = hf_name(&name).ok_or_else(|| format!("GGUF: tensor {name} is not part of the supported Qwen3.5 layout"))?;
+        let dtype = Dtype::from_ggml(ty).ok_or_else(|| format!("GGUF: {name} has the unsupported ggml type {ty}"))?;
+        table.push((name, hf, dims, dtype, offset));
+    }
+    let align = meta.get("general.alignment").map_or(Some(32), Value::as_u64).filter(|a| a.is_power_of_two()).ok_or("GGUF: general.alignment")? as usize;
+    let start = c.at.next_multiple_of(align);
+    let mut found = Vec::new();
+    for (name, hf, mut dims, dtype, offset) in table {
+        let numel = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        // a row is a whole number of blocks, so rows can be cut out and stacked
+        let whole = dims.first().is_some_and(|d| d % dtype.block().0 == 0);
+        let end = numel.filter(|_| whole).and_then(|n| offset.checked_add(dtype.bytes(n))).filter(|e| start.checked_add(*e).is_some_and(|e| e <= map.len()));
+        let end = end.ok_or_else(|| format!("GGUF: {name}: shape {dims:?} and offset {offset} do not fit the file"))?;
+        dims.reverse(); // GGUF lists the row length first
+        found.push((hf, TensorInfo { dtype, shape: dims, start: offset, end, shard: 0 }));
+    }
+    Ok((map, start, found, meta))
+}
