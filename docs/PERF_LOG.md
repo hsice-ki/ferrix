@@ -811,4 +811,6 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 
 **Context.** The 4B's largest context on a 12 GB card falls from 103,006 to 95,838 tokens: the saved states and the new buffers come out of it. The 0.8B and the 2B keep theirs.
 
-**Not run.** `verify-long-4b` at 8,192 tokens: the Hugging Face reference runs out of GPU memory there, as it did on earlier commits (at 4,096 tokens: greedy 32 of 32, logit error 0.0010). The 4B on the RTX 3050 (its weights do not fit).
+**4B at 4,096 and 8,192 tokens** (`verify-long-4b`, RTX 3060): greedy 32 of 32 against Hugging Face fp32 at both, logit error 0.0010 at both, against 0.010 and 0.018 for Hugging Face's own bf16. The 8,192-token half never ran before: the reference script kept 1.4 GB of hidden states on the card while it generated, and now frees them.
+
+**Not run.** The 4B on the RTX 3050 (its weights do not fit).
