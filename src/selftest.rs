@@ -1151,7 +1151,7 @@ struct Reply { toks: Vec<u32>, logits: Vec<Vec<f32>> }
 fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[(Vec<u32>, usize, Option<Sampling>)]) -> R<(Vec<Reply>, usize, usize)> {
     let mut replies: Vec<Reply> = reqs.iter().map(|_| Reply::default()).collect();
     let mut queue = reqs.iter().enumerate();
-    let mut sched: Sched<(usize, Vec<u32>)> = Sched::new();
+    let mut sched: Sched<(usize, Vec<u32>)> = Sched::new(false);
     let (mut most, mut mixed, mut done) = (0, 0, 0);
     let mut on_tok = |job: &mut (usize, Vec<u32>), t: u32| {
         job.1.push(t);
@@ -1165,7 +1165,7 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[(Vec<u32>, usiz
             let Some((i, (prompt, n, sampling))) = queue.next() else { break };
             let slot = sched.free_slot(e, slots, prompt).ok_or("batch-test: no free slot")?;
             let r = Request { job: (i, Vec::new()), prompt: prompt.clone(), n: *n, stops: Vec::new(), sampling: *sampling };
-            ended.extend(sched.admit(e, slot, r));
+            sched.admit(slot, r);
         }
         loop {
             ended.extend(sched.read(e, &mut on_tok, Some(&mut |job: &(usize, Vec<u32>), row| replies[job.0].logits.push(row))));
@@ -1191,13 +1191,13 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
     const STEPS: usize = 64;
     const PROFILED: usize = 8;
     for s in 0..e.slots() { e.forget(s); }
-    let mut sched: Sched<()> = Sched::new();
+    let mut sched: Sched<()> = Sched::new(false);
     let mut on_tok = |_: &mut (), _: u32| true;
     for i in 0..b {
         // each request its own text, so that no two read the same cache lines of the KV cache
         let prompt: Vec<u32> = (0..len).map(|j| text[(i * 37 + j) % text.len()]).collect();
         let r = Request { job: (), prompt, n: 1 + WARM + STEPS + PROFILED, stops: Vec::new(), sampling: None };
-        if let Some((_, r)) = sched.admit(e, i, r) { r?; }
+        sched.admit(i, r);
     }
     while sched.reading() > 0 {
         if let Some((_, r)) = sched.read(e, &mut on_tok, None) { r?; return Err("batch-test: a speed request ended at its first token".into()); }

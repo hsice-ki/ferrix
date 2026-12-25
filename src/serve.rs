@@ -370,13 +370,13 @@ impl Job {
     }
 
     /// Logs the request and tells its connection how it ended.
-    fn done(mut self, tk: &Tok, result: Result<(), String>) {
+    fn done(mut self, tk: &Tok, result: Result<usize, String>) {
         let seed = self.sampling.map_or(String::new(), |s| format!(", seed {}", s.seed));
         match result {
-            Ok(()) => {
+            Ok(reused) => {
                 let finish = self.finish(tk);
                 let finish_note = if self.left.load(Ordering::Relaxed) { "client left" } else { finish };
-                eprintln!("ferrix: request {}: {} prompt tokens, {} generated, {finish_note}, {:.0} ms{seed}", self.id, self.prompt_tokens, self.completion, self.started.elapsed().as_secs_f64() * 1e3);
+                eprintln!("ferrix: request {}: {} prompt tokens, {reused} reused, {} generated, {finish_note}, {:.0} ms{seed}", self.id, self.prompt_tokens, self.completion, self.started.elapsed().as_secs_f64() * 1e3);
                 let _ = self.out.send(Ev::Done { finish, completion: self.completion });
             }
             Err(error) => {
@@ -398,7 +398,7 @@ fn waiting(jobs: &Receiver<Job>, block: bool) -> Option<Job> {
 
 /// The engine thread: whatever waits takes the free slots, then one prefill call and one decode step in turn.
 fn work(e: &mut Engine, tk: &Tok, jobs: &Receiver<Job>) {
-    let mut sched: Sched<Job> = Sched::new();
+    let mut sched: Sched<Job> = Sched::new(true);
     let slots = e.slots();
     let mut on_tok = |job: &mut Job, t: u32| job.push(tk, t);
     loop {
@@ -410,13 +410,13 @@ fn work(e: &mut Engine, tk: &Tok, jobs: &Receiver<Job>) {
                     let prompt = std::mem::take(&mut job.ids);
                     let (n, stops, sampling) = (job.n, job.ends.clone(), job.sampling);
                     let slot = sched.free_slot(e, slots, &prompt).expect("a slot is free");
-                    if let Some((job, r)) = sched.admit(e, slot, Request { job, prompt, n, stops, sampling }) { job.done(tk, r); }
+                    sched.admit(slot, Request { job, prompt, n, stops, sampling });
                 }
                 None if idle => return,
                 None => break,
             }
         }
-        for job in sched.drop_reading(|j| j.left.load(Ordering::Relaxed)) { job.done(tk, Ok(())); }
+        for job in sched.drop_reading(|j| j.left.load(Ordering::Relaxed)) { job.done(tk, Ok(0)); }
         if let Some((job, r)) = sched.read(e, &mut on_tok, None) { job.done(tk, r); }
         for (job, r) in sched.step(e, &mut on_tok, None) { job.done(tk, r); }
     }

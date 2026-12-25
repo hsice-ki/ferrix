@@ -3,7 +3,7 @@ use crate::gpu::{Agg, Gpu, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_TILES, Q
 use crate::graph::{DecodeGraph, Kernels};
 use crate::sample::{Sampler, Sampling};
 use crate::weights::{f16_bits, Dtype, Weights};
-use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DevicePtr, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, PushKernelArg};
 use serde_json::Value;
 use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
 
@@ -78,14 +78,14 @@ pub const SAVED_STATES: usize = 4;
 pub fn resume_point(saved: &[usize], common: usize, len: usize) -> usize {
     saved.iter().copied().filter(|&p| p <= common && p + CHUNK_STEP <= len).max().unwrap_or(0)
 }
-/// Positions, ascending, at which a prefill that reads a prompt of `len` tokens from `pos` on saves the state: near the end of what it shares with the prompt
-/// before it (`common`, at most `len`), where the next prompt may part from it too, and near its own end, where the next turn goes on. Each is a multiple of
-/// CHUNK_STEP with at least CHUNK_STEP of those tokens after it, so every prompt that shares them can resume there. A save adds no prefill call and no copy:
-/// the dn_scan of the call around it writes the state out as it passes (dn_scan_keep). Even the closest state, CHUNK_STEP above the one below it, spares a
-/// later prompt 3 ms of reading; cache-test times what saving costs.
-pub fn save_points(pos: usize, common: usize, len: usize) -> Vec<usize> {
-    let below = |x: usize| x.saturating_sub(CHUNK_STEP) / CHUNK_STEP * CHUNK_STEP;
-    let mut v: Vec<usize> = [below(common), below(len)].into_iter().filter(|&p| p > pos).collect();
+/// Positions, ascending, at which a prefill that reads from `pos` on saves the state: near each of `ends`, token counts of the prompt behind which another
+/// prompt may part from it: its own end, where the next turn goes on, the end of what it shares with a prompt before it, and what the caller expects to
+/// be shared. Each is a multiple of CHUNK_STEP with at least CHUNK_STEP of those tokens after it, so every prompt that shares them can resume there. A save
+/// adds no copy: the dn_scan of the call around it writes the state out as it passes (dn_scan_keep). Even the closest state, CHUNK_STEP above the one below
+/// it, spares a later prompt 3 ms of reading; cache-test times what saving costs.
+pub fn save_points(pos: usize, ends: &[usize]) -> Vec<usize> {
+    let mut v: Vec<usize> = ends.iter().map(|x| x.saturating_sub(CHUNK_STEP) / CHUNK_STEP * CHUNK_STEP).filter(|&p| p > pos).collect();
+    v.sort_unstable();
     v.dedup();
     v
 }
@@ -531,7 +531,7 @@ impl Slot {
 
 /// The states that a prefill call saves on its way.
 struct Keep<'a> {
-    /// (tokens of the call in front of the state, saved state that takes it); at most two, save_points gives no more
+    /// (tokens of the call in front of the state, saved state that takes it); at most two (Engine::read_call)
     at: Vec<(usize, usize)>,
     saved: &'a mut [Saved],
     /// recurrent layers so far
@@ -554,6 +554,13 @@ pub struct Reading {
     ends: std::collections::VecDeque<usize>,
     /// (position, saved state that takes it)
     snaps: Vec<(usize, usize)>,
+}
+
+impl Reading {
+    /// Tokens of the prompt in the slot.
+    pub fn at(&self) -> usize { self.at }
+    /// Where the calls that are left save states, ascending.
+    pub fn saves(&self) -> impl Iterator<Item = usize> + '_ { self.snaps.iter().map(|s| s.0).filter(|&p| p > self.at) }
 }
 
 /// What a decode step of several requests needs beside the engine's buffers (--slots above 1).
@@ -862,6 +869,18 @@ impl Core {
         while ends.last().map_or(0, |&e| e) < len { ends.push(chunk_end(ends.last().map_or(0, |&e| e), len, chunk)); }
         ends
     }
+}
+
+impl Core {
+    /// The longest prefill call at position `pos` that takes at most `ms` milliseconds by the times of the load, the shortest if none does: (tokens, its
+    /// milliseconds). None: nothing was timed.
+    fn call_within(&self, ms: f64, pos: usize) -> Option<(usize, f64)> {
+        let mut calls = self.calls.iter().map(|c| (c.tokens, c.ms + c.ms_per_ki * pos as f64 / 1024.0));
+        let first = calls.next()?;
+        Some(calls.filter(|c| c.1 <= ms).last().unwrap_or(first))
+    }
+    /// About how long it takes to read `n` tokens from position `pos` on in calls of `ms` milliseconds.
+    pub fn read_ms(&self, pos: usize, n: usize, ms: f64) -> f64 { self.call_within(ms, pos).map_or(f64::INFINITY, |(c, t)| n as f64 * t / c as f64) }
 }
 
 /// Prompt-length bucket for the dn_scan choice.
@@ -1492,21 +1511,23 @@ impl Engine {
     /// are those of `reset` and `prefill`, bit for bit: a saved state sits at a multiple of CHUNK_STEP, where the calls of any cut give the same bits.
     /// The calls are those of a prompt of the tokens left to read, whatever is saved. Returns the number of tokens taken from the slot.
     pub fn prefill_session(&mut self, slot: usize, toks: &[u32]) -> R<usize> {
-        let mut r = self.read_begin(slot, toks)?;
-        while !self.read_call(slot, toks, &mut r)? {}
+        let mut r = self.read_begin(slot, toks, &[])?;
+        while !self.read_call(slot, toks, &mut r, None)? {}
         Ok(r.reused)
     }
 
-    /// `prefill_session` up to its first call; `read_call` runs the calls. Other slots may read or decode between two calls.
-    pub fn read_begin(&mut self, slot: usize, toks: &[u32]) -> R<Reading> {
+    /// `prefill_session` up to its first call; `read_call` runs the calls. Other slots may read or decode between two calls. Where another slot holds a longer
+    /// start of the prompt than this one, that is copied from there and not read. `shared`: lengths of starts that other prompts are likely to have too.
+    pub fn read_begin(&mut self, slot: usize, toks: &[u32], shared: &[usize]) -> R<Reading> {
         self.fits(toks.len())?;
-        // Where the load could not show that the cut leaves the bits alone (no tensor cores, or autotune_calls found a difference), nothing is reused.
-        // A pinned chunk is timed by no load; chunk-test covers every pinned size. The recurrent dev path (FERRIX_DELTANET=seq) saves nothing.
-        let reuse = self.core.use_tc && self.core.use_chunked && (self.core.pin.is_some() || !self.core.calls.is_empty());
-        let s = &self.slots[slot];
-        let common = s.held.iter().zip(toks).take_while(|(a, b)| a == b).count();
-        let mut saved: Vec<usize> = s.saved.iter().map(|s| s.pos).collect();
-        let pos = if reuse { resume_point(&saved, common, toks.len()) } else { 0 };
+        let mut ends = shared.to_vec();
+        ends.push(toks.len());
+        if self.reuse() {
+            ends.extend((0..self.slots.len()).map(|s| self.held(s, toks).0).max());
+            self.copy_start(slot, toks)?;
+        }
+        let pos = self.resume(slot, toks);
+        let mut saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();
         match saved.iter().position(|&p| pos > 0 && p == pos) {
             Some(i) => self.restore(slot, i)?,
             None => self.reset(slot)?,
@@ -1515,7 +1536,7 @@ impl Engine {
         // which saved state each save point of this prompt takes
         saved.iter_mut().for_each(|p| if *p > pos { *p = 0 });
         let mut snaps: Vec<(usize, usize)> = Vec::new();
-        for at in if reuse { save_points(pos, common, toks.len()) } else { Vec::new() } {
+        for at in if self.reuse() { save_points(pos, &ends) } else { Vec::new() } {
             if let Some(i) = save_over(&saved, at) {
                 saved[i] = at;
                 snaps.retain(|s| s.1 != i);
@@ -1528,9 +1549,71 @@ impl Engine {
         Ok(Reading { reused: pos, at: pos, ends, snaps })
     }
 
-    /// The next prefill call of the prompt `toks` that `read_begin` started. True: that was the last, and the logits are there.
-    pub fn read_call(&mut self, slot: usize, toks: &[u32], r: &mut Reading) -> R<bool> {
-        let Some(end) = r.ends.pop_front() else { return Ok(true) };
+    /// Whether saved states may be used. Where the load could not show that the cut leaves the bits alone (no tensor cores, or autotune_calls found a
+    /// difference), nothing is reused. A pinned chunk is timed by no load; chunk-test covers every pinned size. The recurrent dev path (FERRIX_DELTANET=seq)
+    /// saves nothing.
+    fn reuse(&self) -> bool { self.core.use_tc && self.core.use_chunked && (self.core.pin.is_some() || !self.core.calls.is_empty()) }
+
+    /// Tokens of the prompt `toks` that slot `slot` need not read again (resume_point).
+    fn resume(&self, slot: usize, toks: &[u32]) -> usize {
+        if !self.reuse() { return 0; }
+        let saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();
+        resume_point(&saved, self.held(slot, toks).0, toks.len())
+    }
+
+    /// Tokens of the prompt `toks` that no slot need read again.
+    pub fn known(&self, toks: &[u32]) -> usize { (0..self.slots.len()).map(|s| self.resume(s, toks)).max().unwrap_or(0) }
+
+    /// Give slot `slot` the longest start of `toks` that any slot can resume from: the KV entries and the saved state, checked on the card. The other slot may
+    /// be answering or still reading: what it holds of its prompt does not change.
+    fn copy_start(&mut self, slot: usize, toks: &[u32]) -> R {
+        let pos = self.known(toks);
+        if pos == self.resume(slot, toks) { return Ok(()); }
+        let from = (0..self.slots.len()).find(|&s| self.resume(s, toks) == pos).ok_or("no slot to copy from")?;
+        let own = self.held(slot, toks).0;
+        self.slots[slot].cut(own);
+        let saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();
+        let (own, to) = (own.min(pos), save_over(&saved, pos).unwrap_or(0));
+        self.slots[slot].saved[to].pos = 0;
+        for attempt in 1..=UPLOAD_TRIES {
+            self.core.gpu.stream.clone().memset_zeros(&mut self.diff)?;
+            let [a, b] = self.slots.get_disjoint_mut([from, slot])?;
+            let (c, diff) = (&self.core, &mut self.diff);
+            if own < pos {
+                for (a, b) in a.st.iter().zip(&mut b.st) {
+                    let (LState::Attn { k: ka, v: va }, LState::Attn { k: kb, v: vb }) = (a, b) else { continue };
+                    for h in 0..c.cfg.kv_heads {
+                        let part = (h * c.max_ctx + own) * D_HEAD..(h * c.max_ctx + pos) * D_HEAD;
+                        c.copy_counted(&ka.slice(part.clone()), &mut kb.slice_mut(part.clone()), diff)?;
+                        c.copy_counted(&va.slice(part.clone()), &mut vb.slice_mut(part), diff)?;
+                    }
+                }
+            }
+            let i = a.saved.iter().position(|s| s.pos == pos).ok_or("the state to copy is gone")?;
+            for ((ca, sa), (cb, sb)) in a.saved[i].st.iter().zip(&mut b.saved[to].st) {
+                c.copy_counted(&ca.as_view(), &mut cb.as_view_mut(), diff)?;
+                c.copy_counted(&sa.as_view(), &mut sb.as_view_mut(), diff)?;
+            }
+            if c.gpu.read_verified("copied start check", &self.diff)?[0] == 0 {
+                b.held.truncate(own);
+                b.held.extend_from_slice(&toks[own..pos]);
+                b.saved[to].pos = pos;
+                return Ok(());
+            }
+            eprintln!("ferrix: the start copied from slot {from} differs from its source (try {attempt} of {UPLOAD_TRIES})");
+        }
+        Err(format!("the start copied from slot {from} differs from its source {UPLOAD_TRIES} times").into())
+    }
+
+    /// The next prefill call of the prompt `toks` that `read_begin` started, of at most about `within` milliseconds. True: that was the last, and the logits are
+    /// there.
+    pub fn read_call(&mut self, slot: usize, toks: &[u32], r: &mut Reading, within: Option<f64>) -> R<bool> {
+        let Some(planned) = r.ends.pop_front() else { return Ok(true) };
+        let mut end = match within.and_then(|ms| self.core.call_within(ms, r.at)) { Some((n, _)) => chunk_end(r.at, planned, n), None => planned };
+        // a call saves two states at most
+        let inside: Vec<usize> = r.saves().filter(|&p| p <= end).collect();
+        if inside.len() > 2 { end = inside[1]; }
+        if end < planned { r.ends.push_front(planned); }
         self.forward_saving(slot, &toks[r.at..end], r.at, end == toks.len(), None, &r.snaps)?;
         let s = &mut self.slots[slot];
         s.held.extend_from_slice(&toks[s.held.len()..end]);
@@ -1549,8 +1632,8 @@ impl Engine {
             let Slot { st, saved, .. } = &mut self.slots[slot];
             let live = st.iter_mut().filter_map(|l| if let LState::Lin { conv, s } = l { Some((conv, s)) } else { None });
             for ((conv, s), (sc, ss)) in live.zip(&saved[i].st) {
-                self.core.copy_counted(sc, conv, &mut self.diff)?;
-                self.core.copy_counted(ss, s, &mut self.diff)?;
+                self.core.copy_counted(&sc.as_view(), &mut conv.as_view_mut(), &mut self.diff)?;
+                self.core.copy_counted(&ss.as_view(), &mut s.as_view_mut(), &mut self.diff)?;
             }
             if self.core.gpu.read_verified("restored state check", &self.diff)?[0] == 0 { return Ok(()); }
             eprintln!("ferrix: restored state differs from the saved one (try {attempt} of {UPLOAD_TRIES})");
@@ -2019,11 +2102,11 @@ impl Engine {
 impl Core {
     /// Copy `src` into `dst` (same length, a whole number of 32-bit words) and add the words that then differ to `diff`. A device-to-device copy can flip
     /// a bit (issue #64), and the check stays on the card: saved states never pass through host memory.
-    fn copy_counted<T: cudarc::driver::DeviceRepr>(&self, src: &CudaSlice<T>, dst: &mut CudaSlice<T>, diff: &mut CudaSlice<i32>) -> R {
+    fn copy_counted<T: cudarc::driver::DeviceRepr>(&self, src: &CudaView<T>, dst: &mut CudaViewMut<T>, diff: &mut CudaSlice<i32>) -> R {
         self.gpu.stream.memcpy_dtod(src, dst)?;
         let words = src.len() * std::mem::size_of::<T>() / 4;
         let n = words as i64;
-        launch!(self.gpu, self.k.count_diff, (div_ceil(words, 256).min(4096), 1), 256, 0; src, &*dst, &n, &mut *diff)?;
+        launch!(self.gpu, self.k.count_diff, (div_ceil(words, 256).min(4096), 1), 256, 0; src, &mut *dst, &n, &mut *diff)?;
         Ok(())
     }
 

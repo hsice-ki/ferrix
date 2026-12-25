@@ -451,7 +451,7 @@ fn mtp_hits_score_the_tokens_two_and_three_ahead() {
 fn session(saved: &mut [usize; SAVED_STATES], common: usize, len: usize) -> usize {
     let pos = resume_point(saved, common, len);
     for s in saved.iter_mut() { if *s > pos { *s = 0; } }
-    for at in save_points(pos, common, len) {
+    for at in save_points(pos, &[common, len]) {
         assert!(at % CHUNK_STEP == 0 && at > pos && at + CHUNK_STEP <= len, "save at {at}, read from {pos} of {len}");
         if let Some(i) = save_over(saved, at) { saved[i] = at; }
     }
@@ -484,10 +484,10 @@ fn saved_state_choice() {
     assert_eq!(resume_point(&[128, 0, 512, 320], 511, 1000), 320);
     assert_eq!(resume_point(&[128, 0, 512, 320], 600, 575), 320); // 512 would leave 63 tokens
     assert_eq!(resume_point(&[128, 0, 512, 320], 100, 1000), 0);
-    assert_eq!(save_points(0, 0, 127), Vec::<usize>::new());
-    assert_eq!(save_points(0, 0, 128), [64]);
-    assert_eq!(save_points(0, 1000, 2000), [896, 1920]);
-    assert_eq!(save_points(1920, 2000, 2000), Vec::<usize>::new());
+    assert_eq!(save_points(0, &[0, 127]), Vec::<usize>::new());
+    assert_eq!(save_points(0, &[0, 128]), [64]);
+    assert_eq!(save_points(0, &[1000, 300, 2000, 310]), [192, 896, 1920]);
+    assert_eq!(save_points(1920, &[2000, 2000]), Vec::<usize>::new());
     assert_eq!(save_over(&[64, 0, 0, 0], 64), None);
     assert_eq!(save_over(&[64, 0, 0, 0], 128), Some(1));
     // full: the closest after the one below goes, never the furthest
