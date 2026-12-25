@@ -148,7 +148,8 @@ def hf_prompt(messages, tools):
 def as_hf(messages, what):
     """The server's chat reply to a history equals its completion of the Hugging Face prompt: same token count, same greedy text."""
     chat = reply({"messages": messages, "tools": TOOLS, "temperature": 0, "max_tokens": 48, "enable_thinking": False})
-    raw = post("/v1/completions", {"prompt": hf_prompt(messages, TOOLS), "temperature": 0, "max_tokens": 48})
+    # a completion does not end a turn by itself, as a chat does
+    raw = post("/v1/completions", {"prompt": hf_prompt(messages, TOOLS), "temperature": 0, "max_tokens": 48, "stop": "<|im_end|>"})
     check(chat[4] == raw["usage"]["prompt_tokens"], f"{what}: prompt tokens differ from Hugging Face's", chat[4], raw["usage"]["prompt_tokens"])
     text = raw["choices"][0]["text"]
     if not chat[2]:
