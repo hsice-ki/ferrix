@@ -67,7 +67,7 @@ Chat (Qwen3.5 0.8B, 2B and 4B; a model with another chat template is refused):
 
 Answers go to stdout, thinking to stderr. Without `--think` or `--no-think` the model's template decides (0.8B and 2B: no thinking; 4B: thinking). As with Hugging Face, a marker such as `<|im_end|>` typed inside a message becomes that special token.
 
-The context is the model's full length (262,144 tokens) when it fits in the card's free memory, and the longest that fits otherwise; `--ctx N` allocates less. `--prompt-file F` reads the prompt from a file, for prompts too long for a command line.
+The context is the model's full length (262,144 tokens) when it fits in the card's free memory, and the longest that fits otherwise; `--ctx N` allocates less. The 4B gets 95,838 tokens on a 12 GB card, about 7,000 fewer than without the saved states and their buffers. `--prompt-file F` reads the prompt from a file, for prompts too long for a command line.
 
 `generate` takes the most likely token at every step. `--temperature T` (above 0) samples instead, with `--top-k N`, `--top-p P` and `--min-p P` filtering in the order Hugging Face applies them (all off unless given) and `--seed N` to repeat a run; without `--seed` the seed used is printed.
 
