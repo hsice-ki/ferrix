@@ -194,13 +194,14 @@ fn forced_scores(e: &mut Engine, refd: &str, t: usize, g32: &[u32], first: &[f32
     Ok(Some(json!({"positions": n, "ours_vs_fp32": sum(&ours), "hfbf16_vs_fp32": sum(&floor)})))
 }
 
-/// verify <model> <ref_dir>: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), teacher-forced KL, plus greedy tokens.
+/// verify <model> <ref_dir> [--slots N]: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), those logits again with the last
+/// token run by the decode kernels (which are others for a quantized model with more than one slot), teacher-forced KL, plus greedy tokens.
 fn verify(a: &[String]) -> R {
     let (dir, refd) = (PathBuf::from(&a[1]), a[2].clone());
     let label = opt(a, "--label").unwrap_or("verify");
     let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(format!("{refd}/ids.json"))?)?;
     let t = ids.len();
-    let mut e = Engine::load(&dir, Some(t + 64), chunk_pin(a)?)?;
+    let mut e = Engine::load_slots(&dir, Some(t + 64), chunk_pin(a)?, slots_pin(a)?)?;
     let hd = e.core.cfg.hidden;
     e.reset(SLOT)?;
     let mut cap = Vec::new();
@@ -237,6 +238,11 @@ fn verify(a: &[String]) -> R {
     // a line of its own: eval/suite.sh and the runner compare the `logits:` line between builds
     let forced = forced_scores(&mut e, &refd, t, &g32, &lg)?;
     if let Some(f) = &forced { println!("forced: {f}"); }
+    e.reset(SLOT)?;
+    e.prefill(SLOT, &ids[..t - 1], None)?;
+    e.forward_decode(SLOT, ids[t - 1], t - 1)?;
+    let decoded = rel_l2(&e.read_logits()?, &l32);
+    println!("decoded: the last token by the decode kernels: rel_l2 to fp32 {decoded:.6}, by the prefill kernels {:.6}", rel_l2(&lg, &l32));
     let g = run(&mut e, SLOT, false, &ids, 32, &eos, None, |_| true)?;
     let common = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
     println!("greedy ours   : {:?}\ngreedy hf fp32: {g32:?}\ngreedy hf bf16: {gbf:?}", g.out);
@@ -245,6 +251,7 @@ fn verify(a: &[String]) -> R {
     row["layers"] = Value::Array(layers);
     row["logits"] = lj;
     if let Some(f) = forced { row["forced"] = f; }
+    row["decoded_rel_l2"] = json!(decoded);
     row["greedy"] = json!({"ours": g.out, "hf_fp32": g32, "hf_bf16": gbf,
         "match_prefix_vs_fp32": common(&g.out, &g32), "match_prefix_vs_bf16": common(&g.out, &gbf), "compared": g.out.len().min(g32.len())});
     metrics::append("results/accuracy.jsonl", &row)?;
