@@ -1327,8 +1327,9 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     println!("HASH batch-test-alone {:016x}", std::hash::Hasher::finish(&hash));
 
     let mut failed = 0;
-    let mut runs: Vec<(usize, usize)> = [(2, 2), (4, 2), (8, 8), (9, 5)].into_iter().filter(|r| r.0 <= most_slots).collect();
-    if runs.last().is_some_and(|r| r.0 < most_slots) { runs.push((most_slots, most_slots.min(5))); }
+    // the largest runs start full: on a slow model the first answers end before the last request has been read beside them
+    let mut runs: Vec<(usize, usize)> = [(2, 2), (4, 2), (8, 8), (9, 9)].into_iter().filter(|r| r.0 <= most_slots).collect();
+    if runs.last().is_some_and(|r| r.0 < most_slots) { runs.push((most_slots, most_slots)); }
     for (slots, start) in runs {
         let (got, most, mixed, _) = batch_run(&mut e, slots, start, &reqs)?;
         let (steps, words, toks) = differ(&alone, &got);

@@ -2746,21 +2746,33 @@ FD float q_mantissa(uint v, int at, int bits) {
 }
 // Eight of the chunk's weights to fp16: part p (0, 1) of side 0 (columns 16 h on; the low nibbles) or side 1 (columns 32 + 16 h on; the high ones)
 template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int side, int p, half* out) {
-    constexpr int BITS = T == 8 ? 8 : T == 12 ? 4 : T == 13 ? 5 : 6;
+    half2 r[4];
+    if constexpr (T == 8) {
+        // Two weights per instruction. A byte b (weight + 128) in the low bits of the fp16 number 1024 makes 1024 + b, so less 1152 it is the weight, exact.
+        // The one rounding is that of the product, as in `unpack`.
+        const uint4& t = p ? q.hdr : q.n;
+        const uint scale = (side ? q.h0 >> 16 : q.h0 & 0xffffu) * 0x10001u, off = 0x64806480u;
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const uint v = side ? (i ? t.w : t.z) : (i ? t.y : t.x), lo = __byte_perm(v, 0x64, 0x4140), hi = __byte_perm(v, 0x64, 0x4342);
+            r[i * 2] = __hmul2(__hsub2(*(const half2*)&lo, *(const half2*)&off), *(const half2*)&scale);
+            r[i * 2 + 1] = __hmul2(__hsub2(*(const half2*)&hi, *(const half2*)&off), *(const half2*)&scale);
+        }
+        ((uint4*)out)[p] = *(uint4*)r;
+        return;
+    }
+    constexpr int BITS = T == 12 ? 4 : T == 13 ? 5 : 6;
     const uint w[4] = {q.n.x, q.n.y, q.n.z, q.n.w};
     float a, c;  // weight = a * q - c
-    if constexpr (T == 8) { a = q_half(side ? q.h0 >> 16 : q.h0); c = 128.f * a; }
-    else if constexpr (T == 14) { a = q_half(q.hdr.y) * (float)(signed char)(q.hdr.x >> (8 * (h + 2 * side))); c = 32.f * a; }
+    if constexpr (T == 14) { a = q_half(q.hdr.y) * (float)(signed char)(q.hdr.x >> (8 * (h + 2 * side))); c = 32.f * a; }
     else {
         uint sc, mn; q_scales(q.hdr, k64, sc, mn);
         a = q_half(q.hdr.x) * (float)(side ? sc >> 8 : sc & 255u); c = q_half(q.hdr.x >> 16) * (float)(side ? mn >> 8 : mn & 255u);
     }
     const float am = a * (float)(1 << BITS), cm = am + c;
-    half2 r[4];
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         uint v = w[2 * p + i];
-        if constexpr (T == 8) { const uint4& t = p ? q.hdr : q.n; v = side ? (i ? t.w : t.z) : (i ? t.y : t.x); }
         if constexpr (T == 13) v = ((v >> (4 * side)) & 0x0f0f0f0fu) | (((q.h0 >> (4 * side + 2 * p + i)) & 0x01010101u) << 4);
         if constexpr (T == 14) v = ((v >> (4 * side)) & 0x0f0f0f0fu) | ((((side ? q.h1 : q.h0) >> (2 * (2 * p + i))) & 0x03030303u) << 4);
         float f[4];
