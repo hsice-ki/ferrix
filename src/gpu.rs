@@ -247,6 +247,7 @@ impl GpuInfo {
     }
 }
 
+#[derive(Clone)]
 pub struct Gpu {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,

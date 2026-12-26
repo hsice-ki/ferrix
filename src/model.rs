@@ -392,20 +392,31 @@ pub struct W {
 }
 
 impl Drop for W {
-    fn drop(&mut self) {
-        if !self.lent { return; }
-        if let Ok(none) = self.buf.stream().clone().null::<u8>() { let _ = std::mem::replace(&mut self.buf, none).leak(); }
-    }
+    fn drop(&mut self) { if self.lent { give_back(&mut self.buf); } }
+}
+
+/// Values `r` of `all`, for an owner that must not free them (give_back).
+///
+/// # Safety
+/// `all` must stay where it is until the last use.
+unsafe fn lend<T>(all: &CudaSlice<T>, r: std::ops::Range<usize>) -> CudaSlice<T> {
+    assert!(r.end <= all.len());
+    let s = all.stream().clone();
+    let at = all.device_ptr(&s).0 + (r.start * std::mem::size_of::<T>()) as u64;
+    unsafe { s.upgrade_device_ptr::<T>(at, r.len()) }
+}
+
+/// Let go of memory that belongs to another slice, without freeing it.
+fn give_back<T>(lent: &mut CudaSlice<T>) {
+    if let Ok(none) = lent.stream().clone().null::<T>() { let _ = std::mem::replace(lent, none).leak(); }
 }
 
 impl W {
-    /// Rows `r` of an fp16 matrix, which must live longer.
-    fn rows(&self, r: std::ops::Range<usize>) -> W {
-        assert!(self.dtype == Dtype::F16 && r.end <= self.n);
-        let (s, row) = (self.buf.stream().clone(), self.k * 2);
-        // SAFETY: in range of `buf`, which outlives this; `lent` keeps it from being freed twice
-        let buf = unsafe { s.upgrade_device_ptr::<u8>(self.buf.device_ptr(&s).0 + (r.start * row) as u64, r.len() * row) };
-        W { buf, n: r.len(), k: self.k, dtype: Dtype::F16, half: None, lent: true }
+    /// Rows `r` of a matrix, which must live longer. None: they do not lie in one piece.
+    fn rows(&self, r: std::ops::Range<usize>) -> Option<W> {
+        let bytes = if self.half.is_some() { return None } else if r == (0..self.n) { 0..self.buf.len() } else if self.quantized() { return None } else { r.start * self.k * 2..r.end * self.k * 2 };
+        // SAFETY: the matrix lives longer
+        Some(W { buf: unsafe { lend(&self.buf, bytes) }, n: r.len(), k: self.k, dtype: self.dtype, half: None, lent: true })
     }
     fn quantized(&self) -> bool { self.dtype != Dtype::F16 }
     /// gate and up of a type and shape that one kernel runs with SwiGLU
@@ -585,6 +596,9 @@ struct Slot {
     saved: Vec<Saved>,
     /// a token was decoded since the last reset or restore: the live states may lack updates that only the decode kernels know of
     ahead: bool,
+    /// with a decoder of its own (multi::Decoder): how many of the KV entries it has, and whether it has the live states
+    given: usize,
+    live: bool,
 }
 
 /// The DeltaNet and conv states after the first `pos` held tokens (0: empty). Only prefill makes them: the decode kernels give other bits.
@@ -593,9 +607,19 @@ struct Saved { pos: usize, st: Vec<(CudaSlice<u16>, CudaSlice<f32>)> }
 impl Slot {
     /// The KV entries from `pos` on are about to be written: what was held from there is gone.
     fn cut(&mut self, pos: usize) {
+        self.given = self.given.min(pos);
         self.held.truncate(pos);
         for s in &mut self.saved { if s.pos > pos { s.pos = 0; } }
     }
+}
+
+/// Room for the saved states of one slot.
+fn saves(gpu: &Gpu, cfg: &Cfg) -> R<Vec<Saved>> {
+    let s = &gpu.stream;
+    (0..SAVED_STATES).map(|_| -> R<Saved> {
+        let lin = cfg.linear.iter().filter(|x| **x);
+        Ok(Saved { pos: 0, st: lin.map(|_| -> R<_> { Ok((s.alloc_zeros::<u16>(cfg.conv_dim() * 3)?, s.alloc_zeros::<f32>(cfg.lin_heads * LIN_DK * LIN_DK)?)) }).collect::<R<Vec<_>>>()? })
+    }).collect()
 }
 
 /// The states that a prefill call saves on its way.
@@ -663,7 +687,22 @@ pub struct Engine {
     next: Option<Box<multi::Next>>,
     /// with rows on two cards: the logits of both, made when one is sampled (gather_logits)
     all_logits: Option<CudaSlice<f32>>,
+    /// the layers, counted in the model, whose KV cache is part of another engine's
+    lent: std::ops::Range<usize>,
+    /// what decodes instead of this engine, which then only reads prompts
+    decoder: Option<Box<multi::Decoder>>,
 }
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for s in &mut self.slots {
+            for l in s.st.iter_mut().take(self.lent.end).skip(self.lent.start) { if let LState::Attn { k, v } = l { give_back(k); give_back(v); } }
+        }
+    }
+}
+
+/// Bytes of the KV cache (fp16 K and V) that a token takes in `layers` full-attention layers.
+fn kv_bytes(cfg: &Cfg, layers: usize) -> usize { layers * 2 * cfg.kv_heads * D_HEAD * 2 }
 
 /// Name of a decode launch of quantized matrices in the tune table: ggml type and rows of each matrix, and K.
 fn q_label(ws: &[&W], swiglu: bool) -> String {
@@ -1021,7 +1060,7 @@ impl Engine {
         Self::load_on(dir, max_ctx, chunk, draft, nslots, Gpu::select_all()?, std::env::var("FERRIX_PAR").ok().as_deref())
     }
 
-    /// `par`: how to use two cards, for tests (`pipe:<layers of the first card>`, `rows:<32nds of the rows on the first card>`); None: the engine picks.
+    /// `par`: how to use two cards, for tests (multi::Par); None: the engine picks.
     pub fn load_on(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>, draft: bool, nslots: usize, mut gpus: Vec<Gpu>, par: Option<&str>) -> R<Self> {
         if let Some(c) = chunk {
             if c == 0 || c % 64 != 0 || c > TMAX_CAP { return Err(format!("--chunk {c}: must be a multiple of 64 and at most {TMAX_CAP}").into()); }
@@ -1041,13 +1080,28 @@ impl Engine {
     /// The layers of `cfg` on one card, tuned as a model of their own. `agree` turns the context that fits here into the one to allocate.
     #[allow(clippy::too_many_arguments)]
     fn load_part(st: &Weights, cfg: Cfg, gpu: Gpu, max_ctx: Option<usize>, chunk: Option<usize>, draft: bool, nslots: usize, agree: &dyn Fn(usize) -> R<usize>) -> R<Self> {
+        let mut e = Self::begin(st, cfg, gpu, chunk, draft, nslots, None)?;
+        let ctx = agree(e.room(max_ctx, None)?)?;
+        e.open(ctx, None)?;
+        e.tune(chunk)?;
+        Ok(e)
+    }
+
+    /// The first step of loading: everything but what grows with the context. With `lender`, an engine on the same card whose matrices this one uses where it
+    /// can: an engine that only decodes.
+    fn begin(st: &Weights, cfg: Cfg, gpu: Gpu, chunk: Option<usize>, draft: bool, nslots: usize, lender: Option<&Engine>) -> R<Self> {
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let s = gpu.stream.clone();
         let p = "model.language_model.";
         let q8 = use_tc && cfg.precision == "Q8_0";
         let here = |n: &str| n.starts_with(p) && layer_of(n).is_none_or(|i| (cfg.from..cfg.from + cfg.layers).contains(&i));
+        let lent = |name: &str, n: usize, rows: Option<&[std::ops::Range<usize>]>| -> Option<W> {
+            let w = lender?.matrix(name)?;
+            match rows { None => w.rows(0..n), Some([r]) => w.rows(r.clone()), _ => None }
+        };
         let upload = st.tensors.iter().filter(|(n, _)| here(n))
+            .filter(|(n, t)| lent(n, t.shape[0], cfg.rows_of(n).as_deref()).is_none())
             .map(|(n, t)| { let all = card_bytes(n, t.dtype, &t.shape, use_tc, q8); cfg.rows_of(n).map_or(all, |r| all / t.shape[0] * r.iter().map(|r| r.len()).sum::<usize>()) }).sum();
         check_weights(upload, gpu.vram_free()?)?;
         let wh = cfg.whole().clone();
@@ -1083,6 +1137,7 @@ impl Engine {
         };
         // the [n, k] matrix of the model, or the rows of it that this card holds
         let some = |name: &str, n: usize, k: usize, rows: Option<Vec<std::ops::Range<usize>>>| -> R<W> {
+            if let Some(w) = lent(name, n, rows.as_deref()) { return Ok(w); }
             let (dtype, bytes) = raw(name, n, k)?;
             let planes = keeps_planes(dtype, n, k, q8);
             let Some(rows) = rows else { return mat(name, dtype, &bytes, n, k, planes) };
@@ -1153,8 +1208,7 @@ impl Engine {
         };
         // lm_head is the tied embedding: already counted once in weight_bytes by `w`, and it is read once per token
         let own = match &cfg.share {
-            Some(s) if embed.quantized() => Some(some(&table, wh.vocab, hd, Some(vec![s.vocab.clone()]))?),
-            Some(s) => Some(embed.rows(s.vocab.clone())),
+            Some(s) => Some(match embed.rows(s.vocab.clone()) { Some(w) => w, None => some(&table, wh.vocab, hd, Some(vec![s.vocab.clone()]))? }),
             None => None,
         };
         if let Some(t) = &own { weight_bytes -= (embed.bytes() - t.bytes()) as u64; }
@@ -1198,26 +1252,18 @@ impl Engine {
             all: z((tmax * all).max(1))?,
         }) };
         // before anything is sized: the saved states come out of the context
-        let saves = || -> R<Vec<Saved>> {
-            (0..SAVED_STATES).map(|_| -> R<Saved> {
-                let lin = cfg.linear.iter().filter(|x| **x);
-                Ok(Saved { pos: 0, st: lin.map(|_| -> R<_> { Ok((z(cd * 3)?, s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)?)) }).collect::<R<Vec<_>>>()? })
-            }).collect()
-        };
-        let saved = saves()?;
+        let saved = if lender.is_none() { saves(&gpu, &cfg)? } else { Vec::new() };
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         s.synchronize()?;
-        let flash = use_tc && use_fa;
-        let smem_keys = if flash { usize::MAX } else { (gpu.smem_optin()? - ATTN_STATIC_SMEM) / 4 };
-        let kv_bytes = (cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft)) * 2 * cfg.kv_heads * D_HEAD * 2; // fp16 K and V, all full-attention layers
+        let kv_bytes = kv_bytes(&cfg, cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft));
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
-        let mut cap = if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
+        let mut cap = if lender.is_some() { CHUNK_STEP } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
         let (b, tmax) = loop {
             let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
             let b = bufs(tmax);
-            if cap == TMAX || (b.is_ok() && pick_ctx(None, cfg.max_pos, kv_bytes, gpu.vram_free()?, usize::MAX)? == cfg.max_pos) { break (b?, tmax); }
+            if cap <= TMAX || (b.is_ok() && pick_ctx(None, cfg.max_pos, kv_bytes, gpu.vram_free()?, usize::MAX)? == cfg.max_pos) { break (b?, tmax); }
             drop(b);
             s.synchronize()?; // freed memory leaves the pool only here; else the smaller buffers would land in the big blocks and keep all of them
             cap /= 2;
@@ -1237,27 +1283,82 @@ impl Engine {
         } else {
             None
         };
-        // live and saved states of one slot, and what the sampler takes per row
-        let state = cfg.linear.iter().filter(|x| **x).count() * ((1 + SAVED_STATES) * (cd * 3 * 2 + lh * LIN_DK * LIN_DK * 4) + lh * DN_TAIL * 4) + cfg.vocab * 8;
-        // the tuner prefills prompts of one of the longest calls, so the context must hold one
-        let max_ctx = agree(slot_ctx(max_ctx, cfg.max_pos, kv_bytes, gpu.vram_free()?, smem_keys, nslots, state, tmax)?)?;
-        if !flash && 4 * max_ctx + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the simple kernel must opt in
-            k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 4 * max_ctx as i32)?;
+        let mut saved = Some(saved);
+        let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false }).collect();
+        let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> { Ok(mtp::Mtp { layer, st: LState::Attn { k: s.null()?, v: s.null()? }, fc, norm, pre_emb, pre_hid }) }).transpose()?;
+        let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
+        let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
+        Ok(Self { core, b, slots, batch, mtp, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None })
+    }
+
+    /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
+    fn matrix(&self, name: &str) -> Option<&W> {
+        let part = name.split('.').rev().find(|p| *p != "weight")?;
+        if part == "embed_tokens" { return Some(&self.core.embed); }
+        let l = self.core.layers.get(layer_of(name)?.checked_sub(self.core.cfg.from)?)?;
+        match (part, &l.mixer) {
+            ("gate_proj", _) => Some(&l.gate),
+            ("up_proj", _) => Some(&l.up),
+            ("down_proj", _) => Some(&l.down),
+            ("in_proj_qkv", Mixer::Linear { qkv, .. }) => Some(qkv),
+            ("in_proj_z", Mixer::Linear { z, .. }) => Some(z),
+            ("out_proj", Mixer::Linear { out, .. }) => Some(out),
+            ("q_proj", Mixer::Attn { q, .. }) => Some(q),
+            ("k_proj", Mixer::Attn { k, .. }) => Some(k),
+            ("v_proj", Mixer::Attn { v, .. }) => Some(v),
+            ("o_proj", Mixer::Attn { o, .. }) => Some(o),
+            _ => None,
         }
-        let states = || -> R<Vec<LState>> {
-            (0..cfg.layers)
-                .map(|i| -> R<LState> {
-                    Ok(if cfg.linear[i] {
-                        LState::Lin { conv: z(cd * 3)?, s: s.alloc_zeros::<f32>(lh * (LIN_DK * LIN_DK + DN_TAIL))? }
-                    } else {
-                        LState::Attn { k: z(cfg.kv_heads * max_ctx * D_HEAD)?, v: z(cfg.kv_heads * max_ctx * D_HEAD)? }
-                    })
-                })
-                .collect()
-        };
-        let mut slots = vec![Slot { st: states()?, graphs: [None, None], held: Vec::new(), saved, ahead: false }];
-        for _ in 1..nslots { slots.push(Slot { st: states()?, graphs: [None, None], held: Vec::new(), saved: saves()?, ahead: false }); }
-        let batch = batch.map(|mut bt| -> R<Batch> {
+    }
+
+    /// Bytes per token of the KV cache that this engine allocates.
+    fn kv_token(&self) -> usize {
+        let c = &self.core.cfg;
+        kv_bytes(c, (0..c.layers).filter(|i| !c.linear[*i] && !self.lent.contains(&(c.from + i))).count() + usize::from(self.mtp.is_some()))
+    }
+
+    /// Bytes of the DeltaNet and conv states of a slot with `saved` saved ones.
+    fn state_bytes(&self, saved: usize) -> usize {
+        let c = &self.core.cfg;
+        c.linear.iter().filter(|x| **x).count() * ((1 + saved) * (c.conv_dim() * 3 * 2 + c.lin_heads * LIN_DK * LIN_DK * 4) + c.lin_heads * DN_TAIL * 4)
+    }
+
+    /// The context that fits here, or `want` if it does, for this engine and for one that decodes on the same card.
+    fn room(&self, want: Option<usize>, decoder: Option<&Engine>) -> R<usize> {
+        let c = &self.core;
+        let smem_keys = if c.use_tc && c.use_fa { usize::MAX } else { (c.gpu.smem_optin()? - ATTN_STATIC_SMEM) / 4 };
+        let (kv, st) = decoder.map_or((0, 0), |d| (d.kv_token(), d.state_bytes(0)));
+        // live and saved states of one slot, and what the sampler takes per row
+        let state = self.state_bytes(SAVED_STATES) + st + c.cfg.vocab * 8;
+        // the tuner prefills prompts of one of the longest calls, so the context must hold one
+        Ok(slot_ctx(want, c.cfg.max_pos, self.kv_token() + kv, c.gpu.vram_free()?.saturating_sub(st), smem_keys, self.slots.len(), state, c.tmax)?)
+    }
+
+    /// The second step of loading: the slots, with `max_ctx` tokens of context each. `lender` as in `begin`: its slots have the KV cache of its layers.
+    fn open(&mut self, max_ctx: usize, lender: Option<&Engine>) -> R {
+        let Engine { core: c, slots, batch, mtp, diff, .. } = self;
+        let (gpu, cfg) = (&c.gpu, &c.cfg);
+        let s = gpu.stream.clone();
+        let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
+        let (cd, lh, keys) = (cfg.conv_dim(), cfg.lin_heads, max_ctx * D_HEAD);
+        c.max_ctx = max_ctx;
+        if !(c.use_tc && c.use_fa) && 4 * max_ctx + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the simple kernel must opt in
+            c.k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 4 * max_ctx as i32)?;
+        }
+        for (i, slot) in slots.iter_mut().enumerate() {
+            for li in 0..cfg.layers {
+                let theirs = lender.and_then(|l| l.slots[i].st.get((cfg.from + li).checked_sub(l.core.cfg.from)?));
+                slot.st.push(match theirs {
+                    _ if cfg.linear[li] => LState::Lin { conv: z(cd * 3)?, s: s.alloc_zeros::<f32>(lh * (LIN_DK * LIN_DK + DN_TAIL))? },
+                    // SAFETY: the engine that decodes for another one is dropped with it (multi::Decoder), and does not free these (Drop for Engine)
+                    Some(LState::Attn { k, v }) => { let r = cfg.first_kv() * keys..(cfg.first_kv() + cfg.kv_heads) * keys; unsafe { LState::Attn { k: lend(k, r.clone()), v: lend(v, r) } } }
+                    _ => LState::Attn { k: z(cfg.kv_heads * keys)?, v: z(cfg.kv_heads * keys)? },
+                });
+            }
+            if i > 0 && lender.is_none() { slot.saved = saves(gpu, cfg)?; }
+        }
+        if let Some(bt) = batch {
             for li in 0..cfg.layers {
                 let (a, b): (Vec<u64>, Vec<u64>) = slots.iter().map(|sl| match &sl.st[li] {
                     LState::Lin { conv, s: st } => (conv.device_ptr(&s).0, st.device_ptr(&s).0),
@@ -1265,26 +1366,24 @@ impl Engine {
                 }).unzip();
                 bt.tabs.push((gpu.upload_verified("slot table", &a)?, gpu.upload_verified("slot table", &b)?));
             }
-            Ok(bt)
-        }).transpose()?;
-        let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> {
-            let n = cfg.kv_heads * max_ctx * D_HEAD;
-            Ok(mtp::Mtp { layer, st: LState::Attn { k: z(n)?, v: z(n)? }, fc, norm, pre_emb, pre_hid })
-        }).transpose()?;
-        s.synchronize()?;
-        let dec_len = dec_part_len(cfg.kv_heads);
-        let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, trade, final_norm, inv_freq, layers, max_ctx, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?), dec_partials: RefCell::new(s.alloc_zeros::<f32>(dec_len)?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
-        let diff = s.alloc_zeros::<i32>(1)?;
-        let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
-        let mut e = Self { core, b, slots, batch, mtp, diff, use_graph, sampler: None, fed: false, next: None, all_logits: None };
-        e.tune_at_load(chunk)?;
-        if nslots > 1 && use_tc {
-            // after the tuning, whose table is the same for any number of slots; its decode graphs hold the other kernels
-            e.core.qt = Some([e.core.gpu.func("qt_gemv")?, e.core.gpu.func("qt_gemv3")?, e.core.gpu.func("qt_swiglu")?]);
-            e.slots[0].graphs = [None, None];
         }
-        Ok(e)
+        if let Some(m) = mtp { m.st = LState::Attn { k: z(cfg.kv_heads * keys)?, v: z(cfg.kv_heads * keys)? }; }
+        s.synchronize()?;
+        c.ws = RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?);
+        c.dec_partials = RefCell::new(s.alloc_zeros::<f32>(dec_part_len(cfg.kv_heads))?);
+        *diff = s.alloc_zeros::<i32>(1)?;
+        Ok(())
+    }
+
+    /// The last step of loading.
+    fn tune(&mut self, chunk: Option<usize>) -> R {
+        self.tune_at_load(chunk)?;
+        if self.slots.len() > 1 && self.core.use_tc {
+            // after the tuning, whose table is the same for any number of slots; its decode graphs hold the other kernels
+            self.core.qt = Some([self.core.gpu.func("qt_gemv")?, self.core.gpu.func("qt_gemv3")?, self.core.gpu.func("qt_swiglu")?]);
+            self.slots[0].graphs = [None, None];
+        }
+        Ok(())
     }
 
     /// Tuning at load: replay a table (FERRIX_TUNE_FILE, or the per-GPU cache when its fingerprint matches), or time everything and
@@ -1342,7 +1441,7 @@ impl Engine {
     /// and clearing a full-context cache would add milliseconds to every prompt.
     pub fn reset(&mut self, slot: usize) -> R {
         let s = self.core.gpu.stream.clone();
-        self.slots[slot].ahead = false;
+        (self.slots[slot].ahead, self.slots[slot].live) = (false, false);
         for l in self.slots[slot].st.iter_mut() {
             match l {
                 LState::Lin { conv, s: st } => { s.memset_zeros(conv)?; s.memset_zeros(st)?; }
@@ -1355,6 +1454,7 @@ impl Engine {
 
     /// Estimated bytes moved per decoded token at context length `ctx` (weights + recurrent state + KV read).
     pub fn decode_bytes(&self, ctx: usize) -> u64 {
+        if let Some(d) = &self.decoder { return d.e.decode_bytes(ctx); }
         let c = &self.core.cfg;
         let nlin = c.linear.iter().filter(|x| **x).count() as u64;
         let natt = c.layers as u64 - nlin;
@@ -1400,7 +1500,7 @@ impl Engine {
     }
 
     /// The decode graph must give the same logits, bit for bit, as plain launches: 12 tokens across the 256-key point where the
-    /// attention kernel changes. On any difference the graph is switched off for this run.
+    /// attention kernel changes. On any difference the graph is switched off for this run, or the engine that decodes for this one (multi::Decoder).
     fn graph_identity(&mut self) -> R {
         if !self.use_graph { return Ok(()); }
         use std::hash::Hasher;
@@ -1421,7 +1521,8 @@ impl Engine {
         let graph = run(self, true)?;
         self.reset(0)?;
         let diff = plain.iter().zip(&graph).filter(|(a, b)| a != b).count();
-        eprintln!("decode graph identity: {} tokens across ctx 256, {diff} differ{}", plain.len(), if diff > 0 { " -> graph off" } else { "" });
+        eprintln!("decode graph identity: {} tokens across ctx 256, {diff} differ{}", plain.len(), if diff == 0 { "" } else if self.decoder.is_some() { " -> prompts and answers in one layout" } else { " -> graph off" });
+        if diff > 0 && self.decoder.take().is_some() { return self.graph_identity(); }
         if diff > 0 { self.graphs_off(); }
         Ok(())
     }
@@ -1807,8 +1908,8 @@ impl Engine {
         if let Some(n) = &mut self.next { n.e.restore(slot, i)?; }
         for attempt in 1..=UPLOAD_TRIES {
             self.core.gpu.stream.clone().memset_zeros(&mut self.diff)?;
-            let Slot { st, saved, ahead, .. } = &mut self.slots[slot];
-            *ahead = false;
+            let Slot { st, saved, ahead, live: given, .. } = &mut self.slots[slot];
+            (*ahead, *given) = (false, false);
             let live = st.iter_mut().filter_map(|l| if let LState::Lin { conv, s } = l { Some((conv, s)) } else { None });
             for ((conv, s), (sc, ss)) in live.zip(&saved[i].st) {
                 self.core.copy_counted(&sc.as_view(), &mut conv.as_view_mut(), &mut self.diff)?;
@@ -2076,6 +2177,7 @@ impl Engine {
 
     /// Replace the greedy pick of the last logits with a sampled token: `pos` is its position in the answer.
     pub fn sample(&mut self, s: &Sampling, pos: u64) -> R {
+        if let Some(d) = self.decoder.as_mut().filter(|d| d.last) { return d.e.sample(s, pos); }
         if self.by_rows() { self.gather_logits(1)?; }
         let Engine { core: c, b, sampler, slots, all_logits, .. } = self.end_mut();
         if sampler.is_none() { *sampler = Some(Sampler::new(&c.gpu, c.cfg.whole().vocab, slots.len().min(BATCH_MAX))?); }
@@ -2102,7 +2204,7 @@ impl Engine {
 
     pub fn take_prof(&self) -> R<BTreeMap<&'static str, Agg>> {
         let mut all = self.core.prof.drain()?;
-        for (name, a) in self.next.as_ref().map(|n| n.e.take_prof()).transpose()?.into_iter().flatten() {
+        for (name, a) in self.next.iter().map(|n| &n.e).chain(self.decoder.iter().map(|d| &d.e)).map(|e| e.take_prof()).collect::<R<Vec<_>>>()?.into_iter().flatten() {
             let e = all.entry(name).or_default();
             *e = Agg { calls: e.calls + a.calls, ms: e.ms + a.ms, bytes: e.bytes + a.bytes, flops: e.flops + a.flops };
         }
@@ -2131,6 +2233,8 @@ impl Engine {
 
     /// `forward`, keeping the DeltaNet and conv states after `p` prompt tokens in saved state `i` for each `(p, i)` of `snaps` with p in this call.
     fn forward_saving(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
+        if let Some(d) = &mut self.decoder { d.last = false; }
+        self.slots[slot].live = false;
         if self.by_rows() {
             let mut other = cap.is_some().then(Vec::new); // both cards must run the same layers
             return self.both(|e| e.forward_saving(slot, toks, pos0, logits, cap, snaps), |e| e.forward_saving(slot, toks, pos0, logits, other.as_mut(), snaps));
@@ -2152,6 +2256,7 @@ impl Engine {
 
     /// One decode token (greedy, with logits). Replays a CUDA graph of the token's launches when it can, else runs `forward`.
     pub fn forward_decode(&mut self, slot: usize, tok: u32, pos: usize) -> R {
+        if self.decoder.is_some() { return self.hand_over(slot, pos)?.forward_decode(slot, tok, pos); }
         if self.by_rows() { return self.both(|e| e.forward_decode(slot, tok, pos), |e| e.forward_decode(slot, tok, pos)); }
         if !self.use_graph || !self.core.graph_ok() || pos + 1 > self.core.max_ctx { return self.forward(slot, &[tok], pos, true, None); }
         self.slots[slot].cut(pos);
@@ -2197,6 +2302,10 @@ impl Engine {
         let mut seen = std::collections::HashSet::new();
         if let Some(l) = lanes.iter().find(|l| l.slot >= self.slots.len() || l.pos >= self.core.max_ctx || !seen.insert(l.slot)) {
             return Err(format!("step: slot {} at position {} (of {} slots, context {})", l.slot, l.pos, self.slots.len(), self.core.max_ctx).into());
+        }
+        if self.decoder.is_some() {
+            for l in lanes { self.hand_over(l.slot, l.pos)?; }
+            return self.decoder.as_mut().unwrap().e.step(lanes, logits);
         }
         let vocab = self.core.cfg.whole().vocab;
         let token = |t: i32| (t >= 0 && (t as usize) < vocab).then_some(t as u32);

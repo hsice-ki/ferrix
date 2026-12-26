@@ -673,7 +673,7 @@ extern "C" __global__ void word_sum(const unsigned* __restrict__ a, long n, unsi
 // shows as one bit of the first and as its word's place in the second, so it is put right.
 #define TRADE_BLOCKS 16
 #define TRADE_HEAD 128  // words in front of the data: per block {number, xor, places, gave up}; then, in the first side, {late, put right} for the host
-#define TRADE_WAIT 4000000000ll  // clocks (2 to 3 s) until a card stops waiting for the other
+#define TRADE_WAIT 8000000000ll  // clocks (4 to 6 s) until a card stops waiting for the other, which may first have to end a call of a prompt
 struct TradeState { unsigned seq[TRADE_BLOCKS], late, flip; };  // `flip`: for tests, the exchange in which a bit flips on the way
 struct TradeDims { int own, own_at, other, other_at, width, rows, cap, way; };           // `way`: 1 sends the own part, 2 takes the other one, 3 does both
 

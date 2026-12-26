@@ -1426,11 +1426,11 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
         let before = e.flips();
         e.flip_next()?;
         check("a flipped bit on the way", &alone[9..], &alone_run(&mut e, &reqs[9..])?);
-        let mut found = vec![("the flipped bit was found", e.flips() == before + 1)];
-        if what.starts_with("rows") {
+        let mut found = vec![("the flipped bit was found", e.flips() == before + if what.starts_with("both") { 2 } else { 1 })];
+        if what.starts_with("rows") || what.starts_with("both") {
             // the second card does not take part in a step: an error within seconds, and the next request is right again
             let t = std::time::Instant::now();
-            found.push(("a card that stays away is an error", e.half_step(0, 1, 7100)? && t.elapsed().as_secs() < 10));
+            found.push(("a card that stays away is an error", e.half_step(0, 1, 7100)? && t.elapsed().as_secs() < 15));
             for s in 0..e.slots() { e.forget(s); }
             check("after a card stayed away", &alone[9..], &alone_run(&mut e, &reqs[9..])?);
         }
