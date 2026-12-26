@@ -23,7 +23,7 @@ kernel-info [--label L]                    registers, spills, smem, resident blo
 autotune <model_dir> [--label L]           run the load-time tuner, print and record the table
 census <model_dir> --phase prefill|decode  run one phase inside the profiler region (for ncu / nsys capture; see COMPUTE.md). Decode runs the CUDA graph: nsys needs --cuda-graph-trace=node
 # dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32 (CUDA-core kernel) or =tc64 (pin the 64x64x32 tile, no autotune), FERRIX_DELTANET=seq, FERRIX_ATTN=simple
-verify   <model_dir> <ref_dir> [--label L] [--slots N]   # N > 1: the kernels that a server with slots decodes a GGUF file with
+verify   <model_dir> <ref_dir> [--label L] [--slots N]   # N > 1: the kernels that a server with slots decodes a Q4_K_M file with
 generate <model_dir> --prompt "..." | --prompt-file F [-n N] [--ctx N|auto] [--profile]   # auto: the full model context, or what fits
 ```
 

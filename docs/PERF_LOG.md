@@ -882,3 +882,83 @@ With one slot nothing changed: every `verify`, `generate` and full-context set h
 The long prompt takes 3.5 to 4.1 times as long as on an idle server: that is the price of the share.
 
 **Same output.** All 76 replies of `storm` equal the ones the same requests get alone. `batch-test` also runs 12 prompts with the same first 3,000 tokens at 2, 4 and 8 slots: 28,800 to 31,680 tokens are copied and not read, 0 differing fp32 logit words.
+
+## 2026-12-26 the DeltaNet state is written on every 4th token (#108, #110)
+
+**Problem.** A decode step reads the weights once for all requests, but each request has a recurrent state of its own: 1 MiB of fp32 per DeltaNet layer (2 MiB on the 4B), read and written back for every token. The first Q8_0 kernels met that limit: eight requests on the 0.8B reached 69% of eight times one request on the RTX 3050 at 1,024 tokens, below the 70% that `batch-test` asks for. `lin.deltanet` made up 1.41 of the 1.81 ms by which a step of eight took longer than a step of one.
+
+**Change.** `deltanet_1` and `deltanet_s` write the state on every 4th token. The three tokens between leave their update (`k`, `delta` and the decay, 1 KiB a head) behind the state, and the next ones apply it after reading (FINDINGS F48). A state with updates held is not whole, so a prompt cannot be read behind decoded tokens without a reset or a restored state. No path does that, and `forward` refuses it. The live state of a slot grows by 5%.
+
+**Same output.** Every element goes through the same operations in the same order. A unit test compares both kernels with `deltanet` over 12 tokens, outputs and state. The nine-prompt accuracy sets give the output hashes from before the change: the bf16 2B (RTX 3050) and 4B (RTX 3060), the 2B Q4_K_M with one slot and with more (RTX 3060), and the Q8_0 files (0.8B and 4B on both cards, 2B on the RTX 3050). So do the 21 hashes of the bf16 0.8B's feature checks on both cards.
+
+**Decode** (`batch-test`, total tok/s by requests, in brackets the share of as many times one request; every model gains, not only Q8_0):
+
+| model, card, tokens of context | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 0.8B, RTX 3060, 128 | 195.4 | 378.2 (97%) | 704.2 (90%) | 1,236.6 (79%) |
+| 0.8B, RTX 3060, 1,024 | 194.5 | 377.1 (97%) | 688.1 (88%) | 1,185.2 (76%) |
+| 0.8B, RTX 3050, 128 | 127.8 | 248.9 (97%) | 472.1 (92%) | 832.1 (81%) |
+| 0.8B, RTX 3050, 1,024 | 127.5 | 247.1 (97%) | 461.6 (91%) | 795.9 (78%) |
+| 0.8B Q8_0, RTX 3060, 128 | 321.5 | 618.1 (96%) | 1,134.8 (88%) | 1,977.6 (77%) |
+| 0.8B Q8_0, RTX 3060, 1,024 | 318.2 | 614.6 (97%) | 1,093.6 (86%) | 1,857.1 (73%) |
+| 0.8B Q8_0, RTX 3050, 128 | 220.0 | 423.1 (96%) | 788.6 (90%) | 1,379.7 (78%) |
+| 0.8B Q8_0, RTX 3050, 1,024 | 218.0 | 417.9 (96%) | 759.4 (87%) | 1,284.3 (74%) |
+| 2B, RTX 3060, 128 | 84.9 | 166.9 (98%) | 320.1 (94%) | 583.8 (86%) |
+| 2B, RTX 3060, 1,024 | 84.6 | 166.6 (98%) | 316.8 (94%) | 572.2 (85%) |
+| 2B, RTX 3050, 128 | 54.2 | 106.8 (99%) | 208.1 (96%) | 388.8 (90%) |
+| 2B, RTX 3050, 1,024 | 54.1 | 106.5 (98%) | 206.3 (95%) | 381.0 (88%) |
+| 2B Q8_0, RTX 3060, 128 | 149.4 | 291.9 (98%) | 554.3 (93%) | 1,022.8 (86%) |
+| 2B Q8_0, RTX 3060, 1,024 | 148.7 | 291.2 (98%) | 544.6 (92%) | 989.0 (83%) |
+| 2B Q8_0, RTX 3050, 128 | 97.6 | 191.4 (98%) | 369.3 (95%) | 687.2 (88%) |
+| 2B Q8_0, RTX 3050, 1,024 | 97.2 | 190.3 (98%) | 362.7 (93%) | 662.4 (85%) |
+| 2B Q4_K_M, RTX 3060, 128 | 205.6 | 399.2 (97%) | 753.5 (92%) | 1,330.5 (81%) |
+| 2B Q4_K_M, RTX 3060, 1,024 | 203.5 | 397.0 (98%) | 734.1 (90%) | 1,274.4 (78%) |
+| 2B Q4_K_M, RTX 3050, 128 | 138.7 | 269.1 (97%) | 512.1 (92%) | 927.1 (84%) |
+| 2B Q4_K_M, RTX 3050, 1,024 | 137.9 | 266.6 (97%) | 498.9 (90%) | 881.5 (80%) |
+| 4B, RTX 3060, 128 | 38.8 | 76.2 (98%) | 147.7 (95%) | not measured |
+| 4B, RTX 3060, 1,024 | 38.7 | 75.6 (98%) | 145.8 (94%) | not measured |
+| 4B Q8_0, RTX 3060, 128 | 68.8 | 133.8 (97%) | 255.0 (93%) | 463.5 (84%) |
+| 4B Q8_0, RTX 3060, 1,024 | 68.5 | 132.2 (96%) | 249.2 (91%) | 445.1 (81%) |
+| 4B Q8_0, RTX 3050, 128 | 44.6 | 87.1 (98%) | 166.5 (93%) | does not fit |
+| 4B Q8_0, RTX 3050, 1,024 | 44.3 | 86.1 (97%) | 162.7 (92%) | does not fit |
+
+Before, the shares were 73% and 69% for the 0.8B Q8_0 on the RTX 3050, 78% and 75% (RTX 3050) and 76% and 73% (RTX 3060) for the bf16 0.8B, 88% and 86% (RTX 3050) and 85% and 83% (RTX 3060) for the bf16 2B, 94% and 93% for the 4B with four requests, 79% and 77% (RTX 3050) and 78% and 76% (RTX 3060) for the Q4_K_M file, and 85% and 83% for the 2B Q8_0 on the RTX 3050. One request on a Q8_0 file decodes 1 to 3% faster. With one slot the bf16 models decode 0.1 to 1.6% faster at every length from 64 to 262,016 tokens on both cards, and prefill is within 1%, but for one row that is 2.1% faster.
+
+**Verdict.** Keep.
+
+## 2026-12-26 Q8_0 GGUF files: 0.8B, 2B and 4B (#108)
+
+The files are Unsloth's. The 4B's was made here from the Hugging Face weights instead of downloaded, and has the SHA-256 of the published file. llama.cpp runs the same files with flash attention. Its numbers are the best of eight processes per card at ubatch 512 and 2,048, by the mean of a process or, at 64 and 512 tokens, the median of 40 samples if that is higher. Ferrix's are the mean of two runs.
+
+| | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 | 4B, RTX 3050 |
+|---|---|---|---|---|---|---|
+| Prefill, 64 tokens | 9,530 (+24%) | 7,088 (+23%) | 5,458 (+21%) | 4,037 (+21%) | 2,658 (+22%) | 1,950 (+29%) |
+| Prefill, 512 tokens | 17,465 (+27%) | 12,673 (+46%) | 8,663 (+5%) | 6,506 (+10%) | 3,656 (+1%) | 2,717 (+6%) |
+| Prefill, 4,096 tokens | 18,629 (+33%) | 13,752 (+33%) | 9,482 (+14%) | 7,003 (+14%) | 3,674 (+2%) | 2,786 (+4%) |
+| Decode | 322.7 (+22%) | 219.9 (+15%) | 149.4 (+7%) | 97.6 (+6%) | 69.0 (+5%) | 44.6 (+4%) |
+
+At 512 tokens llama.cpp has a fast state that one process in eight met on the RTX 3060 (0.8B: 13,751 tok/s, the others 10,537 to 11,225; 4B: 3,629, the others 3,023 to 3,396). The table compares with the fast one.
+
+**Decode.** `to_planes` stores the bytes in the order in which the tensor cores take them, as weight + 128. Read as an fp16 such a byte is a subnormal number, exact, so it goes from the load into the `mma` with nothing taken apart. The scales are applied to the fp32 sums of 32 columns, and 128 times the sum of x is taken off again. One `mma` takes eight requests, so the same kernel runs for one to eight and a request has the same bits with any `--slots`. In a probe it reads at 95 to 100% of the speed of a plain read.
+
+**Prefill.** The quantized tiles have a Q8_0 form. The weights are unpacked two at a time inside fp16 (FINDINGS F49): the first form, through fp32, was about 5% slower per tile and left the 4B at 3,512 and 3,546 tok/s on the RTX 3060, behind llama.cpp. The bits are those of the fp16 tiles on the unpacked weights.
+
+**The 4B.** The GGUF converter stores its 32 DeltaNet value heads in another order than Hugging Face. The loader puts them back (`head_order`). A type whose blocks span two heads is refused by name.
+
+**Accuracy.** Mean logit error of the last token against the exact fp32 result of the same file, nine prompts:
+
+| | prefill kernels | decode kernels | llama.cpp |
+|---|---|---|---|
+| 0.8B | 0.00212 | 0.00152 | 0.0277 |
+| 2B | 0.00163 | 0.00159 | 0.0266 |
+| 4B | 0.00120 | 0.00093 | 0.0187 |
+
+The first token is right on nine of nine prompts for each. The 0.8B is above the 0.0017 that #108 names, which is the 2B's error in Q4_K_M: the bf16 0.8B has 0.0023 against its own exact result, so the model and not the format sets it.
+
+**Memory at a short context.** 0.8B 1.3 GiB, 2B 2.5 GiB, 4B 5.2 GiB. The 4B runs on the 8 GB RTX 3050, with room for five slots of 8,192 tokens.
+
+**First launch.** Tuning takes 17, 31 and 30 s on the RTX 3060 and 23, 42 and 40 s on the RTX 3050 (0.8B, 2B, 4B); later launches load in 1 to 5 s.
+
+**Same output for each request.** `batch-test` at 2, 4, 8 and 9 slots (the 4B on the RTX 3050: 2, 4 and 5): 0 differing fp32 logit words. The chat cache, server and tool checks pass on all three files, and `storm` on the 0.8B and the 2B: 76 of 76 replies are those the same requests get alone.
+
+**Verdict.** Keep.

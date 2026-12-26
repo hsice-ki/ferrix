@@ -5,8 +5,8 @@ from transformers import AutoTokenizer
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.path.join(os.environ["OUT_DIR"], "tools")
 os.makedirs(OUT, exist_ok=True)
-# a GGUF file has no tokenizer folder: the 2B's gives the same ids and, for tool calls with object arguments, the same prompts
-TOK = os.environ["HF_2B"] if os.environ.get("MODEL_KIND") == "2b-q4" else M
+# a GGUF file has no tokenizer folder: HF_DIR, the unquantized model's, gives the same ids and, for tool calls with object arguments, the same prompts
+TOK = os.environ.get("HF_DIR", M)
 tok = AutoTokenizer.from_pretrained(TOK)
 server = None
 

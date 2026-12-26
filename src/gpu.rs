@@ -156,9 +156,9 @@ pub const GEMV_VARIANTS: &[(&str, usize, usize, usize)] = &[
     ("gv_w8_r1_k10", 8, 1, 10), ("gv_w4_r1_k10", 4, 1, 10), ("gv_w8_r1_k16", 8, 1, 16), ("gv_w4_r1_k16", 4, 1, 16),
 ];
 
-/// Prefill tile for the quantized matrices of a GGUF file (kernels `<name>_q4`, `_q5` and `_q6` in ferrix.cu, for sm_80+): block tile bm x bn x bk with
-/// `st` stages of x and two of the unpacked weights. `mats` is 1, 2 for gate and up with SwiGLU (Q4_K only), or 3 for up to three matrices of any type
-/// that read the same x (one kernel, without the suffix).
+/// Prefill tile for the quantized matrices of a GGUF file (kernels `<name>_q4`, `_q5`, `_q6` and `_q8` in ferrix.cu, for sm_80+): block tile bm x bn x bk
+/// with `st` stages of x and two of the unpacked weights. `mats` is 1, 2 for gate and up with SwiGLU (Q4_K and Q8_0 only), or 3 for up to three matrices of
+/// any type that read the same x (one kernel, without the suffix).
 pub struct QTile { pub name: &'static str, pub mats: usize, pub bm: usize, pub bn: usize, pub bk: usize, pub st: usize, pub wm: usize, pub wn: usize }
 impl QTile {
     pub fn threads(&self) -> usize { 32 * self.wm * self.wn }
@@ -195,9 +195,14 @@ pub const Q_TILES: &[QTile] = &[
 
 /// Decode kernels for the quantized matrices of a GGUF file (`q_gemv_*`, `q_gemv3_*` and `q_swiglu_*` in ferrix.cu): name, warps per block at K = 2048.
 pub const Q_KERNELS: [(&str, usize); 2] = [("w8_r1", 8), ("w4_r2", 4)];
-/// What the decode tuner times for each launch of quantized matrices: name, index in Q_KERNELS, blocks per SM.
+/// What the decode tuner times for each launch of quantized matrices: name, index in Q_KERNELS or Q8, blocks per SM.
 pub const Q_VARIANTS: &[(&str, usize, usize)] = &[("q_w8_r1_x1", 0, 1), ("q_w8_r1_x2", 0, 2), ("q_w8_r1_x3", 0, 3), ("q_w8_r1_x128", 0, 128),
-    ("q_w4_r2_x1", 1, 1), ("q_w4_r2_x2", 1, 2), ("q_w4_r2_x3", 1, 3), ("q_w4_r2_x128", 1, 128)];
+    ("q_w4_r2_x1", 1, 1), ("q_w4_r2_x2", 1, 2), ("q_w4_r2_x3", 1, 3), ("q_w4_r2_x128", 1, 128), ("q8_x1", Q8, 1), ("q8_x2", Q8, 2), ("q8_x3", Q8, 3)];
+/// In Q_VARIANTS: the kernels for Q8_0.
+pub const Q8: usize = Q_KERNELS.len();
+/// Decode kernels for Q8_0 matrices (`q8_gemv_k*` and `q8_swiglu_k*` in ferrix.cu, for sm_80+): K / 256, warps per block, and whether there is one for gate
+/// and up with SwiGLU. A matrix of another K is held as fp16.
+pub const Q8_KERNELS: [(usize, usize, bool); 7] = [(4, 4, true), (8, 4, true), (10, 10, true), (14, 7, false), (16, 8, false), (24, 8, false), (36, 12, false)];
 /// The matrices of one `q_gemv_*` or `qt_gemv*` launch (QDims in ferrix.cu): ggml type (1 = fp16), rows, and the end of each one's range of blocks.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -337,16 +342,16 @@ impl Gpu {
             .collect()
     }
 
-    /// The kernels of every Q_TILES entry that fits this GPU, for Q4_K, Q5_K and Q6_K; a tile of three matrices has one kernel, in the first place.
-    pub fn load_q_tiles(&self) -> R<Vec<[Option<CudaFunction>; 3]>> {
+    /// The kernels of every Q_TILES entry that fits this GPU, for Q4_K, Q5_K, Q6_K and Q8_0; a tile of three matrices has one kernel, in the first place.
+    pub fn load_q_tiles(&self) -> R<Vec<[Option<CudaFunction>; 4]>> {
         let optin = self.ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
         let one = |v: &QTile, ty: &str| -> R<Option<CudaFunction>> {
-            if !self.tc_capable() || v.smem() > optin || (v.mats > 1 && ty != "q4") { return Ok(None); }
+            if !self.tc_capable() || v.smem() > optin || (v.mats == 2 && ty != "q4" && ty != "q8") || (v.mats == 3 && ty != "q4") { return Ok(None); }
             let f = self.func(&if v.mats == 3 { v.name.to_string() } else { format!("{}_{ty}", v.name) })?;
             f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v.smem() as i32)?;
             Ok(Some(f))
         };
-        Q_TILES.iter().map(|v| Ok([one(v, "q4")?, one(v, "q5")?, one(v, "q6")?])).collect()
+        Q_TILES.iter().map(|v| Ok([one(v, "q4")?, one(v, "q5")?, one(v, "q6")?, one(v, "q8")?])).collect()
     }
 
     /// Launch quantized tile `v`: Y[m,n] = X[m,k] W[n,k]^T, or silu(X W^T) * (X Wu^T) for a tile of two matrices.

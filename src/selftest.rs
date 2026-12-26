@@ -513,7 +513,7 @@ pub fn kernel_info(label: &str) -> R {
     // (kernel, threads per block, dynamic smem bytes)
     let mut list: Vec<(String, u32, u32)> = vec![
         ("dn_prep_qkv".into(), 128, 0), ("dn_conv_prep".into(), 128, 0), ("dn_chunk".into(), 128, 0), ("dn_scan".into(), 128, 0), ("dn_scan_s5".into(), 112, 0), ("dn_scan_s7".into(), 80, 0), ("dn_scan_s8".into(), 64, 0),
-        ("deltanet".into(), 32, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 256, crate::model::FA_SMEM as u32), ("attn_dec_part".into(), 256, 0), ("attn_dec_merge".into(), 256, 0),
+        ("deltanet".into(), 32, 0), ("deltanet_1".into(), 128, 0), ("gated_rmsnorm".into(), 256, 0), ("attn_fa".into(), 256, crate::model::FA_SMEM as u32), ("attn_dec_part".into(), 256, 0), ("attn_dec_merge".into(), 256, 0),
     ];
     for v in crate::gpu::TC_VARIANTS { list.push((v.name.into(), v.threads() as u32, v.smem() as u32)); }
     println!("{:<20} {:>5} {:>6} {:>7} {:>9} {:>8} | blocks/SM", "kernel", "regs", "spill", "smem(s)", "smem(dyn)", "threads");
@@ -1327,8 +1327,9 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     println!("HASH batch-test-alone {:016x}", std::hash::Hasher::finish(&hash));
 
     let mut failed = 0;
-    let mut runs: Vec<(usize, usize)> = [(2, 2), (4, 2), (8, 8), (9, 5)].into_iter().filter(|r| r.0 <= most_slots).collect();
-    if runs.last().is_some_and(|r| r.0 < most_slots) { runs.push((most_slots, most_slots.min(5))); }
+    // the largest runs start full: on a slow model the first answers end before the last request has been read beside them
+    let mut runs: Vec<(usize, usize)> = [(2, 2), (4, 2), (8, 8), (9, 9)].into_iter().filter(|r| r.0 <= most_slots).collect();
+    if runs.last().is_some_and(|r| r.0 < most_slots) { runs.push((most_slots, most_slots)); }
     for (slots, start) in runs {
         let (got, most, mixed, _) = batch_run(&mut e, slots, start, &reqs)?;
         let (steps, words, toks) = differ(&alone, &got);

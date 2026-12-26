@@ -293,8 +293,30 @@ FD float ggml_value(const uint8_t* src, long i, int type) {
 __global__ void unpack(const uint8_t* src, half* dst, long n, int type) {
     for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) dst[i] = f2h(ggml_value(src, i, type));
 }
-// A Q4_K, Q5_K or Q6_K matrix of N rows and S blocks per row from the order of the file to the planes that the decode kernels read (see QMat). Once, at load.
+// A Q8_0 matrix [N, K] (N a multiple of 16, K of 256) is stored in the order in which the tensor cores take it, with the bytes of the file:
+//   q [N / 16][K / 64][2][32][16]  lane l has row l / 4 (+ 8 in the second half) of 16 rows, and of 64 columns 8 c to 8 c + 7 and 32 + 8 c to 39 + 8 c, c = l % 4
+//   d [N / 16][K / 128][8][2][4]   the fp16 scales of four blocks of 32 columns, of row r and then of row r + 8
+// A byte is the weight + 128. Taken as an fp16 it is the subnormal byte * 2^-24, exact, so tensor cores can multiply it.
+// Where a row's weights 8 i to 8 i + 7 are, in units of 8 bytes, and the scale of its columns 32 b to 32 b + 31, in fp16 values after the N * K weights:
+FD size_t q8_at(size_t row, int K, int i) { return (((row / 16 * (K / 64) + i / 8) * 2 + row % 16 / 8) * 32 + row % 8 * 4 + i % 4) * 2 + i / 4 % 2; }
+FD size_t q8_scale_at(size_t row, int K, int b) { return ((row / 16 * (K / 128) + b / 4) * 8 + row % 8) * 8 + row % 16 / 8 * 4 + b % 4; }
+// A quantized matrix of N rows and S * 256 columns from the order of the file to the one that the decode kernels read: Q8_0 as above, Q4_K, Q5_K and Q6_K
+// in planes (see QMat). Once, at load.
 __global__ void to_planes(const uint8_t* src, char* dst, int N, int S, int type) {
+    if (type == 8) {
+        const int K = S * 256, per = K / 32;
+        const size_t n = (size_t)N * per;
+        for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+            const uint8_t* b = src + i * 34;
+            ((uint16_t*)(dst + (size_t)N * K))[q8_scale_at(i / per, K, i % per)] = *(const uint16_t*)b;
+            for (int c = 0; c < 4; c++) {
+                uint2 v;
+                for (int e = 0; e < 8; e++) ((uint8_t*)&v)[e] = b[2 + c * 8 + e] ^ 0x80;
+                ((uint2*)dst)[q8_at(i / per, K, (int)(i % per) * 4 + c)] = v;
+            }
+        }
+        return;
+    }
     const size_t blocks = (size_t)N * S;
     char* hi = dst + blocks * 128;
     char* hdr = hi + blocks * (type == 13 ? 32 : type == 14 ? 64 : 0);
@@ -711,8 +733,80 @@ __global__ void deltanet(const half* qkv, const half* a, const half* bt, const f
     delta_cols(qkv, a, bt, A_log, dt_bias, S, out, T, H, Hk, blockIdx.x, blockIdx.y);
 }
 
+// One decode token of value head h, a block of 4 warps: thread d has column d. Reading the state [128][128] and writing it back take equally long, so it is
+// written every DN_HOLD + 1 tokens only: the tokens between put their update into a tail behind the states, and the next ones apply it after reading. Each
+// element goes through the operations of delta_cols in their order, so the bits are the same.
+// Tail per head: 32 floats {updates held (int), the decay of each}, then per update k [128] and delta [128]. With updates held only this kernel can read the
+// state (Slot::ahead in src/model.rs).
+#define DN_HOLD 3
+#define DN_TAIL (32 + DN_HOLD * 2 * DK)
+FD void delta_token(const half* r, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S, half* out, int H, int Hk, int h) {
+    const int d = threadIdx.x, lane = d & 31, warp = d >> 5, kh = h / (H / Hk);
+    __shared__ float qs[DK], ks[DK], old[DN_HOLD][DK];
+    float s[DK], delta_old[DN_HOLD];
+    float* Sg = S + (size_t)h * DK * DK;
+    float* tail = S + (size_t)H * DK * DK + (size_t)h * DN_TAIL;
+    // each request has its own state and reads it once per token: the cs hint keeps it from pushing other data out of L2
+#pragma unroll
+    for (int i = 0; i < DK; i++) s[i] = __ldcs(&Sg[(size_t)i * DK + d]);
+    const float head = __ldcs(&tail[lane]);
+    const int held = __shfl_sync(0xffffffffu, __float_as_int(head), 0);
+#pragma unroll
+    for (int e = 0; e < DN_HOLD; e++) if (e < held) {
+        const float* u = tail + 32 + e * 2 * DK;
+        old[e][d] = __ldcs(&u[d]);
+        delta_old[e] = __ldcs(&u[DK + d]);
+    }
+    float qv = 0.f, kv = 0.f, qq = 0.f, kk = 0.f;  // every warp sums all 128 values, in the order of delta_cols
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float q = h2f(r[kh * DK + lane + 32 * i]), k = h2f(r[Hk * DK + kh * DK + lane + 32 * i]);
+        qq += q * q;
+        kk += k * k;
+        if (i == warp) { qv = q; kv = k; }
+    }
+    qq = warp_sum(qq);
+    kk = warp_sum(kk);
+    const float kd = kv * (1.f / sqrtf(kk + 1e-6f));
+    qs[d] = qv * ((1.f / sqrtf(qq + 1e-6f)) * 0.08838834764831845f);
+    ks[d] = kd;
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < DN_HOLD; e++) if (e < held) {
+        const float decay = __shfl_sync(0xffffffffu, head, 1 + e), delta = delta_old[e];
+#pragma unroll
+        for (int i = 0; i < DK; i++) s[i] = fmaf(old[e][i], delta, s[i] * decay);
+    }
+    const float x = h2f(a[h]) + dt_bias[h];
+    const float sp = x > 20.f ? x : log1pf(expf(x));
+    const float decay = expf(-expf(A_log[h]) * sp), beta = 1.f / (1.f + expf(-h2f(bt[h])));
+    float kvm = 0.f, o = 0.f;
+#pragma unroll
+    for (int i = 0; i < DK; i++) { s[i] *= decay; kvm += s[i] * ks[i]; }
+    const float delta = (h2f(r[2 * Hk * DK + h * DK + d]) - kvm) * beta;
+#pragma unroll
+    for (int i = 0; i < DK; i++) { s[i] = fmaf(ks[i], delta, s[i]); o += s[i] * qs[i]; }
+    out[h * DK + d] = f2h(o);
+    if (held < DN_HOLD) {
+        float* u = tail + 32 + held * 2 * DK;
+        u[d] = kd;
+        u[DK + d] = delta;
+        if (d == 0) tail[0] = __int_as_float(held + 1);
+        if (d == 1 + held) tail[d] = decay;
+    } else {
+#pragma unroll
+        for (int i = 0; i < DK; i++) __stcs(&Sg[(size_t)i * DK + d], s[i]);
+        if (d == 0) tail[0] = __int_as_float(0);
+    }
+}
+// grid (H, 1)
+extern "C" __global__ void __launch_bounds__(128) deltanet_1(const half* qkv, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S,
+                                                             half* out, int H, int Hk) {
+    delta_token(qkv, a, bt, A_log, dt_bias, S, out, H, Hk, blockIdx.x);
+}
+
 // ---- Chunked gated delta rule for prefill (chunk = 64 tokens), same math as HF torch_chunk_gated_delta_rule ----
-// Three kernels; the recurrent `deltanet` above stays for decode (t == 1). State layout [H][k][v] is shared.
+// Three kernels. State layout [H][k][v] is shared with the kernels above.
 // 1) dn_prep_qkv: l2norm q (scaled 1/sqrt(128)) and k, gates g (log decay) and beta; writes fp32 [H][T][128] / [H][T].
 // 2) dn_chunk (grid H x chunks, independent): Gram matrices, then the unit-lower-triangular solve (I+L) X = B for
 //    u = T^-1 (beta v) and w = T^-1 (beta k e^cum); also the intra-chunk attention Aq. Padded rows are zero.
@@ -1988,12 +2082,12 @@ extern "C" __global__ void conv_step_s(const half* x, half* const* st, const flo
     conv_one(x + (size_t)b * C, st[slot[b]], w, out + (size_t)b * C, C);
 }
 
-// deltanet for one token per row; ab: [B][a: H, b: H]; S[s]: this layer's state of slot s. grid (H, 128 / VB * B)
-extern "C" __global__ void deltanet_s(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S, half* out,
-                                      const int* slot, int H, int Hk) {
-    int b = blockIdx.y / (DK / VB);
-    delta_cols(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * 2 * H, ab + (size_t)b * 2 * H + H, A_log, dt_bias, S[slot[b]],
-               out + (size_t)b * H * DK, 1, H, Hk, blockIdx.x, blockIdx.y % (DK / VB));
+// deltanet_1 per row; ab: [B][a: H, b: H]; S[s]: this layer's state of slot s. grid (H, B)
+extern "C" __global__ void __launch_bounds__(128) deltanet_s(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S,
+                                                             half* out, const int* slot, int H, int Hk) {
+    int b = blockIdx.y;
+    delta_token(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * 2 * H, ab + (size_t)b * 2 * H + H, A_log, dt_bias, S[slot[b]],
+                out + (size_t)b * H * DK, H, Hk, blockIdx.x);
 }
 
 // Any K % 256 == 0, read at runtime (KC = K / 256). Same element-to-lane mapping and the same per-lane accumulation order as `gemv`
@@ -2070,6 +2164,7 @@ GEMV_VARIANT_G(gvk_w16_r1_g8, 16, 1, 8)
 // So a warp reads 2048 weights of a row (a unit) with a few wide loads: lane l gets weights 64 l to 64 l + 63 as four groups g of 16, from block l / 4.
 struct QMat { const uint4* nib; const char* hi; const char* hdr; const half* d; };
 template <int T> FD QMat q_mat(const char* w, size_t blocks) {
+    if constexpr (T == 8) return {(const uint4*)w, nullptr, w + blocks * 256, nullptr};  // hdr: the scales
     constexpr size_t H = T == 13 ? 160 : T == 14 ? 192 : 128;  // bytes per block before hdr
     return {(const uint4*)w, w + blocks * 128, w + blocks * H, (const half*)(w + blocks * (H + 16))};
 }
@@ -2201,16 +2296,16 @@ template <int T, int W, int U, int R> FD void q_rows(const half* x, const char* 
     }
 }
 // The same for an fp16 matrix (in_a | in_b, 32 rows) and B <= 8 rows of x: one warp per row of W. y[b * N + row].
-template <int W, int U> FD void q_rows_fp16(const half* x, const half* w, void* y, int f32, int N, int lo, int hi, int B) {
+template <int W, int K> FD void q_rows_fp16(const half* x, const half* w, void* y, int f32, int N, int lo, int hi, int B) {
     const int lane = threadIdx.x & 31;
     for (int row = lo + (threadIdx.x >> 5); row < hi; row += W) {
         float a[8] = {};
-        for (int j = lane; j < U * 256; j += 32) {
-            const uint4 p = __ldcs((const uint4*)w + (size_t)row * U * 256 + j);
+        for (int j = lane; j < K / 8; j += 32) {
+            const uint4 p = __ldcs((const uint4*)w + (size_t)row * (K / 8) + j);
 #pragma unroll
             for (int b = 0; b < 8; b++) {
                 if (b >= B) break;
-                const uint4 q = ((const uint4*)x)[(size_t)b * U * 256 + j];
+                const uint4 q = ((const uint4*)x)[(size_t)b * (K / 8) + j];
 #pragma unroll
                 for (int e = 0; e < 8; e++) a[b] += h2f(((const half*)&p)[e]) * h2f(((const half*)&q)[e]);
             }
@@ -2240,7 +2335,7 @@ template <int W, int U, int R> FD void q_gemv(const half* x, const char* w0, con
     if (p.type == 12) q_rows<12, W, U, R>(x, p.w, p.y, d.f32, p.N, p.lo, p.hi);
     else if (p.type == 13) q_rows<13, W, U, R>(x, p.w, p.y, d.f32, p.N, p.lo, p.hi);
     else if (p.type == 14) q_rows<14, W, U, R>(x, p.w, p.y, d.f32, p.N, p.lo, p.hi);
-    else q_rows_fp16<W, U>(x, (const half*)p.w, p.y, d.f32, p.N, p.lo, p.hi, 1);
+    else q_rows_fp16<W, U * 2048>(x, (const half*)p.w, p.y, d.f32, p.N, p.lo, p.hi, 1);
 }
 // Gate and up (Q4_K, K = 2048) and SwiGLU in one launch, with the rounding of the separate kernels
 template <int W, int R> FD void q_swiglu(const half* x, const char* wg, const char* wu, half* y, int N) {
@@ -2284,9 +2379,17 @@ template <int T> FD void q_embed(const char* table, int tok, float* out, int N, 
         for (int j = 0; j < 64; j++) out[u * 2048 + lane * 64 + j] = v[j];
     }
 }
+FD void q8_embed(const char* table, int tok, float* out, int N, int D) {
+    for (int i = threadIdx.x; i < D / 8; i += 32) {
+        const uint2 v = ((const uint2*)table)[q8_at(tok, D, i)];
+        const float d = h2f(((const half*)(table + (size_t)N * D))[q8_scale_at(tok, D, i / 4)]);
+        for (int e = 0; e < 8; e++) out[i * 8 + e] = d * (float)(((const uint8_t*)&v)[e] - 128);
+    }
+}
 extern "C" __global__ void __launch_bounds__(32) embed_q(const char* table, const int* tok, float* out, int N, int D, int type) {
     out += (size_t)blockIdx.x * D;
-    if (type == 12) q_embed<12>(table, tok[blockIdx.x], out, N, D);
+    if (type == 8) q8_embed(table, tok[blockIdx.x], out, N, D);
+    else if (type == 12) q_embed<12>(table, tok[blockIdx.x], out, N, D);
     else if (type == 13) q_embed<13>(table, tok[blockIdx.x], out, N, D);
     else q_embed<14>(table, tok[blockIdx.x], out, N, D);
 }
@@ -2486,7 +2589,7 @@ template <int W, int KB> FD void qt_gemv_t(const half* x, const char* w0, const 
     if (p.type == 12) qt_rows<12, W, KB, 1>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
     else if (p.type == 13) qt_rows<13, W, KB, 1>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
     else if (p.type == 14) qt_rows<14, W, KB, 1>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
-    else q_rows_fp16<W, W * KB / 8>(x, (const half*)p.w, p.y, d.f32, p.N, p.lo, p.hi, B);
+    else q_rows_fp16<W, W * KB * 256>(x, (const half*)p.w, p.y, d.f32, p.N, p.lo, p.hi, B);
 }
 // The rows of every matrix are a multiple of 16 (keeps_planes in src/model.rs).
 extern "C" __global__ void __launch_bounds__(256) qt_gemv(Q_ARGS, int B) {  // K = 2048
@@ -2503,12 +2606,129 @@ extern "C" __global__ void __launch_bounds__(128) qt_swiglu(Q_ARGS, int B) {  //
     qt_rows<12, 4, 2, 2>(x, w0, w1, y0, 0, N, (int)((long)P * blockIdx.x / gridDim.x) * 16, (int)((long)P * (blockIdx.x + 1) / gridDim.x) * 16, B, sm);
 }
 
+// ---- Decode with Q8_0 weights on tensor cores (sm_80+), for B = 1 to 8 requests in one launch ----
+// As qt_rows, for the layout of q8_at: nothing is taken apart, so the weights go from the load to the mma and shared memory holds only sums. 128 times the
+// sum of x is taken off again, because a byte is the weight + 128. One kernel for any B, so a request gets the same bits in an engine with one slot.
+struct Q8Mat { const uint4* q; const uint4* d; };
+FD Q8Mat q8_mat(const char* w, size_t n) { return {(const uint4*)w, (const uint4*)(w + n)}; }
+struct Q8Part { uint4 w[2][2]; uint4 d; };  // a lane's share of 16 rows x 128 columns: [64 columns][row half]
+FD void q8_load(Q8Part& p, const Q8Mat& m, size_t at, int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) p.w[i >> 1][i & 1] = __ldcs(m.q + at * 128 + i * 32 + lane);
+    p.d = __ldcs(m.d + at * 8 + (lane >> 2));
+}
+// Rows [lo, hi) of MATS matrices (2: gate and up with SwiGLU) of N rows and W x KB x 256 columns; lo and hi are multiples of 16. The block takes 16 rows at a
+// time, each warp KB x 256 columns of them, 128 at a time, with the next 128 on their way. Its part of x stays in registers. y[b * N + row] for b < B.
+constexpr __host__ __device__ int Q8_SMEM(int W, int KB, int MATS) { return W * (MATS * 1024 + KB * 256); }
+template <int W, int KB, int MATS> FD void q8_rows(const half* x, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi, int B, unsigned char* smraw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int K = W * KB * 256, STEPS = KB * 2 * MATS;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 3, n = lane >> 2, first = warp * KB * 256;
+    float* part = (float*)smraw;  // [2][matrix][warp][lane][4]
+    float* xs = part + W * MATS * 256 + warp * KB * 64;  // [32 columns][request]: 128 times the sum of x
+    const Q8Mat mat[2] = {q8_mat(w0, (size_t)N * K), q8_mat(w1, (size_t)N * K)};
+    if (lo >= hi) return;
+    auto load = [&](Q8Part& p, int row, int step) { q8_load(p, mat[step % MATS], (size_t)(row / 16) * (K / 128) + first / 128 + step / MATS, lane); };
+    Q8Part q[2];
+    load(q[0], lo, 0); load(q[1], lo, 1);
+    uint2 fx[KB * 8][2];  // [32 columns][half]: columns 8 c + 4 half on, four of them, of request n
+#pragma unroll
+    for (int b = 0; b < KB * 8; b++) {
+        const uint4 v = *(const uint4*)(x + (size_t)(n < B ? n : 0) * K + first + b * 32 + 8 * c);
+        fx[b][0] = make_uint2(v.x, v.y); fx[b][1] = make_uint2(v.z, v.w);
+        const half* e = (const half*)&v;
+        float s = ((h2f(e[0]) + h2f(e[1])) + (h2f(e[2]) + h2f(e[3]))) + ((h2f(e[4]) + h2f(e[5])) + (h2f(e[6]) + h2f(e[7])));
+        s += __shfl_xor_sync(0xffffffffu, s, 1); s += __shfl_xor_sync(0xffffffffu, s, 2);
+        if (c == 0) xs[b * 8 + n] = 128.f * s;
+    }
+    __syncwarp();
+    for (int row = lo; row < hi; row += 16) {
+        float acc[MATS][4];
+#pragma unroll
+        for (int m = 0; m < MATS; m++) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+#pragma unroll
+        for (int step = 0; step < STEPS; step++) {
+            const Q8Part& p = q[step & 1];
+            const int m = step % MATS, j = step / MATS;
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const uint4 &t0 = p.w[b >> 1][0], &t1 = p.w[b >> 1][1];
+                float r[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const uint v0 = (&t0.x)[(b & 1) * 2 + i], v1 = (&t1.x)[(b & 1) * 2 + i];
+                    const uint32_t a[4] = {__byte_perm(v0, 0, 0x4140), __byte_perm(v1, 0, 0x4140), __byte_perm(v0, 0, 0x4342), __byte_perm(v1, 0, 0x4342)};
+                    mma16816s(r, a, fx[j * 4 + b][i], r);
+                }
+                const float2 t = *(const float2*)&xs[(j * 4 + b) * 8 + c * 2];
+                const float d0 = q_half((&p.d.x)[b >> 1] >> ((b & 1) * 16)), d1 = q_half((&p.d.x)[2 + (b >> 1)] >> ((b & 1) * 16));
+#pragma unroll
+                for (int e = 0; e < 4; e++) acc[m][e] += (e >> 1 ? d1 : d0) * (r[e] * 16777216.f - (e & 1 ? t.y : t.x));
+            }
+            const int next = step + 2 < STEPS ? row : row + 16;
+            if (next < hi) load(q[step & 1], next, (step + 2) % STEPS);
+        }
+        // two sets of parts in turn: the one of the rows before may still be read
+        float* now = part + (row - lo) / 16 % 2 * MATS * W * 128;
+#pragma unroll
+        for (int m = 0; m < MATS; m++) *(float4*)&now[((m * W + warp) * 32 + lane) * 4] = make_float4(acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
+        __syncthreads();
+        const int e = warp & 3, b = c * 2 + (e & 1), at = row + n + 8 * (e >> 1);
+        if (warp < 4 && b < B) {
+            float v[MATS];
+#pragma unroll
+            for (int m = 0; m < MATS; m++) {
+                v[m] = now[(m * W * 32 + lane) * 4 + e];
+#pragma unroll
+                for (int u = 1; u < W; u++) v[m] += now[((m * W + u) * 32 + lane) * 4 + e];
+            }
+            if constexpr (MATS == 2) ((half*)y)[(size_t)b * N + at] = f2h(silu(rh(v[0])) * rh(v[1]));
+            else q_put(y, f32, b * N + at, v[0]);
+        }
+    }
+#endif
+}
+template <int W, int KB> FD void q8_gemv_t(const half* x, const char* w0, const char* w1, const char* w2, void* y0, void* y1, void* y2, const QDims& d, int B, unsigned char* sm) {
+    const QPart p = q_part(w0, w1, w2, y0, y1, y2, d, 16);
+    if (p.type == 8) q8_rows<W, KB, 1>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
+    else q_rows_fp16<W, W * KB * 256>(x, (const half*)p.w, p.y, d.f32, p.N, p.lo, p.hi, B);
+}
+// Name: K / 256. W warps with KB x 256 columns each: the fastest of the splits tried on the RTX 3050 and the RTX 3060.
+#define Q8_GEMV(KC, W, KB)                                                                     \
+    extern "C" __global__ void __launch_bounds__(32 * W) q8_gemv_k##KC(Q_ARGS, int B) {        \
+        static_assert(W * KB == KC, "K");                                                      \
+        __shared__ __align__(16) unsigned char sm[Q8_SMEM(W, KB, 1)];                          \
+        q8_gemv_t<W, KB>(x, w0, w1, w2, y0, y1, y2, d, B, sm);                                 \
+    }
+#define Q8_SWIGLU(KC, W, KB)  /* gate and up */                                                \
+    extern "C" __global__ void __launch_bounds__(32 * W) q8_swiglu_k##KC(Q_ARGS, int B) {      \
+        static_assert(W * KB == KC, "K");                                                      \
+        __shared__ __align__(16) unsigned char sm[Q8_SMEM(W, KB, 2)];                          \
+        const QPart p = q_part(w0, w0, w0, y0, y0, y0, d, 16);                                 \
+        q8_rows<W, KB, 2>(x, w0, w1, y0, 0, p.N, p.lo, p.hi, B, sm);                           \
+    }
+Q8_GEMV(4, 4, 1)
+Q8_GEMV(8, 4, 2)
+Q8_GEMV(10, 10, 1)
+Q8_GEMV(14, 7, 2)
+Q8_GEMV(16, 8, 2)
+Q8_GEMV(24, 8, 3)
+Q8_GEMV(36, 12, 3)
+Q8_SWIGLU(4, 4, 1)
+Q8_SWIGLU(8, 4, 2)
+Q8_SWIGLU(10, 10, 1)
+
 // ---- Prefill with the quantized weights of a GGUF file (sm_80+) ----
 // The tiles of gemm_tc_t and gemm_dual_t with W read from the planes above. The unit of work of a thread is a chunk: 32 weights of one row, from the 16
 // nibble bytes h (0 or 1) of a lane of 64 columns. Their words wait in registers for AHEAD lanes, and are unpacked into shared memory one tile before use,
 // as the fp16 values that `unpack` gives. The products are summed as in gemm_tc_t, so the bits are those of the fp16 tiles on unpacked weights.
-struct QChunk { uint4 n; uint h0, h1; uint4 hdr; };
+struct QChunk { uint4 n; uint h0, h1; uint4 hdr; };  // Q8_0: the weights in n and hdr, the scales of both sides in h0
 template <int T> FD void q_chunk_load(QChunk& q, const QMat& m, size_t row, int S, int k64, int h) {
+    if constexpr (T == 8) {
+        const uint4* p = m.nib + q8_at(row, S * 256, k64 * 8 + h * 2) / 2;
+        q.n = p[0]; q.hdr = p[1]; q.h0 = ((const uint*)m.hdr)[q8_scale_at(row, S * 256, k64 * 2) / 2];
+        return;
+    }
     const size_t at = row * S * 4 + k64, block = row * S + k64 / 4;
     q.n = m.nib[row * S * 8 + k64 / 32 * 64 + h * 32 + k64 % 32];
     if constexpr (T == 13) q.h0 = ((const uint*)m.hi)[at * 2 + h];
@@ -2524,8 +2744,23 @@ FD float q_mantissa(uint v, int at, int bits) {
     const int up = 23 - bits - at;
     return __uint_as_float(((up >= 0 ? v << up : v >> -up) & (((1u << bits) - 1) << (23 - bits))) | 0x3f800000u);
 }
-// Eight of the chunk's weights to fp16: part p (0, 1) of the 16 low nibbles (side 0, columns 16 h on) or the 16 high ones (side 1, columns 32 + 16 h on)
+// Eight of the chunk's weights to fp16: part p (0, 1) of side 0 (columns 16 h on; the low nibbles) or side 1 (columns 32 + 16 h on; the high ones)
 template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int side, int p, half* out) {
+    half2 r[4];
+    if constexpr (T == 8) {
+        // Two weights per instruction. A byte b (weight + 128) in the low bits of the fp16 number 1024 makes 1024 + b, so less 1152 it is the weight, exact.
+        // The one rounding is that of the product, as in `unpack`.
+        const uint4& t = p ? q.hdr : q.n;
+        const uint scale = (side ? q.h0 >> 16 : q.h0 & 0xffffu) * 0x10001u, off = 0x64806480u;
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const uint v = side ? (i ? t.w : t.z) : (i ? t.y : t.x), lo = __byte_perm(v, 0x64, 0x4140), hi = __byte_perm(v, 0x64, 0x4342);
+            r[i * 2] = __hmul2(__hsub2(*(const half2*)&lo, *(const half2*)&off), *(const half2*)&scale);
+            r[i * 2 + 1] = __hmul2(__hsub2(*(const half2*)&hi, *(const half2*)&off), *(const half2*)&scale);
+        }
+        ((uint4*)out)[p] = *(uint4*)r;
+        return;
+    }
     constexpr int BITS = T == 12 ? 4 : T == 13 ? 5 : 6;
     const uint w[4] = {q.n.x, q.n.y, q.n.z, q.n.w};
     float a, c;  // weight = a * q - c
@@ -2535,7 +2770,6 @@ template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int sid
         a = q_half(q.hdr.x) * (float)(side ? sc >> 8 : sc & 255u); c = q_half(q.hdr.x >> 16) * (float)(side ? mn >> 8 : mn & 255u);
     }
     const float am = a * (float)(1 << BITS), cm = am + c;
-    half2 r[4];
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         uint v = w[2 * p + i];
@@ -2551,7 +2785,7 @@ template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int sid
 }
 // Block tile TM x TN x TK (32 or 64) with NST cp.async stages of X and two of W. DUAL: W is gate and Wu is up, and Y = silu(gate) * up as in gemm_dual_t.
 // MIX unpacks the next tile between the multiplies of the current one, so that both units of the SM work; short tiles are faster without it.
-// Dynamic smem = (NST * TM + 2 * TN * (DUAL ? 2 : 1)) * (TK + 8) * 2 bytes. K is a multiple of 2048.
+// Dynamic smem = (NST * TM + 2 * TN * (DUAL ? 2 : 1)) * (TK + 8) * 2 bytes. K is a multiple of 256.
 template <int T, int TM, int TN, int TK, int NST, int WM, int WN, int AHEAD, bool MIX, bool DUAL>
 __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K, int bx = blockIdx.x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -2688,6 +2922,7 @@ __device__ __forceinline__ void gemm_q3_t(const half* X, const char* w0, const c
     if (type == 12) gemm_q_t<12, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
     else if (type == 13) gemm_q_t<13, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
     else if (type == 14) gemm_q_t<14, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
+    else if (type == 8) gemm_q_t<8, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
     else gemm_tc_t<TM, TN, TK, 2, WM, WN, false>(X, (const half*)w, y, nullptr, M, N, K, bx);
 }
 #define Q_TILE_T(NAME, T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL)                                                                              \
@@ -2695,10 +2930,13 @@ __device__ __forceinline__ void gemm_q3_t(const half* X, const char* w0, const c
         gemm_q_t<T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL>(X, W, Wu, Y, M, N, K);                                                             \
     }
 #define Q_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                         \
+    Q_TILE_T(NAME##_q8, 8, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)             \
     Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)            \
     Q_TILE_T(NAME##_q5, 13, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)            \
     Q_TILE_T(NAME##_q6, 14, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)
-#define Q_DUAL_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX) Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true)
+#define Q_DUAL_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                     \
+    Q_TILE_T(NAME##_q8, 8, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true)              \
+    Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true)
 #define Q_TRIPLE_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                                                                                  \
     extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const char* w0, const char* w1, const char* w2, half* y0,      \
                                                                     half* y1, half* y2, int M, int K, QDims d) {                                   \

@@ -3,7 +3,7 @@
 An LLM inference engine written in Rust and CUDA, with no Python in the engine. NVIDIA GPUs only, CUDA 12.x.
 Ferrix measures your GPU when a model loads and picks its kernel variants (GEMM tiles, DeltaNet scan slicing, decode GEMV) from those measurements instead of from hard-coded values for one card.
 
-Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end. The 2B also runs from a Q4_K_M GGUF file. The kernels read its quantized weights directly, so it takes 1.7 GiB of GPU memory at a short context where the bf16 model takes 4.0 GiB. Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
+Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end, and so do GGUF files of them: Q8_0 of all three, Q4_K_M of the 2B. The kernels read the quantized weights directly. At a short context the 2B takes 2.5 GiB of GPU memory in Q8_0 and 1.7 GiB in Q4_K_M, where the bf16 model takes 4.0 GiB. The 4B takes 5.2 GiB in Q8_0 and so runs on an 8 GB card, where its bf16 model does not fit. Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
 
 ## Speed
 
@@ -38,6 +38,17 @@ The 2B from a Q4_K_M GGUF file (Unsloth's), and in brackets the difference to th
 
 The mean logit error against the exact result of that file is 0.0017 for Ferrix and 0.025 for llama.cpp.
 
+Q8_0 GGUF files, and in brackets the difference to the best of eight llama.cpp runs on the same file:
+
+| | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 | 4B, RTX 3050 |
+|---|---|---|---|---|---|---|
+| Prefill, 64 tokens | 9,530 (+24%) | 7,088 (+23%) | 5,458 (+21%) | 4,037 (+21%) | 2,658 (+22%) | 1,950 (+29%) |
+| Prefill, 512 tokens | 17,465 (+27%) | 12,673 (+46%) | 8,663 (+5%) | 6,506 (+10%) | 3,656 (+1%) | 2,717 (+6%) |
+| Prefill, 4,096 tokens | 18,629 (+33%) | 13,752 (+33%) | 9,482 (+14%) | 7,003 (+14%) | 3,674 (+2%) | 2,786 (+4%) |
+| Decode | 322.7 (+22%) | 219.9 (+15%) | 149.4 (+7%) | 97.6 (+6%) | 69.0 (+5%) | 44.6 (+4%) |
+
+The mean logit error against the exact result of the same file is 0.0021, 0.0016 and 0.0012 (0.8B, 2B, 4B) for Ferrix and 0.028, 0.027 and 0.019 for llama.cpp.
+
 The first launch of a model on a card times the kernels (45 s for the 0.8B and 74 s for the 2B on the RTX 3050; 34 s, 55 s and, for the 4B, 54 s on the RTX 3060); later launches replay the result.
 
 ## Requirements
@@ -46,7 +57,7 @@ The first launch of a model on a card times the kernels (45 s for the 0.8B and 7
 - CUDA toolkit 12.x (tested with 12.9). CUDA 13 is not supported because it drops Pascal.
 - A host compiler that nvcc accepts: `g++-12`, `g++-13` or `g++-14`.
 - Rust (edition 2024) and cargo.
-- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a Qwen3.5 2B Q4_K_M `.gguf` file, which needs no other file.
+- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a Qwen3.5 `.gguf` file, which needs no other file: Q8_0 (0.8B, 2B, 4B) or Q4_K_M (2B). Other types are refused by name.
 
 ## How to run
 
@@ -77,18 +88,21 @@ Chat requests take `tools` with `tool_choice` `auto` or `none`: a reply that is 
 
 `serve` and `batch` take `--slots N` (default 1) to run N requests at once: each decode step reads the weights once for all of them (more than 8 run in groups of 8), so the total tokens per second rise while each request gets somewhat fewer. Every request gets the bits it gets alone. A slot has its own state and context, `--ctx` is the context of one slot, and the free memory is split between them; a number that does not fit is refused.
 
-- **A long prompt does not hold up the others.** While `serve` reads one, the running answers keep about 70% of their speed and pause for less than 70 ms. The prompt pays for that: it takes 3.5 to 4.1 times as long as on an idle server. A prompt that needs less than about 150 ms is read at once. `batch` reads prompts as fast as it can, since nobody waits for its single answers.
+- **A long prompt does not hold up the others.** While `serve` reads one, the running answers keep about 70% of their speed and pause for less than 70 ms. The prompt pays for that: it takes 3.4 to 4.1 times as long as on an idle server. A prompt that needs less than about 150 ms is read at once. `batch` reads prompts as fast as it can, since nobody waits for its single answers.
 - **A common start is read once.** When several requests begin with the same text (a system prompt), one slot reads it and the others copy it, also when they all arrive at the same moment.
-- **A GGUF file takes slots too.** With more than one slot its decode runs other kernels than with one, made for several requests. A request that runs alone is then 4 to 5% slower than with `--slots 1`, and its text can differ from that of `--slots 1` where two tokens are almost equally likely. On a card without tensor cores, more slots do not raise the total speed of a quantized file.
+- **A GGUF file takes slots too.** A Q8_0 file is decoded by the same kernels with any number of slots. A Q4_K_M file is decoded by other kernels with more than one slot, made for several requests. A request that runs alone is then 4 to 5% slower than with `--slots 1`, and its text can differ from that of `--slots 1` where two tokens are almost equally likely. On a card without tensor cores, more slots do not raise the total speed of a quantized file.
 
 Decode, tokens per second of all requests together at 128 tokens of context, RTX 3060 / RTX 3050:
 
 | requests at once | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
-| 0.8B | 194 / 127 | 374 / 245 | 687 / 458 | 1,178 / 787 |
-| 2B | 84 / 54 | 166 / 106 | 316 / 206 | 570 / 379 |
-| 2B Q4_K_M | 200 / 137 | 392 / 265 | 729 / 495 | 1,256 / 870 |
-| 4B | 39 / does not fit | 76 / - | 145 / - | not measured |
+| 0.8B | 195 / 128 | 378 / 249 | 704 / 472 | 1,237 / 832 |
+| 0.8B Q8_0 | 322 / 220 | 618 / 423 | 1,135 / 789 | 1,978 / 1,380 |
+| 2B | 85 / 54 | 167 / 107 | 320 / 208 | 584 / 389 |
+| 2B Q8_0 | 149 / 98 | 292 / 191 | 554 / 369 | 1,023 / 687 |
+| 2B Q4_K_M | 206 / 139 | 399 / 269 | 754 / 512 | 1,331 / 927 |
+| 4B | 39 / does not fit | 76 / - | 148 / - | not measured |
+| 4B Q8_0 | 69 / 45 | 134 / 87 | 255 / 167 | 464 / does not fit |
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
 

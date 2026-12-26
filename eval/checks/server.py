@@ -66,7 +66,7 @@ agent_answers = [generate("--chat", "--no-think", "--system", SYSTEM, "--prompt"
 
 # ---- the server ----
 def start(name, *flags):
-    """A server process; `server`, `log_path`, NAME and PORT are those of the newest one."""
+    """A server process; `server`, `log_path`, NAME and PORT are those of the newest one. False: its --slots do not fit on this card."""
     global server, log_path, NAME, PORT
     log_path = os.path.join(OUT, name)
     with open(log_path, "w") as log_file:
@@ -75,10 +75,13 @@ def start(name, *flags):
         found = re.search(r"serving (\S+) on http://127\.0\.0\.1:(\d+)", log())
         if found:
             break
+        if server.poll() is not None and "--slots" in flags and "does not fit" in log():
+            return False
         check(server.poll() is None, "the server stopped while loading")
         time.sleep(0.25)
     check(found, "the server did not start in 300 s")
     NAME, PORT = found.group(1), int(found.group(2))
+    return True
 
 
 def log():
@@ -367,8 +370,8 @@ print(f"FEATURE server: {len(bad) + 1} bad requests refused with the right statu
 # ---- speed: through the server against bench, 128 prompt tokens and 128 generated ----
 from transformers import AutoTokenizer
 
-# a GGUF file has no tokenizer folder: the 2B's gives the same ids and, for tool calls with object arguments, the same prompts
-TOK = os.environ["HF_2B"] if os.environ.get("MODEL_KIND") == "2b-q4" else M
+# a GGUF file has no tokenizer folder: HF_DIR, the unquantized model's, gives the same ids and, for tool calls with object arguments, the same prompts
+TOK = os.environ.get("HF_DIR", M)
 tok = AutoTokenizer.from_pretrained(TOK)
 ids = tok("The quick brown fox jumps over the lazy dog while the engine measures throughput. " * 64, add_special_tokens=False).input_ids[:128]
 first, rate = [], []
@@ -392,9 +395,9 @@ print(f"FEATURE server speed (128 in, {u['completion_tokens']} out): first token
       f"{statistics.median(rate[1:]):.1f} tok/s through the server (bench {1000 / float(decode.group(1)):.1f} tok/s)")
 
 # ---- with --slots the clients share decode steps, and each still gets exactly the reply it gets alone ----
-# the 4B's 8 slots of 4,096 tokens and their saved states do not fit on 12 GB next to its weights
-SLOTS = 4 if os.environ.get("MODEL_KIND") == "4b" else 8
-start("serve-slots.log", "--slots", str(SLOTS))
+# 8 slots of 4,096 tokens and their saved states do not fit next to the weights of the bf16 4B on 12 GB and of the Q8_0 4B on 8 GB
+SLOTS = next((n for n in (8, 4) if start("serve-slots.log", "--slots", str(n))), 0)
+check(SLOTS, "neither 8 nor 4 slots fit")
 for n in (SLOTS // 2, SLOTS):
     for i, (a, b) in enumerate(zip(alone, at_once(jobs[:n]))):
         check(a == b, f"--slots {SLOTS}: client {i} got something else among {n} than alone", b, a)
