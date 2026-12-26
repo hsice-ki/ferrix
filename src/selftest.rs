@@ -1414,7 +1414,9 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
     let picked: Vec<Option<&str>> = if layouts.is_empty() { vec![None] } else { layouts.iter().map(|l| Some(l.as_str())).collect() };
     for par in picked {
         let what = par.unwrap_or("auto");
-        let mut e = load(slots, 2, par)?;
+        // a layout may have room for fewer slots than the first card alone
+        let (mut e, slots) = most_slots(Some(slots), |slots| load(slots, 2, par))?;
+        let kind = e.layout();
         let mut check = |name: &str, want: &[Reply], got: &[Reply]| {
             let (steps, words, toks) = differ(want, got);
             failed += usize::from(words + toks > 0);
@@ -1426,8 +1428,8 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
         let before = e.flips();
         e.flip_next()?;
         check("a flipped bit on the way", &alone[9..], &alone_run(&mut e, &reqs[9..])?);
-        let mut found = vec![("the flipped bit was found", e.flips() == before + if what.starts_with("both") { 2 } else { 1 })];
-        if what.starts_with("rows") || what.starts_with("both") {
+        let mut found = vec![("the flipped bit was found", e.flips() == before + match kind { "both" => 2, "one" => 0, _ => 1 })];
+        if kind == "rows" || kind == "both" {
             // the second card does not take part in a step: an error within seconds, and the next request is right again
             let t = std::time::Instant::now();
             found.push(("a card that stays away is an error", e.half_step(0, 1, 7100)? && t.elapsed().as_secs() < 15));

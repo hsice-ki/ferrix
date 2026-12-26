@@ -6,7 +6,7 @@ use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS,
 use crate::json::J;
 use crate::model::{card_bytes, DN_TAIL, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
-use crate::model::{mtp::{Guess, Hits}, multi::{pick_cut, plan_pair}};
+use crate::model::{mtp::{Guess, Hits}, multi::plan_pair};
 use crate::{kl, more, num, nums};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
@@ -192,46 +192,86 @@ fn two_cards_overlap_the_calls_of_a_prompt() {
     }
 }
 
-#[test]
-fn the_layers_are_cut_by_speed_where_the_context_fits() {
-    let linear: Vec<bool> = (0..24).map(|i| i % 4 != 3).collect();
-    let work = vec![1.0; 24];
-    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |_| 1000, 1000), Some(12));
-    assert_eq!(pick_cut(&linear, &work, [2.0, 1.0], |_| 1000, 1000), Some(16));
-    assert_eq!(pick_cut(&linear, &work, [100.0, 1.0], |_| 1000, 1000), Some(22), "each card keeps a layer of both kinds");
-    // the balanced cut has too little room: the nearest that has enough
-    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| if k <= 9 { 1000 } else { 500 }, 1000), Some(9));
-    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| if k <= 9 { 1000 } else { 500 }, 400), Some(12));
-    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| 100 * k, 262_144), Some(22), "none has enough: the most there is");
-    assert_eq!(pick_cut(&linear[..5], &work[..5], [1.0, 1.0], |_| 1000, 10), None);
+/// The sizes of the 4B (key heads with two value heads each) and of the 0.8B.
+fn two_models() -> [crate::model::Cfg; 2] {
+    [(2560, 9216, 4, 16, 32, 32), (1024, 3584, 2, 16, 16, 24)].map(|(hidden, inter, kv_heads, lin_k_heads, lin_heads, layers)| crate::model::Cfg {
+        hidden, inter, layers, heads: 4 * kv_heads, kv_heads, vocab: 248_320, eps: 1e-6, rope_theta: 1e7, rot_dim: 64, lin_heads, lin_k_heads, conv_k: 4, eos: vec![],
+        max_pos: 262_144, linear: (0..layers).map(|i| i % 4 != 3).collect(), precision: "bf16".into(), from: 0, of: layers, share: None,
+    })
+}
+
+/// Name and shape of the tensors of one DeltaNet and one attention layer.
+fn layer_tensors(c: &crate::model::Cfg) -> [Vec<(&'static str, Vec<usize>)>; 2] {
+    let (hd, it, conv, vd) = (c.hidden, c.inter, (2 * c.lin_k_heads + c.lin_heads) * 128, c.lin_heads * 128);
+    let mlp = vec![("mlp.gate_proj.weight", vec![it, hd]), ("mlp.up_proj.weight", vec![it, hd]), ("mlp.down_proj.weight", vec![hd, it]), ("input_layernorm.weight", vec![hd])];
+    let lin = vec![("linear_attn.in_proj_qkv.weight", vec![conv, hd]), ("linear_attn.conv1d.weight", vec![conv, 1, 4]), ("linear_attn.in_proj_z.weight", vec![vd, hd]), ("linear_attn.in_proj_a.weight", vec![c.lin_heads, hd]),
+        ("linear_attn.A_log", vec![c.lin_heads]), ("linear_attn.dt_bias", vec![c.lin_heads]), ("linear_attn.out_proj.weight", vec![hd, vd])];
+    let attn = vec![("self_attn.q_proj.weight", vec![c.heads * 512, hd]), ("self_attn.k_proj.weight", vec![c.kv_heads * 256, hd]), ("self_attn.v_proj.weight", vec![c.kv_heads * 256, hd]), ("self_attn.o_proj.weight", vec![hd, c.heads * 256])];
+    [[lin, mlp.clone()].concat(), [attn, mlp].concat()]
 }
 
 #[test]
 fn two_cards_hold_every_row_once() {
-    // the 4B, whose key heads have two value heads each, and the 0.8B
-    for (hidden, inter, kv_heads, lin_k_heads, lin_heads) in [(2560, 9216, 4, 16, 32), (1024, 3584, 2, 16, 16)] {
-        let cfg = crate::model::Cfg {
-            hidden, inter, layers: 32, heads: 4 * kv_heads, kv_heads, vocab: 248_320, eps: 1e-6, rope_theta: 1e7, rot_dim: 64, lin_heads, lin_k_heads, conv_k: 4, eos: vec![],
-            max_pos: 262_144, linear: vec![true; 32], precision: "bf16".into(), from: 0, of: 32, share: None,
-        };
-        let conv = (2 * lin_k_heads + lin_heads) * 128;
-        let rows = [("in_proj_qkv.weight", conv), ("conv1d.weight", conv), ("in_proj_z.weight", lin_heads * 128), ("A_log", lin_heads), ("dt_bias", lin_heads), ("linear_attn.out_proj.weight", hidden),
-            ("o_proj.weight", hidden), ("down_proj.weight", hidden), ("gate_proj.weight", inter), ("up_proj.weight", inter), ("q_proj.weight", kv_heads * 2048), ("k_proj.weight", kv_heads * 256), ("v_proj.weight", kv_heads * 256)];
+    for cfg in two_models() {
         for share in 1..32 {
             let cards = cfg.split(share as f64 / 32.0).unwrap();
-            for (name, n) in rows {
-                let mut all: Vec<usize> = cards.iter().flat_map(|c| c.rows_of(&format!("layers.0.{name}")).unwrap()).flatten().collect();
+            for (name, shape) in layer_tensors(&cfg).concat() {
+                let name = format!("model.language_model.layers.0.{name}");
+                let rows: Vec<_> = cards.iter().map(|c| c.rows_of(&name)).collect();
+                if name.contains("layernorm") || name.contains("in_proj_a") { assert!(rows.iter().all(|r| r.is_none()), "{name}: whole on both"); continue; }
+                let mut all: Vec<usize> = rows.into_iter().flat_map(|r| r.unwrap()).flatten().collect();
                 all.sort_unstable();
-                assert!(all.into_iter().eq(0..n), "{name} at {share} of 32");
+                assert!(all.into_iter().eq(0..shape[0]), "{name} at {share} of 32");
             }
             assert_eq!(cards.iter().map(|c| c.vocab).sum::<usize>(), cfg.vocab);
-            assert!(cards.iter().all(|c| c.heads == 4 * c.kv_heads && c.kv_heads > 0 && c.lin_heads * lin_k_heads == c.lin_k_heads * lin_heads && c.hidden == hidden));
-            assert!(cards[0].rows_of("layers.0.input_layernorm.weight").is_none() && cards[0].rows_of("layers.0.linear_attn.in_proj_a.weight").is_none());
+            assert!(cards.iter().all(|c| c.heads == 4 * c.kv_heads && c.kv_heads > 0 && c.lin_heads * cfg.lin_k_heads == c.lin_k_heads * cfg.lin_heads && c.hidden == cfg.hidden));
         }
     }
     // few KV heads go where they balance best
-    let kv = |n: usize, r: f64| { let c = crate::model::Cfg { hidden: 2560, inter: 9216, layers: 1, heads: 4 * n, kv_heads: n, vocab: 64_000, eps: 1e-6, rope_theta: 1e7, rot_dim: 64, lin_heads: 32, lin_k_heads: 16, conv_k: 4, eos: vec![], max_pos: 1, linear: vec![true], precision: "bf16".into(), from: 0, of: 1, share: None }; c.split(r).unwrap()[0].kv_heads };
-    assert_eq!((kv(2, 0.625), kv(4, 0.625), kv(4, 0.5)), (1, 3, 2));
+    let [large, small] = two_models();
+    assert_eq!([(&small, 0.625), (&large, 0.625), (&large, 0.5)].map(|(c, r)| c.split(r).unwrap()[0].kv_heads), [1, 3, 2]);
+}
+
+#[test]
+fn the_best_layout_for_two_cards() {
+    use crate::model::multi::{plans, Card, Layout, Trades};
+    let tensors = |c: &crate::model::Cfg| -> std::collections::BTreeMap<String, crate::weights::TensorInfo> {
+        let kinds = layer_tensors(c);
+        let of = |i: usize| kinds[usize::from(!c.linear[i])].iter().map(move |(n, s)| (format!("layers.{i}.{n}"), s.clone()));
+        (0..c.layers).flat_map(of).chain([("embed_tokens.weight".to_string(), vec![c.vocab, c.hidden])])
+            .map(|(n, shape)| (format!("model.language_model.{n}"), crate::weights::TensorInfo { dtype: Dtype::Bf16, shape, start: 0, end: 0, shard: 0 })).collect()
+    };
+    // the RTX 3060 and the RTX 3050 of the test machine, and the exchanges measured there
+    let cards = [Card { free: 11_900 << 20, gbs: 360.0, tflops: 13.2 }, Card { free: 7_900 << 20, gbs: 224.0, tflops: 9.1 }];
+    let link = Trades { token: 1.3, prompt: 0.2 };
+    let [large, small] = two_models();
+    let best = |c: &crate::model::Cfg, cards: [Card; 2], link: Trades, slots: usize, want: Option<usize>, only: Option<&str>| { let p = plans(&tensors(c), c, cards, link, slots, want, only); (p[0].layout, p[0].ctx, p) };
+    let alone = |c: &crate::model::Cfg| best(c, cards, link, 1, None, Some("one:0")).1;
+    // the small model fits in every way: prompts by layers, answers by rows
+    let (layout, ctx, _) = best(&small, cards, Trades { token: 0.7, prompt: 0.1 }, 1, None, None);
+    assert!(matches!(layout, Layout::Both(_, 20)) && ctx == 262_144, "{layout} {ctx}");
+    // the 4B too, but no layout may hold less context than the RTX 3060 alone
+    assert!((90_000..102_000).contains(&alone(&large)), "{}", alone(&large));
+    let (layout, ctx, all) = best(&large, cards, link, 1, None, None);
+    assert!(matches!(layout, Layout::Both(18.., 20)) && ctx >= alone(&large), "{layout} {ctx}");
+    assert!(all.iter().filter(|p| p.ctx >= alone(&large)).all(|p| p.ms >= all[0].ms));
+    // more context than that costs speed: rows alone, then layers alone
+    assert!(matches!(best(&large, cards, link, 1, Some(150_000), None).0, Layout::Rows(20)), "{}", best(&large, cards, link, 1, Some(150_000), None).0);
+    assert!(matches!(best(&large, cards, link, 1, Some(262_144), None).0, Layout::Pipe(_)));
+    // a slow way between the cards, or a second card that is full: one card
+    assert_eq!(best(&large, cards, Trades { token: 12.0, prompt: 2.0 }, 1, None, None).0, Layout::One(0));
+    assert_eq!(best(&large, [cards[0], Card { free: 2 << 30, ..cards[1] }], link, 1, None, None).0, Layout::One(0));
+    // the faster card is the second
+    assert_eq!(best(&small, [cards[1], cards[0]], Trades { token: 12.0, prompt: 2.0 }, 1, None, None).0, Layout::One(1));
+    assert!(matches!(best(&small, [cards[1], cards[0]], link, 1, None, None).0, Layout::Both(_, 12)));
+    // no card holds it alone
+    let (half, ctx, _) = best(&large, [Card { free: 7 << 30, ..cards[0] }, Card { free: 7 << 30, ..cards[1] }], link, 1, None, None);
+    assert!(matches!(half, Layout::Pipe(_)) && ctx > 50_000, "{half} {ctx}");
+    // FERRIX_PAR
+    assert_eq!(best(&large, cards, link, 1, Some(4096), Some("both:14:18")).0, Layout::Both(14, 18));
+    assert!(matches!(best(&large, cards, link, 1, Some(4096), Some("pipe")).0, Layout::Pipe(_)));
+    assert!(best(&large, cards, link, 4, Some(16_640), None).1 >= 16_640);
+    assert!(plans(&tensors(&large), &large, cards, link, 1, None, Some("columns")).is_empty());
 }
 
 #[test]

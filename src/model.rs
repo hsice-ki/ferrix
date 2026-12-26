@@ -1060,7 +1060,7 @@ impl Engine {
         Self::load_on(dir, max_ctx, chunk, draft, nslots, Gpu::select_all()?, std::env::var("FERRIX_PAR").ok().as_deref())
     }
 
-    /// `par`: how to use two cards, for tests (multi::Par); None: the engine picks.
+    /// `par`: how to use two cards, for tests (multi::Layout); None: the engine picks.
     pub fn load_on(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>, draft: bool, nslots: usize, mut gpus: Vec<Gpu>, par: Option<&str>) -> R<Self> {
         if let Some(c) = chunk {
             if c == 0 || c % 64 != 0 || c > TMAX_CAP { return Err(format!("--chunk {c}: must be a multiple of 64 and at most {TMAX_CAP}").into()); }

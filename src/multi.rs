@@ -118,12 +118,12 @@ impl Trade {
 
     /// `own` is this card's part [rows][r] of an activation of `width` words a row; it and the other card's go to `whole`. `way` as in TradeDims.
     #[allow(clippy::too_many_arguments)]
-    fn run(&self, c: &Core, own: u64, r: Range<usize>, width: usize, whole: u64, rows: usize, way: i32) -> R {
+    fn run(&self, gpu: &Gpu, prof: &Prof, own: u64, r: Range<usize>, width: usize, whole: u64, rows: usize, way: i32) -> R {
         let other = width - r.len();
         let d = TradeDims { own: r.len() as i32, own_at: r.start as i32, other: other as i32, other_at: if r.start == 0 { r.end as i32 } else { 0 }, width: width as i32, rows: rows as i32, cap: self.cap as i32, way };
         let words = r.len().max(other) * rows;
         if self.out != 0 && words > self.cap { return Err(format!("an exchange of {words} words does not fit").into()); }
-        c.prof.timed(&c.gpu, "trade", (width * rows * 4) as u64, 0, || launch!(c.gpu, self.f[0], (div_ceil(words, TRADE_WORDS).min(TRADE_BLOCKS / 2), 1), 256, 0; &own, &whole, &self.out, &self.from, &self.state, &d))
+        prof.timed(gpu, "trade", (width * rows * 4) as u64, 0, || launch!(gpu, self.f[0], (div_ceil(words, TRADE_WORDS).min(TRADE_BLOCKS / 2), 1), 256, 0; &own, &whole, &self.out, &self.from, &self.state, &d))
     }
 }
 
@@ -132,7 +132,7 @@ impl Core {
     pub(super) fn whole<'a>(&self, p: Part, own: &'a CudaSlice<u16>, all: &'a mut CudaSlice<u16>, t: usize) -> R<&'a CudaSlice<u16>> {
         let (Some(tr), Some(s)) = (&self.trade, &self.cfg.share) else { return Ok(own) };
         let ((r, width), st) = (s.span(p), &self.gpu.stream);
-        tr.run(self, own.device_ptr(st).0, r.start / 2..r.end / 2, width / 2, all.device_ptr(st).0, t, 3)?;
+        tr.run(&self.gpu, &self.prof, own.device_ptr(st).0, r.start / 2..r.end / 2, width / 2, all.device_ptr(st).0, t, 3)?;
         Ok(all)
     }
 
@@ -143,7 +143,7 @@ impl Core {
         let [own, two] = &mut *tr.best.borrow_mut();
         launch!(self.gpu, tr.f[1], (n, 1), 32, 0; logits, &*next, &nv, &at, &mut *own)?;
         let first = usize::from(s.vocab.start > 0) * 2;
-        tr.run(self, own.device_ptr(st).0, first..first + 2, 4, two.device_ptr(st).0, n, 3)?;
+        tr.run(&self.gpu, &self.prof, own.device_ptr(st).0, first..first + 2, 4, two.device_ptr(st).0, n, 3)?;
         launch!(self.gpu, tr.f[2], (n, 1), 32, 0; &*two, next)
     }
 }
@@ -317,56 +317,203 @@ pub fn plan_pair(len: usize, a: &[CallRec], b: &[CallRec], hop: f64) -> Vec<usiz
     (1..=a.len().min(b.len())).map(|i| chunk_ends(len, i * CHUNK_STEP)).map(|ends| (done(&ends), ends)).min_by(|x, y| x.0.total_cmp(&y.0)).expect("a measured call").1
 }
 
-/// How many layers the first of two cards takes. `linear`: the kind of each layer, `work`: what it costs, `speed`: of each card, `ctx`: the context that a cut leaves
-/// room for. Of the cuts with the `want` tokens of context, or the most that any has, the one whose busier card is done first. Each card gets layers of both
-/// kinds, which its tuning needs. None: the model has too few layers.
-pub fn pick_cut(linear: &[bool], work: &[f64], speed: [f64; 2], ctx: impl Fn(usize) -> usize, want: usize) -> Option<usize> {
-    let both = |l: &[bool]| l.contains(&true) && l.contains(&false);
-    let cuts: Vec<usize> = (1..linear.len()).filter(|&k| both(&linear[..k]) && both(&linear[k..])).collect();
-    let most = cuts.iter().map(|&k| ctx(k)).max()?.min(want);
-    let ms = |k: usize| (work[..k].iter().sum::<f64>() / speed[0]).max(work[k..].iter().sum::<f64>() / speed[1]);
-    cuts.into_iter().filter(|&k| ctx(k) >= most).min_by(|&i, &j| ms(i).total_cmp(&ms(j)))
-}
-
 /// What the prefill buffers (Bufs) take per token of a call.
 fn call_bytes(c: &Cfg) -> usize {
     let (lh, hv, kv) = (c.lin_heads, c.heads * D_HEAD, c.kv_heads * D_HEAD);
-    let fp16 = 2 * c.hidden + 2 * c.conv_dim() + 3 * lh * LIN_DK + 4 * lh + 5 * hv + 2 * kv + 3 * c.inter;
+    let fp16 = 2 * c.hidden + 2 * c.conv_dim() + 3 * lh * LIN_DK + 4 * lh + 5 * hv + 2 * kv + 3 * c.inter + c.share.as_ref().map_or(0, |s| s.widest());
     let fp32 = 1 + c.hidden + 5 * lh * LIN_DK + 3 * lh + 64 * lh;
     2 * fp16 + 4 * fp32
 }
 
-/// How two cards share a model: the first card's layers, its 32nds of the rows, or both, for prompts and for answers.
-pub struct Par { pub layers: Option<usize>, pub rows: Option<usize> }
+/// How two cards run a model. In FERRIX_PAR: `one:<card>`, `pipe:<layers>`, `rows:<32nds>`, `both:<layers>:<32nds>`, or a start of that for the best of a kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layout {
+    /// all of it on this card
+    One(usize),
+    /// this many layers on the first card, the others on the second
+    Pipe(usize),
+    /// about this many 32nds of the rows of every matrix on the first card
+    Rows(usize),
+    /// `Pipe` reads the prompts and `Rows` writes the answers
+    Both(usize, usize),
+}
 
-impl Par {
-    /// `pipe:<layers>`, `rows:<32nds>` or `both:<layers>:<32nds>`.
-    pub fn parse(v: &str, layers: usize) -> Result<Self, String> {
-        let n: Vec<Option<usize>> = v.split(':').skip(1).map(|n| n.parse().ok()).collect();
-        let par = match (v.split(':').next(), &n[..]) {
-            (Some("pipe"), &[Some(l)]) => Par { layers: Some(l), rows: None },
-            (Some("rows"), &[Some(r)]) => Par { layers: None, rows: Some(r) },
-            (Some("both"), &[Some(l), Some(r)]) => Par { layers: Some(l), rows: Some(r) },
-            _ => Par { layers: None, rows: None },
-        };
-        let fits = par.layers.is_none_or(|l| (1..layers).contains(&l)) && par.rows.is_none_or(|r| (1..32).contains(&r)) && (par.layers.is_some() || par.rows.is_some());
-        if fits { Ok(par) } else { Err(format!("FERRIX_PAR={v}: expected pipe:<layers of the first card>, rows:<32nds of the rows on the first card> or both:<layers>:<32nds>")) }
+impl std::fmt::Display for Layout {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self { Layout::One(c) => write!(f, "one:{c}"), Layout::Pipe(k) => write!(f, "pipe:{k}"), Layout::Rows(n) => write!(f, "rows:{n}"), Layout::Both(k, n) => write!(f, "both:{k}:{n}") }
     }
+}
+
+impl Layout {
+    fn describe(&self, layers: usize, names: [&str; 2]) -> String {
+        let [a, b] = names;
+        let pipe = |k: usize| format!("layers 1 to {k} on the {a}, {} to {layers} on the {b}", k + 1);
+        let rows = |n: usize| format!("{n} of 32 rows of every matrix on the {a}, the others on the {b}");
+        match *self { Layout::One(c) => format!("the {} alone", names[c]), Layout::Pipe(k) => pipe(k), Layout::Rows(n) => rows(n), Layout::Both(k, n) => format!("prompts: {}; answers: {}", pipe(k), rows(n)) }
+    }
+    fn is(&self, only: &str) -> bool { let s = self.to_string(); s == only || s.starts_with(&format!("{only}:")) }
+}
+
+/// A card as the choice of a layout sees it: free bytes, GB/s of its memory and fp32 TFLOP/s by its data sheet.
+#[derive(Clone, Copy, Debug)]
+pub struct Card { pub free: usize, pub gbs: f64, pub tflops: f64 }
+
+/// Milliseconds that all exchanges between two cards with shared rows take for a decoded token, and for a token of a prompt.
+#[derive(Clone, Copy, Debug)]
+pub struct Trades { pub token: f64, pub prompt: f64 }
+
+/// What a layout should do: tokens of context per slot, and milliseconds for a prompt of ASK tokens with an answer of ANSWER.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan { pub layout: Layout, pub ctx: usize, pub ms: f64 }
+const ASK: usize = 1024;
+const ANSWER: usize = 256;
+/// What the RTX 3050 and the RTX 3060 reach with the 0.8B and the 4B: share of the memory's GB/s in decode, prefill TFLOP/s per TFLOP/s of the data sheet, and
+/// milliseconds of small launches per layer and decoded token.
+const DECODE_GBS: f64 = 0.92;
+const PREFILL_FLOPS: f64 = 1.8;
+const LAYER_MS: f64 = 0.02;
+/// Two cards must beat one by this much.
+const TWO_CARDS: f64 = 1.05;
+
+/// Every way to run a model on two cards, the best first. That is the fastest of those with `want` tokens of context in each of `slots`; without a wish, with as
+/// much as the better card holds alone, so that a second card takes nothing away, or when neither holds the model, with the most there is. `only`: FERRIX_PAR.
+#[allow(clippy::too_many_arguments)]
+pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, cards: [Card; 2], trades: Trades, slots: usize, want: Option<usize>, only: Option<&str>) -> Vec<Plan> {
+    let q8 = cfg.precision == "Q8_0";
+    let auto = ((cards[0].gbs / (cards[0].gbs + cards[1].gbs) * 32.0).round() as usize).clamp(1, 31);
+    // a share of 32nds is only tried when it was asked for
+    let shares: Vec<usize> = if only.is_some_and(|o| o.contains(':')) { (1..32).collect() } else { vec![auto] };
+    let named: Vec<(&str, &crate::weights::TensorInfo, usize)> = tensors.iter().filter_map(|(n, t)| Some((n.strip_prefix("model.language_model.")?, t, card_bytes(n, t.dtype, &t.shape, true, q8)))).collect();
+    let (mut whole, mut flops, mut table) = (vec![0usize; cfg.layers], vec![0f64; cfg.layers], 0);
+    for &(n, t, b) in &named { match layer_of(&format!(".{n}")) { Some(i) => { whole[i] += b; flops[i] += 2.0 * t.numel() as f64; } None => table += b } }
+    let gbs = cards.map(|c| c.gbs * DECODE_GBS * 1e6); // bytes per ms
+    let speed = cards.map(|c| c.tflops * PREFILL_FLOPS * 1e9 / ASK as f64);
+    let lin = |r: &Range<usize>| cfg.linear[r.clone()].iter().filter(|l| **l).count();
+    let state = |c: &Cfg, r: &Range<usize>, saved: usize| lin(r) * ((1 + saved) * (c.conv_dim() * 6 + c.lin_heads * LIN_DK * LIN_DK * 4) + c.lin_heads * DN_TAIL * 4);
+    // context on a card: the layers `r` whole or all of them by `c`'s rows (`own` bytes) read prompts, and `d` decodes, with `more` bytes of its own
+    let ctx = |card: usize, c: &Cfg, r: &Range<usize>, own: usize, d: Option<(&Cfg, usize)>| {
+        let kv = kv_bytes(c, r.len() - lin(r)) + d.map_or(0, |(d, _)| kv_bytes(d, cfg.layers - lin(&(0..cfg.layers)) - (r.len() - lin(r))));
+        let held = VRAM_RESERVE + table + own + slots * state(c, r, SAVED_STATES) + TMAX * call_bytes(c) + d.map_or(0, |(d, more)| more + slots * state(d, &(0..cfg.layers), 0) + CHUNK_STEP * call_bytes(d));
+        (cards[card].free.saturating_sub(held) / (kv * slots)).min(cfg.max_pos)
+    };
+    let (all, layers_ms) = (0..cfg.layers, cfg.layers as f64 * LAYER_MS);
+    let mut out = Vec::new();
+    let sum = |v: &[usize]| v.iter().sum::<usize>();
+    let total = |prompt: f64, token: f64| prompt + ANSWER as f64 * token;
+    for c in 0..2 {
+        let ms = total(flops.iter().sum::<f64>() / speed[c], (sum(&whole) + table) as f64 / gbs[c] + layers_ms);
+        out.push(Plan { layout: Layout::One(c), ctx: ctx(c, cfg, &all, sum(&whole), None), ms });
+    }
+    // each card needs layers of both kinds, for its tuning
+    let both_kinds = |r: Range<usize>| (1..r.len()).contains(&lin(&r));
+    let cuts: Vec<usize> = (1..cfg.layers).filter(|&k| both_kinds(0..k) && both_kinds(k..cfg.layers)).collect();
+    // four calls, of which the second card reads one while the first reads the next
+    let read = |k: usize| { let (a, b) = (flops[..k].iter().sum::<f64>() / speed[0], flops[k..].iter().sum::<f64>() / speed[1]); (a + b + 3.0 * a.max(b)) / 4.0 };
+    for &k in &cuts {
+        let token = sum(&whole[..k]) as f64 / gbs[0] + (sum(&whole[k..]) + table) as f64 / gbs[1] + layers_ms;
+        let room = ctx(0, cfg, &(0..k), sum(&whole[..k]), None).min(ctx(1, cfg, &(k..cfg.layers), sum(&whole[k..]), None));
+        out.push(Plan { layout: Layout::Pipe(k), ctx: room, ms: total(read(k), token) * TWO_CARDS });
+    }
+    for n in shares {
+        let Some(split) = cfg.split(n as f64 / 32.0) else { continue };
+        // per card: its rows of each layer, those that it cannot take from the whole matrices beside them, and its rows of the lm_head
+        let part = |c: &Cfg| {
+            let (mut rows, mut copied, mut head) = (vec![0usize; cfg.layers], vec![0usize; cfg.layers], (0, 0));
+            for &(n, t, b) in &named {
+                let kept = t.shape.len() == 2 && keeps_planes(t.dtype, t.shape[0], t.shape[1], q8);
+                match (layer_of(&format!(".{n}")), c.rows_of(n)) {
+                    (Some(i), Some(r)) => { let b = b / t.shape[0] * r.iter().map(|r| r.len()).sum::<usize>(); rows[i] += b; if kept || r.len() > 1 || t.shape.len() != 2 { copied[i] += b; } }
+                    (Some(i), None) => { rows[i] += b; copied[i] += b; }
+                    (None, _) if t.shape.len() == 2 => { let b = b / t.shape[0] * c.vocab; head = (b, if kept { b } else { 0 }); }
+                    _ => {}
+                }
+            }
+            (rows, copied, head)
+        };
+        let parts = [part(&split[0]), part(&split[1])];
+        let token = (0..2).map(|c| (sum(&parts[c].0) + parts[c].2 .0) as f64 / gbs[c]).fold(0.0, f64::max) + layers_ms + trades.token;
+        let prompt = (0..2).map(|c| sum(&parts[c].0) as f64 / sum(&whole) as f64 * flops.iter().sum::<f64>() / speed[c]).fold(0.0, f64::max) + ASK as f64 * trades.prompt;
+        let room = (0..2).map(|c| ctx(c, &split[c], &all, sum(&parts[c].0) + parts[c].2 .1, None)).min().unwrap();
+        out.push(Plan { layout: Layout::Rows(n), ctx: room, ms: total(prompt, token) * TWO_CARDS });
+        for &k in &cuts {
+            let room = [0..k, k..cfg.layers].into_iter().enumerate().map(|(c, r)| {
+                let more = (0..cfg.layers).map(|i| if r.contains(&i) { parts[c].1[i] } else { parts[c].0[i] }).sum::<usize>() + parts[c].2 .1;
+                ctx(c, cfg, &r, sum(&whole[r.clone()]), Some((&split[c], more)))
+            }).min().unwrap();
+            out.push(Plan { layout: Layout::Both(k, n), ctx: room, ms: total(read(k), token) * TWO_CARDS });
+        }
+    }
+    let most = |p: &[Plan]| p.iter().map(|p| p.ctx).max().unwrap_or(0);
+    let need = want.unwrap_or(Some(most(&out[..2])).filter(|&c| c >= TMAX).unwrap_or(most(&out)));
+    if let Some(o) = only { out.retain(|p| p.layout.is(o)); }
+    let need = need.min(most(&out));
+    // those with room by time, then the others by room
+    out.sort_by(|a, b| (a.ctx < need).cmp(&(b.ctx < need)).then(if a.ctx < need && b.ctx < need { b.ctx.cmp(&a.ctx) } else { a.ms.total_cmp(&b.ms) }));
+    out
+}
+
+/// Time the exchanges of a model's activations between two cards, before anything is loaded.
+fn time_trades(gpus: &[Gpu; 2], split: &[Cfg; 2]) -> R<Trades> {
+    const ROWS: usize = 64;
+    let s = split[0].share.as_ref().ok_or("no rows to share")?;
+    let cap = ROWS * s.widest() / 2;
+    let side = (cap + TRADE_HEAD) as u64 * 4;
+    let host = HostMem::new(&gpus[0], 4 * side as usize)?;
+    let mut cards = Vec::new();
+    for (i, (g, c)) in gpus.iter().zip(split).enumerate() {
+        let mut t = Trade::new(g, 1)?;
+        (t.out, t.from, t.cap) = (host.at() + 2 * side * i as u64, host.at() + 2 * side * (1 - i as u64), cap);
+        cards.push((g, c.share.as_ref().ok_or("no rows to share")?, t, g.stream.alloc_zeros::<u16>(2 * cap)?, g.stream.alloc_zeros::<u16>(2 * cap)?));
+    }
+    let prof = Prof::default();
+    let mut time = |rows: usize, layers: usize| -> R<f64> {
+        let t = Instant::now();
+        for _ in 0..layers {
+            for p in [Part::Heads, Part::Hidden, Part::Inter, Part::Hidden] {
+                for (g, s, t, own, all) in &mut cards {
+                    let (r, w) = s.span(p);
+                    t.run(g, &prof, own.device_ptr(&g.stream).0, r.start / 2..r.end / 2, w / 2, all.device_ptr(&g.stream).0, rows, 3)?;
+                }
+            }
+        }
+        for c in &cards { c.0.stream.synchronize()?; }
+        Ok(t.elapsed().as_secs_f64() * 1e3 / (rows * layers) as f64 * s.whole.layers as f64)
+    };
+    let mut best = |rows: usize| -> R<f64> { let mut ms = f64::INFINITY; for _ in 0..4 { ms = ms.min(time(rows, 8)?); } Ok(ms) };
+    Ok(Trades { token: best(1)?, prompt: best(ROWS)? })
 }
 
 /// The other card failed before the two agreed on a context; its own message says why.
 const LEFT: &str = "the other card could not load its layers";
 
 impl Engine {
+    /// Load the model on the better of two cards, or on both. A layout that turns out not to fit makes way for the next.
+    pub(super) fn load_pair(st: &Weights, cfg: &Cfg, gpus: [Gpu; 2], max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize, only: Option<&str>) -> R<Self> {
+        let mut cards = [Card { free: 0, gbs: 0.0, tflops: 0.0 }; 2];
+        for (c, g) in cards.iter_mut().zip(&gpus) { *c = Card { free: g.vram_free()?, gbs: g.info.peak_bw_gbs, tflops: g.info.peak_fp32_tflops }; }
+        let trades = match cfg.split(cards[0].gbs / (cards[0].gbs + cards[1].gbs)) { Some(s) => time_trades(&gpus, &s)?, None => Trades { token: 0.0, prompt: 0.0 } };
+        let plans = plans(&st.tensors, cfg, cards, trades, nslots, max_ctx, only);
+        if plans.is_empty() { return Err(format!("FERRIX_PAR={}: expected one, pipe, rows or both, or one of them with numbers, as pipe:<layers of the first card>, rows:<32nds of the rows on the first card>, both:<layers>:<32nds>", only.unwrap_or("")).into()); }
+        let mut failed = None;
+        for (i, p) in plans.iter().take(3).enumerate() {
+            eprintln!("ferrix: {} (an exchange between the cards takes {:.0} us; {} should hold {} tokens of context)", p.layout.describe(cfg.layers, [&gpus[0].info.name, &gpus[1].info.name]), trades.token * 1e3 / (4 * cfg.layers) as f64, p.layout, p.ctx);
+            let got = match p.layout {
+                Layout::One(c) => Self::load_part(st, cfg.clone(), gpus[c].clone(), max_ctx, chunk, false, nslots, &|ctx| Ok(ctx)),
+                l => Self::load_two(st, cfg, gpus.clone(), max_ctx, chunk, nslots, l),
+            };
+            match got {
+                Ok(e) => return Ok(e),
+                Err(e) => { if i + 1 < plans.len().min(3) { eprintln!("ferrix: {}: {e}; trying the next layout", p.layout); } failed.get_or_insert(e); }
+            }
+        }
+        Err(failed.unwrap())
+    }
+
     /// Load the model on two cards, which do so side by side. The first has the first layers, or the first rows of every matrix.
-    pub(super) fn load_pair(st: &Weights, cfg: &Cfg, gpus: [Gpu; 2], max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize, par: Option<&str>) -> R<Self> {
-        let par = match par { Some(v) => Par::parse(v, cfg.layers)?, None => Par { layers: Some(cut_for(st, cfg, &gpus, max_ctx, nslots)?), rows: None } };
-        let names = [&gpus[0].info.name, &gpus[1].info.name];
-        let by_layers = par.layers.map(|n| [cfg.part(0..n), cfg.part(n..cfg.layers)]);
-        let by_rows = par.rows.map(|n| cfg.split(n as f64 / 32.0).ok_or("this model has too few heads for two cards")).transpose()?;
-        let does = |alone: &'static str, shared: &'static str| if by_layers.is_some() && by_rows.is_some() { shared } else { alone };
-        if let Some(n) = par.layers { eprintln!("ferrix: {}layers 1 to {n} on the {}, {} to {} on the {}", does("", "prompts: "), names[0], n + 1, cfg.layers, names[1]); }
-        if let Some(n) = par.rows { eprintln!("ferrix: {}{n} of 32 rows of every matrix on the {}, the others on the {}", does("", "answers: "), names[0], names[1]); }
+    fn load_two(st: &Weights, cfg: &Cfg, gpus: [Gpu; 2], max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize, layout: Layout) -> R<Self> {
+        let (layers, rows) = match layout { Layout::Pipe(k) => (Some(k), None), Layout::Rows(n) => (None, Some(n)), Layout::Both(k, n) => (Some(k), Some(n)), Layout::One(_) => return Err("one card only".into()) };
+        let by_layers = layers.map(|n| [cfg.part(0..n), cfg.part(n..cfg.layers)]);
+        let by_rows = rows.map(|n| cfg.split(n as f64 / 32.0).ok_or("this model has too few heads for two cards")).transpose()?;
         // the engine that reads prompts, and with both layouts the one that decodes
         let (read, decode) = match (by_layers, by_rows) { (Some(l), r) => (l, r), (None, Some(r)) => (r, None), _ => return Err("no layout".into()) };
         // each tells the other what context it has room for: without a wish the smaller one counts, else both hold what was asked for
@@ -400,7 +547,7 @@ impl Engine {
             (first(), b.join().unwrap_or_else(|_| Err("the second card's loader stopped".into())))
         });
         match (a, b) {
-            (Ok((a, None)), Ok((b, None))) if par.layers.is_none() => Self::join(a, b),
+            (Ok((a, None)), Ok((b, None))) if layers.is_none() => Self::join(a, b),
             (Ok((a, da)), Ok((b, db))) => {
                 let mut e = Self::chain(a, b)?;
                 if let (Some(a), Some(b)) = (da, db) {
@@ -560,7 +707,7 @@ impl Engine {
             let own = match batch { Some(bt) if n > 1 => &bt.logits, _ => &b.logits };
             let (Some(tr), Some(s)) = (&c.trade, &c.cfg.share) else { return Ok(()) };
             let (st, to) = (&c.gpu.stream, all_logits.as_ref().map_or(0, |a| a.device_ptr(&c.gpu.stream).0));
-            tr.run(c, own.device_ptr(st).0, s.vocab.clone(), s.whole.vocab, to, n, if to == 0 { 1 } else { 2 })
+            tr.run(&c.gpu, &c.prof, own.device_ptr(st).0, s.vocab.clone(), s.whole.vocab, to, n, if to == 0 { 1 } else { 2 })
         };
         self.both(f, f)
     }
@@ -658,6 +805,9 @@ impl Engine {
         if let Some(d) = &self.decoder { d.e.profile(on); }
     }
 
+    /// The kind of layout, as FERRIX_PAR names it.
+    pub fn layout(&self) -> &'static str { if self.decoder.is_some() { "both" } else if self.by_rows() { "rows" } else if self.next.is_some() { "pipe" } else { "one" } }
+
     /// The cards that the model runs on.
     pub fn cards(&self) -> String { self.next.as_ref().map_or_else(|| self.core.gpu.info.name.clone(), |n| format!("{} + {}", self.core.gpu.info.name, n.e.cards())) }
 
@@ -703,27 +853,4 @@ impl Engine {
         self.both(|e| e.forward_decode(slot, tok, pos), |_| Ok(()))?;
         Ok(self.settle().is_err())
     }
-}
-
-/// The cut of a model for two cards by what their free memory holds and how fast each multiplies.
-fn cut_for(st: &Weights, cfg: &Cfg, gpus: &[Gpu; 2], max_ctx: Option<usize>, nslots: usize) -> R<usize> {
-    let tc = gpus.iter().all(Gpu::tc_capable);
-    let (mut layers, mut both) = (vec![0usize; cfg.layers], 0);
-    for (name, t) in st.tensors.iter().filter(|(n, _)| n.starts_with("model.language_model.")) {
-        let bytes = card_bytes(name, t.dtype, &t.shape, tc, tc && cfg.precision == "Q8_0");
-        match layer_of(name) { Some(i) => layers[i] += bytes, None => both += bytes }
-    }
-    let state = (cfg.conv_dim() * 3 * 2 + cfg.lin_heads * LIN_DK * LIN_DK * 4) * (1 + SAVED_STATES) * nslots;
-    let mut room = [0usize; 2];
-    for (r, g) in room.iter_mut().zip(gpus) { *r = g.vram_free()?.saturating_sub(VRAM_RESERVE + both + TMAX * call_bytes(cfg)); }
-    let ctx = |k: usize| {
-        [(0..k, room[0]), (k..cfg.layers, room[1])].into_iter().map(|(r, room)| {
-            let attn = cfg.linear[r.clone()].iter().filter(|x| !**x).count();
-            let held = layers[r.clone()].iter().sum::<usize>() + (r.len() - attn) * state;
-            room.saturating_sub(held) / (attn * 4 * cfg.kv_heads * D_HEAD * nslots).max(1)
-        }).min().unwrap()
-    };
-    let work: Vec<f64> = (0..cfg.layers).map(|i| st.tensors.iter().filter(|(n, _)| layer_of(n) == Some(i)).map(|(_, t)| t.numel() as f64).sum()).collect();
-    let speed = [gpus[0].info.peak_fp32_tflops, gpus[1].info.peak_fp32_tflops];
-    Ok(pick_cut(&cfg.linear, &work, speed, ctx, max_ctx.unwrap_or(cfg.max_pos)).ok_or("this model has too few layers for two cards")?)
 }

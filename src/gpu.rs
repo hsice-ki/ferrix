@@ -259,14 +259,33 @@ pub struct Gpu {
 
 impl Gpu {
     /// Open the device named by FERRIX_GPU, or the first of two: unset = 0, digits = index, "GPU-<uuid>" = UUID (as nvidia-smi prints it).
-    pub fn select() -> R<Self> { Ok(Self::select_all()?.remove(0)) }
+    pub fn select() -> R<Self> { Self::new(Self::named()?.map_or(0, |c| c[0])) }
 
-    /// Open the devices named by FERRIX_GPU: one, or two with a comma between them.
+    /// Open the devices that a model may run on: those named by FERRIX_GPU, one or two with a comma between them. Unset: the card with the fastest memory, and
+    /// the next one if it can work with that (tensor cores, a quarter of the speed).
     pub fn select_all() -> R<Vec<Self>> {
-        let list = std::env::var("FERRIX_GPU").unwrap_or_else(|_| "0".into());
+        if let Some(cards) = Self::named()? { return cards.into_iter().map(Self::new).collect(); }
+        use cudarc::driver::{result::device, CudaContext};
+        let mut cards = Vec::new();
+        for i in 0..CudaContext::device_count()? {
+            let d = device::get(i)?;
+            let at = |a| unsafe { device::get_attribute(d, a) };
+            let gbs = at(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)? as f64 * at(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)? as f64;
+            cards.push((i as usize, gbs, at(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?));
+        }
+        cards.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let Some(&(first, most, _)) = cards.first() else { return Err("no CUDA device".into()) };
+        let mut open = vec![Self::new(first)?];
+        for &(i, gbs, cc) in cards.iter().skip(1).take(1) { if cc >= 8 && open[0].tc_capable() && gbs * 4.0 >= most { open.push(Self::new(i)?); } }
+        Ok(open)
+    }
+
+    /// The indices in FERRIX_GPU. None: it is not set.
+    fn named() -> R<Option<Vec<usize>>> {
+        let Ok(list) = std::env::var("FERRIX_GPU") else { return Ok(None) };
         let cards = list.split(',').map(|s| Self::index_of(s.trim())).collect::<R<Vec<_>>>()?;
         if cards.len() > 2 || (cards.len() == 2 && cards[0] == cards[1]) { return Err(format!("FERRIX_GPU={list}: one card, or two different ones").into()); }
-        cards.into_iter().map(Self::new).collect()
+        Ok(Some(cards))
     }
 
     fn index_of(sel: &str) -> R<usize> {
