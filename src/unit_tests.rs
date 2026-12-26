@@ -234,7 +234,7 @@ fn two_cards_hold_every_row_once() {
 
 #[test]
 fn the_best_layout_for_two_cards() {
-    use crate::model::multi::{plans, Card, Layout, Trades};
+    use crate::model::multi::{plans, rival, Card, Layout, Trades};
     let tensors = |c: &crate::model::Cfg| -> std::collections::BTreeMap<String, crate::weights::TensorInfo> {
         let kinds = layer_tensors(c);
         let of = |i: usize| kinds[usize::from(!c.linear[i])].iter().map(move |(n, s)| (format!("layers.{i}.{n}"), s.clone()));
@@ -255,6 +255,12 @@ fn the_best_layout_for_two_cards() {
     let (layout, ctx, all) = best(&large, cards, link, 1, None, None);
     assert!(matches!(layout, Layout::Both(18.., 20)) && ctx >= alone(&large), "{layout} {ctx}");
     assert!(all.iter().filter(|p| p.ctx >= alone(&large)).all(|p| p.ms >= all[0].ms));
+    // two cards are far ahead with the 4B, and close with the 0.8B: that is timed
+    assert!(rival(&all).is_none());
+    let all = best(&small, cards, Trades { token: 1.1, prompt: 0.1 }, 1, None, None).2;
+    assert!(matches!(rival(&all).unwrap().layout, Layout::One(0)) && matches!(all[0].layout, Layout::Both(..)));
+    let all = best(&small, cards, Trades { token: 1.6, prompt: 0.1 }, 1, None, None).2;
+    assert!(matches!(all[0].layout, Layout::One(0)) && matches!(rival(&all).unwrap().layout, Layout::Both(..)));
     // more context than that costs speed: rows alone, then layers alone
     assert!(matches!(best(&large, cards, link, 1, Some(150_000), None).0, Layout::Rows(20)), "{}", best(&large, cards, link, 1, Some(150_000), None).0);
     assert!(matches!(best(&large, cards, link, 1, Some(262_144), None).0, Layout::Pipe(_)));

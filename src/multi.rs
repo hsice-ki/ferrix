@@ -374,9 +374,9 @@ pub struct Card { pub free: usize, pub gbs: f64, pub tflops: f64 }
 #[derive(Clone, Copy, Debug)]
 pub struct Trades { pub token: f64, pub prompt: f64 }
 
-/// What a layout should do: tokens of context per slot, and milliseconds for a prompt of ASK tokens with an answer of ANSWER.
+/// What a layout should do: tokens of context per slot, whether they are enough, and milliseconds for a prompt of ASK tokens with an answer of ANSWER.
 #[derive(Clone, Copy, Debug)]
-pub struct Plan { pub layout: Layout, pub ctx: usize, pub ms: f64 }
+pub struct Plan { pub layout: Layout, pub ctx: usize, pub fits: bool, pub ms: f64 }
 const ASK: usize = 1024;
 const ANSWER: usize = 256;
 /// What the RTX 3050 and the RTX 3060 reach with the 0.8B and the 4B: share of the memory's GB/s in decode, prefill TFLOP/s per TFLOP/s of the data sheet, and
@@ -386,6 +386,15 @@ const PREFILL_FLOPS: f64 = 1.8;
 const LAYER_MS: f64 = 0.02;
 /// Two cards must beat one by this much.
 const TWO_CARDS: f64 = 1.05;
+/// Up to this ratio of the estimates of one card and two, a timed run of both decides. On the test machine the estimates were at most 3% off.
+const CLOSE: f64 = 1.2;
+
+/// The plan that the best one has to be timed against: the best of one card if that takes two, or of two if it takes one, when the estimates are close.
+pub fn rival(plans: &[Plan]) -> Option<Plan> {
+    let one = |p: &Plan| matches!(p.layout, Layout::One(_));
+    let best = plans.first()?;
+    plans.iter().find(|p| p.fits && one(p) != one(best)).filter(|p| best.fits && p.ms <= best.ms * CLOSE).copied()
+}
 
 /// Every way to run a model on two cards, the best first. That is the fastest of those with `want` tokens of context in each of `slots`; without a wish, with as
 /// much as the better card holds alone, so that a second card takes nothing away, or when neither holds the model, with the most there is. `only`: FERRIX_PAR.
@@ -414,7 +423,7 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
     let total = |prompt: f64, token: f64| prompt + ANSWER as f64 * token;
     for c in 0..2 {
         let ms = total(flops.iter().sum::<f64>() / speed[c], (sum(&whole) + table) as f64 / gbs[c] + layers_ms);
-        out.push(Plan { layout: Layout::One(c), ctx: ctx(c, cfg, &all, sum(&whole), None), ms });
+        out.push(Plan { layout: Layout::One(c), ctx: ctx(c, cfg, &all, sum(&whole), None), fits: false, ms });
     }
     // each card needs layers of both kinds, for its tuning
     let both_kinds = |r: Range<usize>| (1..r.len()).contains(&lin(&r));
@@ -424,7 +433,7 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
     for &k in &cuts {
         let token = sum(&whole[..k]) as f64 / gbs[0] + (sum(&whole[k..]) + table) as f64 / gbs[1] + layers_ms;
         let room = ctx(0, cfg, &(0..k), sum(&whole[..k]), None).min(ctx(1, cfg, &(k..cfg.layers), sum(&whole[k..]), None));
-        out.push(Plan { layout: Layout::Pipe(k), ctx: room, ms: total(read(k), token) * TWO_CARDS });
+        out.push(Plan { layout: Layout::Pipe(k), ctx: room, fits: false, ms: total(read(k), token) * TWO_CARDS });
     }
     for n in shares {
         let Some(split) = cfg.split(n as f64 / 32.0) else { continue };
@@ -446,21 +455,22 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
         let token = (0..2).map(|c| (sum(&parts[c].0) + parts[c].2 .0) as f64 / gbs[c]).fold(0.0, f64::max) + layers_ms + trades.token;
         let prompt = (0..2).map(|c| sum(&parts[c].0) as f64 / sum(&whole) as f64 * flops.iter().sum::<f64>() / speed[c]).fold(0.0, f64::max) + ASK as f64 * trades.prompt;
         let room = (0..2).map(|c| ctx(c, &split[c], &all, sum(&parts[c].0) + parts[c].2 .1, None)).min().unwrap();
-        out.push(Plan { layout: Layout::Rows(n), ctx: room, ms: total(prompt, token) * TWO_CARDS });
+        out.push(Plan { layout: Layout::Rows(n), ctx: room, fits: false, ms: total(prompt, token) * TWO_CARDS });
         for &k in &cuts {
             let room = [0..k, k..cfg.layers].into_iter().enumerate().map(|(c, r)| {
                 let more = (0..cfg.layers).map(|i| if r.contains(&i) { parts[c].1[i] } else { parts[c].0[i] }).sum::<usize>() + parts[c].2 .1;
                 ctx(c, cfg, &r, sum(&whole[r.clone()]), Some((&split[c], more)))
             }).min().unwrap();
-            out.push(Plan { layout: Layout::Both(k, n), ctx: room, ms: total(read(k), token) * TWO_CARDS });
+            out.push(Plan { layout: Layout::Both(k, n), ctx: room, fits: false, ms: total(read(k), token) * TWO_CARDS });
         }
     }
     let most = |p: &[Plan]| p.iter().map(|p| p.ctx).max().unwrap_or(0);
     let need = want.unwrap_or(Some(most(&out[..2])).filter(|&c| c >= TMAX).unwrap_or(most(&out)));
     if let Some(o) = only { out.retain(|p| p.layout.is(o)); }
     let need = need.min(most(&out));
+    for p in &mut out { p.fits = p.ctx >= need; }
     // those with room by time, then the others by room
-    out.sort_by(|a, b| (a.ctx < need).cmp(&(b.ctx < need)).then(if a.ctx < need && b.ctx < need { b.ctx.cmp(&a.ctx) } else { a.ms.total_cmp(&b.ms) }));
+    out.sort_by(|a, b| b.fits.cmp(&a.fits).then(if a.fits || b.fits { a.ms.total_cmp(&b.ms) } else { b.ctx.cmp(&a.ctx) }));
     out
 }
 
@@ -508,19 +518,82 @@ impl Engine {
         let trades = match cfg.split(cards[0].gbs / (cards[0].gbs + cards[1].gbs)) { Some(s) => time_trades(&gpus, &s)?, None => Trades { token: 0.0, prompt: 0.0 } };
         let plans = plans(&st.tensors, cfg, cards, trades, nslots, max_ctx, only);
         if plans.is_empty() { return Err(format!("FERRIX_PAR={}: expected one, pipe, rows or both, or one of them with numbers, as pipe:<layers of the first card>, rows:<32nds of the rows on the first card>, both:<layers>:<32nds>", only.unwrap_or("")).into()); }
-        let mut failed = None;
-        for (i, p) in plans.iter().take(3).enumerate() {
-            eprintln!("ferrix: {} (an exchange between the cards takes {:.0} us; {} should hold {} tokens of context)", p.layout.describe(cfg.layers, [&gpus[0].info.name, &gpus[1].info.name]), trades.token * 1e3 / (4 * cfg.layers) as f64, p.layout, p.ctx);
-            let got = match p.layout {
+        let names = [gpus[0].info.name.as_str(), &gpus[1].info.name];
+        let load = |p: &Plan| -> R<Self> {
+            // what an engine before this one freed
+            for g in &gpus { g.stream.synchronize()?; }
+            eprintln!("ferrix: {} (an exchange between the cards takes {:.0} us; {} should hold {} tokens of context)", p.layout.describe(cfg.layers, names), trades.token * 1e3 / (4 * cfg.layers) as f64, p.layout, p.ctx);
+            match p.layout {
                 Layout::One(c) => Self::load_part(st, cfg.clone(), gpus[c].clone(), max_ctx, chunk, false, nslots, &|ctx| Ok(ctx)),
                 l => Self::load_two(st, cfg, gpus.clone(), max_ctx, chunk, nslots, l),
+            }
+        };
+        let mut order: Vec<Plan> = plans.iter().take(3).copied().collect();
+        if let (None, Some(other)) = (only, rival(&plans)) {
+            // the estimates are close: time both, once, and keep the choice next to the tuning tables
+            let file = tune_cache_path(&gpus[0].info, cfg, nslots).map(|p| p.with_extension(format!("with-{}.json", names[1].replace(|c: char| !c.is_ascii_alphanumeric(), "_"))));
+            let pair = format!("{} or {}", order[0].layout, other.layout);
+            let kept = file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v["between"] == pair.as_str());
+            let better = match kept {
+                Some(v) => v["best"] == other.layout.to_string().as_str(),
+                None => {
+                    let theirs = load(&other).and_then(|mut e| e.trial());
+                    match (load(&order[0]).and_then(|mut e| e.trial().map(|t| (e, t))), theirs) {
+                        (Ok((e, ours)), Ok(theirs)) => {
+                            eprintln!("ferrix: a prompt of {ASK} tokens with an answer of {ANSWER}: {:.0} ms with {}, {:.0} ms with {}", ours.0, order[0].layout, theirs.0, other.layout);
+                            if ours.1 != theirs.1 { eprintln!("ferrix: one card and two gave other logits; one card is used"); }
+                            let better = if ours.1 != theirs.1 { matches!(other.layout, Layout::One(_)) } else { theirs.0 < ours.0 };
+                            if let Some(p) = file.as_ref().filter(|_| ours.0 > 0.0) {
+                                if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
+                                let row = serde_json::json!({"between": pair, "best": if better { other.layout } else { order[0].layout }.to_string(), "ms": [ours.0, theirs.0]});
+                                std::fs::write(p, format!("{row}\n"))?;
+                            }
+                            if !better { return Ok(e); }
+                            better
+                        }
+                        (Ok((e, _)), Err(why)) => { eprintln!("ferrix: {}: {why}", other.layout); return Ok(e); }
+                        (Err(why), theirs) => { eprintln!("ferrix: {}: {why}", order[0].layout); theirs.is_ok() }
+                    }
+                }
             };
-            match got {
+            if better { order.insert(0, other); }
+        }
+        let mut failed = None;
+        for (i, p) in order.iter().enumerate() {
+            match load(p) {
                 Ok(e) => return Ok(e),
-                Err(e) => { if i + 1 < plans.len().min(3) { eprintln!("ferrix: {}: {e}; trying the next layout", p.layout); } failed.get_or_insert(e); }
+                Err(e) => { if i + 1 < order.len() { eprintln!("ferrix: {}: {e}; trying the next layout", p.layout); } failed.get_or_insert(e); }
             }
         }
         Err(failed.unwrap())
+    }
+
+    /// Milliseconds for a prompt of ASK tokens with an answer of ANSWER, and a hash of the last logits.
+    fn trial(&mut self) -> R<(f64, u64)> {
+        use std::hash::Hasher;
+        const STEPS: usize = 24;
+        let toks: Vec<u32> = (0..(ASK + STEPS) as u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        if self.core.max_ctx < toks.len() { return Ok((0.0, 0)); } // too short to tell, and too short to matter
+        let (mut prompt, mut steps) = (f64::INFINITY, Vec::new());
+        for _ in 0..3 {
+            self.reset(0)?;
+            self.sync()?;
+            let t = Instant::now();
+            self.prefill(0, &toks[..ASK], None)?;
+            self.read_token()?;
+            prompt = prompt.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        for (i, &tok) in toks[ASK..].iter().enumerate() {
+            let t = Instant::now();
+            self.forward_decode(0, tok, ASK + i)?;
+            self.read_token()?;
+            steps.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for x in self.read_logits()? { h.write_u32(x.to_bits()); }
+        self.reset(0)?;
+        // the first ones capture the graph and hand over the states
+        Ok((prompt + ANSWER as f64 * median(&mut steps[8..]), h.finish()))
     }
 
     /// Load the model on two cards, which do so side by side. The first has the first layers, or the first rows of every matrix.
