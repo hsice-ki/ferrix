@@ -501,6 +501,8 @@ const LEFT: &str = "the other card could not load its layers";
 impl Engine {
     /// Load the model on the better of two cards, or on both. A layout that turns out not to fit makes way for the next.
     pub(super) fn load_pair(st: &Weights, cfg: &Cfg, gpus: [Gpu; 2], max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize, only: Option<&str>) -> R<Self> {
+        // without tensor cores a card runs other kernels, which round differently
+        let only = if gpus.iter().all(Gpu::tc_capable) { only } else { Some("one") };
         let mut cards = [Card { free: 0, gbs: 0.0, tflops: 0.0 }; 2];
         for (c, g) in cards.iter_mut().zip(&gpus) { *c = Card { free: g.vram_free()?, gbs: g.info.peak_bw_gbs, tflops: g.info.peak_fp32_tflops }; }
         let trades = match cfg.split(cards[0].gbs / (cards[0].gbs + cards[1].gbs)) { Some(s) => time_trades(&gpus, &s)?, None => Trades { token: 0.0, prompt: 0.0 } };
