@@ -623,6 +623,8 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
         dec_enq.extend(r.decode_enq_ms.iter().copied());
         (pl, dl) = (r.prefill_launches, r.decode_launches / r.decode_ms.len().max(1) as u64);
     }
+    // of the timed runs and the warm-up, prompts included
+    let experts = e.core.experts().map(|m| m.counts());
     let vram_peak = e.vram_used()? >> 20;
     // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
     e.profile(true);
@@ -653,6 +655,7 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
         "kernel_ms_sum_per_tok_event_inflated": gpu_dec_per_tok,
         "est_bytes_per_tok": dbytes, "weight_bytes": e.core.weight_bytes, "achieved_gb_s": gbs, "bw_pct_peak": 100.0 * gbs / info.peak_bw_gbs,
         "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
+    if let Some([picks, misses, copies]) = experts { row["experts"] = json!({"picks": picks, "misses": misses, "copies": copies}); }
     row["gemm_tuning"] = tuning_json(e);
     row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
     row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
@@ -664,6 +667,8 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
     println!("prefill {p} tok: {:.2} ms mean (p50 {:.2}) = {:.0} tok/s | {pl} launches | host enqueue {:.2} ms | gpu span {:.2} ms | wall-span {:.2} ms", mean(&pre), row["prefill"]["ms"]["p50"].as_f64().unwrap_or(0.0), p as f64 / mean(&pre) * 1e3, mean(&pre_enq), mean(&pre_span), mean(&pre) - mean(&pre_span));
     println!("decode: {dms:.3} ms/tok (p50 {:.3}, p90 {:.3}) = {:.1} tok/s | {dl} launches/tok | host enqueue {:.3} ms | gpu span {:.3} ms | wall-span {:.3} ms", row["decode"]["ms_per_tok"]["p50"].as_f64().unwrap_or(0.0), row["decode"]["ms_per_tok"]["p90"].as_f64().unwrap_or(0.0), 1e3 / dms, mean(&dec_enq), mean(&dec_span), dms - mean(&dec_span));
     println!("decode bw: {gbs:.1} GB/s = {:.1}% of {:.0} GB/s peak | roofline {:.3} ms/tok", 100.0 * gbs / info.peak_bw_gbs, info.peak_bw_gbs, row["decode"]["roofline_ms_per_tok"].as_f64().unwrap());
+    // shortcut: this prompt repeats one sentence, so it needs fewer different experts than real text does; expert-test decodes a real answer
+    if let Some([picks, misses, copies]) = experts { println!("experts: {:.1}% of {picks} picks on the card, {copies} copies", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64); }
     println!("autotune {:.0} ms: {}", e.core.tune_ms, e.core.tune_log.iter().filter(|(k, _)| k.ends_with("M512")).map(|(k, v)| format!("{k} -> {}", v.split(' ').next().unwrap_or(""))).collect::<Vec<_>>().join(", "));
     println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s");
     for w in &warns { println!("SANITY WARNING: {w}"); }
