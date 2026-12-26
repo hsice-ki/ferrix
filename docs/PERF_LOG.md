@@ -903,16 +903,26 @@ The long prompt takes 3.5 to 4.1 times as long as on an idle server: that is the
 | 0.8B Q8_0, RTX 3060, 1,024 | 318.2 | 614.6 (97%) | 1,093.6 (86%) | 1,857.1 (73%) |
 | 0.8B Q8_0, RTX 3050, 128 | 220.0 | 423.1 (96%) | 788.6 (90%) | 1,379.7 (78%) |
 | 0.8B Q8_0, RTX 3050, 1,024 | 218.0 | 417.9 (96%) | 759.4 (87%) | 1,284.3 (74%) |
+| 2B, RTX 3060, 128 | 84.9 | 166.9 (98%) | 320.1 (94%) | 583.8 (86%) |
+| 2B, RTX 3060, 1,024 | 84.6 | 166.6 (98%) | 316.8 (94%) | 572.2 (85%) |
+| 2B, RTX 3050, 128 | 54.2 | 106.8 (99%) | 208.1 (96%) | 388.8 (90%) |
+| 2B, RTX 3050, 1,024 | 54.1 | 106.5 (98%) | 206.3 (95%) | 381.0 (88%) |
 | 2B Q8_0, RTX 3060, 128 | 149.4 | 291.9 (98%) | 554.3 (93%) | 1,022.8 (86%) |
 | 2B Q8_0, RTX 3060, 1,024 | 148.7 | 291.2 (98%) | 544.6 (92%) | 989.0 (83%) |
+| 2B Q8_0, RTX 3050, 128 | 97.6 | 191.4 (98%) | 369.3 (95%) | 687.2 (88%) |
+| 2B Q8_0, RTX 3050, 1,024 | 97.2 | 190.3 (98%) | 362.7 (93%) | 662.4 (85%) |
 | 2B Q4_K_M, RTX 3060, 128 | 205.6 | 399.2 (97%) | 753.5 (92%) | 1,330.5 (81%) |
 | 2B Q4_K_M, RTX 3060, 1,024 | 203.5 | 397.0 (98%) | 734.1 (90%) | 1,274.4 (78%) |
+| 2B Q4_K_M, RTX 3050, 128 | 138.7 | 269.1 (97%) | 512.1 (92%) | 927.1 (84%) |
+| 2B Q4_K_M, RTX 3050, 1,024 | 137.9 | 266.6 (97%) | 498.9 (90%) | 881.5 (80%) |
+| 4B, RTX 3060, 128 | 38.8 | 76.2 (98%) | 147.7 (95%) | not measured |
+| 4B, RTX 3060, 1,024 | 38.7 | 75.6 (98%) | 145.8 (94%) | not measured |
 | 4B Q8_0, RTX 3060, 128 | 68.8 | 133.8 (97%) | 255.0 (93%) | 463.5 (84%) |
 | 4B Q8_0, RTX 3060, 1,024 | 68.5 | 132.2 (96%) | 249.2 (91%) | 445.1 (81%) |
 | 4B Q8_0, RTX 3050, 128 | 44.6 | 87.1 (98%) | 166.5 (93%) | does not fit |
 | 4B Q8_0, RTX 3050, 1,024 | 44.3 | 86.1 (97%) | 162.7 (92%) | does not fit |
 
-Before, the shares were 73% and 69% for the 0.8B Q8_0 on the RTX 3050, 78% and 75% (RTX 3050) and 76% and 73% (RTX 3060) for the bf16 0.8B, and 78% and 76% for the Q4_K_M file on the RTX 3060. One request on a Q8_0 file decodes 1 to 3% faster. The bf16 2B and 4B were not timed again, nor the 2B files on the RTX 3050 (Q8_0 there before: 85% and 83%).
+Before, the shares were 73% and 69% for the 0.8B Q8_0 on the RTX 3050, 78% and 75% (RTX 3050) and 76% and 73% (RTX 3060) for the bf16 0.8B, 88% and 86% (RTX 3050) and 85% and 83% (RTX 3060) for the bf16 2B, 94% and 93% for the 4B with four requests, 79% and 77% (RTX 3050) and 78% and 76% (RTX 3060) for the Q4_K_M file, and 85% and 83% for the 2B Q8_0 on the RTX 3050. One request on a Q8_0 file decodes 1 to 3% faster. With one slot the bf16 models decode 0.1 to 1.6% faster at every length from 64 to 262,016 tokens on both cards, and prefill is within 1%, but for one row that is 2.1% faster.
 
 **Verdict.** Keep.
 

@@ -98,13 +98,11 @@ Decode, tokens per second of all requests together at 128 tokens of context, RTX
 |---|---|---|---|---|
 | 0.8B | 195 / 128 | 378 / 249 | 704 / 472 | 1,237 / 832 |
 | 0.8B Q8_0 | 322 / 220 | 618 / 423 | 1,135 / 789 | 1,978 / 1,380 |
-| 2B | 84* / 54* | 166* / 106* | 316* / 206* | 570* / 379* |
-| 2B Q8_0 | 149 / 95* | 292 / 187* | 554 / 356* | 1,023 / 650* |
-| 2B Q4_K_M | 206 / 137* | 399 / 265* | 754 / 495* | 1,331 / 870* |
-| 4B | 39* / does not fit | 76* / - | 145* / - | not measured |
+| 2B | 85 / 54 | 167 / 107 | 320 / 208 | 584 / 389 |
+| 2B Q8_0 | 149 / 98 | 292 / 191 | 554 / 369 | 1,023 / 687 |
+| 2B Q4_K_M | 206 / 139 | 399 / 269 | 754 / 512 | 1,331 / 927 |
+| 4B | 39 / does not fit | 76 / - | 148 / - | not measured |
 | 4B Q8_0 | 69 / 45 | 134 / 87 | 255 / 167 | 464 / does not fit |
-
-\* Measured before the DeltaNet state was written less often, which makes several requests faster ([docs/PERF_LOG.md](docs/PERF_LOG.md)).
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
 
