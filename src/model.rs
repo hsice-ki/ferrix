@@ -701,6 +701,16 @@ impl Drop for Engine {
     }
 }
 
+/// What else is loaded on the card of an engine.
+#[derive(Clone, Copy)]
+enum Beside<'a> {
+    Nothing,
+    /// an engine that decodes will come: the prefill buffers stay small, to leave it room
+    Decoder,
+    /// the engine that reads the prompts: this one only decodes, with the matrices of that one where it can
+    Reader(&'a Engine),
+}
+
 /// Bytes of the KV cache (fp16 K and V) that a token takes in `layers` full-attention layers.
 fn kv_bytes(cfg: &Cfg, layers: usize) -> usize { layers * 2 * cfg.kv_heads * D_HEAD * 2 }
 
@@ -1080,16 +1090,16 @@ impl Engine {
     /// The layers of `cfg` on one card, tuned as a model of their own. `agree` turns the context that fits here into the one to allocate.
     #[allow(clippy::too_many_arguments)]
     fn load_part(st: &Weights, cfg: Cfg, gpu: Gpu, max_ctx: Option<usize>, chunk: Option<usize>, draft: bool, nslots: usize, agree: &dyn Fn(usize) -> R<usize>) -> R<Self> {
-        let mut e = Self::begin(st, cfg, gpu, chunk, draft, nslots, None)?;
+        let mut e = Self::begin(st, cfg, gpu, chunk, draft, nslots, Beside::Nothing)?;
         let ctx = agree(e.room(max_ctx, None)?)?;
         e.open(ctx, None)?;
         e.tune(chunk)?;
         Ok(e)
     }
 
-    /// The first step of loading: everything but what grows with the context. With `lender`, an engine on the same card whose matrices this one uses where it
-    /// can: an engine that only decodes.
-    fn begin(st: &Weights, cfg: Cfg, gpu: Gpu, chunk: Option<usize>, draft: bool, nslots: usize, lender: Option<&Engine>) -> R<Self> {
+    /// The first step of loading: everything but what grows with the context.
+    fn begin(st: &Weights, cfg: Cfg, gpu: Gpu, chunk: Option<usize>, draft: bool, nslots: usize, beside: Beside) -> R<Self> {
+        let lender = if let Beside::Reader(e) = beside { Some(e) } else { None };
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let s = gpu.stream.clone();
@@ -1259,7 +1269,7 @@ impl Engine {
         let kv_bytes = kv_bytes(&cfg, cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft));
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
-        let mut cap = if lender.is_some() { CHUNK_STEP } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
+        let mut cap = if lender.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
         let (b, tmax) = loop {
             let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
             let b = bufs(tmax);

@@ -526,8 +526,8 @@ impl Engine {
                 };
                 let one = || -> R<(Engine, Option<Engine>)> {
                     let Some(rows) = decode else { return Ok((Self::load_part(st, cfg, gpu, max_ctx, chunk, false, nslots, &agree)?, None)) };
-                    let mut e = Self::begin(st, cfg, gpu.clone(), chunk, false, nslots, None)?;
-                    let mut d = Self::begin(st, rows, gpu, None, false, nslots, Some(&e))?;
+                    let mut e = Self::begin(st, cfg, gpu.clone(), chunk, false, nslots, Beside::Decoder)?;
+                    let mut d = Self::begin(st, rows, gpu, None, false, nslots, Beside::Reader(&e))?;
                     let ctx = agree(e.room(max_ctx, Some(&d))?)?;
                     e.open(ctx, None)?;
                     d.open(ctx, Some(&e))?;
