@@ -876,7 +876,7 @@ fn gpu_held_delta_updates_keep_the_bits() {
         let (row, whole, out) = ((2 * hk + h) * 128, h * 128 * 128, h * 128);
         let (qkv, a, bt) = (half(vals(T * row, 1.0))?, half(vals(T * h, 4.0))?, half(vals(T * h, 4.0))?);
         let (a_log, dt, start) = (s.clone_htod(&vals(h, 1.0))?, s.clone_htod(&vals(h, 2.0))?, vals(whole, 1.0));
-        let (hi, hki, ti) = (h as i32, hk as i32, T as i32);
+        let (hi, hki, ti, ld) = (h as i32, hk as i32, T as i32, 2 * h as i32);
         let live = || s.clone_htod(&[&start[..], &vec![0.0; h * DN_TAIL]].concat());
         let bits = |v: Vec<f32>| v[..whole].iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
 
@@ -898,13 +898,13 @@ fn gpu_held_delta_updates_keep_the_bits() {
         let ab: Vec<u16> = s.clone_dtoh(&a)?.chunks(h).zip(s.clone_dtoh(&bt)?.chunks(h)).flat_map(|(a, b)| [a, b].concat()).collect();
         let (x, tab) = (s.clone_dtoh(&qkv)?, s.clone_htod(&[st[0].device_ptr(s).0, st[1].device_ptr(s).0])?);
         let (abs, slot) = (s.clone_htod(&ab)?, s.clone_htod(&[1i32])?);
-        launch!(gpu, two, (h, 1), 128, 0; &qkv, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki)?;
+        launch!(gpu, two, (h, 1), 128, 0; &qkv, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki, &ld)?;
         for t in 0..T - 1 {
             let slots = [t % 2, 1 - t % 2];
             let xs = s.clone_htod(&slots.map(|i| &x[(t + i) * row..][..row]).concat())?;
             let abs = s.clone_htod(&slots.map(|i| &ab[(t + i) * 2 * h..][..2 * h]).concat())?;
             let slot = s.clone_htod(&slots.map(|i| i as i32))?;
-            launch!(gpu, two, (h, 2), 128, 0; &xs, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki)?;
+            launch!(gpu, two, (h, 2), 128, 0; &xs, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki, &ld)?;
             let y = s.clone_dtoh(&y)?;
             for (r, i) in slots.into_iter().enumerate() { assert!(y[r * out..][..out] == want[(t + i) * out..][..out], "{h} heads, slot {i}, token {}: other bits", t + i); }
         }
