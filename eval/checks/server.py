@@ -367,8 +367,8 @@ print(f"FEATURE server: {len(bad) + 1} bad requests refused with the right statu
 # ---- speed: through the server against bench, 128 prompt tokens and 128 generated ----
 from transformers import AutoTokenizer
 
-# a GGUF file has no tokenizer folder: the 2B's gives the same ids and, for tool calls with object arguments, the same prompts
-TOK = os.environ["HF_2B"] if os.environ.get("MODEL_KIND") == "2b-q4" else M
+# a GGUF file has no tokenizer folder: HF_DIR, the unquantized model's, gives the same ids and, for tool calls with object arguments, the same prompts
+TOK = os.environ.get("HF_DIR", M)
 tok = AutoTokenizer.from_pretrained(TOK)
 ids = tok("The quick brown fox jumps over the lazy dog while the engine measures throughput. " * 64, add_special_tokens=False).input_ids[:128]
 first, rate = [], []

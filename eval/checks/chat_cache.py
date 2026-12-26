@@ -37,8 +37,8 @@ def u(c): return {"role": "user", "content": c}
 def a(c): return {"role": "assistant", "content": c, "reasoning_content": ""}
 
 
-# a GGUF file has no tokenizer folder: the 2B's gives the same ids and, for tool calls with object arguments, the same prompts
-TOK = os.environ["HF_2B"] if os.environ.get("MODEL_KIND") == "2b-q4" else M
+# a GGUF file has no tokenizer folder: HF_DIR, the unquantized model's, gives the same ids and, for tool calls with object arguments, the same prompts
+TOK = os.environ.get("HF_DIR", M)
 tok = AutoTokenizer.from_pretrained(TOK)
 facts = []
 while len(tok("".join(facts)).input_ids) < 8192:

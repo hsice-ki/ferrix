@@ -1,11 +1,11 @@
 //! Qwen3.5 text model: config, weights on GPU, forward pass (prefill and decode share one path).
-use crate::gpu::{Agg, Gpu, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_TILES, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS, UPLOAD_TRIES};
+use crate::gpu::{Agg, Gpu, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS, Q_TILES, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS, UPLOAD_TRIES};
 use crate::graph::{DecodeGraph, Kernels};
 use crate::sample::{Sampler, Sampling};
 use crate::weights::{f16_bits, Dtype, Weights};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, PushKernelArg};
 use serde_json::Value;
-use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
+use std::{borrow::Cow, cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
 
 /// Tokens that the prefill buffers hold on every card.
 pub const TMAX: usize = 1024;
@@ -141,15 +141,23 @@ pub fn check_weights(weights: usize, free: usize) -> Result<(), String> {
     if free >= weights + VRAM_RESERVE { return Ok(()); }
     Err(format!("this model does not fit on this card: its weights need {} MiB, plus {} MiB for working buffers, and {} MiB are free", weights.div_ceil(1 << 20), VRAM_RESERVE >> 20, free >> 20))
 }
-/// Quantized matrices that the kernels read as they are; every other matrix is held as fp16.
-fn keeps_planes(dtype: Dtype, n: usize, k: usize) -> bool { matches!(dtype, Dtype::Q4K | Dtype::Q5K | Dtype::Q6K) && (k == 2048 || k == 6144) && n % 16 == 0 }
+/// Quantized matrices that the kernels read as they are; every other matrix is held as fp16. `q8`: the file is a Q8_0 file and the card has tensor cores. Then
+/// those are its Q8_0 matrices (in_a | in_b is so small that fp16 costs nothing), else the Q4_K, Q5_K and Q6_K ones: no launch has both kinds.
+fn keeps_planes(dtype: Dtype, n: usize, k: usize, q8: bool) -> bool {
+    let has_kernel = match dtype {
+        Dtype::Q8_0 => q8 && n >= 256 && Q8_KERNELS.iter().any(|v| v.0 * 256 == k),
+        Dtype::Q4K | Dtype::Q5K | Dtype::Q6K => !q8 && (k == 2048 || k == 6144),
+        _ => false,
+    };
+    has_kernel && n % 16 == 0
+}
 /// A matrix that is kept quantized also needs an fp16 copy for the CUDA-core prefill kernel; the embedding never goes through a prefill GEMM.
 fn needs_half(name: &str, use_tc: bool) -> bool { !use_tc && !name.ends_with("embed_tokens.weight") }
 /// What one tensor of the file takes on the card: matrices as fp16 or as their quantized bytes, vectors and the conv filter as fp32.
-pub fn card_bytes(name: &str, dtype: Dtype, shape: &[usize], use_tc: bool) -> usize {
+pub fn card_bytes(name: &str, dtype: Dtype, shape: &[usize], use_tc: bool, q8: bool) -> usize {
     let n = shape.iter().product::<usize>();
     match *shape {
-        [rows, k] if keeps_planes(dtype, rows, k) => dtype.bytes(n) + if needs_half(name, use_tc) { n * 2 } else { 0 },
+        [rows, k] if keeps_planes(dtype, rows, k, q8) => dtype.bytes(n) + if needs_half(name, use_tc) { n * 2 } else { 0 },
         [_, _] => n * 2,
         _ => n * 4,
     }
@@ -266,10 +274,12 @@ impl Cfg {
             eos: eos.into_iter().chain(end.map(|i| i as u32)).collect(),
             max_pos: u("context_length")?,
             linear: (0..layers).map(|i| st.tensors.contains_key(&format!("model.language_model.layers.{i}.linear_attn.A_log"))).collect(),
-            precision: match get("general.file_type")?.as_u64() { Some(15) => "Q4_K_M".into(), t => return Err(format!("GGUF: file type {t:?} is not supported, only Q4_K_M (15)").into()) },
+            precision: match get("general.file_type")?.as_u64() {
+                Some(15) => "Q4_K_M".into(),
+                Some(7) => "Q8_0".into(),
+                t => return Err(format!("GGUF: file type {t:?} is not supported, only Q4_K_M (15) and Q8_0 (7)").into()),
+            },
         };
-        // the converter stores the value heads in another order when there are more of them than key heads (Qwen3.5 4B)
-        if c.lin_heads != c.lin_k_heads { return Err("GGUF: models with more DeltaNet value heads than key heads are not supported yet".into()); }
         let lin_dv = u("ssm.inner_size")? / c.lin_heads.max(1);
         c.supported(u("attention.key_length")?, u("ssm.state_size")?, lin_dv)
     }
@@ -356,12 +366,15 @@ pub struct W {
 
 impl W {
     fn quantized(&self) -> bool { self.dtype != Dtype::F16 }
-    /// gate and up of a shape that `q_swiglu` runs
-    fn swiglu_q4(&self, up: &W) -> bool { [self, up].iter().all(|w| w.dtype == Dtype::Q4K && w.k == 2048 && w.n == self.n) }
+    /// gate and up of a type and shape that one kernel runs with SwiGLU
+    fn swiglu_q(&self, up: &W) -> bool {
+        let has_kernel = match self.dtype { Dtype::Q4K => self.k == 2048, Dtype::Q8_0 => Q8_KERNELS.iter().any(|v| v.0 * 256 == self.k && v.2), _ => false };
+        has_kernel && (up.dtype, up.n, up.k) == (self.dtype, self.n, self.k)
+    }
     fn fp16(&self) -> &CudaSlice<u8> { self.half.as_ref().unwrap_or(&self.buf) }
     fn bytes(&self) -> usize { self.dtype.bytes(self.n * self.k) }
     /// index of the kernels for this type in Kern::qt
-    fn q_index(&self) -> usize { match self.dtype { Dtype::Q5K => 1, Dtype::Q6K => 2, _ => 0 } }
+    fn q_index(&self) -> usize { match self.dtype { Dtype::Q5K => 1, Dtype::Q6K => 2, Dtype::Q8_0 => 3, _ => 0 } }
 }
 
 enum Mixer {
@@ -398,9 +411,11 @@ struct Kern {
     /// decode gate + up + SwiGLU kernels by K / 256 (kernels `gvs_*`)
     gvs: Vec<(usize, CudaFunction)>,
     /// prefill tiles for quantized matrices (Gpu::load_q_tiles), index = position in Q_TILES, then type; None if it does not fit this GPU
-    qt: Vec<[Option<CudaFunction>; 3]>,
+    qt: Vec<[Option<CudaFunction>; 4]>,
     /// decode kernels for quantized matrices, index = position in Q_KERNELS: q_gemv (K = 2048), q_gemv3 (K = 6144), q_swiglu
     q: Vec<[CudaFunction; 3]>,
+    /// the same for Q8_0, index = position in Q8_KERNELS: one to three matrices, and gate and up with SwiGLU
+    q8: Vec<(CudaFunction, Option<CudaFunction>)>,
     embed_q: CudaFunction,
     dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction, gemv_f: Vec<CudaFunction>, rmsnorm_f: CudaFunction, split_cols: CudaFunction,
 }
@@ -598,6 +613,9 @@ fn q_label(ws: &[&W], swiglu: bool) -> String {
     format!("{}x{}{}", parts.join("+"), ws[0].k, if swiglu { " swiglu" } else { "" })
 }
 
+/// The entries of Q_VARIANTS for launches whose first matrix is `w`.
+fn q_variants(w: &W) -> Vec<usize> { (0..Q_VARIANTS.len()).filter(|&vi| (Q_VARIANTS[vi].1 == Q8) == (w.dtype == Dtype::Q8_0)).collect() }
+
 /// Where each matrix's blocks end in a launch of about `blocks` blocks: shared out by bytes, one block each at least.
 pub fn q_split(bytes: &[usize], blocks: usize) -> Vec<usize> {
     let total: usize = bytes.iter().sum();
@@ -625,9 +643,37 @@ fn bf16_to_f32(bits: &[u8]) -> Vec<f32> {
     bits.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect()
 }
 
-fn f32s(st: &Weights, name: &str) -> R<Vec<f32>> {
-    let t = st.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
-    let b = st.bytes(name).unwrap();
+/// `b` with the value heads of each run of `per * keys` heads of `head` bytes reordered from [per][keys] to [keys][per].
+pub fn group_heads(b: &[u8], head: usize, keys: usize, per: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    for run in b.chunks_exact(head * keys * per) {
+        for i in 0..keys * per { out.extend_from_slice(&run[(i % per * keys + i / per) * head..][..head]); }
+    }
+    out
+}
+
+/// The bytes of a tensor with its DeltaNet value heads in the order of the Hugging Face model, those of one key head side by side. The GGUF converter stores
+/// them as [value heads per key head][key heads], which is another order when there are more of them than key heads (Qwen3.5 4B).
+fn head_order<'a>(cfg: &Cfg, st: &'a Weights, name: &str) -> R<Cow<'a, [u8]>> {
+    let (t, b) = (st.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?, st.bytes(name).unwrap());
+    let (keys, per, row) = (cfg.lin_k_heads, cfg.lin_heads / cfg.lin_k_heads, t.shape[1..].iter().product::<usize>());
+    if st.meta.is_none() || per == 1 { return Ok(b.into()); }
+    // rows in front of the value heads, and values per head
+    let (skip, head) = match name.split_once(".linear_attn.").map_or("", |n| n.1) {
+        "in_proj_qkv.weight" | "conv1d.weight" => (2 * keys * LIN_DK, LIN_DK * row),
+        "in_proj_z.weight" => (0, LIN_DK * row),
+        "in_proj_a.weight" | "in_proj_b.weight" | "A_log" | "dt_bias" => (0, row),
+        "out_proj.weight" => (0, LIN_DK),
+        _ => return Ok(b.into()),
+    };
+    if head % t.dtype.block().0 != 0 { return Err(format!("{name}: a {:?} block spans two DeltaNet value heads, which is not supported; a Q8_0 file of this model is", t.dtype).into()); }
+    let (front, rest) = b.split_at(t.dtype.bytes(skip * row));
+    Ok([front, &group_heads(rest, t.dtype.bytes(head), keys, per)].concat().into())
+}
+
+fn f32s(cfg: &Cfg, st: &Weights, name: &str) -> R<Vec<f32>> {
+    let b = &*head_order(cfg, st, name)?;
+    let t = &st.tensors[name];
     let mut v = match t.dtype {
         Dtype::Bf16 => bf16_to_f32(b),
         Dtype::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
@@ -817,7 +863,7 @@ impl Core {
             }
         }
         c.add_rms("add.mixer+norm.post", &mut b.h, &b.tmp, &mut b.xn, &l.post_norm, n, hd)?;
-        if l.gate.swiglu_q4(&l.up) {
+        if l.gate.swiglu_q(&l.up) {
             c.gemv_q("mlp.gate_up_swiglu", true, &b.xn, &[&l.gate, &l.up], &[&b.ma], n)?;
         } else if l.gate.quantized() || l.up.quantized() {
             c.gemv_batch("mlp.gate", bt, n, false, &b.xn, &l.gate, &b.mg)?;
@@ -912,7 +958,8 @@ impl Engine {
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let s = gpu.stream.clone();
         let p = "model.language_model.";
-        let upload = st.tensors.iter().filter(|(n, _)| n.starts_with(p)).map(|(n, t)| card_bytes(n, t.dtype, &t.shape, use_tc)).sum();
+        let q8 = use_tc && cfg.precision == "Q8_0";
+        let upload = st.tensors.iter().filter(|(n, _)| n.starts_with(p)).map(|(n, t)| card_bytes(n, t.dtype, &t.shape, use_tc, q8)).sum();
         check_weights(upload, gpu.vram_free()?)?;
         let mut weight_bytes = 0u64;
         let (to_half, unpack, to_planes) = (gpu.func("to_half")?, gpu.func("unpack")?, gpu.func("to_planes")?);
@@ -923,9 +970,9 @@ impl Engine {
                 return Ok(W { buf: raw, n, k, dtype: Dtype::F16, half: None });
             }
             let ty = dtype.ggml();
-            // shortcut: the quantized kernels cover these three types at K = 2048 and 6144 (the 2B), everything else becomes fp16; extend q_gemv for models of
-            // another width
-            let planes = keeps_planes(dtype, n, k);
+            // shortcut: the kernels for Q4_K, Q5_K and Q6_K cover K = 2048 and 6144 (the 2B), everything else becomes fp16; extend q_gemv for models of another
+            // width
+            let planes = keeps_planes(dtype, n, k, q8);
             let half = if planes && !needs_half(name, use_tc) { None } else {
                 let mut half = s.alloc_zeros::<u8>(n * k * 2)?;
                 launch!(gpu, unpack, (blocks, 1), 256, 0; &raw, &mut half, &len, &ty)?;
@@ -936,25 +983,25 @@ impl Engine {
             launch!(gpu, to_planes, (div_ceil(n * k / 256, 256).min(4096), 1), 256, 0; &raw, &mut buf, &ni, &si, &ty)?;
             Ok(W { buf, n, k, dtype, half })
         };
-        let raw = |name: &str, n: usize, k: usize| -> R<(Dtype, &[u8])> {
+        let raw = |name: &str, n: usize, k: usize| -> R<(Dtype, Cow<[u8]>)> {
             let t = st.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
             if matches!(t.dtype, Dtype::F16 | Dtype::F32) || t.shape != [n, k] {
                 return Err(format!("{name}: expected bf16 or quantized [{n},{k}], got {:?} {:?}", t.dtype, t.shape).into());
             }
-            Ok((t.dtype, st.bytes(name).unwrap()))
+            Ok((t.dtype, head_order(&cfg, &st, name)?))
         };
         let mut w = |name: &str, n: usize, k: usize| -> R<W> {
             let (dtype, bytes) = raw(name, n, k)?;
-            let m = mat(name, dtype, bytes, n, k)?;
+            let m = mat(name, dtype, &bytes, n, k)?;
             weight_bytes += m.bytes() as u64;
             Ok(m)
         };
-        let f = |name: &str| -> R<CudaSlice<f32>> { Ok(gpu.upload_verified(name, &f32s(&st, name)?)?) };
+        let f = |name: &str| -> R<CudaSlice<f32>> { Ok(gpu.upload_verified(name, &f32s(&cfg, &st, name)?)?) };
         // in_a then in_b stacked along N ([2 * lh, hd]) for the prefill GEMM. Not counted in weight_bytes: decode reads the separate tensors.
         let cat = |a: &str, b: &str, n: usize, k: usize| -> R<W> {
             let ((da, va), (db, vb)) = (raw(a, n, k)?, raw(b, n, k)?);
             if da != db { return Err(format!("{a} is {da:?} and {b} is {db:?}: expected one type").into()); }
-            mat(a, da, &[va, vb].concat(), 2 * n, k)
+            mat(a, da, &[&*va, &*vb].concat(), 2 * n, k)
         };
         let (hd, it, lh) = (cfg.hidden, cfg.inter, cfg.lin_heads);
         let embed = w(&format!("{p}embed_tokens.weight"), cfg.vocab, hd)?;
@@ -1012,6 +1059,7 @@ impl Engine {
             embed: g.func("embed_f32")?, embed_q: g.func("embed_q")?,
             qt: g.load_q_tiles()?,
             q: Q_KERNELS.iter().map(|v| Ok([g.func(&format!("q_gemv_{}", v.0))?, g.func(&format!("q_gemv3_{}", v.0))?, g.func(&format!("q_swiglu_{}", v.0))?])).collect::<R<Vec<_>>>()?,
+            q8: Q8_KERNELS.iter().map(|v| Ok((g.func(&format!("q8_gemv_k{}", v.0))?, if v.2 { Some(g.func(&format!("q8_swiglu_k{}", v.0))?) } else { None }))).collect::<R<Vec<_>>>()?,
             rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
@@ -2130,7 +2178,7 @@ impl Core {
     /// Fused gate+up+SwiGLU for a prefill chunk (t >= 16 on tensor cores). Returns false when the caller must run the unfused
     /// gate, up and swiglu kernels (decode, short chunks, no tensor cores, or no fused variant fits this GPU).
     fn gate_up_fused(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
-        if self.use_tc && t > 1 && gate.swiglu_q4(up) { return self.gemm_q("mlp.gate_up_swiglu", x, &[gate, up], &mut [y], t).map(|_| true); }
+        if self.use_tc && t > 1 && gate.swiglu_q(up) { return self.gemm_q("mlp.gate_up_swiglu", x, &[gate, up], &mut [y], t).map(|_| true); }
         if !self.use_tc || t < 16 || gate.k % 32 != 0 || gate.n % 2 != 0 || gate.quantized() || up.quantized() { return Ok(false); }
         let vi = match self.dual_pick.get(&m_bucket(t.min(self.cap))).copied().unwrap_or(Some(DUAL_DEFAULT)) { Some(vi) => vi, None => return Ok(false) };
         let Some(f) = self.k.dual.get(vi).and_then(|f| f.as_ref()) else { return Ok(false) };
@@ -2178,7 +2226,7 @@ impl Core {
     /// Decode (t = 1): gate GEMV, up GEMV and SwiGLU in one launch. Returns false when no kernel covers this K.
     fn gate_up_gemv(&self, x: &CudaSlice<u16>, gate: &W, up: &W, y: &mut CudaSlice<u16>, t: usize) -> R<bool> {
         if t != 1 || gate.n != up.n || gate.k != up.k || gate.k % 256 != 0 { return Ok(false); }
-        if gate.swiglu_q4(up) { return self.gemv_q("mlp.gate_up_swiglu", true, x, &[gate, up], &[&*y], 1).map(|_| true); }
+        if gate.swiglu_q(up) { return self.gemv_q("mlp.gate_up_swiglu", true, x, &[gate, up], &[&*y], 1).map(|_| true); }
         if gate.quantized() || up.quantized() { return Ok(false); }
         let Some((_, f)) = self.k.gvs.iter().find(|(kc, _)| *kc * 256 == gate.k) else { return Ok(false) };
         let n = gate.n as i32;
@@ -2239,7 +2287,7 @@ impl Core {
     fn autotune_q_tiles(&self, log: &mut Vec<(String, String)>, detail: &mut Vec<TuneRec>) -> R<HashMap<(String, usize), usize>> {
         let mut launches: Vec<(String, Vec<&W>)> = Vec::new();
         for l in &self.layers {
-            let mut ws: Vec<Vec<&W>> = if l.gate.swiglu_q4(&l.up) { vec![vec![&l.gate, &l.up]] } else { vec![vec![&l.gate], vec![&l.up]] };
+            let mut ws: Vec<Vec<&W>> = if l.gate.swiglu_q(&l.up) { vec![vec![&l.gate, &l.up]] } else { vec![vec![&l.gate], vec![&l.up]] };
             ws.push(vec![&l.down]);
             match &l.mixer {
                 Mixer::Linear { qkv, z, ab, out, .. } => ws.extend([vec![qkv, z, ab], vec![out]]),
@@ -2295,19 +2343,26 @@ impl Core {
     fn gemv_q<T>(&self, name: &'static str, swiglu: bool, x: &CudaSlice<u16>, ws: &[&W], ys: &[&CudaSlice<T>], n: usize) -> R {
         let (rows, bytes): (usize, usize) = (ws.iter().map(|w| w.n).sum(), ws.iter().map(|w| w.bytes()).sum());
         let run = |vi: Option<usize>, row: usize, n: usize| self.prof.timed(&self.gpu, name, bytes as u64, (2 * n * rows * ws[0].k) as u64, || self.launch_q(vi, swiglu, x, ws, ys, row, n));
-        if self.qt.is_some() { return run(None, 0, n); }
-        let vi = self.q_pick.get(&q_label(ws, swiglu)).copied().unwrap_or(0);
+        if self.qt.is_some() && ws[0].dtype != Dtype::Q8_0 { return run(None, 0, n); }
+        let vi = self.q_pick.get(&q_label(ws, swiglu)).copied().unwrap_or(q_variants(ws[0])[0]);
+        if ws[0].dtype == Dtype::Q8_0 { return run(Some(vi), 0, n); }
         // shortcut: without tensor cores each request reads the weights for itself; add a batched q_gemv if such a card has to serve several from a GGUF file
         (0..n).try_for_each(|row| run(Some(vi), row, 1))
     }
 
-    /// The launch of `gemv_q` for rows `row`..`row + n`: entry `vi` of Q_VARIANTS, which takes one row, or None for the kernels on tensor cores.
+    /// The launch of `gemv_q` for rows `row`..`row + n`: entry `vi` of Q_VARIANTS, which takes one row unless it is for Q8_0, or None for the kernels on tensor
+    /// cores.
     #[allow(clippy::too_many_arguments)]
     fn launch_q<T>(&self, vi: Option<usize>, swiglu: bool, x: &CudaSlice<u16>, ws: &[&W], ys: &[&CudaSlice<T>], row: usize, n: usize) -> R {
         use cudarc::driver::PushKernelArg;
-        let (s, wide) = (&self.gpu.stream, ws[0].k == 6144);
+        let (s, q8) = (&self.gpu.stream, ws[0].dtype == Dtype::Q8_0);
+        let wide = !q8 && ws[0].k == 6144;
         let which = if swiglu { 2 } else { usize::from(wide) };
         let (per_sm, f, warps) = match (vi, &self.qt) {
+            (Some(vi), _) if q8 => {
+                let i = Q8_KERNELS.iter().position(|v| v.0 * 256 == ws[0].k).ok_or("Q8_0 decode: no kernel for this width")?;
+                (Q_VARIANTS[vi].2, if swiglu { self.k.q8[i].1.as_ref().ok_or("Q8_0 decode: no SwiGLU kernel for this width")? } else { &self.k.q8[i].0 }, Q8_KERNELS[i].1)
+            }
             (Some(vi), _) => { let (_, ki, per_sm) = Q_VARIANTS[vi]; (per_sm, &self.k.q[ki][which], if wide { Q_KERNELS[ki].1 * 3 / 2 } else { Q_KERNELS[ki].1 }) }
             // shortcut: one tile for every card, the fastest on the RTX 3050 and the RTX 3060; time others at load, as Q_VARIANTS, when a card is slow
             (None, Some(qt)) => (1, &qt[which], if swiglu { 4 } else { 8 }),
@@ -2325,7 +2380,7 @@ impl Core {
         for i in 0..3 { match ws.get(i) { Some(w) => lb.arg(&w.buf), None => lb.arg(&null) }; }
         for i in 0..3 { lb.arg(to.get(i).unwrap_or(&null)); }
         lb.arg(&d);
-        if vi.is_none() { lb.arg(&rows); }
+        if vi.is_none() || q8 { lb.arg(&rows); }
         unsafe { lb.launch(cfg)?; }
         Ok(())
     }
@@ -2344,7 +2399,7 @@ impl Core {
                 Mixer::Linear { qkv, z, ab, out, .. } => { add(false, vec![qkv, z, ab]); add(false, vec![out]); }
                 Mixer::Attn { q, k, v, o, .. } => { add(false, vec![q, k, v]); add(false, vec![o]); }
             }
-            if l.gate.swiglu_q4(&l.up) { add(true, vec![&l.gate, &l.up]); } else { add(false, vec![&l.gate]); add(false, vec![&l.up]); }
+            if l.gate.swiglu_q(&l.up) { add(true, vec![&l.gate, &l.up]); } else { add(false, vec![&l.gate]); add(false, vec![&l.up]); }
             add(false, vec![&l.down]);
         }
         out
@@ -2359,14 +2414,16 @@ impl Core {
         let mut seed = 0xD1B54A32D192ED03u64;
         let x = s.clone_htod(&noise_f16(&mut seed, launches.iter().map(|l| l.2[0][0].k).max().unwrap()))?;
         let y = [s.alloc_zeros::<u32>(maxn)?, s.alloc_zeros::<u32>(maxn)?, s.alloc_zeros::<u32>(maxn)?];
-        let mut differ = 0;
+        let (mut differ, mut tried) = (0, 0);
         for (label, swiglu, insts) in launches {
             let rot = &insts[..insts.len().min(8)];
             let run = |vi: usize, ws: &[&W]| self.launch_q(Some(vi), swiglu, &x, ws, &y.each_ref()[..if swiglu { 1 } else { ws.len() }], 0, 1);
-            let mut us = vec![f64::MAX; Q_VARIANTS.len()];
-            for vi in 0..Q_VARIANTS.len() { run(vi, &rot[0])?; } // warm-up
+            let live = q_variants(rot[0][0]);
+            tried = live.len();
+            let mut us = vec![f64::MAX; live.len()];
+            for &vi in &live { run(vi, &rot[0])?; } // warm-up
             for _ in 0..4 {
-                for (vi, best) in us.iter_mut().enumerate() {
+                for (&vi, best) in live.iter().zip(&mut us) {
                     let a = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
                     for ws in rot { run(vi, ws)?; }
                     let e = s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -2375,19 +2432,20 @@ impl Core {
                 }
             }
             let mut outs = Vec::new();
-            for vi in 0..Q_VARIANTS.len() {
+            for &vi in &live {
                 run(vi, &rot[0])?;
                 outs.push([s.clone_dtoh(&y[0])?, s.clone_dtoh(&y[1])?, s.clone_dtoh(&y[2])?]);
             }
             let same: Vec<bool> = outs.iter().map(|o| *o == outs[0]).collect();
             differ += same.iter().filter(|s| !**s).count();
-            let vi = (0..us.len()).filter(|&vi| same[vi]).min_by(|&a, &b| us[a].total_cmp(&us[b])).unwrap();
+            let best = (0..us.len()).filter(|&i| same[i]).min_by(|&a, &b| us[a].total_cmp(&us[b])).unwrap();
+            let vi = live[best];
             let ws = &rot[0];
             detail.push(GemvRec { launch: Some(label.clone()), n: ws.iter().map(|w| w.n).sum(), k: ws[0].k, instances: insts.len(), chosen: Q_VARIANTS[vi].0,
-                gb_s: ws.iter().map(|w| w.bytes()).sum::<usize>() as f64 / us[vi] / 1e3, cands: Q_VARIANTS.iter().zip(&us).map(|(v, &t)| (v.0, t)).collect() });
+                gb_s: ws.iter().map(|w| w.bytes()).sum::<usize>() as f64 / us[best] / 1e3, cands: live.iter().zip(&us).map(|(&vi, &t)| (Q_VARIANTS[vi].0, t)).collect() });
             pick.insert(label, vi);
         }
-        eprintln!("quantized decode: {} launches x {} kernels on the real weights, {differ} differ", pick.len(), Q_VARIANTS.len());
+        eprintln!("quantized decode: {} launches x {} kernels on the real weights, {differ} differ", pick.len(), tried);
         Ok(pick)
     }
 
