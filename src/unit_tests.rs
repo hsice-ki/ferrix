@@ -6,7 +6,7 @@ use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS,
 use crate::json::J;
 use crate::model::{card_bytes, DN_TAIL, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
-use crate::model::mtp::{Guess, Hits};
+use crate::model::{mtp::{Guess, Hits}, multi::{pick_cut, plan_pair}};
 use crate::{kl, more, num, nums};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
@@ -172,6 +172,38 @@ fn a_prompt_is_cut_into_the_fastest_calls() {
     let c = calls(|_| 0.0, |t| if t == 896 { 0.5 } else { 0.001 * t as f64 });
     let deep = cut(200_000, &c);
     assert_eq!((deep[0], deep[deep.len() - 2]), (1024, 896), "{deep:?}");
+}
+
+#[test]
+fn two_cards_overlap_the_calls_of_a_prompt() {
+    let c = calls(|_| 0.0, |_| 0.0);
+    // the second card waits for the first call only: 2 x 512 beat 1024 when a call costs little beside its tokens
+    let cheap: Vec<CallRec> = c.iter().map(|c| CallRec { ms: 0.08 * c.tokens as f64 + 1.0, ..c.clone() }).collect();
+    assert!(plan_pair(1024, &cheap, &cheap, 0.0).len() > 1);
+    // calls that cost the same whatever their size: as few as can be
+    let flat: Vec<CallRec> = c.iter().map(|c| CallRec { ms: 50.0, ..c.clone() }).collect();
+    assert_eq!(plan_pair(4096, &flat, &flat, 0.0).len(), 4);
+    for len in [1, 63, 64, 65, 1000, 1088, 4097, 32_773, 262_144] {
+        let ends = plan_pair(len, &c, &cheap, 0.001);
+        assert_eq!(*ends.last().unwrap(), len);
+        let starts: Vec<usize> = std::iter::once(0).chain(ends.iter().copied()).take(ends.len()).collect();
+        assert!(starts.iter().all(|s| s % CHUNK_STEP == 0) && starts.iter().zip(&ends).all(|(s, e)| s < e), "{len}: {ends:?}");
+        assert!(starts.len() == 1 || len - starts[starts.len() - 1] >= 64, "{len}: a prompt never ends in a short call");
+    }
+}
+
+#[test]
+fn the_layers_are_cut_by_speed_where_the_context_fits() {
+    let linear: Vec<bool> = (0..24).map(|i| i % 4 != 3).collect();
+    let work = vec![1.0; 24];
+    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |_| 1000, 1000), Some(12));
+    assert_eq!(pick_cut(&linear, &work, [2.0, 1.0], |_| 1000, 1000), Some(16));
+    assert_eq!(pick_cut(&linear, &work, [100.0, 1.0], |_| 1000, 1000), Some(20), "each card keeps a layer of both kinds");
+    // the balanced cut has too little room: the nearest that has enough
+    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| if k <= 9 { 1000 } else { 500 }, 1000), Some(9));
+    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| if k <= 9 { 1000 } else { 500 }, 400), Some(12));
+    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| 100 * k, 262_144), Some(20), "none has enough: the most there is");
+    assert_eq!(pick_cut(&linear[..5], &work[..5], [1.0, 1.0], |_| 1000, 10), None);
 }
 
 #[test]

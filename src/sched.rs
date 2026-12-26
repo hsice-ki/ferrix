@@ -94,7 +94,7 @@ impl<J> Sched<J> {
         let left = |i: usize| {
             let (_, r, at) = &self.reading[i];
             let from = at.as_ref().map_or_else(|| e.known(&r.prompt), Reading::at);
-            e.core.read_ms(from, r.prompt.len() - from, CALL_MS)
+            e.read_ms(from, r.prompt.len() - from, CALL_MS)
         };
         let short = ready.map(|i| (left(i), i)).filter(|x| x.0 <= SHORT_MS).min_by(|a, b| a.0.total_cmp(&b.0));
         match short {
@@ -133,7 +133,7 @@ impl<J> Sched<J> {
         let first = (|| -> R<Option<u32>> {
             if !e.read_call(slot, &r.prompt, &mut reading, within)? {
                 if shares {
-                    e.core.gpu.stream.synchronize()?;
+                    e.sync()?;
                     self.owed = started.elapsed().as_secs_f64() * 1e3 * ANSWER_SHARE / (1.0 - ANSWER_SHARE);
                 }
                 return Ok(None);

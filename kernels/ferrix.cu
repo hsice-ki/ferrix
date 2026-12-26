@@ -659,6 +659,13 @@ extern "C" __global__ void count_diff(const unsigned* __restrict__ a, const unsi
     if (d) atomicAdd(diff, d);
 }
 
+// Adds to *sum the n words of `a`, each times its place (an odd number, so that no flipped bit cancels out): what two cards compare after a copy through the host.
+extern "C" __global__ void word_sum(const unsigned* __restrict__ a, long n, unsigned long long* sum) {
+    unsigned long long s = 0;
+    for (long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) s += a[i] * (2ull * i + 1);
+    atomicAdd(sum, s);
+}
+
 // Decode (T = 1): conv_silu and conv_state in one launch. Each thread owns one channel: it reads that channel's state, writes its
 // output and then the rolled state, with the same arithmetic order as the two kernels, so the result is bit-identical.
 FD void conv_one(const half* x, half* st, const float* w, half* out, int C) {

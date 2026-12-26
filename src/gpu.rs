@@ -250,13 +250,22 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Open the device named by FERRIX_GPU: unset = 0, digits = index, "GPU-<uuid>" = UUID (as nvidia-smi prints it).
-    pub fn select() -> R<Self> {
+    /// Open the device named by FERRIX_GPU, or the first of two: unset = 0, digits = index, "GPU-<uuid>" = UUID (as nvidia-smi prints it).
+    pub fn select() -> R<Self> { Ok(Self::select_all()?.remove(0)) }
+
+    /// Open the devices named by FERRIX_GPU: one, or two with a comma between them.
+    pub fn select_all() -> R<Vec<Self>> {
+        let list = std::env::var("FERRIX_GPU").unwrap_or_else(|_| "0".into());
+        let cards = list.split(',').map(|s| Self::index_of(s.trim())).collect::<R<Vec<_>>>()?;
+        if cards.len() > 2 || (cards.len() == 2 && cards[0] == cards[1]) { return Err(format!("FERRIX_GPU={list}: one card, or two different ones").into()); }
+        cards.into_iter().map(Self::new).collect()
+    }
+
+    fn index_of(sel: &str) -> R<usize> {
         use cudarc::driver::{result::device, CudaContext};
-        let sel = std::env::var("FERRIX_GPU").unwrap_or_else(|_| "0".into());
         let n = CudaContext::device_count()? as usize;
         if let Ok(i) = sel.parse::<usize>() {
-            if i < n { return Self::new(i); }
+            if i < n { return Ok(i); }
             return Err(format!("FERRIX_GPU={sel}: only {n} CUDA device(s) present").into());
         }
         let want: String = sel.trim_start_matches("GPU-").replace('-', "").to_ascii_lowercase();
@@ -264,7 +273,7 @@ impl Gpu {
         for i in 0..n {
             let u = device::get_uuid(device::get(i as i32)?)?;
             let hex: String = u.bytes.iter().map(|b| format!("{:02x}", *b as u8)).collect();
-            if hex == want { return Self::new(i); }
+            if hex == want { return Ok(i); }
             seen.push(format!("{i}=GPU-{}", hex.get(0..8).unwrap_or("")));
         }
         Err(format!("FERRIX_GPU={sel}: no device with that UUID (present: {})", seen.join(", ")).into())
@@ -469,6 +478,33 @@ impl Gpu {
     }
 
     pub fn vram_free(&self) -> R<usize> { Ok(self.ctx.mem_get_info()?.0) }
+}
+
+/// Page-locked memory of the host that every card reaches.
+pub struct HostMem { ptr: *mut u8, bytes: usize }
+// SAFETY: the allocation belongs to the driver, not to a thread, and only this struct points to it
+unsafe impl Send for HostMem {}
+
+impl HostMem {
+    pub fn new(gpu: &Gpu, bytes: usize) -> R<Self> {
+        use cudarc::driver::{result, sys};
+        gpu.ctx.bind_to_thread()?;
+        let ptr = unsafe { result::malloc_host(bytes, sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP)? } as *mut u8;
+        // SAFETY: the allocation has `bytes` bytes
+        unsafe { ptr.write_bytes(0, bytes); }
+        Ok(Self { ptr, bytes })
+    }
+
+    /// The first `n` words.
+    pub fn words(&mut self, n: usize) -> &mut [f32] {
+        assert!(n * 4 <= self.bytes);
+        // SAFETY: in range, aligned (page-locked memory starts at a page) and initialized; &mut self: no other reference to it
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, n) }
+    }
+}
+
+impl Drop for HostMem {
+    fn drop(&mut self) { let _ = unsafe { cudarc::driver::result::free_host(self.ptr as *mut _) }; }
 }
 
 #[derive(Default, Clone, Debug)]

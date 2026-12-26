@@ -37,6 +37,9 @@ pub struct DecodeGraph {
     pub launches: u64,
 }
 
+// SAFETY: the pointers are handles of the driver and argument storage that the graph owns; both may be used from any thread
+unsafe impl Send for DecodeGraph {}
+
 fn ck(r: sys::CUresult, what: &str) -> R {
     if r == sys::CUresult::CUDA_SUCCESS { Ok(()) } else { Err(format!("{what}: {r:?}").into()) }
 }
