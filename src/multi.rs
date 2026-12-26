@@ -317,6 +317,18 @@ pub fn plan_pair(len: usize, a: &[CallRec], b: &[CallRec], hop: f64) -> Vec<usiz
     (1..=a.len().min(b.len())).map(|i| chunk_ends(len, i * CHUNK_STEP)).map(|ends| (done(&ends), ends)).min_by(|x, y| x.0.total_cmp(&y.0)).expect("a measured call").1
 }
 
+/// Engine::window on two cards with layers each: equal calls, where the second card does one while the first does the next. The shortest call if none fits.
+pub fn overlapped(a: &[CallRec], b: &[CallRec], hop: f64, ms: f64, pos: usize) -> Option<(usize, usize, f64)> {
+    let at = |c: &CallRec| c.ms + c.ms_per_ki * pos as f64 / 1024.0;
+    let all = a.iter().zip(b).map(|(x, y)| {
+        let (ta, tb) = (at(x) + hop * x.tokens as f64, at(y));
+        let more = ((ms - ta - tb) / ta.max(tb)).max(0.0).floor();
+        (1 + more as usize, x.tokens, ta + tb + more * ta.max(tb))
+    });
+    let first = all.clone().next()?;
+    Some(all.filter(|w| w.2 <= ms).max_by_key(|w| w.0 * w.1).unwrap_or(first))
+}
+
 /// What the prefill buffers (Bufs) take per token of a call.
 fn call_bytes(c: &Cfg) -> usize {
     let (lh, hv, kv) = (c.lin_heads, c.heads * D_HEAD, c.kv_heads * D_HEAD);
@@ -823,8 +835,17 @@ impl Engine {
         }
     }
 
-    /// About how long it takes to read `n` tokens from position `pos` on in calls of `ms` milliseconds.
-    pub fn read_ms(&self, pos: usize, n: usize, ms: f64) -> f64 { call_within(self.calls(), ms, pos).map_or(f64::INFINITY, |(c, t)| n as f64 * t / c as f64) }
+    /// The prefill calls at position `pos` that read the most in `ms` milliseconds: how many, the tokens of each, and the milliseconds of all. None: nothing was
+    /// timed.
+    pub(super) fn window(&self, ms: f64, pos: usize) -> Option<(usize, usize, f64)> {
+        match self.next.as_deref() {
+            Some(Next { e, pipe: Some(p), .. }) => overlapped(&self.core.calls, &e.core.calls, p.hop_ms, ms, pos),
+            _ => call_within(self.calls(), ms, pos).map(|(n, t)| (1, n, t)),
+        }
+    }
+
+    /// About how long it takes to read `n` tokens from position `pos` on in turns of `ms` milliseconds.
+    pub fn read_ms(&self, pos: usize, n: usize, ms: f64) -> f64 { self.window(ms, pos).map_or(f64::INFINITY, |(k, c, t)| n as f64 * t / (k * c) as f64) }
 
     /// For pair-test: flip a bit of one of the next copies between the cards while it is in the host's memory, in each layout there is.
     pub fn flip_next(&mut self) -> R {

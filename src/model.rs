@@ -1893,11 +1893,18 @@ impl Engine {
         Err(format!("the start copied from slot {from} differs from its source {UPLOAD_TRIES} times").into())
     }
 
-    /// The next prefill call of the prompt `toks` that `read_begin` started, of at most about `within` milliseconds. True: that was the last, and the logits are
-    /// there.
+    /// The next prefill call of the prompt `toks` that `read_begin` started; with `within`, one or more that take about that many milliseconds at most. True:
+    /// that was the last, and the logits are there.
     pub fn read_call(&mut self, slot: usize, toks: &[u32], r: &mut Reading, within: Option<f64>) -> R<bool> {
+        let Some((calls, n, _)) = within.and_then(|ms| self.window(ms, r.at)) else { return self.read_one(slot, toks, r, None) };
+        for _ in 0..calls { if self.read_one(slot, toks, r, Some(n))? { return Ok(true); } }
+        Ok(false)
+    }
+
+    /// The next prefill call, of at most `most` tokens.
+    fn read_one(&mut self, slot: usize, toks: &[u32], r: &mut Reading, most: Option<usize>) -> R<bool> {
         let Some(planned) = r.ends.pop_front() else { return Ok(true) };
-        let mut end = match within.and_then(|ms| call_within(self.calls(), ms, r.at)) { Some((n, _)) => chunk_end(r.at, planned, n), None => planned };
+        let mut end = most.map_or(planned, |n| chunk_end(r.at, planned, n));
         // a call saves two states at most
         let inside: Vec<usize> = r.saves().filter(|&p| p <= end).collect();
         if inside.len() > 2 { end = inside[1]; }

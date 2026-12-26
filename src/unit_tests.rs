@@ -275,6 +275,22 @@ fn the_best_layout_for_two_cards() {
 }
 
 #[test]
+fn two_cards_overlap_the_calls_of_a_turn() {
+    use crate::model::multi::overlapped;
+    // half a model on each of two equal cards: 1 ms to begin with and 1 ms per 64 tokens
+    let half = |deep: f64| -> Vec<CallRec> { (1..=32).map(|i| CallRec { tokens: 64 * i, ms: 1.0 + i as f64, ms_per_ki: deep }).collect() };
+    let (deep, half) = (half(1.0), half(0.0));
+    let (k, n, ms) = overlapped(&half, &half, 0.0, 50.0, 0).unwrap();
+    let one = half.iter().filter(|c| 2.0 * c.ms <= 50.0).map(|c| c.tokens).max().unwrap();
+    assert!(ms <= 50.0 && k > 2 && k * n > one * 5 / 4, "{k} calls of {n} tokens in {ms} ms, one card reads {one}");
+    assert_eq!(overlapped(&half, &half, 0.0, 0.5, 0).unwrap().1, 64, "the shortest when none fits");
+    // deeper in a prompt a call takes longer
+    let (k2, n2, _) = overlapped(&deep, &deep, 0.0, 50.0, 8192).unwrap();
+    assert!(k2 * n2 < k * n);
+    assert!(overlapped(&[], &[], 0.0, 50.0, 0).is_none());
+}
+
+#[test]
 fn a_cut_covers_the_prompt_and_is_the_cheapest() {
     let c = calls(|t| (t * 37 % 11) as f64, |t| (t * 13 % 7) as f64 * 0.1);
     let cost = |sizes: &[usize]| {
