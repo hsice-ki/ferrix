@@ -1455,3 +1455,48 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
     println!("PASS pair-test");
     Ok(())
 }
+
+/// expert-test <model>: the logits must not depend on where the experts run. The same answer is decoded with no place for them on the card, with a few, and
+/// with all that fit, each time from empty places, so that experts move in and out meanwhile.
+pub fn expert_test(dir: &std::path::Path) -> R {
+    use std::hash::Hasher;
+    const N: usize = 160;
+    let tk = crate::tok::Tok::load(dir)?;
+    let prompt = tk.encode("Explain step by step how a refrigerator moves heat from a cold place to a warm one, then write a short Python function that converts Celsius to Kelvin.")?;
+    let mut e = Engine::load(dir, Some(4096), None)?;
+    if e.core.experts().is_none() { return Err("this model has no experts".into()); }
+    let all = e.core.experts().unwrap().seat(0)?;
+    let mut answer: Vec<u32> = Vec::new();
+    let mut want: Vec<u64> = Vec::new();
+    let mut bad = 0;
+    // no places twice: the second time decides whether a difference comes from the places or from the run
+    for places in [0, 0, 37.min(all), all, all] {
+        e.core.experts().unwrap().seat(places)?;
+        e.reset(0)?;
+        e.prefill(0, &prompt, None)?;
+        let first = e.read_token()?;
+        if answer.is_empty() { answer.push(first); }
+        e.core.experts().unwrap().counts();
+        let mut got = Vec::new();
+        // the logits are read for every token, but not timed
+        let mut ms = 0.0;
+        for i in 0..N {
+            let t = std::time::Instant::now();
+            e.forward_decode(0, answer[i], prompt.len() + i)?;
+            let next = e.read_token()?;
+            ms += t.elapsed().as_secs_f64() * 1e3;
+            if answer.len() == i + 1 { answer.push(next); }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for x in e.read_logits()? { h.write_u32(x.to_bits()); }
+            got.push(h.finish());
+        }
+        let [picks, misses, copies] = e.core.experts().unwrap().counts();
+        if want.is_empty() { want.clone_from(&got); }
+        let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        bad += differ;
+        println!("{places:3} places: {differ} of {N} tokens have other logits, {:.1}% of the picks on the card, {:.1} copies per token, {:.1} tok/s", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64, copies as f64 / N as f64, N as f64 * 1e3 / ms);
+    }
+    println!("{}", tk.decode(&answer)?);
+    println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
+    if bad == 0 { Ok(()) } else { Err("expert-test failed".into()) }
+}
