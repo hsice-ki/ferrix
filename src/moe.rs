@@ -676,10 +676,10 @@ impl Moe {
     pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>) -> R<Self> {
         if hidden != WIDE || cfg.inter != NARROW || cfg.used == 0 || cfg.used > USED_MAX || cfg.experts > 256 { return Err(format!("unsupported experts for the current kernels: {cfg:?}").into()); }
         let (t0, s, cpus, math) = (Instant::now(), &gpu.stream, team_cpus(), Math::best());
-        let mut table = s.alloc_zeros::<f32>(1 << 16)?;
+        let mut table = s.alloc_zeros::<u32>(1 << 16)?; // as bits: some of them are NaN, which no read-back check finds equal
         let f = gpu.func("moe_silu")?;
         launch!(gpu, f, (256, 1), 256, 0; &mut table)?;
-        let silu = gpu.read_verified("silu table", &table)?;
+        let silu = gpu.read_verified("silu table", &table)?.into_iter().map(f32::from_bits).collect();
         let experts = Experts::load(gpu, st, &cfg, layers, &cpus)?;
         eprintln!("ferrix: {} experts of {} layers in {} MiB of RAM, run by {} CPU threads ({math:?}), read in {:.1} s", cfg.experts, experts.layers.len(), experts.mem.len() >> 20, cpus.len(), t0.elapsed().as_secs_f64());
         let shared = Arc::new(Shared {
