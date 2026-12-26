@@ -532,10 +532,12 @@ impl Engine {
         if let (None, Some(other)) = (only, rival(&plans)) {
             // the estimates are close: time both, once, and keep the choice next to the tuning tables
             let file = tune_cache_path(&gpus[0].info, cfg, nslots).map(|p| p.with_extension(format!("with-{}.json", names[1].replace(|c: char| !c.is_ascii_alphanumeric(), "_"))));
-            let pair = format!("{} or {}", order[0].layout, other.layout);
+            // the numbers of a layout can move by one from launch to launch, with the measured exchange
+            let kind = |p: &Plan| p.layout.to_string().split(':').next().unwrap_or("").to_string();
+            let pair = format!("{} or {}, {max_ctx:?}", kind(&order[0]).min(kind(&other)), kind(&order[0]).max(kind(&other)));
             let kept = file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v["between"] == pair.as_str());
             let better = match kept {
-                Some(v) => v["best"] == other.layout.to_string().as_str(),
+                Some(v) => v["best"] == kind(&other).as_str(),
                 None => {
                     let theirs = load(&other).and_then(|mut e| e.trial());
                     match (load(&order[0]).and_then(|mut e| e.trial().map(|t| (e, t))), theirs) {
@@ -545,7 +547,7 @@ impl Engine {
                             let better = if ours.1 != theirs.1 { matches!(other.layout, Layout::One(_)) } else { theirs.0 < ours.0 };
                             if let Some(p) = file.as_ref().filter(|_| ours.0 > 0.0) {
                                 if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
-                                let row = serde_json::json!({"between": pair, "best": if better { other.layout } else { order[0].layout }.to_string(), "ms": [ours.0, theirs.0]});
+                                let row = serde_json::json!({"between": pair, "best": kind(if better { &other } else { &order[0] }), "ms": [ours.0, theirs.0]});
                                 std::fs::write(p, format!("{row}\n"))?;
                             }
                             if !better { return Ok(e); }
