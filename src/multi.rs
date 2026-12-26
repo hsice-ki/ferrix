@@ -743,8 +743,11 @@ impl Engine {
                                 out.push(Piece { from: conv.device_ptr(fs).0 + (r.start * 6) as u64, to: tc.device_ptr(s).0 + to_at as u64, len: r.len() * 6 });
                                 to_at += r.len() * 6;
                             }
-                            let head = LIN_DK * LIN_DK * 4;
-                            out.push(Piece { from: st.device_ptr(fs).0 + (c.first_head() * head) as u64, to: ts.device_ptr(s).0, len: c.lin_heads * head });
+                            // the state, then the updates that it still lacks when the prompt ended with a call of one token
+                            let (all, own, head, tail) = (from.core.cfg.lin_heads, c.lin_heads, LIN_DK * LIN_DK * 4, DN_TAIL * 4);
+                            let (a, b) = (st.device_ptr(fs).0, ts.device_ptr(s).0);
+                            out.push(Piece { from: a + (c.first_head() * head) as u64, to: b, len: own * head });
+                            out.push(Piece { from: a + (all * head + c.first_head() * tail) as u64, to: b + (own * head) as u64, len: own * tail });
                         }
                         (LState::Attn { k, v }, LState::Attn { k: tk, v: tv }) if x != y => {
                             for (a, b) in [(k, tk), (v, tv)] {
@@ -771,13 +774,6 @@ impl Engine {
         let (a, b) = (carry(w0, &pieces[0])?, carry(w1, &pieces[1])?);
         let flips = &self.next.as_ref().unwrap().flips;
         flips.set(flips.get() + (a + b) as u64);
-        // what only the decode kernels know of the states
-        let mut e = Some(&mut d.e);
-        while let Some(x) = e {
-            let heads = x.core.cfg.lin_heads * LIN_DK * LIN_DK;
-            for l in &mut x.slots[slot].st { if let LState::Lin { s, .. } = l { x.core.gpu.stream.memset_zeros(&mut s.slice_mut(heads..))?; } }
-            e = x.next.as_mut().map(|n| &mut n.e);
-        }
         (self.slots[slot].given, self.slots[slot].live) = (pos, true);
         Ok(())
     }

@@ -1390,7 +1390,9 @@ fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
         }
         decode.push(format!("{:.1} at {len}", 1e3 / mid(ms.split_off(8))));
     }
-    println!("PAIR speed {what}: first token {} | decode tok/s {}", first.join(", "), decode.join(", "));
+    let (mut many, slots) = (Vec::new(), e.slots());
+    for b in [2, 4, 8].into_iter().filter(|&b| b <= slots) { many.push(format!("{b}: {:.0}", batch_speed(e, b, text, 128, false)?)); }
+    println!("PAIR speed {what}: first token {} | decode tok/s {} | requests at once, tok/s of all {}", first.join(", "), decode.join(", "), many.join(", "));
     Ok(())
 }
 
@@ -1398,7 +1400,9 @@ fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
 /// one the engine picks): the requests of batch-test one by one, then together in slots, then with a bit flipped on the way between the cards. And the speed of both.
 pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
     const CTX: usize = 16_640;
-    let reqs = asks()?;
+    let mut reqs = asks()?;
+    // prompts whose last call is one token, which the decode kernels read
+    for len in [1, 2049] { reqs.push((reqs[8].0.iter().cycle().take(len).copied().collect(), 14, None)); }
     let load = |slots: usize, cards: usize, par: Option<&str>| {
         let mut gpus = Gpu::select_all()?;
         if gpus.len() != 2 { return Err("pair-test needs FERRIX_GPU=<card>,<card>".into()); }
