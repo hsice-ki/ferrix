@@ -962,3 +962,53 @@ The first token is right on nine of nine prompts for each. The 0.8B is above the
 **Same output for each request.** `batch-test` at 2, 4, 8 and 9 slots (the 4B on the RTX 3050: 2, 4 and 5): 0 differing fp32 logit words. The chat cache, server and tool checks pass on all three files, and `storm` on the 0.8B and the 2B: 76 of 76 replies are those the same requests get alone.
 
 **Verdict.** Keep.
+
+## 2026-12-26 Two cards run one model (#5, #6, #53)
+
+One process uses the RTX 3060 and the RTX 3050 together. The cards have no peer access, so everything crosses the memory of the host.
+
+**Prompts by layers.** The first layers are on one card and the rest on the other. The residual crosses as fp32 after the first part. The first card reads call i + 1 while the second reads call i, and `plan_pair` cuts the prompt so that the second card is done first.
+
+**Answers by rows.** Each card has a share of the rows of every matrix, by the speed of its memory, with K whole, so every sum is made on one card in the same order as before. After a matrix both cards launch `trade`: the kernel writes its part to host memory, spins on the other card's part and checks it (FINDINGS F50). There are four exchanges per layer, 12 us each for the 0.8B and 14 us for the 4B.
+
+**Both.** One pair of engines reads the prompts by layers and another writes the answers by rows (FINDINGS F51). A card's own layers are in its memory once; the decode engine borrows them. The states and the new KV entries are handed over between the last prompt call and the second token, with a sum on both sides.
+
+**The choice at load.** `plans` estimates the context and the time of a 1,024-token prompt with a 256-token answer for every cut. It takes the fastest layout that holds at least the context of the better card alone, or `--ctx`. If one card and two are estimated within 20%, `trial` times both once and keeps the result beside the tuning tables: here the 0.8B, its Q8_0 file and the 2B's Q4_K_M file. The Q8_0 file of the 0.8B then stays on one card.
+
+| RTX 3060 alone / with the RTX 3050 | 0.8B | 2B | 4B |
+|---|---|---|---|
+| First token, 64 tokens | 8.4 / 10.5 ms | 16.3 / 20.4 ms | 34.0 / 41.4 ms |
+| First token, 512 tokens | 31.1 / 32.5 ms | 64.2 / 61.4 ms | 149.2 / 139.8 ms |
+| First token, 2,048 tokens | 111.1 / 94.5 ms | 226.3 / 176.0 ms | 573.1 / 439.8 ms |
+| First token, 4,096 tokens | 221.5 / 171.7 ms | 450.7 / 325.2 ms | 1,153.8 / 853.6 ms |
+| First token, 16,384 tokens | 992.2 / 679.8 ms | 1,880.7 / 1,249.9 ms | 4,929.3 / 3,437.6 ms |
+| Decode at 512 tokens | 196.0 / 220.3 tok/s | 84.9 / 113.5 tok/s | 38.8 / 55.1 tok/s |
+| Decode at 16,384 tokens | 174.4 / 197.9 tok/s | 80.6 / 107.6 tok/s | 36.5 / 51.5 tok/s |
+| 2 requests at once | 378 / 421 tok/s | 167 / 219 tok/s | 76 / 107 tok/s |
+| 4 requests at once | 703 / 782 tok/s | 320 / 419 tok/s | 148 / 203 tok/s |
+| 8 requests at once | 1,235 / 1,332 tok/s | 582 / 749 tok/s | does not fit |
+
+| RTX 3060 alone / with the RTX 3050 | 2B Q4_K_M | 4B Q8_0 |
+|---|---|---|
+| First token, 64 tokens | 13.3 / 15.5 ms | 24.7 / 28.6 ms |
+| First token, 512 tokens | 68.1 / 58.4 ms | 141.8 / 121.0 ms |
+| First token, 2,048 tokens | 247.1 / 187.0 ms | 551.6 / 426.8 ms |
+| First token, 4,096 tokens | 483.9 / 351.2 ms | 1,112.0 / 824.8 ms |
+| First token, 16,384 tokens | 2,020.1 / 1,406.7 ms | 4,791.1 / 3,349.1 ms |
+| Decode at 512 tokens | 206.3 / 216.7 tok/s | 68.8 / 89.0 tok/s |
+| Decode at 16,384 tokens | 182.2 / 195.8 tok/s | 61.9 / 80.2 tok/s |
+| 2 requests at once | 399 / 413 tok/s | 134 / 170 tok/s |
+| 4 requests at once | 751 / 744 tok/s | 254 / 313 tok/s |
+| 8 requests at once | 1,327 / 1,254 tok/s | 461 / 544 tok/s |
+
+**Slower on two cards.** A prompt of 64 tokens starts 2 ms (0.8B) to 7 ms (4B) later, because the states must cross before the answer goes on, and a prompt of 512 tokens of the 0.8B 1.4 ms later. Eight requests at once on the Q4_K_M file write 5.5% fewer tokens per second in total: a step of eight reads the same weights once but trades eight times as much. After a prompt of 30,053 tokens of the 4B the first 23 tokens take 28 ms each on average instead of about 20, because its KV entries cross before the second one.
+
+**Same output.** `pair-test` compares every fp32 logit word of 348 decoded steps with the first card alone, one by one and in slots, with prompts of 1 to 2,049 tokens: 0 differ for every model above, and for the 0.8B also with the RTX 3050 as the first card. A bit flipped on the way is found and put right. When one card stays away the request ends with an error, and the next one runs.
+
+**Context.** The 4B gets 97,246 tokens by default (95,838 on the RTX 3060 alone), and with `--ctx` its full 262,144. A fact planted in a prompt of 240,053 tokens is found; that prompt takes 122 s. With that context the model is cut by layers only, and answers come more slowly: 16.5 tok/s at that depth.
+
+**Serving, 0.8B.** Eight requests at once reach 76% of eight times one (79% on the RTX 3060 alone, whose single request is slower). All 76 replies of `storm` are those the same requests get alone. A prompt of 30,000 tokens beside three answers takes 8.24 s, against 7.55 s on the RTX 3060 alone, while the answers get 123 instead of 118 tokens per second each: in the 50 ms turns that such a prompt gets, the second card waits for the first one's call each time.
+
+**One card.** The logit errors of the 0.8B (six lengths), 2B, 4B and 2B Q4_K_M are those of `main` to the last digit, on both cards (the 4B on the RTX 3060, the only one that holds it). Back to back with `main` on the RTX 3060 (`bench` at 128, 512, 1,024 and 4,096 tokens, two runs each), prefill and decode are within 0.5% either way.
+
+**Verdict.** Keep.

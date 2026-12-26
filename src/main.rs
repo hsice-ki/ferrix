@@ -100,7 +100,7 @@ fn more(wanted: bool, tok: u32, stops: &[u32], made: usize, n: usize, pos: usize
 /// Ends at a token in `stops`, after `n` tokens, at the end of the context, or when `on_tok` returns false.
 fn run(e: &mut Engine, slot: usize, session: bool, prompt: &[u32], n: usize, stops: &[u32], sampling: Option<&Sampling>, mut on_tok: impl FnMut(u32) -> bool) -> R<Run> {
     if !session { e.reset(slot)?; }
-    let l0 = e.core.prof.launches.get();
+    let l0 = e.launches();
     let t0 = Instant::now();
     let ev = |e: &Engine| e.core.gpu.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
     let span0 = ev(e)?;
@@ -113,7 +113,7 @@ fn run(e: &mut Engine, slot: usize, session: bool, prompt: &[u32], n: usize, sto
     let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
     let prefill_span_ms = span0.elapsed_ms(&span1)? as f64;
     let prof_prefill = if e.core.prof.on.get() { Some(e.take_prof()?) } else { None };
-    let l1 = e.core.prof.launches.get();
+    let l1 = e.launches();
     let mut out = vec![tok];
     let mut wanted = on_tok(tok);
     let (mut decode_ms, mut decode_enq_ms, mut decode_span_ms) = (Vec::new(), Vec::new(), Vec::new());
@@ -131,7 +131,7 @@ fn run(e: &mut Engine, slot: usize, session: bool, prompt: &[u32], n: usize, sto
         out.push(tok);
         wanted = on_tok(tok);
     }
-    let l2 = e.core.prof.launches.get();
+    let l2 = e.launches();
     let prof_decode = if e.core.prof.on.get() { Some(e.take_prof()?) } else { None };
     Ok(Run { out, reused, prefill_ms, prefill_enq_ms, prefill_span_ms, decode_ms, decode_enq_ms, decode_span_ms, prof_prefill, prof_decode, prefill_launches: l1 - l0, decode_launches: l2 - l1 })
 }
@@ -288,7 +288,7 @@ fn generate(a: &[String]) -> R {
     let ids = tk.encode(&text)?;
     let n = num(a, "-n", 64usize)?;
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
-    if has(a, "--profile") { e.core.prof.on.set(true); }
+    if has(a, "--profile") { e.profile(true); }
     announce(sampling.as_ref());
     let mut all = ids.clone();
     let mut printed = String::new();
@@ -324,7 +324,7 @@ fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str,
     let think = think_flag(a)?;
     let n = num(a, "-n", 64usize)?;
     let mut e = Engine::load(dir, ctx_pin(a)?, chunk_pin(a)?)?;
-    if has(a, "--profile") { e.core.prof.on.set(true); }
+    if has(a, "--profile") { e.profile(true); }
     let model = chat::Model::new(template, |t| tk.id(t), &e.core.cfg.eos)?;
     let mut conv = chat::Conversation::new(&model, think);
     conv.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
@@ -597,7 +597,8 @@ fn bench(a: &[String]) -> R {
     let mut info = e.core.gpu.info.clone();
     // some cards read memory faster than their clock and bus width say (issue #92): what the tuner measured is the roof then
     info.peak_bw_gbs = info.peak_bw_gbs.max(e.core.read_gbs);
-    let vram_after_load = e.core.gpu.vram_used()? >> 20;
+    info.name = e.cards();
+    let vram_after_load = e.vram_used()? >> 20;
     for &p in &lens {
         let prompt: Vec<u32> = base.iter().cycle().take(p).copied().collect();
         let label = if lens.len() > 1 { format!("{label}-p{p}") } else { label.to_string() };
@@ -622,11 +623,11 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
         dec_enq.extend(r.decode_enq_ms.iter().copied());
         (pl, dl) = (r.prefill_launches, r.decode_launches / r.decode_ms.len().max(1) as u64);
     }
-    let vram_peak = e.core.gpu.vram_used()? >> 20;
+    let vram_peak = e.vram_used()? >> 20;
     // separate profiled pass (event overhead would distort the timings above); prefill and decode kept apart
-    e.core.prof.on.set(true);
+    e.profile(true);
     let pr = run(e, SLOT, false, prompt, n, &[], None, |_| true)?;
-    e.core.prof.on.set(false);
+    e.profile(false);
     let (tbl_pre, gpu_pre) = metrics::prof_table(&pr.prof_prefill.unwrap_or_default(), info);
     let (tbl_dec, gpu_dec) = metrics::prof_table(&pr.prof_decode.unwrap_or_default(), info);
     let gpu_dec_per_tok = gpu_dec / pr.decode_ms.len().max(1) as f64; // event-inflated, see FINDINGS F6
@@ -637,7 +638,7 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
     // the prefill calls of this prompt as runs of (calls, tokens)
     let mut chunks: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0;
-    for end in e.core.prefill_ends(p, None) {
+    for end in e.prefill_ends(p, None) {
         match chunks.last_mut() { Some(c) if c.1 == end - pos => c.0 += 1, _ => chunks.push((1, end - pos)) }
         pos = end;
     }
@@ -693,7 +694,7 @@ struct ProbeMs {
 fn probe_prompt(e: &mut Engine, prompt: &[u32], n: usize, stop: &[u32], ms: &mut ProbeMs) -> R<Probed> {
     e.reset(SLOT)?;
     let (mut hid, mut raw, mut pos) = (Vec::new(), Vec::new(), 0);
-    for end in e.core.prefill_ends(prompt.len(), None) {
+    for end in e.prefill_ends(prompt.len(), None) {
         e.forward(SLOT, &prompt[pos..end], pos, end == prompt.len(), None)?;
         let (h, r) = e.mtp_rows(end - pos)?;
         hid.extend(h);
@@ -858,7 +859,7 @@ fn census(a: &[String]) -> R {
         let tok = e.read_token()?;
         let ms = t.elapsed().as_secs_f64() * 1e3;
         cudarc::driver::profiler_stop()?;
-        println!("census prefill: {p} tokens, {ms:.2} ms wall under the profiler, first token {tok}, {} launches", e.core.prof.launches.get());
+        println!("census prefill: {p} tokens, {ms:.2} ms wall under the profiler, first token {tok}, {} launches", e.launches());
     } else {
         // the decode path users get: the CUDA graph (nsys: add --cuda-graph-trace=node). There is one graph per side of DEC_SPLIT_KEYS,
         // and the warm-up above has captured only the sides of its 3 decoded tokens.
@@ -940,6 +941,7 @@ fn main() -> R {
         Some("gemm-test") => selftest::gemm_test(opt(&a, "--label").unwrap_or("gemm-test")),
         Some("chunk-test") => selftest::chunk_test(&PathBuf::from(&a[1])),
         Some("mtp-probe") => mtp_probe(&a),
+        Some("pair-test") => selftest::pair_test(&PathBuf::from(&a[1]), &a[2..]),
         Some("cache-test") => selftest::cache_test(&PathBuf::from(&a[1])),
         _ => probe(),
     }

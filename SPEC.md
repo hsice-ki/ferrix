@@ -25,12 +25,12 @@ Ferrix is an LLM inference engine written in Rust and CUDA, with no Python in th
 5. Tokenizer in Rust, matching the model's `tokenizer.json`.
 6. Custom CUDA kernels called from Rust through `cudarc`.
 7. KV cache for the full-attention layers and recurrent state for the linear-attention layers.
-8. Kernels and launch configuration chosen from the detected GPU (architecture, SM count, shared memory, bandwidth) and from measurements taken at load, not hard-coded for one card. Today this works for a single GPU; the design must not block multi-GPU.
+8. Kernels and launch configuration chosen from the detected GPU (architecture, SM count, shared memory, bandwidth) and from measurements taken at load, not hard-coded for one card. Today this works for one GPU and for two different ones; the design must not block more.
 9. Test and benchmark harness (see Definition of done).
 
 ## Not yet built
 
-Tracked as GitHub issues: other GGUF models and quantizations, sampling beyond greedy, tensor/expert/pipeline/context parallelism, multi-GPU and mixed-generation setups, an HTTP server, MoE models, multimodal input, speculative decoding.
+Tracked as GitHub issues: other GGUF models and quantizations, sampling beyond greedy, expert and context parallelism, more than two GPUs and mixed-generation setups, an HTTP server, MoE models, multimodal input, speculative decoding.
 
 ## Stack
 

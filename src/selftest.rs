@@ -749,13 +749,13 @@ pub fn chunk_test(dir: &std::path::Path) -> R {
     let mut kv = |full: bool| -> R<(Vec<u16>, u64)> {
         e.reset(0)?;
         e.take_last_kv(0)?;
-        let (l0, mut pos) = (e.core.prof.launches.get(), 0);
+        let (l0, mut pos) = (e.launches(), 0);
         for end in [64, 1088, 5184, toks.len()] {
             let mut cap = Vec::new();
             e.forward(0, &toks[pos..end], pos, false, full.then_some(&mut cap))?;
             pos = end;
         }
-        let launches = e.core.prof.launches.get() - l0;
+        let launches = e.launches() - l0;
         Ok((e.take_last_kv(0)?, launches))
     };
     let ((skip, skip_launches), (full, full_launches)) = (kv(false)?, kv(true)?);
@@ -810,7 +810,7 @@ fn decode_16(e: &mut Engine, len: usize) -> R<(Vec<u32>, u64)> {
 
 /// Milliseconds to the first token of `toks`, through the slot (`session`) or read in full from a zero state, and the tokens reused.
 fn first_token_ms(e: &mut Engine, toks: &[u32], session: bool) -> R<(f64, usize)> {
-    e.core.gpu.stream.synchronize()?;
+    e.sync()?;
     let t = std::time::Instant::now();
     let reused = if session { e.prefill_session(0, toks)? } else { e.reset(0)?; e.prefill(0, toks, None)?; 0 };
     e.read_token()?;
@@ -1127,9 +1127,9 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
         times.push(format!("{name} {:.0} us", t.elapsed().as_secs_f64() * 1e6 / 200.0));
     }
     println!("FEATURE sample-test time per token on {}: {}", g.info.name, times.join(" | "));
-    e.core.prof.on.set(true);
+    e.profile(true);
     for i in 0..50 { run(&mut sm, &lg, &[(set(0.8, 20, 0.9, 0.05), i)], &mut out)?; }
-    e.core.prof.on.set(false);
+    e.profile(false);
     let kernels: Vec<String> = e.take_prof()?.iter().map(|(n, a)| format!("{n} {:.0} us x{}", a.ms * 1e3 / a.calls as f64, a.calls / 50)).collect();
     println!("FEATURE sample-test kernel time with all filters: {}", kernels.join(" | "));
     println!("HASH sample-test tokens {}", drawn.iter().chain(&together).fold(0xcbf29ce484222325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x100000001b3)));
@@ -1244,14 +1244,14 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
         Ok(())
     };
     run(e, &mut sched, WARM)?;
-    e.core.gpu.stream.synchronize()?;
+    e.sync()?;
     let t = std::time::Instant::now();
     run(e, &mut sched, STEPS)?;
     let tps = (b * STEPS) as f64 / t.elapsed().as_secs_f64();
     if profile {
-        e.core.prof.on.set(true);
+        e.profile(true);
         run(e, &mut sched, PROFILED)?;
-        e.core.prof.on.set(false);
+        e.profile(false);
         let (table, ms) = crate::metrics::prof_table(&e.take_prof()?, &e.core.gpu.info);
         println!("-- {b} requests, {PROFILED} steps: {:.3} ms of kernels a step --", ms / PROFILED as f64);
         crate::metrics::print_prof(&table);
@@ -1283,11 +1283,15 @@ fn batch_speeds(e: &mut Engine, most_slots: usize, text: &[u32]) -> R {
 
 /// A large model on a small card holds fewer slots (the 4B on 12 GB): the engine with the most that fit, from `start_at` down (a count that fits loads once).
 fn load_most(dir: &std::path::Path, start_at: Option<usize>) -> R<(Engine, usize)> {
+    most_slots(start_at, |slots| Engine::load_slots(dir, Some(8192), None, slots))
+}
+
+fn most_slots(start_at: Option<usize>, load: impl Fn(usize) -> R<Engine>) -> R<(Engine, usize)> {
     const SLOTS: usize = 9;
     let mut slots = start_at.unwrap_or(SLOTS).clamp(2, SLOTS);
     if slots < SLOTS { println!("FEATURE batch-test more than {slots} slots are not tested here"); }
     loop {
-        match Engine::load_slots(dir, Some(8192), None, slots) {
+        match load(slots) {
             Err(m) if slots > 2 && m.to_string().contains("does not fit") => {
                 println!("FEATURE batch-test {slots} slots are not tested: {m}");
                 slots -= 1;
@@ -1305,11 +1309,8 @@ pub fn batch_speed_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     batch_speeds(&mut e, most_slots, &text)
 }
 
-/// batch-test <model>: what a request gets must not depend on what runs next to it (--slots). The nine suite prompts and one of 7,000 tokens, which takes
-/// several prefill calls with decode steps of the others between them, run alone, then together in 2, 4, 8 and 9 slots (9: a step in two groups), joining
-/// between decode steps and ending at different lengths, every second one sampled: every token and every step's fp32 logits must be those of the run alone, bit for bit.
-/// The same for prompts with a common start, which only one of them may read. Then the total decode speed of 1, 2, 4 and 8 requests (batch_speeds).
-pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
+/// The nine suite prompts and one of 7,000 tokens, with different numbers of tokens to generate; every second one is sampled.
+fn asks() -> R<Vec<Ask>> {
     let file: Value = serde_json::from_str(BATCH_PROMPTS)?;
     let mut reqs = ["fr", "p1", "p2", "p3", "p4", "med", "p5", "p6", "long"].iter().enumerate().map(|(i, name)| -> R<_> {
         let ids: Vec<u32> = serde_json::from_value(file[name].clone())?;
@@ -1319,6 +1320,15 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     }).collect::<R<Vec<_>>>()?;
     let deep = (0..7000).map(|i| reqs[8].0[i % reqs[8].0.len()]).collect();
     reqs.push((deep, 14, Some(Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 109 })));
+    Ok(reqs)
+}
+
+/// batch-test <model>: what a request gets must not depend on what runs next to it (--slots). The nine suite prompts and one of 7,000 tokens, which takes
+/// several prefill calls with decode steps of the others between them, run alone, then together in 2, 4, 8 and 9 slots (9: a step in two groups), joining
+/// between decode steps and ending at different lengths, every second one sampled: every token and every step's fp32 logits must be those of the run alone, bit for bit.
+/// The same for prompts with a common start, which only one of them may read. Then the total decode speed of 1, 2, 4 and 8 requests (batch_speeds).
+pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
+    let reqs = asks()?;
     let (mut e, most_slots) = load_most(dir, start_at)?;
 
     let alone = alone_run(&mut e, &reqs)?;
@@ -1359,4 +1369,82 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     let speed = batch_speeds(&mut e, most_slots, &reqs[8].0);
     if failed > 0 { return Err(format!("batch-test: {failed} runs failed").into()); }
     speed
+}
+
+/// Milliseconds to the first token of prompts of some lengths, and decode tok/s behind the first and the last of them.
+fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
+    let (mut first, mut decode) = (Vec::new(), Vec::new());
+    for len in [64usize, 512, 2048, 4096, 16_384] {
+        let prompt: Vec<u32> = text.iter().cycle().take(len).copied().collect();
+        let mut ms = Vec::new();
+        for _ in 0..if len < 4096 { 7 } else { 3 } { ms.push(first_token_ms(e, &prompt, false)?.0); }
+        first.push(format!("{len}: {:.1} ms ({:.0} tok/s)", mid(ms.clone()), len as f64 / mid(ms) * 1e3));
+        if len != 512 && len != 16_384 { continue; }
+        let mut tok = e.read_token()?;
+        let mut ms = Vec::new();
+        for pos in len..len + 100 {
+            let t = std::time::Instant::now();
+            e.forward_decode(0, tok, pos)?;
+            tok = e.read_token()?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        decode.push(format!("{:.1} at {len}", 1e3 / mid(ms.split_off(8))));
+    }
+    let (mut many, slots) = (Vec::new(), e.slots());
+    for b in [2, 4, 8].into_iter().filter(|&b| b <= slots) { many.push(format!("{b}: {:.0}", batch_speed(e, b, text, 128, false)?)); }
+    println!("PAIR speed {what}: first token {} | decode tok/s {} | requests at once, tok/s of all {}", first.join(", "), decode.join(", "), many.join(", "));
+    Ok(())
+}
+
+/// pair-test <model> [layout ...]: on the two cards of FERRIX_GPU every token and logit must be that of the first card alone, bit for bit, for each layout (none: the
+/// one the engine picks): the requests of batch-test one by one, then together in slots, then with a bit flipped on the way between the cards. And the speed of both.
+pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
+    const CTX: usize = 16_640;
+    let mut reqs = asks()?;
+    // prompts whose last call is one token, which the decode kernels read
+    for len in [1, 2049] { reqs.push((reqs[8].0.iter().cycle().take(len).copied().collect(), 14, None)); }
+    let load = |slots: usize, cards: usize, par: Option<&str>| {
+        let mut gpus = Gpu::select_all()?;
+        if gpus.len() != 2 { return Err("pair-test needs FERRIX_GPU=<card>,<card>".into()); }
+        gpus.truncate(cards);
+        Engine::load_on(dir, Some(CTX), None, false, slots, gpus, par)
+    };
+    let (mut e, slots) = most_slots(Some(8), |slots| load(slots, 1, None))?;
+    let alone = alone_run(&mut e, &reqs)?;
+    let cards = e.cards();
+    pair_speeds(&mut e, &reqs[8].0, &cards)?;
+    drop(e);
+    let mut failed = 0;
+    let picked: Vec<Option<&str>> = if layouts.is_empty() { vec![None] } else { layouts.iter().map(|l| Some(l.as_str())).collect() };
+    for par in picked {
+        let what = par.unwrap_or("auto");
+        // a layout may have room for fewer slots than the first card alone
+        let (mut e, slots) = most_slots(Some(slots), |slots| load(slots, 2, par))?;
+        let kind = e.layout();
+        let mut check = |name: &str, want: &[Reply], got: &[Reply]| {
+            let (steps, words, toks) = differ(want, got);
+            failed += usize::from(words + toks > 0);
+            println!("PAIR {what}, {name}: {steps} steps of fp32 logits against one card: {words} differing words, {toks} replies differ{}", if words + toks > 0 { " FAIL" } else { "" });
+        };
+        check("one by one", &alone, &alone_run(&mut e, &reqs)?);
+        check(&format!("in {slots} slots"), &alone, &batch_run(&mut e, slots, 2, &reqs)?.0);
+        for s in 0..e.slots() { e.forget(s); }
+        let before = e.flips();
+        e.flip_next()?;
+        check("a flipped bit on the way", &alone[9..], &alone_run(&mut e, &reqs[9..])?);
+        let mut found = vec![("the flipped bit was found", e.flips() == before + match kind { "both" => 2, "one" => 0, _ => 1 })];
+        if kind == "rows" || kind == "both" {
+            // the second card does not take part in a step: an error within seconds, and the next request is right again
+            let t = std::time::Instant::now();
+            found.push(("a card that stays away is an error", e.half_step(0, 1, 7100)? && t.elapsed().as_secs() < 15));
+            for s in 0..e.slots() { e.forget(s); }
+            check("after a card stayed away", &alone[9..], &alone_run(&mut e, &reqs[9..])?);
+        }
+        for (name, ok) in found { println!("PAIR {what}, {name}: {}", if ok { "yes" } else { "no FAIL" }); failed += usize::from(!ok); }
+        let cards = e.cards();
+        pair_speeds(&mut e, &reqs[8].0, &format!("{what} on {cards}"))?;
+    }
+    if failed > 0 { return Err(format!("FAIL pair-test: {failed} checks").into()); }
+    println!("PASS pair-test");
+    Ok(())
 }

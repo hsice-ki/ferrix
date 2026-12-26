@@ -104,7 +104,7 @@ Decode, tokens per second of all requests together at 128 tokens of context, RTX
 | 4B | 39 / does not fit | 76 / - | 148 / - | not measured |
 | 4B Q8_0 | 69 / 45 | 134 / 87 | 255 / 167 | 464 / does not fit |
 
-`scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine.
+`scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine, `FERRIX_GPU=0,1` two of them.
 
 Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `sample-test`, `kernel-info`, `cache-test <model>`, `batch-test <model>`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
@@ -113,7 +113,29 @@ Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kerne
 - Tested: RTX 3060 and RTX 3050 (sm_86).
 - The tensor-core prefill path needs sm_80 or newer. Older GPUs fall back to a slower CUDA-core path.
 - Volta, Turing, Pascal and consumer Blackwell are open work: issues [#67](https://github.com/hsice-ki/ferrix/issues/67), [#68](https://github.com/hsice-ki/ferrix/issues/68), [#70](https://github.com/hsice-ki/ferrix/issues/70), [#71](https://github.com/hsice-ki/ferrix/issues/71), [#72](https://github.com/hsice-ki/ferrix/issues/72), tracked in [#69](https://github.com/hsice-ki/ferrix/issues/69). If you have one of these cards, a run of the hardware probe or the benchmarks is useful.
-- One GPU per process. Multi-GPU parallelism is planned, not built.
+- One process uses one or two GPUs (next section), not more.
+
+## Two GPUs
+
+With two cards Ferrix runs a model on both when that is faster or when one has no room for it. The output has the same bits as on one card. There is nothing to set: without `FERRIX_GPU` it takes the card with the fastest memory and the next one, if both have tensor cores and the second has at least a quarter of the speed. `FERRIX_GPU=0` keeps it on one card.
+
+- **Prompts are read by layers.** The first layers are on one card and the others on the second. The two work on different parts of a long prompt at the same time.
+- **Answers are written by rows.** Each card holds a share of the rows of every matrix, by the speed of its memory, and the cards trade their results four times per layer.
+- **The layout is picked at load** from the free memory and speed of the cards and the measured time of an exchange between them. When one card and two look about equally fast, Ferrix times both once and keeps the result with the tuning tables. A longer `--ctx` gets a layout with room for it: the 4B has its full 262,144 tokens on 12 + 8 GB, but then writes answers more slowly than one card would.
+- **Every transfer is checked.** GeForce cards reach each other only through the memory of the computer. A bit that flips on the way is put right, or the copy is repeated. If a card stops answering, the request ends with an error after about 5 seconds.
+
+The RTX 3060 alone, and with the RTX 3050 beside it (bf16 where the column names no format):
+
+| | 0.8B | 2B | 4B | 2B Q4_K_M | 4B Q8_0 |
+|---|---|---|---|---|---|
+| First token, 64 tokens | 8.4 / 10.5 ms | 16.3 / 20.4 ms | 34.0 / 41.4 ms | 13.3 / 15.5 ms | 24.7 / 28.6 ms |
+| First token, 512 tokens | 31.1 / 32.5 ms | 64.2 / 61.4 ms | 149 / 140 ms | 68.1 / 58.4 ms | 142 / 121 ms |
+| First token, 4,096 tokens | 222 / 172 ms | 451 / 325 ms | 1,154 / 854 ms | 484 / 351 ms | 1,112 / 825 ms |
+| First token, 16,384 tokens | 992 / 680 ms | 1,881 / 1,250 ms | 4,929 / 3,438 ms | 2,020 / 1,407 ms | 4,791 / 3,349 ms |
+| Decode, tokens per second | 196 / 220 | 85 / 114 | 38.8 / 55.1 | 206 / 217 | 68.8 / 89.0 |
+| 4 requests at once, all together | 703 / 782 | 320 / 419 | 148 / 203 | 751 / 744 | 254 / 313 |
+
+A prompt of 64 tokens starts 2 to 7 ms later on two cards. The 0.8B in Q8_0 stays on one card, which is as fast. With `--slots 8` and eight requests at once the 2B in Q4_K_M writes 5% fewer tokens per second on two cards; its prompts are read faster.
 
 ## Tests
 

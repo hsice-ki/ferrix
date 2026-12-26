@@ -14,6 +14,8 @@ done
 [ ! -e results/bench.jsonl ] || die "a refused bench wrote a row"
 echo "FEATURE bench refuses '--prompt-tokens 64,abc', '-n x' and '--reps' without a value, and writes no row"
 
+# the counts below are those of one card
+export FERRIX_GPU=${FERRIX_GPU:-0}; FERRIX_GPU=${FERRIX_GPU%%,*}
 # bench: a list is one load and one row per length, a single length keeps its label
 "$F" bench "$M08" --label list --prompt-tokens 128,512 -n 32 --reps 5 > list.log 2>&1 || die "bench list: $(tail -n 3 list.log)"
 "$F" bench "$M08" --label one --prompt-tokens 128 -n 32 --reps 5 > one.log 2>&1 || die "bench one: $(tail -n 3 one.log)"

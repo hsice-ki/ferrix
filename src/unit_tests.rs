@@ -6,7 +6,7 @@ use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS,
 use crate::json::J;
 use crate::model::{card_bytes, DN_TAIL, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
-use crate::model::mtp::{Guess, Hits};
+use crate::model::{mtp::{Guess, Hits}, multi::plan_pair};
 use crate::{kl, more, num, nums};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
@@ -172,6 +172,128 @@ fn a_prompt_is_cut_into_the_fastest_calls() {
     let c = calls(|_| 0.0, |t| if t == 896 { 0.5 } else { 0.001 * t as f64 });
     let deep = cut(200_000, &c);
     assert_eq!((deep[0], deep[deep.len() - 2]), (1024, 896), "{deep:?}");
+}
+
+#[test]
+fn two_cards_overlap_the_calls_of_a_prompt() {
+    let c = calls(|_| 0.0, |_| 0.0);
+    // the second card waits for the first call only: 2 x 512 beat 1024 when a call costs little beside its tokens
+    let cheap: Vec<CallRec> = c.iter().map(|c| CallRec { ms: 0.08 * c.tokens as f64 + 1.0, ..c.clone() }).collect();
+    assert!(plan_pair(1024, &cheap, &cheap, 0.0).len() > 1);
+    // calls that cost the same whatever their size: as few as can be
+    let flat: Vec<CallRec> = c.iter().map(|c| CallRec { ms: 50.0, ..c.clone() }).collect();
+    assert_eq!(plan_pair(4096, &flat, &flat, 0.0).len(), 4);
+    for len in [1, 63, 64, 65, 1000, 1088, 4097, 32_773, 262_144] {
+        let ends = plan_pair(len, &c, &cheap, 0.001);
+        assert_eq!(*ends.last().unwrap(), len);
+        let starts: Vec<usize> = std::iter::once(0).chain(ends.iter().copied()).take(ends.len()).collect();
+        assert!(starts.iter().all(|s| s % CHUNK_STEP == 0) && starts.iter().zip(&ends).all(|(s, e)| s < e), "{len}: {ends:?}");
+        assert!(starts.len() == 1 || len - starts[starts.len() - 1] >= 64, "{len}: a prompt never ends in a short call");
+    }
+}
+
+/// The sizes of the 4B (key heads with two value heads each) and of the 0.8B.
+fn two_models() -> [crate::model::Cfg; 2] {
+    [(2560, 9216, 4, 16, 32, 32), (1024, 3584, 2, 16, 16, 24)].map(|(hidden, inter, kv_heads, lin_k_heads, lin_heads, layers)| crate::model::Cfg {
+        hidden, inter, layers, heads: 4 * kv_heads, kv_heads, vocab: 248_320, eps: 1e-6, rope_theta: 1e7, rot_dim: 64, lin_heads, lin_k_heads, conv_k: 4, eos: vec![],
+        max_pos: 262_144, linear: (0..layers).map(|i| i % 4 != 3).collect(), precision: "bf16".into(), from: 0, of: layers, share: None,
+    })
+}
+
+/// Name and shape of the tensors of one DeltaNet and one attention layer.
+fn layer_tensors(c: &crate::model::Cfg) -> [Vec<(&'static str, Vec<usize>)>; 2] {
+    let (hd, it, conv, vd) = (c.hidden, c.inter, (2 * c.lin_k_heads + c.lin_heads) * 128, c.lin_heads * 128);
+    let mlp = vec![("mlp.gate_proj.weight", vec![it, hd]), ("mlp.up_proj.weight", vec![it, hd]), ("mlp.down_proj.weight", vec![hd, it]), ("input_layernorm.weight", vec![hd])];
+    let lin = vec![("linear_attn.in_proj_qkv.weight", vec![conv, hd]), ("linear_attn.conv1d.weight", vec![conv, 1, 4]), ("linear_attn.in_proj_z.weight", vec![vd, hd]), ("linear_attn.in_proj_a.weight", vec![c.lin_heads, hd]),
+        ("linear_attn.A_log", vec![c.lin_heads]), ("linear_attn.dt_bias", vec![c.lin_heads]), ("linear_attn.out_proj.weight", vec![hd, vd])];
+    let attn = vec![("self_attn.q_proj.weight", vec![c.heads * 512, hd]), ("self_attn.k_proj.weight", vec![c.kv_heads * 256, hd]), ("self_attn.v_proj.weight", vec![c.kv_heads * 256, hd]), ("self_attn.o_proj.weight", vec![hd, c.heads * 256])];
+    [[lin, mlp.clone()].concat(), [attn, mlp].concat()]
+}
+
+#[test]
+fn two_cards_hold_every_row_once() {
+    for cfg in two_models() {
+        for share in 1..32 {
+            let cards = cfg.split(share as f64 / 32.0).unwrap();
+            for (name, shape) in layer_tensors(&cfg).concat() {
+                let name = format!("model.language_model.layers.0.{name}");
+                let rows: Vec<_> = cards.iter().map(|c| c.rows_of(&name)).collect();
+                if name.contains("layernorm") || name.contains("in_proj_a") { assert!(rows.iter().all(|r| r.is_none()), "{name}: whole on both"); continue; }
+                let mut all: Vec<usize> = rows.into_iter().flat_map(|r| r.unwrap()).flatten().collect();
+                all.sort_unstable();
+                assert!(all.into_iter().eq(0..shape[0]), "{name} at {share} of 32");
+            }
+            assert_eq!(cards.iter().map(|c| c.vocab).sum::<usize>(), cfg.vocab);
+            assert!(cards.iter().all(|c| c.heads == 4 * c.kv_heads && c.kv_heads > 0 && c.lin_heads * cfg.lin_k_heads == c.lin_k_heads * cfg.lin_heads && c.hidden == cfg.hidden));
+        }
+    }
+    // few KV heads go where they balance best
+    let [large, small] = two_models();
+    assert_eq!([(&small, 0.625), (&large, 0.625), (&large, 0.5)].map(|(c, r)| c.split(r).unwrap()[0].kv_heads), [1, 3, 2]);
+}
+
+#[test]
+fn the_best_layout_for_two_cards() {
+    use crate::model::multi::{plans, rival, Card, Layout, Trades};
+    let tensors = |c: &crate::model::Cfg| -> std::collections::BTreeMap<String, crate::weights::TensorInfo> {
+        let kinds = layer_tensors(c);
+        let of = |i: usize| kinds[usize::from(!c.linear[i])].iter().map(move |(n, s)| (format!("layers.{i}.{n}"), s.clone()));
+        (0..c.layers).flat_map(of).chain([("embed_tokens.weight".to_string(), vec![c.vocab, c.hidden])])
+            .map(|(n, shape)| (format!("model.language_model.{n}"), crate::weights::TensorInfo { dtype: Dtype::Bf16, shape, start: 0, end: 0, shard: 0 })).collect()
+    };
+    // the RTX 3060 and the RTX 3050 of the test machine, and the exchanges measured there
+    let cards = [Card { free: 11_900 << 20, gbs: 360.0, tflops: 13.2 }, Card { free: 7_900 << 20, gbs: 224.0, tflops: 9.1 }];
+    let link = Trades { token: 1.3, prompt: 0.2 };
+    let [large, small] = two_models();
+    let best = |c: &crate::model::Cfg, cards: [Card; 2], link: Trades, slots: usize, want: Option<usize>, only: Option<&str>| { let p = plans(&tensors(c), c, cards, link, slots, want, only); (p[0].layout, p[0].ctx, p) };
+    let alone = |c: &crate::model::Cfg| best(c, cards, link, 1, None, Some("one:0")).1;
+    // the small model fits in every way: prompts by layers, answers by rows
+    let (layout, ctx, _) = best(&small, cards, Trades { token: 0.7, prompt: 0.1 }, 1, None, None);
+    assert!(matches!(layout, Layout::Both(_, 20)) && ctx == 262_144, "{layout} {ctx}");
+    // the 4B too, but no layout may hold less context than the RTX 3060 alone
+    assert!((90_000..102_000).contains(&alone(&large)), "{}", alone(&large));
+    let (layout, ctx, all) = best(&large, cards, link, 1, None, None);
+    assert!(matches!(layout, Layout::Both(18.., 20)) && ctx >= alone(&large), "{layout} {ctx}");
+    assert!(all.iter().filter(|p| p.ctx >= alone(&large)).all(|p| p.ms >= all[0].ms));
+    // two cards are far ahead with the 4B, and close with the 0.8B: that is timed
+    assert!(rival(&all).is_none());
+    let all = best(&small, cards, Trades { token: 1.1, prompt: 0.1 }, 1, None, None).2;
+    assert!(matches!(rival(&all).unwrap().layout, Layout::One(0)) && matches!(all[0].layout, Layout::Both(..)));
+    let all = best(&small, cards, Trades { token: 1.6, prompt: 0.1 }, 1, None, None).2;
+    assert!(matches!(all[0].layout, Layout::One(0)) && matches!(rival(&all).unwrap().layout, Layout::Both(..)));
+    // more context than that costs speed: rows alone, then layers alone
+    assert!(matches!(best(&large, cards, link, 1, Some(150_000), None).0, Layout::Rows(20)), "{}", best(&large, cards, link, 1, Some(150_000), None).0);
+    assert!(matches!(best(&large, cards, link, 1, Some(262_144), None).0, Layout::Pipe(_)));
+    // a slow way between the cards, or a second card that is full: one card
+    assert_eq!(best(&large, cards, Trades { token: 12.0, prompt: 2.0 }, 1, None, None).0, Layout::One(0));
+    assert_eq!(best(&large, [cards[0], Card { free: 2 << 30, ..cards[1] }], link, 1, None, None).0, Layout::One(0));
+    // the faster card is the second
+    assert_eq!(best(&small, [cards[1], cards[0]], Trades { token: 12.0, prompt: 2.0 }, 1, None, None).0, Layout::One(1));
+    assert!(matches!(best(&small, [cards[1], cards[0]], link, 1, None, None).0, Layout::Both(_, 12)));
+    // no card holds it alone
+    let (half, ctx, _) = best(&large, [Card { free: 7 << 30, ..cards[0] }, Card { free: 7 << 30, ..cards[1] }], link, 1, None, None);
+    assert!(matches!(half, Layout::Pipe(_)) && ctx > 50_000, "{half} {ctx}");
+    // FERRIX_PAR
+    assert_eq!(best(&large, cards, link, 1, Some(4096), Some("both:14:18")).0, Layout::Both(14, 18));
+    assert!(matches!(best(&large, cards, link, 1, Some(4096), Some("pipe")).0, Layout::Pipe(_)));
+    assert!(best(&large, cards, link, 4, Some(16_640), None).1 >= 16_640);
+    assert!(plans(&tensors(&large), &large, cards, link, 1, None, Some("columns")).is_empty());
+}
+
+#[test]
+fn two_cards_overlap_the_calls_of_a_turn() {
+    use crate::model::multi::overlapped;
+    // half a model on each of two equal cards: 1 ms to begin with and 1 ms per 64 tokens
+    let half = |deep: f64| -> Vec<CallRec> { (1..=32).map(|i| CallRec { tokens: 64 * i, ms: 1.0 + i as f64, ms_per_ki: deep }).collect() };
+    let (deep, half) = (half(1.0), half(0.0));
+    let (k, n, ms) = overlapped(&half, &half, 0.0, 50.0, 0).unwrap();
+    let one = half.iter().filter(|c| 2.0 * c.ms <= 50.0).map(|c| c.tokens).max().unwrap();
+    assert!(ms <= 50.0 && k > 2 && k * n > one * 5 / 4, "{k} calls of {n} tokens in {ms} ms, one card reads {one}");
+    assert_eq!(overlapped(&half, &half, 0.0, 0.5, 0).unwrap().1, 64, "the shortest when none fits");
+    // deeper in a prompt a call takes longer
+    let (k2, n2, _) = overlapped(&deep, &deep, 0.0, 50.0, 8192).unwrap();
+    assert!(k2 * n2 < k * n);
+    assert!(overlapped(&[], &[], 0.0, 50.0, 0).is_none());
 }
 
 #[test]
@@ -754,7 +876,7 @@ fn gpu_held_delta_updates_keep_the_bits() {
         let (row, whole, out) = ((2 * hk + h) * 128, h * 128 * 128, h * 128);
         let (qkv, a, bt) = (half(vals(T * row, 1.0))?, half(vals(T * h, 4.0))?, half(vals(T * h, 4.0))?);
         let (a_log, dt, start) = (s.clone_htod(&vals(h, 1.0))?, s.clone_htod(&vals(h, 2.0))?, vals(whole, 1.0));
-        let (hi, hki, ti) = (h as i32, hk as i32, T as i32);
+        let (hi, hki, ti, ld) = (h as i32, hk as i32, T as i32, 2 * h as i32);
         let live = || s.clone_htod(&[&start[..], &vec![0.0; h * DN_TAIL]].concat());
         let bits = |v: Vec<f32>| v[..whole].iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
 
@@ -776,13 +898,13 @@ fn gpu_held_delta_updates_keep_the_bits() {
         let ab: Vec<u16> = s.clone_dtoh(&a)?.chunks(h).zip(s.clone_dtoh(&bt)?.chunks(h)).flat_map(|(a, b)| [a, b].concat()).collect();
         let (x, tab) = (s.clone_dtoh(&qkv)?, s.clone_htod(&[st[0].device_ptr(s).0, st[1].device_ptr(s).0])?);
         let (abs, slot) = (s.clone_htod(&ab)?, s.clone_htod(&[1i32])?);
-        launch!(gpu, two, (h, 1), 128, 0; &qkv, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki)?;
+        launch!(gpu, two, (h, 1), 128, 0; &qkv, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki, &ld)?;
         for t in 0..T - 1 {
             let slots = [t % 2, 1 - t % 2];
             let xs = s.clone_htod(&slots.map(|i| &x[(t + i) * row..][..row]).concat())?;
             let abs = s.clone_htod(&slots.map(|i| &ab[(t + i) * 2 * h..][..2 * h]).concat())?;
             let slot = s.clone_htod(&slots.map(|i| i as i32))?;
-            launch!(gpu, two, (h, 2), 128, 0; &xs, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki)?;
+            launch!(gpu, two, (h, 2), 128, 0; &xs, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki, &ld)?;
             let y = s.clone_dtoh(&y)?;
             for (r, i) in slots.into_iter().enumerate() { assert!(y[r * out..][..out] == want[(t + i) * out..][..out], "{h} heads, slot {i}, token {}: other bits", t + i); }
         }

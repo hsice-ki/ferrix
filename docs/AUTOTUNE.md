@@ -52,6 +52,10 @@ Calls that the tuner picked on the two development cards (2026-12-23):
 | 8,192 | 1792 + 2 x 1920 + 2 x 1280 | 1536 + 4 x 1664 | 1152 + 3 x 1920 + 1280 | 2 x 1664 + 1280 + 2 x 1792 | 8 x 1024 |
 | 65,536 | 3 x 1792 + 4 x 1920 + 41 x 1280 | 6 x 1664 + 17 x 1792 + 28 x 896 | 1536 + 6 x 1920 + 11 x 1280 + 60 x 640 | 2 x 1664 + 1280 + 19 x 1792 + 30 x 896 | 64 x 1024 |
 
+## Two cards (issue #53)
+
+Each of two cards tunes itself for its own part of the model and keeps its own table. The layout is chosen before that, at every load, by `plans` in `src/multi.rs`: from the free memory and data-sheet speed of both cards and from the measured time of an exchange between them, it estimates the context and the time of a 1,024-token prompt with a 256-token answer for one card, for every cut by layers, by rows, and for prompts by layers with answers by rows. On the two development cards the estimates were at most 3% off. If the best layouts with one card and with two are within 20% of each other, both are loaded and timed once. The result is kept beside the tuning table of the first card, in a file whose name ends in `with-<second card>.json`; delete it to time again.
+
 ## Cards with more SMs (issue #92)
 
 The engine is developed on cards with 20 and 28 SMs. Nothing in it is chosen from a list of cards. This is what follows the card it runs on:

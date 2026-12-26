@@ -210,6 +210,13 @@ pub struct QDims { pub ty: [i32; 3], pub n: [i32; 3], pub end: [i32; 3], pub f32
 // SAFETY: ten i32 without padding, the layout of the C struct
 unsafe impl cudarc::driver::DeviceRepr for QDims {}
 
+/// The part of an activation that this card has and the one it gets from the other, of `rows` rows: 32-bit words and places in a row (TradeDims in ferrix.cu).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TradeDims { pub own: i32, pub own_at: i32, pub other: i32, pub other_at: i32, pub width: i32, pub rows: i32, pub cap: i32, pub way: i32 }
+// SAFETY: eight i32 without padding, the layout of the C struct
+unsafe impl cudarc::driver::DeviceRepr for TradeDims {}
+
 /// dn_scan variants: kernel name, column slices per head, threads per block (64 / rows per thread x widest slice / 4).
 pub const SCAN_VARIANTS: &[(&str, usize, usize)] = &[("dn_scan", 4, 128), ("dn_scan_s5", 5, 112), ("dn_scan_s7", 7, 80), ("dn_scan_s8", 8, 64),
     ("dn_scan_s3", 3, 176), ("dn_scan_s6", 6, 96), ("dn_scan_s8r2", 8, 128)];
@@ -240,6 +247,7 @@ impl GpuInfo {
     }
 }
 
+#[derive(Clone)]
 pub struct Gpu {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
@@ -250,13 +258,41 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Open the device named by FERRIX_GPU: unset = 0, digits = index, "GPU-<uuid>" = UUID (as nvidia-smi prints it).
-    pub fn select() -> R<Self> {
+    /// Open the device named by FERRIX_GPU, or the first of two: unset = 0, digits = index, "GPU-<uuid>" = UUID (as nvidia-smi prints it).
+    pub fn select() -> R<Self> { Self::new(Self::named()?.map_or(0, |c| c[0])) }
+
+    /// Open the devices that a model may run on: those named by FERRIX_GPU, one or two with a comma between them. Unset: the card with the fastest memory, and
+    /// the next one if it can work with that (tensor cores, a quarter of the speed).
+    pub fn select_all() -> R<Vec<Self>> {
+        if let Some(cards) = Self::named()? { return cards.into_iter().map(Self::new).collect(); }
         use cudarc::driver::{result::device, CudaContext};
-        let sel = std::env::var("FERRIX_GPU").unwrap_or_else(|_| "0".into());
+        let mut cards = Vec::new();
+        for i in 0..CudaContext::device_count()? {
+            let d = device::get(i)?;
+            let at = |a| unsafe { device::get_attribute(d, a) };
+            let gbs = at(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)? as f64 * at(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)? as f64;
+            cards.push((i as usize, gbs, at(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?));
+        }
+        cards.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let Some(&(first, most, _)) = cards.first() else { return Err("no CUDA device".into()) };
+        let mut open = vec![Self::new(first)?];
+        for &(i, gbs, cc) in cards.iter().skip(1).take(1) { if cc >= 8 && open[0].tc_capable() && gbs * 4.0 >= most { open.push(Self::new(i)?); } }
+        Ok(open)
+    }
+
+    /// The indices in FERRIX_GPU. None: it is not set.
+    fn named() -> R<Option<Vec<usize>>> {
+        let Ok(list) = std::env::var("FERRIX_GPU") else { return Ok(None) };
+        let cards = list.split(',').map(|s| Self::index_of(s.trim())).collect::<R<Vec<_>>>()?;
+        if cards.len() > 2 || (cards.len() == 2 && cards[0] == cards[1]) { return Err(format!("FERRIX_GPU={list}: one card, or two different ones").into()); }
+        Ok(Some(cards))
+    }
+
+    fn index_of(sel: &str) -> R<usize> {
+        use cudarc::driver::{result::device, CudaContext};
         let n = CudaContext::device_count()? as usize;
         if let Ok(i) = sel.parse::<usize>() {
-            if i < n { return Self::new(i); }
+            if i < n { return Ok(i); }
             return Err(format!("FERRIX_GPU={sel}: only {n} CUDA device(s) present").into());
         }
         let want: String = sel.trim_start_matches("GPU-").replace('-', "").to_ascii_lowercase();
@@ -264,7 +300,7 @@ impl Gpu {
         for i in 0..n {
             let u = device::get_uuid(device::get(i as i32)?)?;
             let hex: String = u.bytes.iter().map(|b| format!("{:02x}", *b as u8)).collect();
-            if hex == want { return Self::new(i); }
+            if hex == want { return Ok(i); }
             seen.push(format!("{i}=GPU-{}", hex.get(0..8).unwrap_or("")));
         }
         Err(format!("FERRIX_GPU={sel}: no device with that UUID (present: {})", seen.join(", ")).into())
@@ -469,6 +505,45 @@ impl Gpu {
     }
 
     pub fn vram_free(&self) -> R<usize> { Ok(self.ctx.mem_get_info()?.0) }
+}
+
+/// Page-locked memory of the host that every card reaches.
+pub struct HostMem { ptr: *mut u8, bytes: usize }
+// SAFETY: the allocation belongs to the driver, not to a thread, and only this struct points to it
+unsafe impl Send for HostMem {}
+
+impl HostMem {
+    pub fn new(gpu: &Gpu, bytes: usize) -> R<Self> {
+        use cudarc::driver::{result, sys};
+        gpu.ctx.bind_to_thread()?;
+        let ptr = unsafe { result::malloc_host(bytes, sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP)? } as *mut u8;
+        // SAFETY: the allocation has `bytes` bytes
+        unsafe { ptr.write_bytes(0, bytes); }
+        Ok(Self { ptr, bytes })
+    }
+
+    pub fn words_len(&self) -> usize { self.bytes / 4 }
+
+    /// Where it is, for kernels too.
+    pub fn at(&self) -> u64 { self.ptr as u64 }
+
+    /// Word `i`, which a kernel may have written.
+    pub fn word(&self, i: usize) -> u32 {
+        assert!(i * 4 < self.bytes);
+        // SAFETY: in range, aligned and initialized
+        unsafe { (self.ptr as *const u32).add(i).read_volatile() }
+    }
+
+    /// The first `n` words.
+    pub fn words(&mut self, n: usize) -> &mut [f32] {
+        assert!(n * 4 <= self.bytes);
+        // SAFETY: in range, aligned (page-locked memory starts at a page) and initialized; &mut self: no other reference to it
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, n) }
+    }
+}
+
+impl Drop for HostMem {
+    fn drop(&mut self) { let _ = unsafe { cudarc::driver::result::free_host(self.ptr as *mut _) }; }
 }
 
 #[derive(Default, Clone, Debug)]
