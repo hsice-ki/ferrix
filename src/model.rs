@@ -1377,6 +1377,8 @@ impl Engine {
         let (kv, st) = decoder.map_or((0, 0), |d| (d.kv_token(), d.state_bytes(0)));
         // live and saved states of one slot, and what the sampler takes per row
         let state = self.state_bytes(SAVED_STATES) + st + c.cfg.vocab * 8;
+        // with experts the prefill buffers are small, but the checks at load need the context that every other model has at least
+        let want = if c.moe.is_some() { want.map(|n| n.max(TMAX)) } else { want };
         // the tuner prefills prompts of one of the longest calls, so the context must hold one
         Ok(slot_ctx(want, c.cfg.max_pos, self.kv_token() + kv, c.gpu.vram_free()?.saturating_sub(st), smem_keys, self.slots.len(), state, c.tmax)?)
     }
