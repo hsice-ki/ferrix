@@ -14,6 +14,15 @@ const LAYER_NAMES: &[(&str, &str)] = &[
     ("mlp.gate_proj.weight", "ffn_gate.weight"),
     ("mlp.up_proj.weight", "ffn_up.weight"),
     ("mlp.down_proj.weight", "ffn_down.weight"),
+    ("mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight"),
+    ("mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight"),
+    ("mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight"),
+    ("mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight"),
+    ("mlp.gate.weight", "ffn_gate_inp.weight"),
+    // all experts of the layer in one tensor [experts, rows, columns]
+    ("mlp.experts.gate_proj.weight", "ffn_gate_exps.weight"),
+    ("mlp.experts.up_proj.weight", "ffn_up_exps.weight"),
+    ("mlp.experts.down_proj.weight", "ffn_down_exps.weight"),
     ("linear_attn.in_proj_qkv.weight", "attn_qkv.weight"),
     ("linear_attn.in_proj_z.weight", "attn_gate.weight"),
     ("linear_attn.in_proj_a.weight", "ssm_alpha.weight"),
@@ -33,6 +42,7 @@ const LAYER_NAMES: &[(&str, &str)] = &[
 
 fn hf_name(gguf: &str) -> Option<String> {
     let rest = match gguf {
+        "output.weight" => return Some("lm_head.weight".into()),
         "token_embd.weight" => "embed_tokens.weight".into(),
         "output_norm.weight" => "norm.weight".into(),
         _ => {

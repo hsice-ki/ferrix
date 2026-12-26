@@ -1,0 +1,730 @@
+//! Mixture of experts (Qwen3.5 MoE from a GGUF file). The router and the shared expert run on the card; the chosen experts lie in RAM and a team of CPU
+//! threads runs them. The card posts a token's choice and its hidden row to page-locked memory, runs the shared expert meanwhile, and a kernel that waits for
+//! the answer adds everything up. Nothing on the host launches between layers, so one CUDA graph holds the whole token (graph.rs).
+//!
+//! The bits do not depend on where an expert runs: the CPU adds in the order of the kernels, 32 lanes and then the tree of `warp_sum`, with the same fused
+//! multiply-adds, and takes silu from a table that the card computed.
+use crate::gpu::{Gpu, HostMem, Prof, R};
+use crate::weights::{f16_bits, f16_value, Dtype, Weights};
+use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Most experts of a token that the kernels take.
+pub const USED_MAX: usize = 8;
+/// Columns of gate and up, and of down: what the expert kernels cover.
+const WIDE: usize = 2048;
+const NARROW: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
+pub struct Cfg {
+    pub experts: usize,
+    /// experts that each token goes to
+    pub used: usize,
+    /// intermediate size of an expert
+    pub inter: usize,
+}
+
+/// A Q4_K, Q5_K or Q6_K matrix [n, k] of an expert, in planes with the bytes of the file. A row is summed in 32 lanes of two halves; each half lies in one
+/// row of 32 values of a block, so it has one scale and one min.
+///   low 4 bits  as in the file, which gives a lane k / 64 bytes in one piece: low nibbles the first half, high nibbles the second
+///   high bits   one per value for Q5_K, two for Q6_K, those of a lane side by side in the order of its values
+///   headers     Q4_K, Q5_K: fp16 d, fp16 dmin, 6-bit scales and mins [12]; Q6_K: int8 scale[16], and the fp16 d of all blocks behind them
+#[derive(Clone, Copy, Debug)]
+pub struct Planes { pub ty: Dtype, pub n: usize, pub k: usize }
+
+/// What a lane multiplies its two sums with: scale and min of each half, and d and dmin of its block.
+struct Scale { sc: [f32; 2], mn: [f32; 2], d: f32, dm: f32 }
+
+impl Planes {
+    fn new(ty: Dtype, n: usize, k: usize) -> Result<Self, String> {
+        let ok = match k { WIDE => matches!(ty, Dtype::Q4K | Dtype::Q5K), NARROW => matches!(ty, Dtype::Q4K | Dtype::Q5K | Dtype::Q6K), _ => false };
+        if ok { Ok(Self { ty, n, k }) } else { Err(format!("experts with {ty:?} matrices of {k} columns are not supported")) }
+    }
+    pub fn bytes(&self) -> usize { self.ty.bytes(self.n * self.k) }
+    /// bits of a value above the low 4
+    fn high(&self) -> usize { match self.ty { Dtype::Q5K => 1, Dtype::Q6K => 2, _ => 0 } }
+    fn high_at(&self) -> usize { self.n * self.k / 2 }
+    fn head_at(&self) -> usize { self.high_at() + self.n * self.k / 8 * self.high() }
+    /// Q6_K only
+    fn d_at(&self) -> usize { self.head_at() + self.n * self.k / 16 }
+
+    /// The column of value `i` (of k / 32) of lane `lane`.
+    fn col(&self, lane: usize, i: usize) -> usize {
+        if self.k == WIDE { return lane * 64 + i; }
+        let (half, j, c, q) = (i / 8, i % 8, lane / 4 % 4, lane % 4);
+        let row = if self.ty == Dtype::Q6K { c / 2 * 128 + c % 2 * 32 + half * 64 } else { c * 64 + half * 32 };
+        lane / 16 * 256 + row + q * 8 + j
+    }
+
+    /// From the order of the file.
+    pub fn pack(&self, src: &[u8], dst: &mut [u8]) {
+        assert!(src.len() == self.bytes() && dst.len() == src.len());
+        let size = self.ty.block().1;
+        for (i, b) in src.chunks_exact(size).enumerate() {
+            let low = match self.ty { Dtype::Q6K => &b[..128], _ => &b[size - 128..] };
+            dst[i * 128..][..128].copy_from_slice(low);
+            if self.ty == Dtype::Q6K {
+                dst[self.head_at() + i * 16..][..16].copy_from_slice(&b[192..208]);
+                dst[self.d_at() + i * 2..][..2].copy_from_slice(&b[208..]);
+                let to = &mut dst[self.high_at() + i * 64..][..64];
+                to.fill(0);
+                for (lane, v) in (0..16).flat_map(|l| (0..16).map(move |v| (l, v))) {
+                    let c = self.col(lane, v);
+                    to[lane * 4 + v / 4] |= (b[128 + c / 128 * 32 + c % 32] >> (c / 32 % 4 * 2) & 3) << (v % 4 * 2);
+                }
+                continue;
+            }
+            dst[self.head_at() + i * 16..][..16].copy_from_slice(&b[..16]);
+            if self.ty == Dtype::Q5K {
+                for q in 0..4 {
+                    let bits = u64::from_le_bytes(b[16 + q * 8..][..8].try_into().unwrap());
+                    for row in 0..8 {
+                        // bit `row` of eight bytes, side by side
+                        let byte = ((bits >> row & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
+                        let at = if self.k == WIDE { row * 4 + q } else { row / 2 * 8 + q * 2 + row % 2 };
+                        dst[self.high_at() + i * 32 + at] = byte;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bits of value `i` of lane `lane` in row `r`.
+    fn bits(&self, m: &[u8], r: usize, lane: usize, i: usize) -> u8 {
+        let (k, half) = (self.k, self.k / 64);
+        let low = m[r * k / 2 + lane * half + i % half] >> (i / half * 4) & 15;
+        let high = match self.high() {
+            0 => 0,
+            1 => m[self.high_at() + r * k / 8 + lane * k / 256 + i / 8] >> (i % 8) & 1,
+            _ => m[self.high_at() + r * k / 4 + lane * k / 128 + i / 4] >> (i % 4 * 2) & 3,
+        };
+        low | high << 4
+    }
+
+    fn scale(&self, m: &[u8], r: usize, lane: usize) -> Scale {
+        let per = if self.k == WIDE { 4 } else { 16 };
+        let (block, c) = (r * self.k / 256 + lane / per, lane % per * 4 / per);
+        let half = |at: usize| f16_value(u16::from_le_bytes([m[at], m[at + 1]])) as f32;
+        let h = &m[self.head_at() + block * 16..][..16];
+        if self.ty == Dtype::Q6K {
+            // d * sc * (q - 32): a min of 32 scales
+            let sc = [0, 4].map(|half| f32::from(h[c / 2 * 8 + c % 2 * 2 + lane % 4 / 2 + half] as i8));
+            let d = half(self.d_at() + block * 2);
+            return Scale { sc, mn: sc.map(|s| s * 32.0), d, dm: d };
+        }
+        // the scales are in bytes 4 to 7 and the mins in 8 to 11; their upper two bits belong to the last four rows, whose low bits follow
+        let six = |row: usize, at: usize, sh: usize| f32::from(if row < 4 { h[at + row] & 63 } else { (h[8 + row] >> sh & 15) | (h[at + row - 4] >> 2 & 48) });
+        let (rows, at) = ([2 * c, 2 * c + 1], self.head_at() + block * 16);
+        Scale { sc: rows.map(|r| six(r, 4, 0)), mn: rows.map(|r| six(r, 8, 4)), d: half(at), dm: half(at + 2) }
+    }
+
+    /// Row `r` times x, in the order of the kernels.
+    pub fn row(&self, m: &[u8], r: usize, x: &Lanes) -> f32 {
+        let half = self.k / 64;
+        let mut v: [f32; 32] = std::array::from_fn(|l| {
+            let sum = |h: usize| (0..half).fold(0f32, |s, j| f32::from(self.bits(m, r, l, h * half + j)).mul_add(x.v[h * half + j][l], s));
+            let (s0, s1, w) = (sum(0), sum(1), self.scale(m, r, l));
+            let (p, z) = (w.sc[1].mul_add(s1, w.sc[0] * s0), w.mn[1].mul_add(x.sum[1][l], w.mn[0] * x.sum[0][l]));
+            (-w.dm).mul_add(z, w.d * p)
+        });
+        for o in [16, 8, 4, 2, 1] { for l in 0..o { v[l] += v[l + o]; } }
+        v[0]
+    }
+}
+
+/// x in the order in which the lanes take it: value i of every lane side by side, and the sum of each lane's halves.
+#[repr(C, align(64))]
+pub struct Lanes { v: [[f32; 32]; 64], sum: [[f32; 32]; 2] }
+
+impl Lanes {
+    pub fn new() -> Box<Self> { Box::new(Self { v: [[0.0; 32]; 64], sum: [[0.0; 32]; 2] }) }
+    pub fn set(&mut self, p: &Planes, x: &[f32]) {
+        let half = p.k / 64;
+        assert!(x.len() == p.k);
+        for l in 0..32 {
+            for i in 0..2 * half { self.v[i][l] = x[p.col(l, i)]; }
+            for h in 0..2 { self.sum[h][l] = (0..half).fold(0.0, |s, j| s + self.v[h * half + j][l]); }
+        }
+    }
+}
+
+/// `Planes::row` with AVX2: the same operations on 8 lanes at a time, so the same bits.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Dtype, Lanes, Planes};
+    use std::arch::x86_64::*;
+
+    pub fn here() -> bool { is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") }
+
+    /// The tree of warp_sum over 32 lanes.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn tree(v: [__m256; 4]) -> f32 {
+        let s = _mm256_add_ps(_mm256_add_ps(v[0], v[2]), _mm256_add_ps(v[1], v[3]));
+        let q = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps::<1>(s));
+        let q = _mm_add_ps(q, _mm_movehl_ps(q, q));
+        _mm_cvtss_f32(_mm_add_ss(q, _mm_movehdup_ps(q)))
+    }
+
+    /// 8 lanes: dm and d of each, and the bytes scale 0, scale 1, min 0, min 1.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn lanes(s: [__m256; 2], x: [__m256; 2], w: __m256i, d: __m256, dm: __m256) -> __m256 {
+        let byte = |v: __m256i| _mm256_cvtepi32_ps(_mm256_and_si256(v, _mm256_set1_epi32(255)));
+        let p = _mm256_fmadd_ps(byte(_mm256_srli_epi32::<8>(w)), s[1], _mm256_mul_ps(byte(w), s[0]));
+        let z = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(w)), x[1], _mm256_mul_ps(byte(_mm256_srli_epi32::<16>(w)), x[0]));
+        _mm256_fnmadd_ps(dm, z, _mm256_mul_ps(d, p))
+    }
+
+    /// The bytes that `lanes` wants for the four lanes of a wide block, from its header. Two headers at once.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn head(h: __m256i) -> __m256i {
+        let (a, m, u) = (_mm256_shuffle_epi32::<0x55>(h), _mm256_shuffle_epi32::<0xAA>(h), _mm256_shuffle_epi32::<0xFF>(h));
+        let (lo6, lo4, hi2) = (_mm256_set1_epi8(63), _mm256_set1_epi8(15), _mm256_set1_epi8(48));
+        let top = |v: __m256i| _mm256_and_si256(_mm256_srli_epi32::<2>(v), hi2);
+        let sc = _mm256_or_si256(_mm256_and_si256(u, lo4), top(a));
+        let mn = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32::<4>(u), lo4), top(m));
+        _mm256_unpacklo_epi64(_mm256_unpacklo_epi16(_mm256_and_si256(a, lo6), _mm256_and_si256(m, lo6)), _mm256_unpacklo_epi16(sc, mn))
+    }
+
+    /// 8 lanes of two 32-bit words each: the first words, the second words.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn pairs(p: *const u8) -> [__m256i; 2] {
+        // SAFETY: the caller has 64 bytes at `p`
+        let (a, b) = unsafe { (_mm256_castsi256_ps(_mm256_loadu_si256(p.cast())), _mm256_castsi256_ps(_mm256_loadu_si256(p.add(32).cast()))) };
+        [_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0x88>(a, b))), _mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(a, b)))]
+    }
+
+    /// 8 lanes of eight 32-bit words each: word i of every lane.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn words(p: *const u8) -> [__m256i; 8] {
+        // SAFETY: the caller has 256 bytes at `p`
+        let r: [__m256i; 8] = std::array::from_fn(|i| unsafe { _mm256_loadu_si256(p.add(i * 32).cast()) });
+        let mut t = r;
+        for i in 0..4 { t[i * 2] = _mm256_unpacklo_epi32(r[i * 2], r[i * 2 + 1]); t[i * 2 + 1] = _mm256_unpackhi_epi32(r[i * 2], r[i * 2 + 1]); }
+        let mut q = t;
+        for i in [0, 4] {
+            q[i] = _mm256_unpacklo_epi64(t[i], t[i + 2]);
+            q[i + 1] = _mm256_unpackhi_epi64(t[i], t[i + 2]);
+            q[i + 2] = _mm256_unpacklo_epi64(t[i + 1], t[i + 3]);
+            q[i + 3] = _mm256_unpackhi_epi64(t[i + 1], t[i + 3]);
+        }
+        let mut o = q;
+        for i in 0..4 { o[i] = _mm256_permute2x128_si256::<0x20>(q[i], q[i + 4]); o[i + 4] = _mm256_permute2x128_si256::<0x31>(q[i], q[i + 4]); }
+        o
+    }
+
+    /// The sums of 8 lanes over the four values that each has in word `q` for either half, added to `s`. `h`: the high bits of each half, H per value, the
+    /// next ones lowest; `v`: the x of the first half's first value, `half` values in front of the second half's.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn four<const H: u32>(mut q: __m256i, h: &mut [__m256i; 2], s: &mut [__m256; 2], v: *const f32, half: usize) {
+        for i in 0..4 {
+            for part in 0..2 {
+                let mut b = _mm256_and_si256(q, _mm256_set1_epi32(15));
+                q = _mm256_srli_epi32::<4>(q);
+                if H > 0 {
+                    b = _mm256_or_si256(b, _mm256_and_si256(_mm256_slli_epi32::<4>(h[part]), _mm256_set1_epi32(((1 << H) - 1) << 4)));
+                    h[part] = if H == 1 { _mm256_srli_epi32::<1>(h[part]) } else { _mm256_srli_epi32::<2>(h[part]) };
+                }
+                // SAFETY: Lanes::v holds the 2 * half values of 32 lanes
+                s[part] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(b), unsafe { _mm256_load_ps(v.add((part * half + i) * 32)) }, s[part]);
+            }
+        }
+    }
+
+    /// Row `r` of 2048 columns, Q4_K (H = 0) or Q5_K (H = 1).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn wide<const H: u32>(p: &Planes, m: *const u8, r: usize, x: &Lanes) -> f32 {
+        // SAFETY: `m` is a whole matrix of `p` and r < p.n (row)
+        unsafe {
+            let (low, high, heads) = (m.add(r * 1024), m.add(p.high_at() + r * 256), m.add(p.head_at() + r * 128));
+            let mut out = [_mm256_setzero_ps(); 4];
+            for (g, out) in out.iter_mut().enumerate() {
+                for line in 0..4 { _mm_prefetch::<_MM_HINT_T0>(low.add(g * 256 + 1536 + line * 64).cast()); }
+                let w = words(low.add(g * 256));
+                let mut h = if H > 0 { pairs(high.add(g * 64)) } else { [_mm256_setzero_si256(); 2] };
+                let mut s = [_mm256_setzero_ps(); 2];
+                for (i, &q) in w.iter().enumerate() { four::<H>(q, &mut h, &mut s, x.v[i * 4].as_ptr().add(g * 8), 32); }
+                let hd = _mm256_loadu_si256(heads.add(g * 32).cast());
+                // d and dmin of both blocks
+                let d = _mm256_castps128_ps256(_mm_cvtph_ps(_mm_unpacklo_epi32(_mm256_castsi256_si128(hd), _mm256_extracti128_si256::<1>(hd))));
+                let pick = |a: i32| _mm256_permutevar8x32_ps(d, _mm256_setr_epi32(a, a, a, a, a + 2, a + 2, a + 2, a + 2));
+                *out = lanes(s, [0, 1].map(|i| _mm256_load_ps(x.sum[i].as_ptr().add(g * 8))), head(hd), pick(0), pick(1));
+            }
+            tree(out)
+        }
+    }
+
+    /// Row `r` of 512 columns, Q4_K (H = 0), Q5_K (H = 1) or Q6_K (H = 2).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn narrow<const H: u32>(p: &Planes, m: *const u8, r: usize, x: &Lanes) -> f32 {
+        // SAFETY: as in `wide`
+        unsafe {
+            let (low, high) = (m.add(r * 256), m.add(p.high_at() + r * 64 * H as usize));
+            let mut out = [_mm256_setzero_ps(); 4];
+            for (g, out) in out.iter_mut().enumerate() {
+                _mm_prefetch::<_MM_HINT_T0>(low.add(g * 64 + 768).cast());
+                let w = pairs(low.add(g * 64));
+                let mut h = match H {
+                    0 => [_mm256_setzero_si256(); 2],
+                    1 => { let h = _mm256_cvtepu16_epi32(_mm_loadu_si128(high.add(g * 16).cast())); [h, _mm256_srli_epi32::<8>(h)] }
+                    _ => { let h = _mm256_loadu_si256(high.add(g * 32).cast()); [h, _mm256_srli_epi32::<16>(h)] }
+                };
+                let mut s = [_mm256_setzero_ps(); 2];
+                for (i, &q) in w.iter().enumerate() { four::<H>(q, &mut h, &mut s, x.v[i * 4].as_ptr().add(g * 8), 8); }
+                let (block, xs) = (r * 2 + g / 2, [0, 1].map(|i| _mm256_load_ps(x.sum[i].as_ptr().add(g * 8))));
+                let hd = m.add(p.head_at() + block * 16);
+                if H == 2 {
+                    let sc = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(hd.add(g % 2 * 8).cast())));
+                    let (a, b) = (_mm256_permutevar8x32_ps(sc, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3)), _mm256_permutevar8x32_ps(sc, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7)));
+                    let d = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(m.add(p.d_at() + block * 2).cast::<u16>().read_unaligned().into())));
+                    let k = _mm256_set1_ps(32.0);
+                    let (p, z) = (_mm256_fmadd_ps(b, s[1], _mm256_mul_ps(a, s[0])), _mm256_fmadd_ps(_mm256_mul_ps(b, k), xs[1], _mm256_mul_ps(_mm256_mul_ps(a, k), xs[0])));
+                    *out = _mm256_fnmadd_ps(d, z, _mm256_mul_ps(d, p));
+                    continue;
+                }
+                let hd = _mm_loadu_si128(hd.cast());
+                let (w, at, d) = (head(_mm256_castsi128_si256(hd)), (g % 2 * 2) as i32, _mm_cvtph_ps(hd));
+                let w = _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(at, at, at, at, at + 1, at + 1, at + 1, at + 1));
+                *out = lanes(s, xs, w, _mm256_broadcastss_ps(d), _mm256_broadcastss_ps(_mm_movehdup_ps(d)));
+            }
+            tree(out)
+        }
+    }
+
+    /// # Safety
+    /// The CPU has the features (`here`).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn row(p: &Planes, m: &[u8], r: usize, x: &Lanes) -> f32 {
+        assert!(m.len() == p.bytes() && r < p.n);
+        // SAFETY: just checked
+        unsafe {
+            match (p.k == super::WIDE, p.ty) {
+                (true, Dtype::Q5K) => wide::<1>(p, m.as_ptr(), r, x),
+                (true, _) => wide::<0>(p, m.as_ptr(), r, x),
+                (_, Dtype::Q6K) => narrow::<2>(p, m.as_ptr(), r, x),
+                (_, Dtype::Q5K) => narrow::<1>(p, m.as_ptr(), r, x),
+                _ => narrow::<0>(p, m.as_ptr(), r, x),
+            }
+        }
+    }
+
+    /// x as fp32.
+    ///
+    /// # Safety
+    /// The CPU has the features (`here`).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn widen(x: &[u16], to: &mut [f32]) {
+        assert!(x.len() == to.len() && x.len() % 8 == 0);
+        // SAFETY: just checked
+        for i in (0..x.len()).step_by(8) { unsafe { _mm256_storeu_ps(to.as_mut_ptr().add(i), _mm256_cvtph_ps(_mm_loadu_si128(x.as_ptr().add(i).cast()))); } }
+    }
+
+    /// fp16 bits of `x`, rounded to nearest even.
+    ///
+    /// # Safety
+    /// The CPU has the features (`here`).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn half(x: f32) -> u16 { _mm_extract_epi16::<0>(_mm_cvtps_ph::<0>(_mm_set_ss(x))) as u16 }
+}
+
+/// The arithmetic of this CPU, all with the same bits.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Math { Plain, #[cfg(target_arch = "x86_64")] Avx2 }
+
+impl Math {
+    pub fn best() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if avx2::here() { return Math::Avx2; }
+        Math::Plain
+    }
+    pub fn row(self, p: &Planes, m: &[u8], r: usize, x: &Lanes) -> f32 {
+        match self {
+            Math::Plain => p.row(m, r, x),
+            // SAFETY: `best` found the features
+            #[cfg(target_arch = "x86_64")]
+            Math::Avx2 => unsafe { avx2::row(p, m, r, x) },
+        }
+    }
+    fn half(self, x: f32) -> u16 {
+        match self {
+            Math::Plain => f16_bits(x),
+            // SAFETY: as above
+            #[cfg(target_arch = "x86_64")]
+            Math::Avx2 => unsafe { avx2::half(x) },
+        }
+    }
+    fn widen(self, x: &[u16], to: &mut [f32]) {
+        match self {
+            Math::Plain => for (a, b) in x.iter().zip(to) { *b = f16_value(*a) as f32; },
+            // SAFETY: as above
+            #[cfg(target_arch = "x86_64")]
+            Math::Avx2 => unsafe { avx2::widen(x, to) },
+        }
+    }
+}
+
+/// Where the matrices of one layer's experts are: bytes in the experts' memory.
+struct LayerAt { gate: Planes, up: Planes, down: Planes, at: usize, each: usize }
+
+/// Every expert of the model, in RAM that the cards can copy from.
+struct Experts { mem: HostMem, layers: Vec<LayerAt> }
+// SAFETY: nothing writes to the memory after `load`
+unsafe impl Sync for Experts {}
+
+impl Experts {
+    fn load(gpu: &Gpu, st: &Weights, c: &Cfg, layers: std::ops::Range<usize>, cpus: &[usize]) -> R<Self> {
+        let mut at = 0;
+        let mut found = Vec::new();
+        let mut files: Vec<[&[u8]; 3]> = Vec::new();
+        for l in layers {
+            let part = |name: &str, n: usize, k: usize| -> R<(Planes, &[u8])> {
+                let name = format!("model.language_model.layers.{l}.mlp.experts.{name}_proj.weight");
+                let t = st.tensors.get(&name).ok_or_else(|| format!("missing tensor {name}"))?;
+                if t.shape != [c.experts, n, k] { return Err(format!("{name}: expected [{},{n},{k}], got {:?}", c.experts, t.shape).into()); }
+                Ok((Planes::new(t.dtype, n, k)?, st.bytes(&name).unwrap()))
+            };
+            let [gate, up, down] = [part("gate", c.inter, WIDE)?, part("up", c.inter, WIDE)?, part("down", WIDE, c.inter)?];
+            let each = (gate.0.bytes() + up.0.bytes() + down.0.bytes()).next_multiple_of(128);
+            files.push([gate.1, up.1, down.1]);
+            found.push(LayerAt { gate: gate.0, up: up.0, down: down.0, at, each });
+            at += each * c.experts;
+        }
+        if let Some(free) = ram_free().filter(|&f| f < at) { return Err(format!("the experts of this model need {} MiB of RAM, and {} MiB are free", at >> 20, free >> 20).into()); }
+        // on the memory of the CPUs that read it
+        let mem = std::thread::scope(|s| s.spawn(|| { pin(&cpus[..1]); HostMem::raw(gpu, at).map_err(|e| e.to_string()) }).join()).map_err(|_| "the allocation of the experts' memory failed")??;
+        let e = Self { mem, layers: found };
+        let (next, all) = (AtomicUsize::new(0), e.layers.len() * c.experts);
+        std::thread::scope(|s| for &cpu in cpus {
+            let (e, next, files) = (&e, &next, &files);
+            s.spawn(move || {
+                pin(&[cpu]);
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= all { return; }
+                    let (l, x) = (&e.layers[i / c.experts], i % c.experts);
+                    // SAFETY: each expert's bytes are written by the one thread that drew its number, and nobody reads them before all are done
+                    let mut to = unsafe { std::slice::from_raw_parts_mut((e.mem.at() as *mut u8).add(l.at + x * l.each), l.each) };
+                    for (p, f) in [&l.gate, &l.up, &l.down].into_iter().zip(&files[i / c.experts]) {
+                        let (a, rest) = to.split_at_mut(p.bytes());
+                        p.pack(&f[x * p.bytes()..][..p.bytes()], a);
+                        to = rest;
+                    }
+                }
+            });
+        });
+        Ok(e)
+    }
+
+    /// gate, up and down of an expert.
+    fn mats(&self, layer: usize, id: usize) -> [&[u8]; 3] {
+        let l = &self.layers[layer];
+        let at = l.at + id * l.each;
+        assert!((id + 1) * l.each + l.at <= self.mem.len());
+        // SAFETY: in range, and written before `load` returned
+        let all = unsafe { std::slice::from_raw_parts((self.mem.at() as *const u8).add(at), l.each) };
+        let (gate, rest) = all.split_at(l.gate.bytes());
+        let (up, down) = rest.split_at(l.up.bytes());
+        [gate, up, &down[..l.down.bytes()]]
+    }
+}
+
+/// Bytes of RAM that can be taken; None: this system does not tell.
+fn ram_free() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: usize = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches(" kB").parse().ok()?;
+    Some(kib * 1024)
+}
+
+#[cfg(target_os = "linux")]
+mod sched {
+    unsafe extern "C" {
+        pub fn sched_setaffinity(pid: i32, bytes: usize, mask: *const u64) -> i32;
+        pub fn sched_getaffinity(pid: i32, bytes: usize, mask: *mut u64) -> i32;
+    }
+}
+
+/// Keep this thread on `cpus`. Where that fails the system places it: slower, not wrong.
+fn pin(cpus: &[usize]) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut mask = [0u64; 16];
+        for &c in cpus { mask[c / 64] |= 1 << (c % 64); }
+        // SAFETY: the mask has the size it is said to have
+        unsafe { sched::sched_setaffinity(0, 128, mask.as_ptr()); }
+    }
+    let _ = cpus;
+}
+
+/// A logical CPU for each thread of the team: one per core, of the socket where this process may use the most. The second thread of a core adds nothing to
+/// arithmetic that waits for memory, and memory of another socket is slower.
+fn team_cpus() -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut mask = [0u64; 16];
+        // SAFETY: the mask has the size it is said to have
+        let ok = unsafe { sched::sched_getaffinity(0, 128, mask.as_mut_ptr()) } > 0;
+        let id = |cpu: usize, what: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{what}")).ok()?.trim().parse::<usize>().ok();
+        let mut sockets: std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, usize>> = Default::default();
+        for cpu in (0..1024).filter(|c| ok && mask[c / 64] >> (c % 64) & 1 == 1) {
+            if let (Some(s), Some(core)) = (id(cpu, "physical_package_id"), id(cpu, "core_id")) { sockets.entry(s).or_default().entry(core).or_insert(cpu); }
+        }
+        if let Some(cores) = sockets.into_values().rev().max_by_key(|c| c.len()) { return cores.into_values().collect(); }
+    }
+    // shortcut: elsewhere half of the logical CPUs, placed by the system; ask it for the cores when someone runs experts there
+    (0..std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))).collect()
+}
+
+/// Page-locked memory that the card and the team share, in 32-bit words (`moe_post` and `moe_merge` in ferrix.cu): number of the last post, its layer, its
+/// experts; from DONE on the last post answered, on a cache line of its own; from ROWS on the hidden row in fp16, then one fp32 row per expert.
+const DONE: usize = 32;
+const ROWS: usize = 64;
+
+/// A thread of the team that finds nothing to do for this long sleeps: between the tokens of an answer it must not, a core takes 50 ms and more to reach
+/// its clock again.
+const IDLE: Duration = Duration::from_millis(100);
+/// Rows of gate and up, and of down, that a thread takes at a time.
+const GATE_ROWS: usize = 8;
+const DOWN_ROWS: usize = 32;
+
+/// On cache lines of its own (two: the CPU fetches them in pairs).
+#[repr(align(128))]
+#[derive(Default)]
+struct Line<T>(T);
+
+#[derive(Clone, Copy)]
+struct Task { id: usize, out: *mut f32 }
+
+struct Job { layer: usize, tasks: Vec<Task>, x: *const u16 }
+
+/// What the threads of the team share. The leader writes `job` while the others wait for `epoch`; `mid` is written in the parts that the counters hand out.
+struct Shared {
+    experts: Experts,
+    math: Math,
+    /// silu of every fp16 value, from the card
+    silu: Vec<f32>,
+    job: UnsafeCell<Job>,
+    mid: UnsafeCell<Vec<f32>>,
+    epoch: Line<AtomicU32>,
+    gate_next: Line<AtomicUsize>,
+    down_next: Line<AtomicUsize>,
+    down_done: Line<AtomicUsize>,
+    /// chunks of `mid` that are there, per task
+    ready: [Line<AtomicUsize>; USED_MAX],
+    idle: Line<AtomicUsize>,
+    asleep: Line<AtomicUsize>,
+    awake: AtomicBool,
+    stop: AtomicBool,
+}
+// SAFETY: see above; the pointers of a job stay valid until the leader has counted all its chunks
+unsafe impl Sync for Shared {}
+unsafe impl Send for Shared {}
+
+/// What a thread of the team works with.
+struct Desk { x: Box<Lanes>, mid: Box<Lanes>, wide: Vec<f32> }
+impl Desk { fn new() -> Self { Self { x: Lanes::new(), mid: Lanes::new(), wide: vec![0.0; WIDE] } } }
+
+/// A thread of the team that dies would leave the card waiting for ever, and with it every program on it.
+struct Alive;
+impl Drop for Alive {
+    fn drop(&mut self) {
+        if std::thread::panicking() { eprintln!("ferrix: a CPU thread for the experts failed"); std::process::abort(); }
+    }
+}
+
+impl Shared {
+    /// This thread's share of the job.
+    fn share(&self, d: &mut Desk) {
+        // SAFETY: the leader does not touch the job while its chunks are not all counted
+        let job = unsafe { &*self.job.get() };
+        let l = &self.experts.layers[job.layer];
+        let inter = l.gate.n;
+        // SAFETY: the mail holds a row of WIDE values
+        self.math.widen(unsafe { std::slice::from_raw_parts(job.x, WIDE) }, &mut d.wide);
+        d.x.set(&l.gate, &d.wide);
+        let (gates, downs) = (inter / GATE_ROWS, l.down.n / DOWN_ROWS);
+        let mid = |t: usize| unsafe { (*self.mid.get()).as_mut_ptr().add(t * inter) };
+        loop {
+            let i = self.gate_next.0.fetch_add(1, Relaxed);
+            if i >= gates * job.tasks.len() { break; }
+            let (t, from) = (i / gates, i % gates * GATE_ROWS);
+            let [gate, up, _] = self.experts.mats(job.layer, job.tasks[t].id);
+            for r in from..from + GATE_ROWS {
+                let (g, u) = (self.math.row(&l.gate, gate, r, &d.x), self.math.row(&l.up, up, r, &d.x));
+                // rounded to fp16 where the kernels do
+                let m = self.silu[self.math.half(g) as usize] * f16_value(self.math.half(u)) as f32;
+                // SAFETY: this chunk is this thread's
+                unsafe { *mid(t).add(r) = f16_value(self.math.half(m)) as f32; }
+            }
+            self.ready[t].0.fetch_add(1, Release);
+        }
+        let mut have = None;
+        loop {
+            let i = self.down_next.0.fetch_add(1, Relaxed);
+            if i >= downs * job.tasks.len() { break; }
+            let (t, from) = (i / downs, i % downs * DOWN_ROWS);
+            if have != Some(t) {
+                while self.ready[t].0.load(Acquire) < gates { std::hint::spin_loop(); }
+                // SAFETY: all of it is there
+                d.mid.set(&l.down, unsafe { std::slice::from_raw_parts(mid(t), inter) });
+                have = Some(t);
+            }
+            let [_, _, down] = self.experts.mats(job.layer, job.tasks[t].id);
+            for r in from..from + DOWN_ROWS {
+                // SAFETY: this chunk is this thread's
+                unsafe { *job.tasks[t].out.add(r) = self.math.row(&l.down, down, r, &d.mid); }
+            }
+            self.down_done.0.fetch_add(1, Release);
+        }
+    }
+
+    fn work(&self) {
+        let _alive = Alive;
+        let mut desk = Desk::new();
+        let mut seen = 0;
+        loop {
+            let (mut spins, since) = (0u32, Instant::now());
+            while self.epoch.0.load(Acquire) == seen {
+                if self.stop.load(Relaxed) { return; }
+                std::hint::spin_loop();
+                spins += 1;
+                if spins % 4096 == 0 && since.elapsed() > IDLE {
+                    self.asleep.0.fetch_add(1, SeqCst);
+                    while self.epoch.0.load(SeqCst) == seen && !self.stop.load(SeqCst) { std::thread::park(); }
+                    self.asleep.0.fetch_sub(1, SeqCst);
+                }
+            }
+            seen = seen.wrapping_add(1);
+            self.share(&mut desk);
+            self.idle.0.fetch_add(1, Release);
+        }
+    }
+
+    /// Answer the posts at `mail` until `stop`. `team`: the other threads.
+    fn lead(&self, mail: *mut u32, c: &Cfg, team: &[std::thread::Thread]) {
+        let _alive = Alive;
+        let mut desk = Desk::new();
+        // SAFETY: the mail outlives the team, and the card writes the number of a post after everything else of it
+        let word = |i: usize| unsafe { AtomicU32::from_ptr(mail.add(i)) };
+        // SAFETY: as above
+        let (x, rows) = unsafe { (mail.add(ROWS) as *const u16, mail.add(ROWS + WIDE / 2) as *mut f32) };
+        let (mut seen, mut spins, mut last) = (0, 0u32, Instant::now());
+        loop {
+            let post = word(0).load(Acquire);
+            if post == seen {
+                if self.stop.load(Relaxed) { return; }
+                std::hint::spin_loop();
+                spins += 1;
+                if spins % 4096 == 0 {
+                    if self.awake.swap(false, Relaxed) { last = Instant::now(); }
+                    // a post may come late, so this sleep always ends
+                    else if last.elapsed() > IDLE { std::thread::park_timeout(Duration::from_millis(1)); }
+                }
+                continue;
+            }
+            seen = post;
+            // SAFETY: the others are idle (below)
+            let job = unsafe { &mut *self.job.get() };
+            (job.layer, job.x) = (word(1).load(Relaxed) as usize, x);
+            job.tasks.clear();
+            for k in 0..c.used {
+                let (id, out) = (word(2 + k).load(Relaxed) as usize, unsafe { rows.add(k * WIDE) });
+                if id < c.experts { job.tasks.push(Task { id, out }); }
+                // the router gave a NaN: so does the token
+                else { unsafe { std::slice::from_raw_parts_mut(out, WIDE) }.fill(f32::NAN); }
+            }
+            let chunks = job.tasks.len() * (WIDE / DOWN_ROWS);
+            for r in &self.ready { r.0.store(0, Relaxed); }
+            for n in [&self.gate_next, &self.down_next, &self.down_done, &self.idle] { n.0.store(0, Relaxed); }
+            self.epoch.0.fetch_add(1, SeqCst);
+            if self.asleep.0.load(SeqCst) > 0 { for t in team { t.unpark(); } }
+            self.share(&mut desk);
+            while self.down_done.0.load(Acquire) < chunks { std::hint::spin_loop(); }
+            word(DONE).store(post, Release);
+            while self.idle.0.load(Acquire) < team.len() { std::hint::spin_loop(); }
+            last = Instant::now();
+        }
+    }
+}
+
+/// The router of layer `layer` (counted on this card): fp32 rows [experts, hidden], then the row of the shared expert's gate.
+pub struct Route { pub layer: i32, pub w: CudaSlice<f32> }
+
+/// The experts of the layers of one card.
+pub struct Moe {
+    gpu: Gpu,
+    pub cfg: Cfg,
+    hidden: i32,
+    route: CudaFunction,
+    post: CudaFunction,
+    merge: CudaFunction,
+    /// router logits, the shared expert's gate behind them
+    z: CudaSlice<f32>,
+    /// experts, weights, and the shared expert's weight (MoePick in ferrix.cu)
+    pick: CudaSlice<u32>,
+    /// number of the last post
+    seq: CudaSlice<u32>,
+    shared: Arc<Shared>,
+    leader: Option<std::thread::JoinHandle<()>>,
+    /// behind the threads that use it
+    mail: HostMem,
+}
+
+impl Moe {
+    /// Read the experts of `layers` into RAM and start the team.
+    pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>) -> R<Self> {
+        if hidden != WIDE || cfg.inter != NARROW || cfg.used == 0 || cfg.used > USED_MAX || cfg.experts > 256 { return Err(format!("unsupported experts for the current kernels: {cfg:?}").into()); }
+        let (t0, s, cpus, math) = (Instant::now(), &gpu.stream, team_cpus(), Math::best());
+        let mut table = s.alloc_zeros::<f32>(1 << 16)?;
+        let f = gpu.func("moe_silu")?;
+        launch!(gpu, f, (256, 1), 256, 0; &mut table)?;
+        let silu = gpu.read_verified("silu table", &table)?;
+        let experts = Experts::load(gpu, st, &cfg, layers, &cpus)?;
+        eprintln!("ferrix: {} experts of {} layers in {} MiB of RAM, run by {} CPU threads ({math:?}), read in {:.1} s", cfg.experts, experts.layers.len(), experts.mem.len() >> 20, cpus.len(), t0.elapsed().as_secs_f64());
+        let shared = Arc::new(Shared {
+            experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(USED_MAX), x: std::ptr::null() }), mid: UnsafeCell::new(vec![0.0; USED_MAX * cfg.inter]),
+            epoch: Line::default(), gate_next: Line::default(), down_next: Line::default(), down_done: Line::default(), ready: Default::default(), idle: Line::default(), asleep: Line::default(),
+            awake: AtomicBool::new(false), stop: AtomicBool::new(false),
+        });
+        let mail = HostMem::new(gpu, ROWS * 4 + WIDE * 2 + USED_MAX * WIDE * 4)?;
+        let (sh, at) = (shared.clone(), mail.at());
+        let leader = std::thread::Builder::new().name("experts".into()).spawn(move || {
+            let team: Vec<_> = cpus[1..].iter().map(|&cpu| { let sh = sh.clone(); std::thread::spawn(move || { pin(&[cpu]); sh.work(); }) }).collect();
+            pin(&cpus[..1]);
+            sh.lead(at as *mut u32, &cfg, &team.iter().map(|t| t.thread().clone()).collect::<Vec<_>>());
+            for t in team { t.thread().unpark(); let _ = t.join(); }
+        })?;
+        Ok(Self { gpu: gpu.clone(), cfg, hidden: hidden as i32, route: gpu.func("gemv_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
+            z: s.alloc_zeros(cfg.experts + 1)?, pick: s.alloc_zeros(2 * USED_MAX + 1)?, seq: s.alloc_zeros(1)?, shared, leader: Some(leader), mail })
+    }
+
+    /// A token is about to be launched: the team should be spinning when its first post comes.
+    pub fn wake(&self) {
+        self.shared.awake.store(true, Relaxed);
+        if let Some(l) = &self.leader { l.thread().unpark(); }
+    }
+
+    /// Choose the experts of a layer for the normed row `xn` and post it to the team.
+    pub fn post(&self, prof: &Prof, r: &Route, xn: &CudaSlice<u16>) -> R {
+        let (rows, hd, li, mail) = (self.cfg.experts as i32 + 1, self.hidden, r.layer, self.mail.at());
+        let (experts, used) = (self.cfg.experts as i32, self.cfg.used as i32);
+        prof.timed(&self.gpu, "moe.route", (rows * hd * 4) as u64, (rows * hd * 2) as u64, || launch!(self.gpu, self.route, ((rows + 3) / 4, 1), 128, 0; xn, &r.w, &self.z, &rows, &hd))?;
+        prof.timed(&self.gpu, "moe.post", (hd * 2) as u64, 0, || launch!(self.gpu, self.post, (1, 1), 256, 0; xn, &self.z, &hd, &experts, &used, &li, &self.seq, &self.pick, &mail))
+    }
+
+    /// `y`, the output of the shared expert, becomes the output of the layer: waits for the team.
+    pub fn merge(&self, prof: &Prof, y: &mut CudaSlice<u16>) -> R {
+        let (hd, used, mail) = (self.hidden, self.cfg.used as i32, self.mail.at());
+        prof.timed(&self.gpu, "moe.merge", (hd * used * 4) as u64, 0, || launch!(self.gpu, self.merge, (4, 1), 128, 0; y, &hd, &used, &self.seq, &self.pick, &mail))
+    }
+}
+
+impl Drop for Moe {
+    fn drop(&mut self) {
+        // launches that still wait for the team
+        let _ = self.gpu.stream.synchronize();
+        self.shared.stop.store(true, SeqCst);
+        if let Some(l) = self.leader.take() { l.thread().unpark(); let _ = l.join(); }
+    }
+}
