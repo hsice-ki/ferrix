@@ -125,7 +125,8 @@ impl Planes {
     pub fn row(&self, m: &[u8], r: usize, x: &Lanes) -> f32 {
         let half = self.k / 64;
         let mut v: [f32; 32] = std::array::from_fn(|l| {
-            let sum = |h: usize| (0..half).fold(0f32, |s, j| f32::from(self.bits(m, r, l, h * half + j)).mul_add(x.v[h * half + j][l], s));
+            // the weight as `Lanes` wants it: at the place that it has in its 32-bit word
+            let sum = |h: usize| (0..half).fold(0f32, |s, j| ((u32::from(self.bits(m, r, l, h * half + j)) << (j % 4 * 8)) as f32).mul_add(x.v[h * half + j][l], s));
             let (s0, s1, w) = (sum(0), sum(1), self.scale(m, r, l));
             let (p, z) = (w.sc[1].mul_add(s1, w.sc[0] * s0), w.mn[1].mul_add(x.sum[1][l], w.mn[0] * x.sum[0][l]));
             (-w.dm).mul_add(z, w.d * p)
@@ -135,7 +136,8 @@ impl Planes {
     }
 }
 
-/// x in the order in which the lanes take it: value i of every lane side by side, and the sum of each lane's halves.
+/// x in the order in which the lanes take it: value i of every lane side by side, and the sum of each lane's halves. The weights of value i lie in byte i % 4
+/// of a 32-bit word, and stay there when they become floats: v has x / 256^(i % 4). Both are exact, so each product is the one of weight and x.
 #[repr(C, align(64))]
 pub struct Lanes { v: [[f32; 32]; 64], sum: [[f32; 32]; 2] }
 
@@ -145,8 +147,14 @@ impl Lanes {
         let half = p.k / 64;
         assert!(x.len() == p.k);
         for l in 0..32 {
-            for i in 0..2 * half { self.v[i][l] = x[p.col(l, i)]; }
-            for h in 0..2 { self.sum[h][l] = (0..half).fold(0.0, |s, j| s + self.v[h * half + j][l]); }
+            for h in 0..2 {
+                self.sum[h][l] = 0.0;
+                for i in h * half..(h + 1) * half {
+                    let v = x[p.col(l, i)];
+                    self.sum[h][l] += v;
+                    self.v[i][l] = v * [1.0, 1.0 / 256.0, 1.0 / 65_536.0, 1.0 / 16_777_216.0][i % 4];
+                }
+            }
         }
     }
 }
@@ -215,65 +223,90 @@ mod avx2 {
         o
     }
 
-    /// The sums of 8 lanes over the four values that each has in word `q` for either half, added to `s`. `h`: the high bits of each half, H per value, the
-    /// next ones lowest; `v`: the x of the first half's first value, `half` values in front of the second half's.
+    /// For four values of each lane, a byte each: bit `bit` where the high bits in `h` have one. `byte` of the 32 bits of a lane in `h` holds them, value i at the
+    /// bit that is set in byte i of `at`.
     #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn four<const H: u32>(mut q: __m256i, h: &mut [__m256i; 2], s: &mut [__m256; 2], v: *const f32, half: usize) {
-        for i in 0..4 {
-            for part in 0..2 {
-                let mut b = _mm256_and_si256(q, _mm256_set1_epi32(15));
-                q = _mm256_srli_epi32::<4>(q);
-                if H > 0 {
-                    b = _mm256_or_si256(b, _mm256_and_si256(_mm256_slli_epi32::<4>(h[part]), _mm256_set1_epi32(((1 << H) - 1) << 4)));
-                    h[part] = if H == 1 { _mm256_srli_epi32::<1>(h[part]) } else { _mm256_srli_epi32::<2>(h[part]) };
-                }
-                // SAFETY: Lanes::v holds the 2 * half values of 32 lanes
-                s[part] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(b), unsafe { _mm256_load_ps(v.add((part * half + i) * 32)) }, s[part]);
+    fn high(h: __m256i, byte: usize, at: i32, bit: i8) -> __m256i {
+        let one = _mm256_set1_epi32(byte as i32 * 0x0101_0101);
+        let all = _mm256_shuffle_epi8(h, _mm256_add_epi8(one, _mm256_set_epi32(0x0c0c_0c0c, 0x0808_0808, 0x0404_0404, 0, 0x0c0c_0c0c, 0x0808_0808, 0x0404_0404, 0)));
+        let at = _mm256_set1_epi32(at);
+        _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(all, at), at), _mm256_set1_epi8(bit))
+    }
+
+    /// The two sums of all 32 lanes. `w`: for each word of a half, for each half, the weights of 4 x 8 lanes, a byte each. All eight chains of additions run
+    /// side by side: one alone would wait for itself most of the time.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn sums<const WORDS: usize>(w: &[[[__m256i; 4]; 2]; WORDS], x: &Lanes) -> [[__m256; 4]; 2] {
+        let z = _mm256_setzero_ps();
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (z, z, z, z, z, z, z, z);
+        for (i, w) in w.iter().enumerate() {
+            for k in 0..4 {
+                let mask = _mm256_set1_epi32(255 << (8 * k));
+                let (u, v) = (&x.v[i * 4 + k], &x.v[(WORDS + i) * 4 + k]);
+                // SAFETY: a value has 32 lanes, and Lanes is aligned
+                macro_rules! add { ($s:ident, $q:expr, $x:ident, $at:expr) => { $s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256($q, mask)), unsafe { _mm256_load_ps($x.as_ptr().add($at)) }, $s) } }
+                add!(a, w[0][0], u, 0); add!(b, w[0][1], u, 8); add!(c, w[0][2], u, 16); add!(d, w[0][3], u, 24);
+                add!(e, w[1][0], v, 0); add!(f, w[1][1], v, 8); add!(g, w[1][2], v, 16); add!(h, w[1][3], v, 24);
             }
         }
+        [[a, b, c, d], [e, f, g, h]]
     }
 
     /// Row `r` of 2048 columns, Q4_K (H = 0) or Q5_K (H = 1).
     #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn wide<const H: u32>(p: &Planes, m: *const u8, r: usize, x: &Lanes) -> f32 {
+    unsafe fn wide<const H: usize>(p: &Planes, m: *const u8, r: usize, x: &Lanes) -> f32 {
         // SAFETY: `m` is a whole matrix of `p` and r < p.n (row)
         unsafe {
-            let (low, high, heads) = (m.add(r * 1024), m.add(p.high_at() + r * 256), m.add(p.head_at() + r * 128));
-            let mut out = [_mm256_setzero_ps(); 4];
-            for (g, out) in out.iter_mut().enumerate() {
+            let (low, bits, heads) = (m.add(r * 1024), m.add(p.high_at() + r * 256), m.add(p.head_at() + r * 128));
+            let nib = _mm256_set1_epi8(15);
+            let mut w = [[[_mm256_setzero_si256(); 4]; 2]; 8];
+            for g in 0..4 {
                 for line in 0..4 { _mm_prefetch::<_MM_HINT_T0>(low.add(g * 256 + 1536 + line * 64).cast()); }
-                let w = words(low.add(g * 256));
-                let mut h = if H > 0 { pairs(high.add(g * 64)) } else { [_mm256_setzero_si256(); 2] };
-                let mut s = [_mm256_setzero_ps(); 2];
-                for (i, &q) in w.iter().enumerate() { four::<H>(q, &mut h, &mut s, x.v[i * 4].as_ptr().add(g * 8), 32); }
+                let q = words(low.add(g * 256));
+                for i in 0..8 { (w[i][0][g], w[i][1][g]) = (_mm256_and_si256(q[i], nib), _mm256_and_si256(_mm256_srli_epi32::<4>(q[i]), nib)); }
+                if H > 0 {
+                    let h = pairs(bits.add(g * 64));
+                    for i in 0..8 { for part in 0..2 { w[i][part][g] = _mm256_or_si256(w[i][part][g], high(h[part], i / 2, [0x0804_0201, 0x8040_2010u32 as i32][i % 2], 16)); } }
+                }
+            }
+            let s = sums::<8>(&w, x);
+            tree(std::array::from_fn(|g| {
                 let hd = _mm256_loadu_si256(heads.add(g * 32).cast());
                 // d and dmin of both blocks
                 let d = _mm256_castps128_ps256(_mm_cvtph_ps(_mm_unpacklo_epi32(_mm256_castsi256_si128(hd), _mm256_extracti128_si256::<1>(hd))));
                 let pick = |a: i32| _mm256_permutevar8x32_ps(d, _mm256_setr_epi32(a, a, a, a, a + 2, a + 2, a + 2, a + 2));
-                *out = lanes(s, [0, 1].map(|i| _mm256_load_ps(x.sum[i].as_ptr().add(g * 8))), head(hd), pick(0), pick(1));
-            }
-            tree(out)
+                lanes([s[0][g], s[1][g]], [0, 1].map(|i| _mm256_load_ps(x.sum[i].as_ptr().add(g * 8))), head(hd), pick(0), pick(1))
+            }))
         }
     }
 
     /// Row `r` of 512 columns, Q4_K (H = 0), Q5_K (H = 1) or Q6_K (H = 2).
     #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn narrow<const H: u32>(p: &Planes, m: *const u8, r: usize, x: &Lanes) -> f32 {
+    unsafe fn narrow<const H: usize>(p: &Planes, m: *const u8, r: usize, x: &Lanes) -> f32 {
         // SAFETY: as in `wide`
         unsafe {
-            let (low, high) = (m.add(r * 256), m.add(p.high_at() + r * 64 * H as usize));
-            let mut out = [_mm256_setzero_ps(); 4];
-            for (g, out) in out.iter_mut().enumerate() {
+            let (low, bits) = (m.add(r * 256), m.add(p.high_at() + r * 64 * H));
+            let nib = _mm256_set1_epi8(15);
+            let mut w = [[[_mm256_setzero_si256(); 4]; 2]; 2];
+            for g in 0..4 {
                 _mm_prefetch::<_MM_HINT_T0>(low.add(g * 64 + 768).cast());
-                let w = pairs(low.add(g * 64));
-                let mut h = match H {
-                    0 => [_mm256_setzero_si256(); 2],
-                    1 => { let h = _mm256_cvtepu16_epi32(_mm_loadu_si128(high.add(g * 16).cast())); [h, _mm256_srli_epi32::<8>(h)] }
-                    _ => { let h = _mm256_loadu_si256(high.add(g * 32).cast()); [h, _mm256_srli_epi32::<16>(h)] }
-                };
-                let mut s = [_mm256_setzero_ps(); 2];
-                for (i, &q) in w.iter().enumerate() { four::<H>(q, &mut h, &mut s, x.v[i * 4].as_ptr().add(g * 8), 8); }
-                let (block, xs) = (r * 2 + g / 2, [0, 1].map(|i| _mm256_load_ps(x.sum[i].as_ptr().add(g * 8))));
+                let q = pairs(low.add(g * 64));
+                // the high bits of a lane: a byte per half for Q5_K, two for Q6_K
+                let h = if H == 2 { _mm256_loadu_si256(bits.add(g * 32).cast()) } else if H == 1 { _mm256_cvtepu16_epi32(_mm_loadu_si128(bits.add(g * 16).cast())) } else { nib };
+                for i in 0..2 {
+                    for part in 0..2 {
+                        let b = _mm256_and_si256(if part == 0 { q[i] } else { _mm256_srli_epi32::<4>(q[i]) }, nib);
+                        w[i][part][g] = match H {
+                            0 => b,
+                            1 => _mm256_or_si256(b, high(h, part, [0x0804_0201, 0x8040_2010u32 as i32][i], 16)),
+                            _ => _mm256_or_si256(b, _mm256_or_si256(high(h, part * 2 + i, 0x4010_0401, 16), high(h, part * 2 + i, 0x8020_0802u32 as i32, 32))),
+                        };
+                    }
+                }
+            }
+            let s = sums::<2>(&w, x);
+            tree(std::array::from_fn(|g| {
+                let (block, s, xs) = (r * 2 + g / 2, [s[0][g], s[1][g]], [0, 1].map(|i| _mm256_load_ps(x.sum[i].as_ptr().add(g * 8))));
                 let hd = m.add(p.head_at() + block * 16);
                 if H == 2 {
                     let sc = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(hd.add(g % 2 * 8).cast())));
@@ -281,15 +314,13 @@ mod avx2 {
                     let d = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(m.add(p.d_at() + block * 2).cast::<u16>().read_unaligned().into())));
                     let k = _mm256_set1_ps(32.0);
                     let (p, z) = (_mm256_fmadd_ps(b, s[1], _mm256_mul_ps(a, s[0])), _mm256_fmadd_ps(_mm256_mul_ps(b, k), xs[1], _mm256_mul_ps(_mm256_mul_ps(a, k), xs[0])));
-                    *out = _mm256_fnmadd_ps(d, z, _mm256_mul_ps(d, p));
-                    continue;
+                    return _mm256_fnmadd_ps(d, z, _mm256_mul_ps(d, p));
                 }
                 let hd = _mm_loadu_si128(hd.cast());
                 let (w, at, d) = (head(_mm256_castsi128_si256(hd)), (g % 2 * 2) as i32, _mm_cvtph_ps(hd));
                 let w = _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(at, at, at, at, at + 1, at + 1, at + 1, at + 1));
-                *out = lanes(s, xs, w, _mm256_broadcastss_ps(d), _mm256_broadcastss_ps(_mm_movehdup_ps(d)));
-            }
-            tree(out)
+                lanes(s, xs, w, _mm256_broadcastss_ps(d), _mm256_broadcastss_ps(_mm_movehdup_ps(d)))
+            }))
         }
     }
 
