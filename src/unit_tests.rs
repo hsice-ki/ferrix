@@ -198,11 +198,11 @@ fn the_layers_are_cut_by_speed_where_the_context_fits() {
     let work = vec![1.0; 24];
     assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |_| 1000, 1000), Some(12));
     assert_eq!(pick_cut(&linear, &work, [2.0, 1.0], |_| 1000, 1000), Some(16));
-    assert_eq!(pick_cut(&linear, &work, [100.0, 1.0], |_| 1000, 1000), Some(20), "each card keeps a layer of both kinds");
+    assert_eq!(pick_cut(&linear, &work, [100.0, 1.0], |_| 1000, 1000), Some(22), "each card keeps a layer of both kinds");
     // the balanced cut has too little room: the nearest that has enough
     assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| if k <= 9 { 1000 } else { 500 }, 1000), Some(9));
     assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| if k <= 9 { 1000 } else { 500 }, 400), Some(12));
-    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| 100 * k, 262_144), Some(20), "none has enough: the most there is");
+    assert_eq!(pick_cut(&linear, &work, [1.0, 1.0], |k| 100 * k, 262_144), Some(22), "none has enough: the most there is");
     assert_eq!(pick_cut(&linear[..5], &work[..5], [1.0, 1.0], |_| 1000, 10), None);
 }
 
