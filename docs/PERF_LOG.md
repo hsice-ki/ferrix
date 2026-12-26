@@ -1001,10 +1001,14 @@ One process uses the RTX 3060 and the RTX 3050 together. The cards have no peer 
 | 4 requests at once | 751 / 744 tok/s | 254 / 313 tok/s |
 | 8 requests at once | 1,327 / 1,254 tok/s | 461 / 544 tok/s |
 
-**Slower on two cards.** A prompt of 64 tokens starts 2 ms (0.8B) to 7 ms (4B) later, because the states must cross before the answer goes on, and a prompt of 512 tokens of the 0.8B 1.4 ms later. Eight requests at once on the Q4_K_M file write 5.5% fewer tokens per second in total: a step of eight reads the same weights once but trades eight times as much. After a prompt of 30,000 tokens of the 4B the second token comes about 0.2 s late, for its KV entries.
+**Slower on two cards.** A prompt of 64 tokens starts 2 ms (0.8B) to 7 ms (4B) later, because the states must cross before the answer goes on, and a prompt of 512 tokens of the 0.8B 1.4 ms later. Eight requests at once on the Q4_K_M file write 5.5% fewer tokens per second in total: a step of eight reads the same weights once but trades eight times as much. After a prompt of 30,053 tokens of the 4B the first 23 tokens take 28 ms each on average instead of about 20, because its KV entries cross before the second one.
 
-**Same output.** `pair-test` compares every fp32 logit word of 348 decoded steps with the first card alone, one by one and in slots, with prompts of 1 to 2,049 tokens: 0 differ for every model above, with the RTX 3060 or the RTX 3050 first. A bit flipped on the way is found and put right. When one card stays away the request ends with an error, and the next one runs.
+**Same output.** `pair-test` compares every fp32 logit word of 348 decoded steps with the first card alone, one by one and in slots, with prompts of 1 to 2,049 tokens: 0 differ for every model above, and for the 0.8B also with the RTX 3050 as the first card. A bit flipped on the way is found and put right. When one card stays away the request ends with an error, and the next one runs.
 
-**Context.** The 4B gets 97,246 tokens by default (95,838 on the RTX 3060 alone), and with `--ctx` its full 262,144. A fact at the start of a prompt of 240,053 tokens is found; that prompt takes 122 s.
+**Context.** The 4B gets 97,246 tokens by default (95,838 on the RTX 3060 alone), and with `--ctx` its full 262,144. A fact planted in a prompt of 240,053 tokens is found; that prompt takes 122 s. With that context the model is cut by layers only, and answers come more slowly: 16.5 tok/s at that depth.
+
+**Serving, 0.8B.** Eight requests at once reach 76% of eight times one (79% on the RTX 3060 alone, whose single request is slower). All 76 replies of `storm` are those the same requests get alone. A prompt of 30,000 tokens beside three answers takes 8.24 s, against 7.55 s on the RTX 3060 alone, while the answers get 123 instead of 118 tokens per second each: in the 50 ms turns that such a prompt gets, the second card waits for the first one's call each time.
+
+**One card.** The logit errors of the 0.8B (six lengths), 2B, 4B and 2B Q4_K_M are those of `main` to the last digit, on both cards (the 4B on the RTX 3060, the only one that holds it). Back to back with `main` on the RTX 3060 (`bench` at 128, 512, 1,024 and 4,096 tokens, two runs each), prefill and decode are within 0.5% either way.
 
 **Verdict.** Keep.

@@ -121,7 +121,7 @@ With two cards Ferrix runs a model on both when that is faster or when one has n
 
 - **Prompts are read by layers.** The first layers are on one card and the others on the second. The two work on different parts of a long prompt at the same time.
 - **Answers are written by rows.** Each card holds a share of the rows of every matrix, by the speed of its memory, and the cards trade their results four times per layer.
-- **The layout is picked at load** from the free memory and speed of the cards and the measured time of an exchange between them. When one card and two look about equally fast, Ferrix times both once and keeps the result with the tuning tables. A longer `--ctx` gets a layout with room for it: the 4B has its full 262,144 tokens on 12 + 8 GB.
+- **The layout is picked at load** from the free memory and speed of the cards and the measured time of an exchange between them. When one card and two look about equally fast, Ferrix times both once and keeps the result with the tuning tables. A longer `--ctx` gets a layout with room for it: the 4B has its full 262,144 tokens on 12 + 8 GB, but then writes answers more slowly than one card would.
 - **Every transfer is checked.** GeForce cards reach each other only through the memory of the computer. A bit that flips on the way is put right, or the copy is repeated. If a card stops answering, the request ends with an error after about 5 seconds.
 
 The RTX 3060 alone, and with the RTX 3050 beside it (bf16 where the column names no format):
