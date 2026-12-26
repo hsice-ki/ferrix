@@ -619,6 +619,8 @@ struct Shared {
     picks: AtomicU64,
     misses: AtomicU64,
     copies: AtomicU64,
+    /// nanoseconds from seeing a post to answering it
+    work: AtomicU64,
 }
 // SAFETY: see above; the pointers of a job stay valid until the leader has counted all its chunks
 unsafe impl Sync for Shared {}
@@ -760,6 +762,7 @@ impl Shared {
             let ids: [usize; USED_MAX] = std::array::from_fn(|k| word(at + 1 + k).load(Relaxed) as usize);
             if layer >= seats.len() { continue; } // overwritten while it was read
             if miss != 0 {
+                let t0 = Instant::now();
                 // SAFETY: the others are idle (below)
                 let job = unsafe { &mut *self.job.get() };
                 (job.layer, job.x) = (layer, x);
@@ -779,6 +782,7 @@ impl Shared {
                 self.share(&mut desk);
                 while self.down_done.0.load(Acquire) < chunks { std::hint::spin_loop(); }
                 word(DONE).store(seen, Release);
+                self.work.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
             // while the card goes on
             let ids = ids[..c.used].iter().copied().filter(|&id| id < c.experts);
@@ -883,7 +887,7 @@ impl Moe {
             experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(USED_MAX), x: std::ptr::null() }), mid: UnsafeCell::new(vec![0.0; USED_MAX * cfg.inter]),
             epoch: Line::default(), gate_next: Line::default(), down_next: Line::default(), down_done: Line::default(), ready: Default::default(), idle: Line::default(), asleep: Line::default(),
             awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, seats: AtomicUsize::new(0), renew: AtomicBool::new(false),
-            picks: AtomicU64::new(0), misses: AtomicU64::new(0), copies: AtomicU64::new(0),
+            picks: AtomicU64::new(0), misses: AtomicU64::new(0), copies: AtomicU64::new(0), work: AtomicU64::new(0),
         });
         let mail = HostMem::new(gpu, ROWS * 4 + WIDE * 2 + USED_MAX * WIDE * 4)?;
         Ok(Self { gpu: gpu.clone(), cfg, hidden: hidden as i32, route: gpu.func("gemv_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
@@ -927,8 +931,8 @@ impl Moe {
         Ok(before)
     }
 
-    /// Experts that tokens picked, how many of them were not on the card, and copies made, since the last call.
-    pub fn counts(&self) -> [u64; 3] { [&self.shared.picks, &self.shared.misses, &self.shared.copies].map(|n| n.swap(0, Relaxed)) }
+    /// Since the last call: experts that tokens picked, how many of them were not on the card, copies made, and nanoseconds of the CPU team.
+    pub fn counts(&self) -> [u64; 4] { [&self.shared.picks, &self.shared.misses, &self.shared.copies, &self.shared.work].map(|n| n.swap(0, Relaxed)) }
 
     /// A token is about to be launched: the team should be spinning when its first post comes.
     pub fn wake(&self) {

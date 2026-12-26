@@ -1490,12 +1490,20 @@ pub fn expert_test(dir: &std::path::Path) -> R {
             for x in e.read_logits()? { h.write_u32(x.to_bits()); }
             got.push(h.finish());
         }
-        let [picks, misses, copies] = e.core.experts().unwrap().counts();
+        let [picks, misses, copies, work] = e.core.experts().unwrap().counts();
         if want.is_empty() { want.clone_from(&got); }
         let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
         bad += differ;
-        println!("{places:3} places: {differ} of {N} tokens have other logits, {:.1}% of the picks on the card, {:.1} copies per token, {:.1} tok/s", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64, copies as f64 / N as f64, N as f64 * 1e3 / ms);
+        println!("{places:3} places: {differ} of {N} tokens have other logits, {:.1}% of the picks on the card, {:.1} copies per token, {:.1} tok/s; CPU {:.1} us per expert, {:.2} ms per token", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64, copies as f64 / N as f64, N as f64 * 1e3 / ms,
+            work as f64 / 1e3 / misses.max(1) as f64, work as f64 / 1e6 / N as f64);
     }
+    e.profile(true);
+    let from = N - 40;
+    for i in from..N { e.forward_decode(0, answer[i], prompt.len() + i)?; }
+    let (table, total) = metrics::prof_table(&e.take_prof()?, &e.core.gpu.info);
+    e.profile(false);
+    println!("kernels of {} tokens, {:.2} ms per token; moe.merge holds the wait for the CPU:", N - from, total / (N - from) as f64);
+    metrics::print_prof(&table);
     println!("{}", tk.decode(&answer)?);
     println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
     if bad == 0 { Ok(()) } else { Err("expert-test failed".into()) }
