@@ -1,13 +1,168 @@
-//! One model on two cards. Each card holds some of the layers and is an `Engine` of its own, which loads, tunes and checks itself as a small model; the first
-//! one then hands the residual rows to the next. The rows are fp32 on both sides, so the bits are those of one card.
+//! One model on two cards, each of which is an `Engine` that loads, tunes and checks itself as a small model. Either each holds some of the layers, and the first
+//! hands the residual rows to the next. Or each holds some of the rows of every matrix, and after each matrix they trade what they made of the activation. The sums
+//! of a row stay on one card and residual rows cross as fp32, so the bits are those of one card.
 use super::*;
-use crate::gpu::HostMem;
+use crate::gpu::{HostMem, TradeDims};
 use cudarc::driver::{CudaEvent, CudaStream};
+use std::cell::Cell;
+use std::ops::Range;
 use std::sync::{mpsc, Arc};
 
-/// The card with the layers behind those of an engine.
+/// The rows of every matrix that one of two cards holds. K stays whole, and so does the residual.
+#[derive(Clone, Debug)]
+pub struct Share {
+    /// the model
+    whole: Box<Cfg>,
+    hidden: Range<usize>,
+    inter: Range<usize>,
+    /// DeltaNet key heads, with the value heads that belong to them
+    keys: Range<usize>,
+    /// KV heads, with their query heads
+    kv: Range<usize>,
+    pub(super) vocab: Range<usize>,
+}
+
+/// An activation that two cards make together.
+#[derive(Clone, Copy)]
+pub(super) enum Part { Heads, Attn, Inter, Hidden }
+const PARTS: [Part; 4] = [Part::Heads, Part::Attn, Part::Inter, Part::Hidden];
+
+fn times(r: &Range<usize>, n: usize) -> Range<usize> { r.start * n..r.end * n }
+
+/// The rows `rows` of `all`, each `per` values.
+pub(super) fn pick<T: Clone>(all: &[T], per: usize, rows: &[Range<usize>]) -> Vec<T> { rows.iter().map(|r| &all[times(r, per)]).collect::<Vec<_>>().concat() }
+
+impl Share {
+    pub(super) fn rows(&self) -> [&Range<usize>; 5] { [&self.hidden, &self.inter, &self.keys, &self.kv, &self.vocab] }
+    /// This card's columns of an activation, and all of them.
+    fn span(&self, p: Part) -> (Range<usize>, usize) {
+        let w = &self.whole;
+        match p {
+            Part::Heads => (times(&self.keys, w.lin_heads / w.lin_k_heads * LIN_DK), w.lin_heads * LIN_DK),
+            Part::Attn => (times(&self.kv, w.heads / w.kv_heads * D_HEAD), w.heads * D_HEAD),
+            Part::Inter => (self.inter.clone(), w.inter),
+            Part::Hidden => (self.hidden.clone(), w.hidden),
+        }
+    }
+    /// Columns of the widest activation.
+    pub(super) fn widest(&self) -> usize { PARTS.iter().map(|&p| self.span(p).1).max().unwrap() }
+}
+
+impl Cfg {
+    /// The model that this card holds a share of.
+    pub(super) fn whole(&self) -> &Cfg { self.share.as_ref().map_or(self, |s| &s.whole) }
+
+    /// The first DeltaNet value head on this card.
+    pub(super) fn first_head(&self) -> usize { self.share.as_ref().map_or(0, |s| s.keys.start * (self.lin_heads / self.lin_k_heads)) }
+
+    /// The model cut in two by rows, with about `r` of them on the first card. None: it has too few heads.
+    pub fn split(&self, r: f64) -> Option<[Cfg; 2]> {
+        let cut = |n: usize, unit: usize| (((n / unit) as f64 * r).round() as usize).clamp(1, (n / unit - 1).max(1)) * unit;
+        if self.lin_k_heads < 2 || self.kv_heads < 2 { return None; }
+        // few KV heads: the cut whose busier card is done first
+        let busy = |a: usize| (a as f64 / r).max((self.kv_heads - a) as f64 / (1.0 - r));
+        let kv = (1..self.kv_heads).min_by(|&a, &b| busy(a).total_cmp(&busy(b)))?;
+        let (hidden, inter, keys, vocab) = (cut(self.hidden, 64), cut(self.inter, 64), cut(self.lin_k_heads, 1), cut(self.vocab, 64));
+        let one = |hidden: Range<usize>, inter: Range<usize>, keys: Range<usize>, kv: Range<usize>, vocab: Range<usize>| Cfg {
+            inter: inter.len(), kv_heads: kv.len(), heads: kv.len() * (self.heads / self.kv_heads), lin_k_heads: keys.len(),
+            lin_heads: keys.len() * (self.lin_heads / self.lin_k_heads), vocab: vocab.len(),
+            share: Some(Share { whole: Box::new(self.clone()), hidden, inter, keys, kv, vocab }), ..self.clone()
+        };
+        Some([one(0..hidden, 0..inter, 0..keys, 0..kv, 0..vocab), one(hidden..self.hidden, inter..self.inter, keys..self.lin_k_heads, kv..self.kv_heads, vocab..self.vocab)])
+    }
+
+    /// The rows of a tensor that this card holds. None: all of them.
+    pub fn rows_of(&self, name: &str) -> Option<Vec<Range<usize>>> {
+        let s = self.share.as_ref()?;
+        let (keys, heads) = (s.whole.lin_k_heads, times(&s.keys, self.lin_heads / self.lin_k_heads));
+        let from = |at: usize, r: &Range<usize>| times(&(at + r.start..at + r.end), LIN_DK);
+        Some(match name.split('.').rev().find(|p| *p != "weight")? {
+            // q, k, v
+            "in_proj_qkv" | "conv1d" => vec![from(0, &s.keys), from(keys, &s.keys), from(2 * keys, &heads)],
+            "in_proj_z" => vec![from(0, &heads)],
+            "A_log" | "dt_bias" => vec![heads],
+            "out_proj" | "o_proj" | "down_proj" => vec![s.hidden.clone()],
+            "gate_proj" | "up_proj" => vec![s.inter.clone()],
+            "q_proj" => vec![times(&s.kv, s.whole.heads / s.whole.kv_heads * D_HEAD * 2)],
+            "k_proj" | "v_proj" => vec![times(&s.kv, D_HEAD)],
+            _ => return None,
+        })
+    }
+}
+
+/// What the kernels `trade`, `best_own` and `best_of` need: both cards launch the same exchanges in the same order, and their kernels wait for each other.
+pub(super) struct Trade {
+    f: [CudaFunction; 3],
+    /// TradeState in ferrix.cu: the number of the last exchange per block, whether this card gave up, and the exchange to disturb
+    state: CudaSlice<u32>,
+    /// the best token of each row: this card's, and both
+    best: RefCell<[CudaSlice<u32>; 2]>,
+    /// where this card writes and reads in the host's memory, and the words that a side of it holds. 0: no other card yet, its own words stand in
+    out: u64,
+    from: u64,
+    cap: usize,
+}
+const TRADE_BLOCKS: usize = 16;
+const TRADE_HEAD: usize = 128;
+/// Words per block of an exchange, and the most blocks: more were no faster on the RTX 3050 and the RTX 3060.
+const TRADE_WORDS: usize = 1500;
+
+impl Trade {
+    pub(super) fn new(gpu: &Gpu, rows: usize) -> R<Self> {
+        let s = &gpu.stream;
+        Ok(Self { f: [gpu.func("trade")?, gpu.func("best_own")?, gpu.func("best_of")?], state: s.alloc_zeros(TRADE_BLOCKS + 2)?, best: RefCell::new([s.alloc_zeros(rows * 2)?, s.alloc_zeros(rows * 4)?]), out: 0, from: 0, cap: 0 })
+    }
+
+    /// `own` is this card's part [rows][r] of an activation of `width` words a row; it and the other card's go to `whole`. `way` as in TradeDims.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&self, c: &Core, own: u64, r: Range<usize>, width: usize, whole: u64, rows: usize, way: i32) -> R {
+        let other = width - r.len();
+        let d = TradeDims { own: r.len() as i32, own_at: r.start as i32, other: other as i32, other_at: if r.start == 0 { r.end as i32 } else { 0 }, width: width as i32, rows: rows as i32, cap: self.cap as i32, way };
+        let words = r.len().max(other) * rows;
+        if self.out != 0 && words > self.cap { return Err(format!("an exchange of {words} words does not fit").into()); }
+        c.prof.timed(&c.gpu, "trade", (width * rows * 4) as u64, 0, || launch!(c.gpu, self.f[0], (div_ceil(words, TRADE_WORDS).min(TRADE_BLOCKS / 2), 1), 256, 0; &own, &whole, &self.out, &self.from, &self.state, &d))
+    }
+}
+
+impl Core {
+    /// `t` rows of the activation `p`. On a card with some of the rows of the matrices, `own` has some of its columns; it is then put together in `all`.
+    pub(super) fn whole<'a>(&self, p: Part, own: &'a CudaSlice<u16>, all: &'a mut CudaSlice<u16>, t: usize) -> R<&'a CudaSlice<u16>> {
+        let (Some(tr), Some(s)) = (&self.trade, &self.cfg.share) else { return Ok(own) };
+        let ((r, width), st) = (s.span(p), &self.gpu.stream);
+        tr.run(self, own.device_ptr(st).0, r.start / 2..r.end / 2, width / 2, all.device_ptr(st).0, t, 3)?;
+        Ok(all)
+    }
+
+    /// With the logits on two cards: the better of the two tokens in `next`, for `n` rows.
+    pub(super) fn best(&self, logits: &CudaSlice<f32>, next: &mut CudaSlice<i32>, n: usize) -> R {
+        let (Some(tr), Some(s)) = (&self.trade, &self.cfg.share) else { return Ok(()) };
+        let (st, nv, at) = (&self.gpu.stream, self.cfg.vocab as i32, s.vocab.start as i32);
+        let [own, two] = &mut *tr.best.borrow_mut();
+        launch!(self.gpu, tr.f[1], (n, 1), 32, 0; logits, &*next, &nv, &at, &mut *own)?;
+        let first = usize::from(s.vocab.start > 0) * 2;
+        tr.run(self, own.device_ptr(st).0, first..first + 2, 4, two.device_ptr(st).0, n, 3)?;
+        launch!(self.gpu, tr.f[2], (n, 1), 32, 0; &*two, next)
+    }
+}
+
+/// The card with the layers behind those of an engine, or with the other rows of the same ones.
 pub(super) struct Next {
     pub(super) e: Engine,
+    /// None: it has the other rows, which cross in `host`
+    pipe: Option<Pipe>,
+    host: Option<HostMem>,
+    /// what a prefill call costs when nothing overlaps
+    calls: Vec<CallRec>,
+    /// flipped bits that were found on the way between the cards
+    flips: Cell<u64>,
+}
+
+impl Drop for Next {
+    // kernels may still read the host's memory
+    fn drop(&mut self) { let _ = self.e.sync(); }
+}
+
+struct Pipe {
     link: Link,
     /// While the card still works on one call of a prompt, the rows of the call after it arrive here; the two buffers then change places.
     spare: CudaSlice<f32>,
@@ -17,8 +172,6 @@ pub(super) struct Next {
     done: [Option<CudaEvent>; 2],
     /// milliseconds that one row takes from card to card
     hop_ms: f64,
-    /// what a prefill call costs when nothing overlaps: the first card, the way to the second, and the second
-    calls: Vec<CallRec>,
 }
 
 /// The way from one card to the other. GeForce cards cannot read each other's memory, so everything crosses the host's, which can flip a bit (issues #64, #88):
@@ -37,8 +190,9 @@ impl Link {
         Ok(Self { host: HostMem::new(a, words * 4)?, sums: [a.stream.alloc_zeros(1)?, b.stream.alloc_zeros(1)?], side: b.ctx.new_stream()?, flip: false })
     }
 
-    /// Copy the first `n` values of `from` on card `a` to `to` on card `b`, whose own launches do not use `to` now. Returns when they are there and checked.
-    fn send(&mut self, a: &Core, from: &CudaSlice<f32>, b: &Core, to: &mut CudaSlice<f32>, n: usize) -> R {
+    /// Copy the first `n` values of `from` on card `a` to `to` on card `b`, whose own launches do not use `to` now. Returns when they are there and checked, with
+    /// the number of tries that failed.
+    fn send(&mut self, a: &Core, from: &CudaSlice<f32>, b: &Core, to: &mut CudaSlice<f32>, n: usize) -> R<usize> {
         let [sa, sb] = &mut self.sums;
         for attempt in 1..=UPLOAD_TRIES {
             let (sent, host) = (&a.gpu.stream, self.host.words(n));
@@ -51,7 +205,7 @@ impl Link {
             word_sum(&b.k.word_sum, &self.side, &to.slice(..n), sb)?;
             let got = self.side.clone_dtoh(sb)?;
             self.side.synchronize()?;
-            if want == got { return Ok(()); }
+            if want == got { return Ok(attempt - 1); }
             eprintln!("ferrix: the copy from card to card arrived wrong (try {attempt} of {UPLOAD_TRIES})");
         }
         Err(format!("the copy from card to card arrived wrong {UPLOAD_TRIES} times").into())
@@ -105,13 +259,18 @@ fn call_bytes(c: &Cfg) -> usize {
 const LEFT: &str = "the other card could not load its layers";
 
 impl Engine {
-    /// Load the model on two cards, which do so side by side. The first has the first layers.
+    /// Load the model on two cards, which do so side by side. The first has the first layers, or the first rows of every matrix.
     pub(super) fn load_pair(st: &Weights, cfg: &Cfg, gpus: [Gpu; 2], max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize, par: Option<&str>) -> R<Self> {
-        let cut = match par {
-            Some(v) => v.strip_prefix("pipe:").and_then(|k| k.parse().ok()).filter(|k| (1..cfg.layers).contains(k)).ok_or_else(|| format!("FERRIX_PAR={v}: expected pipe:<layers of the first card>"))?,
-            None => cut_for(st, cfg, &gpus, max_ctx, nslots)?,
+        let (kind, n) = match par {
+            Some(v) => v.split_once(':').and_then(|(k, n)| Some((k, n.parse::<usize>().ok()?))).filter(|&(k, n)| k == "pipe" && (1..cfg.layers).contains(&n) || k == "rows" && (1..32).contains(&n))
+                .ok_or_else(|| format!("FERRIX_PAR={v}: expected pipe:<layers of the first card> or rows:<32nds of the rows on the first card>"))?,
+            None => ("pipe", cut_for(st, cfg, &gpus, max_ctx, nslots)?),
         };
-        eprintln!("ferrix: layers 1 to {cut} on the {}, {} to {} on the {}", gpus[0].info.name, cut + 1, cfg.layers, gpus[1].info.name);
+        let rows = kind == "rows";
+        let [ca, cb] = if rows { cfg.split(n as f64 / 32.0).ok_or("this model has too few heads for two cards")? } else { [cfg.part(0..n), cfg.part(n..cfg.layers)] };
+        let names = [&gpus[0].info.name, &gpus[1].info.name];
+        if rows { eprintln!("ferrix: {n} of 32 rows of every matrix on the {}, the others on the {}", names[0], names[1]); }
+        else { eprintln!("ferrix: layers 1 to {n} on the {}, {} to {} on the {}", names[0], n + 1, cfg.layers, names[1]); }
         // each tells the other what context it has room for: without a wish the smaller one counts, else both hold what was asked for
         let ((ta, ra), (tb, rb)) = (mpsc::channel(), mpsc::channel());
         let load = |cfg: Cfg, gpu: Gpu, tell: mpsc::Sender<usize>, hear: mpsc::Receiver<usize>| {
@@ -124,32 +283,68 @@ impl Engine {
             }
         };
         let [ga, gb] = gpus;
-        let (first, second) = (load(cfg.part(0..cut), ga, ta, rb), load(cfg.part(cut..cfg.layers), gb, tb, ra));
+        let (first, second) = (load(ca, ga, ta, rb), load(cb, gb, tb, ra));
         let (a, b) = std::thread::scope(|s| {
             let b = s.spawn(second);
             (first(), b.join().unwrap_or_else(|_| Err("the second card's loader stopped".into())))
         });
         match (a, b) {
+            (Ok(a), Ok(b)) if rows => Self::join(a, b),
             (Ok(a), Ok(b)) => Self::chain(a, b),
             (Err(e), Err(other)) if e == LEFT => Err(other.into()),
             (Err(e), _) | (_, Err(e)) => Err(e.into()),
         }
     }
 
-    /// Two engines with the layers of one model as one.
-    fn chain(mut a: Engine, mut b: Engine) -> R<Self> {
+    /// Prefill calls that both can take, and no graphs: those were captured as whole models, with an embedding and logits each.
+    fn level(a: &mut Engine, b: &mut Engine) -> usize {
         let rows = a.core.tmax.min(b.core.tmax);
-        for e in [&mut a, &mut b] {
+        for e in [a, b] {
             e.core.tmax = rows;
-            // captured as whole models, with an embedding and logits each
             for s in &mut e.slots { s.graphs = [None, None]; }
             if let Some(bt) = &mut e.batch { bt.graphs = Default::default(); }
         }
+        rows
+    }
+
+    /// Two engines with the rows of one model as one.
+    fn join(mut a: Engine, mut b: Engine) -> R<Self> {
+        let rows = Self::level(&mut a, &mut b);
+        let s = a.core.cfg.share.as_ref().ok_or("no rows to share")?;
+        let (most, inter) = (PARTS.iter().map(|&p| { let (r, w) = s.span(p); r.len().max(w - r.len()) / 2 }).max().unwrap(), s.span(Part::Inter).1);
+        let step = |c: &Cfg, linear: bool| (if linear { s.span(Part::Heads).1 } else { s.span(Part::Attn).1 }) + 2 * c.hidden + inter;
+        let traded: usize = s.whole.linear.iter().map(|&l| step(&s.whole, l)).sum(); // values per token in all layers
+        let cap = (rows * most).max(a.slots.len().min(BATCH_MAX) * s.whole.vocab);
+        let side = cap + TRADE_HEAD;
+        let host = HostMem::new(&a.core.gpu, 4 * side * 4)?;
+        let at = [host.at(), host.at() + 2 * side as u64 * 4];
+        for (e, [out, from]) in [(&mut a, at), (&mut b, [at[1], at[0]])] {
+            let t = e.core.trade.as_mut().ok_or("no rows to share")?;
+            (t.out, t.from, t.cap) = (out, from, cap);
+        }
+        a.next = Some(Box::new(Next { e: b, pipe: None, host: Some(host), calls: Vec::new(), flips: Cell::new(0) }));
+        // each card timed its calls alone, so the exchanges come on top
+        let trade = |e: &mut Engine| -> R { let Engine { core: c, b, .. } = e; c.whole(Part::Inter, &b.ma, &mut b.all, rows)?; c.gpu.stream.synchronize()?; Ok(()) };
+        let mut ms = f64::INFINITY;
+        for _ in 0..3 {
+            let t = Instant::now();
+            a.both(trade, trade)?;
+            ms = ms.min(t.elapsed().as_secs_f64() * 1e3 / (rows * inter) as f64 * traded as f64);
+        }
+        a.settle()?;
+        let n = a.next.as_mut().unwrap();
+        n.calls = a.core.calls.iter().zip(&n.e.core.calls).map(|(x, y)| CallRec { tokens: x.tokens, ms: x.ms.max(y.ms) + ms * x.tokens as f64, ms_per_ki: x.ms_per_ki.max(y.ms_per_ki) }).collect();
+        Ok(a)
+    }
+
+    /// Two engines with the layers of one model as one.
+    fn chain(mut a: Engine, mut b: Engine) -> R<Self> {
+        let rows = Self::level(&mut a, &mut b);
         a.core.weight_bytes -= a.core.embed.bytes() as u64; // read by the second card only
         b.fed = true;
         let link = Link::new(&a.core.gpu, &b.core.gpu, rows * a.core.cfg.hidden)?;
         let spare = b.core.gpu.stream.alloc_zeros::<f32>(b.b.h.len())?;
-        a.next = Some(Box::new(Next { e: b, link, spare, turned: false, done: [None, None], hop_ms: 0.0, calls: Vec::new() }));
+        a.next = Some(Box::new(Next { e: b, pipe: Some(Pipe { link, spare, turned: false, done: [None, None], hop_ms: 0.0 }), host: None, calls: Vec::new(), flips: Cell::new(0) }));
         let mut ms = f64::INFINITY;
         for _ in 0..3 {
             let t = Instant::now();
@@ -157,36 +352,101 @@ impl Engine {
             ms = ms.min(t.elapsed().as_secs_f64() * 1e3 / rows as f64);
         }
         let n = a.next.as_mut().unwrap();
-        n.hop_ms = ms;
+        n.pipe.as_mut().unwrap().hop_ms = ms;
         n.calls = a.core.calls.iter().zip(&n.e.core.calls).map(|(x, y)| CallRec { tokens: x.tokens, ms: x.ms + y.ms + ms * x.tokens as f64, ms_per_ki: x.ms_per_ki + y.ms_per_ki }).collect();
         Ok(a)
     }
 
     /// Hand the first `rows` rows of `h` to the next card. `prompt`: that one may still work on the rows before.
     fn hop(&mut self, rows: usize, prompt: bool) -> R {
-        let Some(n) = &mut self.next else { return Ok(()) };
-        if prompt || n.turned {
-            std::mem::swap(&mut n.e.b.h, &mut n.spare);
-            n.done.swap(0, 1);
-            n.turned = !n.turned;
+        let Some(Next { e, pipe: Some(p), flips, .. }) = self.next.as_deref_mut() else { return Ok(()) };
+        if prompt || p.turned {
+            std::mem::swap(&mut e.b.h, &mut p.spare);
+            p.done.swap(0, 1);
+            p.turned = !p.turned;
         }
-        if let Some(e) = n.done[0].take() { e.synchronize()?; }
-        n.link.send(&self.core, &self.b.h, &n.e.core, &mut n.e.b.h, rows * self.core.cfg.hidden)
+        if let Some(e) = p.done[0].take() { e.synchronize()?; }
+        let failed = p.link.send(&self.core, &self.b.h, &e.core, &mut e.b.h, rows * self.core.cfg.hidden)?;
+        flips.set(flips.get() + failed as u64);
+        Ok(())
     }
 
     /// On two cards: the `rows` rows that were just launched here go to the next one, which then launches its part with `f`.
     pub(super) fn pass_on(&mut self, rows: usize, prompt: bool, f: impl FnOnce(&mut Engine) -> R) -> R {
-        if self.next.is_none() { return Ok(()); }
         self.hop(rows, prompt)?;
-        let n = self.next.as_mut().unwrap();
-        f(&mut n.e)?;
-        n.done[0] = Some(n.e.core.gpu.stream.record_event(None)?);
+        let Some(Next { e, pipe: Some(p), .. }) = self.next.as_deref_mut() else { return Ok(()) };
+        f(e)?;
+        p.done[0] = Some(e.core.gpu.stream.record_event(None)?);
         Ok(())
     }
 
-    /// The engine with the last layer, which has the logits.
+    /// The other card has the other rows of the same layers.
+    pub(super) fn by_rows(&self) -> bool { self.next.as_ref().is_some_and(|n| n.pipe.is_none()) }
+
+    /// The engine with the tokens and the logits: the one with the last layer, or the first of two that share the rows.
+    pub(super) fn end(&self) -> &Engine { match &self.next { Some(n) if n.pipe.is_some() => &n.e, _ => self } }
     pub(super) fn end_mut(&mut self) -> &mut Engine {
-        if self.next.is_some() { &mut self.next.as_mut().unwrap().e } else { self }
+        if self.next.is_some() && !self.by_rows() { &mut self.next.as_mut().unwrap().e } else { self }
+    }
+
+    /// Run `a` on this card and `b` on the one with the other rows, from a thread each: their kernels wait for each other, and one card's launches may fill its
+    /// queue before the other has any.
+    pub(super) fn both(&mut self, a: impl FnOnce(&mut Engine) -> R, b: impl FnOnce(&mut Engine) -> R + Send) -> R {
+        if self.lost() { self.meet()?; }
+        let mut n = self.next.take().ok_or("one card only")?;
+        let (ra, rb) = std::thread::scope(|s| {
+            let t = s.spawn(|| b(&mut n.e).map_err(|e| e.to_string()));
+            (a(self), t.join().unwrap_or_else(|_| Err("the second card's thread stopped".into())))
+        });
+        self.next = Some(n);
+        if ra.is_err() || rb.is_err() { self.sync()?; } // a card that waits in vain gives up
+        ra?;
+        Ok(rb?)
+    }
+
+    /// Whether a card gave up waiting for the other.
+    fn lost(&self) -> bool {
+        self.next.as_ref().and_then(|n| n.host.as_ref()).is_some_and(|h| [0, h.words_len() / 2].iter().any(|at| h.word(at + 4 * TRADE_BLOCKS) != 0))
+    }
+
+    /// Start counting the exchanges anew, after a card gave up.
+    fn meet(&mut self) -> R {
+        self.sync()?;
+        let Some(Next { e, host: Some(h), .. }) = self.next.as_deref_mut() else { return Ok(()) };
+        for c in [&mut self.core, &mut e.core] { if let Some(t) = &mut c.trade { c.gpu.stream.memset_zeros(&mut t.state)?; c.gpu.stream.synchronize()?; } }
+        let side = h.words_len() / 4;
+        for s in 0..4 { h.words((s + 1) * side)[s * side..][..TRADE_HEAD].fill(0.0); }
+        Ok(())
+    }
+
+    /// Wait for the tokens and logits of the last step here. On two cards that share the rows: an error if one of them gave up.
+    pub(super) fn settle(&self) -> R {
+        self.core.gpu.stream.synchronize()?;
+        let Some(Next { host: Some(h), flips, .. }) = self.next.as_deref() else { return Ok(()) };
+        if self.lost() { return Err("one card waited 2 seconds for the other's part of an activation".into()); }
+        let seen = [0, h.words_len() / 2].iter().map(|at| h.word(at + 4 * TRADE_BLOCKS + 1) as u64).sum();
+        if seen > flips.get() { eprintln!("ferrix: {} flipped bits between the cards were put right", seen - flips.get()); }
+        flips.set(seen);
+        Ok(())
+    }
+
+    /// On two cards that share the rows: `n` rows of logits of both, in `all_logits` of the first.
+    pub(super) fn gather_logits(&mut self, n: usize) -> R {
+        if self.all_logits.is_none() { self.all_logits = Some(self.core.gpu.stream.alloc_zeros(self.slots.len().min(BATCH_MAX) * self.core.cfg.whole().vocab)?); }
+        let f = |e: &mut Engine| -> R {
+            let Engine { core: c, b, batch, all_logits, .. } = e;
+            let own = match batch { Some(bt) if n > 1 => &bt.logits, _ => &b.logits };
+            let (Some(tr), Some(s)) = (&c.trade, &c.cfg.share) else { return Ok(()) };
+            let (st, to) = (&c.gpu.stream, all_logits.as_ref().map_or(0, |a| a.device_ptr(&c.gpu.stream).0));
+            tr.run(c, own.device_ptr(st).0, s.vocab.clone(), s.whole.vocab, to, n, if to == 0 { 1 } else { 2 })
+        };
+        self.both(f, f)
+    }
+
+    /// Decode with plain launches from here on.
+    pub(super) fn graphs_off(&mut self) {
+        self.use_graph = false;
+        if let Some(n) = &mut self.next { n.e.graphs_off(); }
     }
 
     /// Wait for everything that was launched.
@@ -215,7 +475,10 @@ impl Engine {
     /// Ends of the prefill calls for a prompt of `len` tokens (Core::prefill_ends, or plan_pair on two cards).
     pub fn prefill_ends(&self, len: usize, chunk: Option<usize>) -> Vec<usize> {
         match &self.next {
-            Some(n) if chunk.or(self.core.pin).is_none() && !n.calls.is_empty() => plan_pair(len, &self.core.calls, &n.e.core.calls, n.hop_ms),
+            Some(n) if chunk.or(self.core.pin).is_none() && !n.calls.is_empty() => match &n.pipe {
+                Some(p) => plan_pair(len, &self.core.calls, &n.e.core.calls, p.hop_ms),
+                None => plan_calls(len, &n.calls),
+            },
             _ => self.core.prefill_ends(len, chunk),
         }
     }
@@ -223,8 +486,27 @@ impl Engine {
     /// About how long it takes to read `n` tokens from position `pos` on in calls of `ms` milliseconds.
     pub fn read_ms(&self, pos: usize, n: usize, ms: f64) -> f64 { call_within(self.calls(), ms, pos).map_or(f64::INFINITY, |(c, t)| n as f64 * t / c as f64) }
 
-    /// For pair-test: flip a bit of the next copy between the cards while it is in the host's memory.
-    pub fn flip_next(&mut self) { if let Some(n) = &mut self.next { n.link.flip = true; } }
+    /// For pair-test: flip a bit of one of the next copies between the cards while it is in the host's memory.
+    pub fn flip_next(&mut self) -> R {
+        self.sync()?;
+        if let Some(p) = self.next.as_mut().and_then(|n| n.pipe.as_mut()) { p.link.flip = true; }
+        if let Some(t) = &mut self.core.trade {
+            let mut st = self.core.gpu.stream.clone_dtoh(&t.state)?;
+            st[TRADE_BLOCKS + 1] = st[0] + 7;
+            self.core.gpu.stream.memcpy_htod(&st, &mut t.state)?;
+            self.core.gpu.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Flipped bits found between the cards so far.
+    pub fn flips(&self) -> u64 { self.next.as_ref().map_or(0, |n| n.flips.get()) }
+
+    /// For pair-test: a decode step that the second of two cards with shared rows never makes. True: it ended with an error.
+    pub fn half_step(&mut self, slot: usize, tok: u32, pos: usize) -> R<bool> {
+        self.both(|e| e.forward_decode(slot, tok, pos), |_| Ok(()))?;
+        Ok(self.settle().is_err())
+    }
 }
 
 /// The cut of a model for two cards by what their free memory holds and how fast each multiplies.

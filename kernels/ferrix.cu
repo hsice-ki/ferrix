@@ -666,6 +666,103 @@ extern "C" __global__ void word_sum(const unsigned* __restrict__ a, long n, unsi
     atomicAdd(sum, s);
 }
 
+// ---- Two cards that share the rows of every matrix (src/multi.rs) ----
+// Neither can read the other's memory, and the host memory between them can flip a bit. A card's part is [rows][n] words of the whole [rows][width]. `trade` copies
+// it into the whole and to the host, then takes the other card's part from there. Block b of both cards moves the b-th piece of each part. Beside a piece go the
+// number of the exchange and two check words: the xor of its words, and the xor of the places (from 1) of its words with an odd number of bits. A flipped bit
+// shows as one bit of the first and as its word's place in the second, so it is put right.
+#define TRADE_BLOCKS 16
+#define TRADE_HEAD 128  // words in front of the data: per block {number, xor, places, gave up}; then, in the first side, {late, put right} for the host
+#define TRADE_WAIT 4000000000ll  // clocks (2 to 3 s) until a card stops waiting for the other
+struct TradeState { unsigned seq[TRADE_BLOCKS], late, flip; };  // `flip`: for tests, the exchange in which a bit flips on the way
+struct TradeDims { int own, own_at, other, other_at, width, rows, cap, way; };           // `way`: 1 sends the own part, 2 takes the other one, 3 does both
+
+FD void trade_check(unsigned v, int i, unsigned& x, unsigned& p) { x ^= v; if (__popc(v) & 1) p ^= i + 1; }
+FD void trade_fold(unsigned* sx, unsigned* sp, unsigned x, unsigned p) {
+    const int tid = threadIdx.x;
+    sx[tid] = x; sp[tid] = p;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) { if (tid < s) { sx[tid] ^= sx[tid + s]; sp[tid] ^= sp[tid + s]; } __syncthreads(); }
+}
+
+// Two host buffers take turns, so that a card may begin the next exchange while the other still reads this one. Without them (one card alone: its tuning) the
+// card's own words fill the rest.
+extern "C" __global__ void __launch_bounds__(256) trade(const unsigned* own, unsigned* whole, unsigned* out, const unsigned* in, TradeState* st, TradeDims d) {
+    __shared__ unsigned sx[256], sp[256]; __shared__ int got;
+    const int tid = threadIdx.x, b = blockIdx.x, blocks = gridDim.x;
+    const unsigned seq = st->seq[b] + 1;
+    const long side = (seq & 1) * (long)(d.cap + TRADE_HEAD);
+    const bool late = st->late, send = out && d.way & 1, take = in && d.way & 2;
+    auto place = [&](int i, int n, int at) { return (long)(i / n) * d.width + at + i % n; };
+    auto piece = [&](int n, int k) { return (int)((long)n * d.rows * k / blocks); };
+    unsigned x = 0, p = 0;
+    for (int i = piece(d.own, b) + tid; i < piece(d.own, b + 1); i += 256) {
+        const unsigned v = own[i];
+        if (whole) whole[place(i, d.own, d.own_at)] = v;
+        if (send) out[side + TRADE_HEAD + i] = v;
+        trade_check(v, i, x, p);
+    }
+    if (whole && !in) for (int i = piece(d.other, b) + tid; i < piece(d.other, b + 1); i += 256) whole[place(i, d.other, d.other_at)] = own[i % (d.own * d.rows)];
+    if (send) {
+        __threadfence_system();
+        trade_fold(sx, sp, x, p);
+        if (tid == 0) {
+            volatile unsigned* h = out + side + 4 * b;
+            if (seq == st->flip && b == 0) out[side + TRADE_HEAD] = own[0] ^ 1u << 10;
+            h[1] = sx[0]; h[2] = sp[0]; h[3] = late;
+            __threadfence_system();
+            h[0] = seq;
+            __threadfence_system();
+        }
+    }
+    if (take && !late) {
+        const volatile unsigned* h = in + side + 4 * b;
+        const long long t0 = clock64();
+        for (int tries = 0; ; tries++) {
+            if (tid == 0) { got = 1; while (h[0] != seq) if (clock64() - t0 > TRADE_WAIT) { got = 0; break; } if (got && h[3]) got = 0; }
+            __syncthreads();
+            if (!got) break;
+            x = p = 0;
+            for (int i = piece(d.other, b) + tid; i < piece(d.other, b + 1); i += 256) {
+                const unsigned v = ((const volatile unsigned*)in)[side + TRADE_HEAD + i];
+                whole[place(i, d.other, d.other_at)] = v;
+                trade_check(v, i, x, p);
+            }
+            trade_fold(sx, sp, x, p);
+            if (tid == 0) {
+                x = sx[0] ^ h[1]; p = sp[0] ^ h[2];
+                // one of the two alone: the flip hit a check word
+                if (x && p) {
+                    const int i = (int)p - 1;
+                    if (!(x & (x - 1)) && i >= piece(d.other, b) && i < piece(d.other, b + 1)) { whole[place(i, d.other, d.other_at)] ^= x; out[65] = out[65] + 1; }
+                    else got = tries < 8 ? 2 : 0;
+                }
+            }
+            __syncthreads();
+            if (got != 2) break;
+        }
+        if (tid == 0 && !got) { st->late = 1; out[64] = 1; __threadfence_system(); }
+    }
+    // every block's number moves on, whatever the size of the exchange
+    if (tid == 0) for (int i = b; i < (b + 1 < blocks ? b + 1 : TRADE_BLOCKS); i++) st->seq[i] = seq;
+}
+
+// The greedy token of rows whose logits are on two cards. `best_own`: each card's own pick (argmax_f32) as {logit, index in the whole vocabulary}, or -1 or
+// 0x7fffffff for none. `best_of`: the better of the two after their exchange; at a tie the lower index, which is the first card's.
+extern "C" __global__ void best_own(const float* x, const int* next, int n, int at, unsigned* best) {  // grid x: rows
+    if (threadIdx.x) return;
+    const int r = blockIdx.x, i = next[r];
+    const bool some = i >= 0 && i < n;
+    best[2 * r] = some ? __float_as_uint(x[(size_t)r * n + i]) : 0;
+    best[2 * r + 1] = some ? i + at : i;
+}
+extern "C" __global__ void best_of(const unsigned* two, int* next) {  // grid x: rows
+    if (threadIdx.x) return;
+    const unsigned* t = two + 4 * blockIdx.x;
+    const int a = t[1], b = t[3];
+    next[blockIdx.x] = a == -1 || b == -1 ? -1 : b == 0x7fffffff || (a != 0x7fffffff && __uint_as_float(t[0]) >= __uint_as_float(t[2])) ? a : b;
+}
+
 // Decode (T = 1): conv_silu and conv_state in one launch. Each thread owns one channel: it reads that channel's state, writes its
 // output and then the rolled state, with the same arithmetic order as the two kernels, so the result is bit-identical.
 FD void conv_one(const half* x, half* st, const float* w, half* out, int C) {
@@ -2089,11 +2186,11 @@ extern "C" __global__ void conv_step_s(const half* x, half* const* st, const flo
     conv_one(x + (size_t)b * C, st[slot[b]], w, out + (size_t)b * C, C);
 }
 
-// deltanet_1 per row; ab: [B][a: H, b: H]; S[s]: this layer's state of slot s. grid (H, B)
+// deltanet_1 per row; ab: rows of `ld` values, a in the first half of a row and b in the second; S[s]: this layer's state of slot s. grid (H, B)
 extern "C" __global__ void __launch_bounds__(128) deltanet_s(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S,
-                                                             half* out, const int* slot, int H, int Hk) {
+                                                             half* out, const int* slot, int H, int Hk, int ld) {
     int b = blockIdx.y;
-    delta_token(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * 2 * H, ab + (size_t)b * 2 * H + H, A_log, dt_bias, S[slot[b]],
+    delta_token(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * ld, ab + (size_t)b * ld + ld / 2, A_log, dt_bias, S[slot[b]],
                 out + (size_t)b * H * DK, H, Hk, blockIdx.x);
 }
 

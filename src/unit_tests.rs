@@ -207,6 +207,34 @@ fn the_layers_are_cut_by_speed_where_the_context_fits() {
 }
 
 #[test]
+fn two_cards_hold_every_row_once() {
+    // the 4B, whose key heads have two value heads each, and the 0.8B
+    for (hidden, inter, kv_heads, lin_k_heads, lin_heads) in [(2560, 9216, 4, 16, 32), (1024, 3584, 2, 16, 16)] {
+        let cfg = crate::model::Cfg {
+            hidden, inter, layers: 32, heads: 4 * kv_heads, kv_heads, vocab: 248_320, eps: 1e-6, rope_theta: 1e7, rot_dim: 64, lin_heads, lin_k_heads, conv_k: 4, eos: vec![],
+            max_pos: 262_144, linear: vec![true; 32], precision: "bf16".into(), from: 0, of: 32, share: None,
+        };
+        let conv = (2 * lin_k_heads + lin_heads) * 128;
+        let rows = [("in_proj_qkv.weight", conv), ("conv1d.weight", conv), ("in_proj_z.weight", lin_heads * 128), ("A_log", lin_heads), ("dt_bias", lin_heads), ("linear_attn.out_proj.weight", hidden),
+            ("o_proj.weight", hidden), ("down_proj.weight", hidden), ("gate_proj.weight", inter), ("up_proj.weight", inter), ("q_proj.weight", kv_heads * 2048), ("k_proj.weight", kv_heads * 256), ("v_proj.weight", kv_heads * 256)];
+        for share in 1..32 {
+            let cards = cfg.split(share as f64 / 32.0).unwrap();
+            for (name, n) in rows {
+                let mut all: Vec<usize> = cards.iter().flat_map(|c| c.rows_of(&format!("layers.0.{name}")).unwrap()).flatten().collect();
+                all.sort_unstable();
+                assert!(all.into_iter().eq(0..n), "{name} at {share} of 32");
+            }
+            assert_eq!(cards.iter().map(|c| c.vocab).sum::<usize>(), cfg.vocab);
+            assert!(cards.iter().all(|c| c.heads == 4 * c.kv_heads && c.kv_heads > 0 && c.lin_heads * lin_k_heads == c.lin_k_heads * lin_heads && c.hidden == hidden));
+            assert!(cards[0].rows_of("layers.0.input_layernorm.weight").is_none() && cards[0].rows_of("layers.0.linear_attn.in_proj_a.weight").is_none());
+        }
+    }
+    // few KV heads go where they balance best
+    let kv = |n: usize, r: f64| { let c = crate::model::Cfg { hidden: 2560, inter: 9216, layers: 1, heads: 4 * n, kv_heads: n, vocab: 64_000, eps: 1e-6, rope_theta: 1e7, rot_dim: 64, lin_heads: 32, lin_k_heads: 16, conv_k: 4, eos: vec![], max_pos: 1, linear: vec![true], precision: "bf16".into(), from: 0, of: 1, share: None }; c.split(r).unwrap()[0].kv_heads };
+    assert_eq!((kv(2, 0.625), kv(4, 0.625), kv(4, 0.5)), (1, 3, 2));
+}
+
+#[test]
 fn a_cut_covers_the_prompt_and_is_the_cheapest() {
     let c = calls(|t| (t * 37 % 11) as f64, |t| (t * 13 % 7) as f64 * 0.1);
     let cost = |sizes: &[usize]| {

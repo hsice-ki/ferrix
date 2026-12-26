@@ -210,6 +210,13 @@ pub struct QDims { pub ty: [i32; 3], pub n: [i32; 3], pub end: [i32; 3], pub f32
 // SAFETY: ten i32 without padding, the layout of the C struct
 unsafe impl cudarc::driver::DeviceRepr for QDims {}
 
+/// The part of an activation that this card has and the one it gets from the other, of `rows` rows: 32-bit words and places in a row (TradeDims in ferrix.cu).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TradeDims { pub own: i32, pub own_at: i32, pub other: i32, pub other_at: i32, pub width: i32, pub rows: i32, pub cap: i32, pub way: i32 }
+// SAFETY: eight i32 without padding, the layout of the C struct
+unsafe impl cudarc::driver::DeviceRepr for TradeDims {}
+
 /// dn_scan variants: kernel name, column slices per head, threads per block (64 / rows per thread x widest slice / 4).
 pub const SCAN_VARIANTS: &[(&str, usize, usize)] = &[("dn_scan", 4, 128), ("dn_scan_s5", 5, 112), ("dn_scan_s7", 7, 80), ("dn_scan_s8", 8, 64),
     ("dn_scan_s3", 3, 176), ("dn_scan_s6", 6, 96), ("dn_scan_s8r2", 8, 128)];
@@ -493,6 +500,18 @@ impl HostMem {
         // SAFETY: the allocation has `bytes` bytes
         unsafe { ptr.write_bytes(0, bytes); }
         Ok(Self { ptr, bytes })
+    }
+
+    pub fn words_len(&self) -> usize { self.bytes / 4 }
+
+    /// Where it is, for kernels too.
+    pub fn at(&self) -> u64 { self.ptr as u64 }
+
+    /// Word `i`, which a kernel may have written.
+    pub fn word(&self, i: usize) -> u32 {
+        assert!(i * 4 < self.bytes);
+        // SAFETY: in range, aligned and initialized
+        unsafe { (self.ptr as *const u32).add(i).read_volatile() }
     }
 
     /// The first `n` words.
