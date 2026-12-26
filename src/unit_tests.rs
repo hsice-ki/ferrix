@@ -4,7 +4,7 @@ use crate::batch::{parse, Input, Request};
 use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
-use crate::model::{card_bytes, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
+use crate::model::{card_bytes, DN_TAIL, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
 use crate::model::mtp::{Guess, Hits};
 use crate::{kl, more, num, nums};
@@ -248,6 +248,11 @@ fn fp16_conversion_rounds_to_nearest_even() {
     }
     assert_eq!((f16_bits(f32::INFINITY), f16_bits(f32::NEG_INFINITY)), (0x7c00, 0xfc00));
     assert!(f16_value(f16_bits(f32::NAN)).is_nan());
+}
+
+#[test]
+fn the_state_tail_is_the_kernels_one() {
+    assert!(CU.contains(&format!("\n#define DN_HOLD {}", (DN_TAIL - 32) / 256)) && CU.contains("\n#define DN_TAIL (32 + DN_HOLD * 2 * DK)"));
 }
 
 #[test]
@@ -731,6 +736,60 @@ fn gpu_unpack_matches_gguf_py() {
         let got = gpu.read_verified("values", &dst).unwrap().iter().fold(0xcbf29ce484222325u64, |h, &u| (h ^ u as u64).wrapping_mul(0x100000001b3));
         assert_eq!(got, want, "{dtype:?}");
     }
+}
+
+/// GPU: a token at a time, with updates held behind the state, the DeltaNet kernels of decode give the outputs of `deltanet` for all tokens at once, and its
+/// state on every 4th token, when none is held. The same for two rows whose states lack different numbers of updates.
+#[test]
+#[ignore = "needs a CUDA card"]
+fn gpu_held_delta_updates_keep_the_bits() {
+    use cudarc::driver::{DevicePtr, PushKernelArg};
+    const T: usize = 12;
+    let gpu = crate::gpu::Gpu::select().unwrap();
+    let mut rnd = xorshift(0x9e3779b97f4a7c15);
+    let mut run = |h: usize, hk: usize| -> crate::gpu::R {
+        let s = &gpu.stream;
+        let mut vals = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| rnd() as i32 as f32 / i32::MAX as f32 * scale).collect() };
+        let half = |v: Vec<f32>| s.clone_htod(&v.into_iter().map(f16_bits).collect::<Vec<u16>>());
+        let (row, whole, out) = ((2 * hk + h) * 128, h * 128 * 128, h * 128);
+        let (qkv, a, bt) = (half(vals(T * row, 1.0))?, half(vals(T * h, 4.0))?, half(vals(T * h, 4.0))?);
+        let (a_log, dt, start) = (s.clone_htod(&vals(h, 1.0))?, s.clone_htod(&vals(h, 2.0))?, vals(whole, 1.0));
+        let (hi, hki, ti) = (h as i32, hk as i32, T as i32);
+        let live = || s.clone_htod(&[&start[..], &vec![0.0; h * DN_TAIL]].concat());
+        let bits = |v: Vec<f32>| v[..whole].iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+
+        let (mut st, mut y) = (live()?, s.alloc_zeros::<u16>(T * out)?);
+        let all = gpu.func("deltanet")?;
+        launch!(gpu, all, (h, 4), 32, 0; &qkv, &a, &bt, &a_log, &dt, &mut st, &mut y, &ti, &hi, &hki)?;
+        let (want, want_state) = (s.clone_dtoh(&y)?, bits(s.clone_dtoh(&st)?));
+
+        let (one, mut st, mut y) = (gpu.func("deltanet_1")?, live()?, s.alloc_zeros::<u16>(out)?);
+        for t in 0..T {
+            let (q, a, bt) = (qkv.slice(t * row..), a.slice(t * h..), bt.slice(t * h..));
+            launch!(gpu, one, (h, 1), 128, 0; &q, &a, &bt, &a_log, &dt, &mut st, &mut y, &hi, &hki)?;
+            assert!(s.clone_dtoh(&y)? == want[t * out..][..out], "{h} heads, token {t}: other bits");
+        }
+        assert!(bits(s.clone_dtoh(&st)?) == want_state, "{h} heads: other state");
+
+        // slot 1 is one token ahead of slot 0; the rows take the slots in turn
+        let (two, st, mut y) = (gpu.func("deltanet_s")?, [live()?, live()?], s.alloc_zeros::<u16>(2 * out)?);
+        let ab: Vec<u16> = s.clone_dtoh(&a)?.chunks(h).zip(s.clone_dtoh(&bt)?.chunks(h)).flat_map(|(a, b)| [a, b].concat()).collect();
+        let (x, tab) = (s.clone_dtoh(&qkv)?, s.clone_htod(&[st[0].device_ptr(s).0, st[1].device_ptr(s).0])?);
+        let (abs, slot) = (s.clone_htod(&ab)?, s.clone_htod(&[1i32])?);
+        launch!(gpu, two, (h, 1), 128, 0; &qkv, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki)?;
+        for t in 0..T - 1 {
+            let slots = [t % 2, 1 - t % 2];
+            let xs = s.clone_htod(&slots.map(|i| &x[(t + i) * row..][..row]).concat())?;
+            let abs = s.clone_htod(&slots.map(|i| &ab[(t + i) * 2 * h..][..2 * h]).concat())?;
+            let slot = s.clone_htod(&slots.map(|i| i as i32))?;
+            launch!(gpu, two, (h, 2), 128, 0; &xs, &abs, &a_log, &dt, &tab, &mut y, &slot, &hi, &hki)?;
+            let y = s.clone_dtoh(&y)?;
+            for (r, i) in slots.into_iter().enumerate() { assert!(y[r * out..][..out] == want[(t + i) * out..][..out], "{h} heads, slot {i}, token {}: other bits", t + i); }
+        }
+        assert!(bits(s.clone_dtoh(&st[1])?) == want_state, "{h} heads, slot 1: other state");
+        Ok(())
+    };
+    for (h, hk) in [(16, 16), (32, 16)] { run(h, hk).unwrap(); }
 }
 
 /// Random blocks of a quantized type for `values` weights, with scales of a size that weights have.

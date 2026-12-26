@@ -733,8 +733,80 @@ __global__ void deltanet(const half* qkv, const half* a, const half* bt, const f
     delta_cols(qkv, a, bt, A_log, dt_bias, S, out, T, H, Hk, blockIdx.x, blockIdx.y);
 }
 
+// One decode token of value head h, a block of 4 warps: thread d has column d. Reading the state [128][128] and writing it back take equally long, so it is
+// written every DN_HOLD + 1 tokens only: the tokens between put their update into a tail behind the states, and the next ones apply it after reading. Each
+// element goes through the operations of delta_cols in their order, so the bits are the same.
+// Tail per head: 32 floats {updates held (int), the decay of each}, then per update k [128] and delta [128]. With updates held only this kernel can read the
+// state (Slot::ahead in src/model.rs).
+#define DN_HOLD 3
+#define DN_TAIL (32 + DN_HOLD * 2 * DK)
+FD void delta_token(const half* r, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S, half* out, int H, int Hk, int h) {
+    const int d = threadIdx.x, lane = d & 31, warp = d >> 5, kh = h / (H / Hk);
+    __shared__ float qs[DK], ks[DK], old[DN_HOLD][DK];
+    float s[DK], delta_old[DN_HOLD];
+    float* Sg = S + (size_t)h * DK * DK;
+    float* tail = S + (size_t)H * DK * DK + (size_t)h * DN_TAIL;
+    // each request has its own state and reads it once per token: the cs hint keeps it from pushing other data out of L2
+#pragma unroll
+    for (int i = 0; i < DK; i++) s[i] = __ldcs(&Sg[(size_t)i * DK + d]);
+    const float head = __ldcs(&tail[lane]);
+    const int held = __shfl_sync(0xffffffffu, __float_as_int(head), 0);
+#pragma unroll
+    for (int e = 0; e < DN_HOLD; e++) if (e < held) {
+        const float* u = tail + 32 + e * 2 * DK;
+        old[e][d] = __ldcs(&u[d]);
+        delta_old[e] = __ldcs(&u[DK + d]);
+    }
+    float qv = 0.f, kv = 0.f, qq = 0.f, kk = 0.f;  // every warp sums all 128 values, in the order of delta_cols
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float q = h2f(r[kh * DK + lane + 32 * i]), k = h2f(r[Hk * DK + kh * DK + lane + 32 * i]);
+        qq += q * q;
+        kk += k * k;
+        if (i == warp) { qv = q; kv = k; }
+    }
+    qq = warp_sum(qq);
+    kk = warp_sum(kk);
+    const float kd = kv * (1.f / sqrtf(kk + 1e-6f));
+    qs[d] = qv * ((1.f / sqrtf(qq + 1e-6f)) * 0.08838834764831845f);
+    ks[d] = kd;
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < DN_HOLD; e++) if (e < held) {
+        const float decay = __shfl_sync(0xffffffffu, head, 1 + e), delta = delta_old[e];
+#pragma unroll
+        for (int i = 0; i < DK; i++) s[i] = fmaf(old[e][i], delta, s[i] * decay);
+    }
+    const float x = h2f(a[h]) + dt_bias[h];
+    const float sp = x > 20.f ? x : log1pf(expf(x));
+    const float decay = expf(-expf(A_log[h]) * sp), beta = 1.f / (1.f + expf(-h2f(bt[h])));
+    float kvm = 0.f, o = 0.f;
+#pragma unroll
+    for (int i = 0; i < DK; i++) { s[i] *= decay; kvm += s[i] * ks[i]; }
+    const float delta = (h2f(r[2 * Hk * DK + h * DK + d]) - kvm) * beta;
+#pragma unroll
+    for (int i = 0; i < DK; i++) { s[i] = fmaf(ks[i], delta, s[i]); o += s[i] * qs[i]; }
+    out[h * DK + d] = f2h(o);
+    if (held < DN_HOLD) {
+        float* u = tail + 32 + held * 2 * DK;
+        u[d] = kd;
+        u[DK + d] = delta;
+        if (d == 0) tail[0] = __int_as_float(held + 1);
+        if (d == 1 + held) tail[d] = decay;
+    } else {
+#pragma unroll
+        for (int i = 0; i < DK; i++) __stcs(&Sg[(size_t)i * DK + d], s[i]);
+        if (d == 0) tail[0] = __int_as_float(0);
+    }
+}
+// grid (H, 1)
+extern "C" __global__ void __launch_bounds__(128) deltanet_1(const half* qkv, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S,
+                                                             half* out, int H, int Hk) {
+    delta_token(qkv, a, bt, A_log, dt_bias, S, out, H, Hk, blockIdx.x);
+}
+
 // ---- Chunked gated delta rule for prefill (chunk = 64 tokens), same math as HF torch_chunk_gated_delta_rule ----
-// Three kernels; the recurrent `deltanet` above stays for decode (t == 1). State layout [H][k][v] is shared.
+// Three kernels. State layout [H][k][v] is shared with the kernels above.
 // 1) dn_prep_qkv: l2norm q (scaled 1/sqrt(128)) and k, gates g (log decay) and beta; writes fp32 [H][T][128] / [H][T].
 // 2) dn_chunk (grid H x chunks, independent): Gram matrices, then the unit-lower-triangular solve (I+L) X = B for
 //    u = T^-1 (beta v) and w = T^-1 (beta k e^cum); also the intra-chunk attention Aq. Padded rows are zero.
@@ -2010,12 +2082,12 @@ extern "C" __global__ void conv_step_s(const half* x, half* const* st, const flo
     conv_one(x + (size_t)b * C, st[slot[b]], w, out + (size_t)b * C, C);
 }
 
-// deltanet for one token per row; ab: [B][a: H, b: H]; S[s]: this layer's state of slot s. grid (H, 128 / VB * B)
-extern "C" __global__ void deltanet_s(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S, half* out,
-                                      const int* slot, int H, int Hk) {
-    int b = blockIdx.y / (DK / VB);
-    delta_cols(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * 2 * H, ab + (size_t)b * 2 * H + H, A_log, dt_bias, S[slot[b]],
-               out + (size_t)b * H * DK, 1, H, Hk, blockIdx.x, blockIdx.y % (DK / VB));
+// deltanet_1 per row; ab: [B][a: H, b: H]; S[s]: this layer's state of slot s. grid (H, B)
+extern "C" __global__ void __launch_bounds__(128) deltanet_s(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S,
+                                                             half* out, const int* slot, int H, int Hk) {
+    int b = blockIdx.y;
+    delta_token(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * 2 * H, ab + (size_t)b * 2 * H + H, A_log, dt_bias, S[slot[b]],
+                out + (size_t)b * H * DK, H, Hk, blockIdx.x);
 }
 
 // Any K % 256 == 0, read at runtime (KC = K / 256). Same element-to-lane mapping and the same per-lane accumulation order as `gemv`

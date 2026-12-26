@@ -126,6 +126,8 @@ const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
 const ATTN_SCALE: f32 = 1.0 / 16.0;
 const LIN_DK: usize = 128;
+/// Floats per value head behind the live DeltaNet state of a slot: the updates of up to 3 decoded tokens that the state lacks (DN_TAIL in the kernels)
+pub const DN_TAIL: usize = 32 + 3 * 2 * LIN_DK;
 /// split-KV decode attention (#31): keys per split, max splits (partial buffer per kv head), fp32 words per partial
 pub const DEC_SPLIT_KEYS: usize = 256;
 pub const DEC_MAX_SPLITS: usize = 64;
@@ -185,6 +187,8 @@ pub fn slot_ctx(want: Option<usize>, max_pos: usize, kv_bytes: usize, free: usiz
     }
     Ok(pick_ctx(want, max_pos, kv_bytes * slots, free - extra, smem_keys)?.max(tmax))
 }
+/// Bytes that `heads` DeltaNet value heads move per decoded token: the state is read, and written on every 4th token.
+fn dn_token_bytes(heads: usize) -> u64 { (heads * LIN_DK * LIN_DK * 5) as u64 }
 /// Split-KV decode: splits for a context of `ctx` keys (one per DEC_SPLIT_KEYS, at most DEC_MAX_SPLITS).
 pub fn dec_splits(ctx: usize) -> usize { ctx.div_ceil(DEC_SPLIT_KEYS).min(DEC_MAX_SPLITS) }
 /// Floats in the split-KV partial buffer: one {m, l, acc[DEC_PART - 2]} per split and query head, for `kv_heads` KV heads.
@@ -392,6 +396,7 @@ struct Layer {
 }
 
 enum LState {
+    /// `s`: the state [heads][128][128], then the tail [heads][DN_TAIL]
     Lin { conv: CudaSlice<u16>, s: CudaSlice<f32> },
     Attn { k: CudaSlice<u16>, v: CudaSlice<u16> },
 }
@@ -400,7 +405,7 @@ struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
     attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction,
     sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction,
-    dn_scan_keep: CudaFunction, count_diff: CudaFunction, conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction,
+    dn_scan_keep: CudaFunction, count_diff: CudaFunction, conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction, deltanet_1: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
     tcv: Vec<Option<CudaFunction>>,
     /// fused gate+up+SwiGLU variants (index = position in DUAL_VARIANTS; None if it does not fit this GPU)
@@ -533,6 +538,8 @@ struct Slot {
     /// the prompt tokens whose KV entries are those a prefill of them wrote (Engine::prefill_session)
     held: Vec<u32>,
     saved: Vec<Saved>,
+    /// a token was decoded since the last reset or restore: the live states may lack updates that only the decode kernels know of
+    ahead: bool,
 }
 
 /// The DeltaNet and conv states after the first `pos` held tokens (0: empty). Only prefill makes them: the decode kernels give other bits.
@@ -724,6 +731,9 @@ impl Core {
                         let (_, ns, thr) = SCAN_VARIANTS[vi];
                         c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
                     }
+                } else if t == 1 {
+                    c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
+                    c.prof.timed(&c.gpu, "lin.deltanet", dn_token_bytes(lh), (lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet_1, (lh, 1), 128, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &hi, &hki))?;
                 } else {
                     c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
                     c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
@@ -828,8 +838,7 @@ impl Core {
                 let ci = cd as i32;
                 c.prof.timed(&c.gpu, "lin.conv", (n * cd * 12) as u64, (n * cd * 8) as u64, || launch!(c.gpu, bt.conv_step, (div_ceil(cd, 256), n), 256, 0; &b.qkv, conv, conv_w, &mut b.conv, &slot, &ci))?;
                 let (hi, hki) = (lh as i32, c.cfg.lin_k_heads as i32);
-                let sbytes = (n * lh * LIN_DK * LIN_DK * 8) as u64;
-                c.prof.timed(&c.gpu, "lin.deltanet", sbytes, (n * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, bt.deltanet, (lh, n * (LIN_DK / 32)), 32, 0; &b.conv, &b.ab, a_log, dt_bias, st, &mut b.dn, &slot, &hi, &hki))?;
+                c.prof.timed(&c.gpu, "lin.deltanet", dn_token_bytes(n * lh), (n * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, bt.deltanet, (lh, n), 128, 0; &b.conv, &b.ab, a_log, dt_bias, st, &mut b.dn, &slot, &hi, &hki))?;
                 let rows = (n * lh) as i64;
                 let eps = c.cfg.eps;
                 c.prof.timed(&c.gpu, "lin.gated_norm", (n * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(n * lh, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
@@ -1064,7 +1073,7 @@ impl Engine {
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
             gemm: g.func("gemm")?, dn_scan_keep: g.func("dn_scan_keep")?, count_diff: g.func("count_diff")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
-            deltanet: g.func("deltanet")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gvs: [(4, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().map(|&(kc, n)| g.func(n).map(|f| (kc, f))).collect::<R<Vec<_>>>()?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
+            deltanet: g.func("deltanet")?, deltanet_1: g.func("deltanet_1")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gvs: [(4, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().map(|&(kc, n)| g.func(n).map(|f| (kc, f))).collect::<R<Vec<_>>>()?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func("gated_rmsnorm")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
         };
         if gpu.tc_capable() {
             k.attn_fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
@@ -1125,7 +1134,7 @@ impl Engine {
             None
         };
         // live and saved states of one slot, and what the sampler takes per row
-        let state = cfg.linear.iter().filter(|x| **x).count() * (1 + SAVED_STATES) * (cd * 3 * 2 + lh * LIN_DK * LIN_DK * 4) + cfg.vocab * 8;
+        let state = cfg.linear.iter().filter(|x| **x).count() * ((1 + SAVED_STATES) * (cd * 3 * 2 + lh * LIN_DK * LIN_DK * 4) + lh * DN_TAIL * 4) + cfg.vocab * 8;
         // the tuner prefills prompts of one of the longest calls, so the context must hold one
         let max_ctx = slot_ctx(max_ctx, cfg.max_pos, kv_bytes, gpu.vram_free()?, smem_keys, nslots, state, tmax)?;
         if !flash && 4 * max_ctx + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the simple kernel must opt in
@@ -1135,15 +1144,15 @@ impl Engine {
             (0..cfg.layers)
                 .map(|i| -> R<LState> {
                     Ok(if cfg.linear[i] {
-                        LState::Lin { conv: z(cd * 3)?, s: s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)? }
+                        LState::Lin { conv: z(cd * 3)?, s: s.alloc_zeros::<f32>(lh * (LIN_DK * LIN_DK + DN_TAIL))? }
                     } else {
                         LState::Attn { k: z(cfg.kv_heads * max_ctx * D_HEAD)?, v: z(cfg.kv_heads * max_ctx * D_HEAD)? }
                     })
                 })
                 .collect()
         };
-        let mut slots = vec![Slot { st: states()?, graphs: [None, None], held: Vec::new(), saved }];
-        for _ in 1..nslots { slots.push(Slot { st: states()?, graphs: [None, None], held: Vec::new(), saved: saves()? }); }
+        let mut slots = vec![Slot { st: states()?, graphs: [None, None], held: Vec::new(), saved, ahead: false }];
+        for _ in 1..nslots { slots.push(Slot { st: states()?, graphs: [None, None], held: Vec::new(), saved: saves()?, ahead: false }); }
         let batch = batch.map(|mut bt| -> R<Batch> {
             for li in 0..cfg.layers {
                 let (a, b): (Vec<u64>, Vec<u64>) = slots.iter().map(|sl| match &sl.st[li] {
@@ -1229,6 +1238,7 @@ impl Engine {
     /// and clearing a full-context cache would add milliseconds to every prompt.
     pub fn reset(&mut self, slot: usize) -> R {
         let s = self.core.gpu.stream.clone();
+        self.slots[slot].ahead = false;
         for l in self.slots[slot].st.iter_mut() {
             match l {
                 LState::Lin { conv, s: st } => { s.memset_zeros(conv)?; s.memset_zeros(st)?; }
@@ -1243,7 +1253,7 @@ impl Engine {
         let c = &self.core.cfg;
         let nlin = c.linear.iter().filter(|x| **x).count() as u64;
         let natt = c.layers as u64 - nlin;
-        let state = nlin * 2 * (c.lin_heads * LIN_DK * LIN_DK * 4) as u64;
+        let state = nlin * dn_token_bytes(c.lin_heads);
         let kv = natt * 2 * (c.kv_heads * ctx * D_HEAD * 2) as u64;
         self.core.weight_bytes + state + kv
     }
@@ -1684,11 +1694,13 @@ impl Engine {
     fn restore(&mut self, slot: usize, i: usize) -> R {
         for attempt in 1..=UPLOAD_TRIES {
             self.core.gpu.stream.clone().memset_zeros(&mut self.diff)?;
-            let Slot { st, saved, .. } = &mut self.slots[slot];
+            let Slot { st, saved, ahead, .. } = &mut self.slots[slot];
+            *ahead = false;
             let live = st.iter_mut().filter_map(|l| if let LState::Lin { conv, s } = l { Some((conv, s)) } else { None });
             for ((conv, s), (sc, ss)) in live.zip(&saved[i].st) {
                 self.core.copy_counted(&sc.as_view(), &mut conv.as_view_mut(), &mut self.diff)?;
-                self.core.copy_counted(&ss.as_view(), &mut s.as_view_mut(), &mut self.diff)?;
+                self.core.copy_counted(&ss.as_view(), &mut s.slice_mut(..ss.len()), &mut self.diff)?;
+                self.core.gpu.stream.memset_zeros(&mut s.slice_mut(ss.len()..))?;
             }
             if self.core.gpu.read_verified("restored state check", &self.diff)?[0] == 0 { return Ok(()); }
             eprintln!("ferrix: restored state differs from the saved one (try {attempt} of {UPLOAD_TRIES})");
@@ -2021,6 +2033,7 @@ impl Engine {
             })?;
             self.slots[slot].graphs[long as usize] = Some(g);
         }
+        self.slots[slot].ahead = true;
         let g = self.slots[slot].graphs[long as usize].as_mut().unwrap();
         self.core.prof.launches.set(self.core.prof.launches.get() + g.launches);
         g.run(pos, ctx, if long { dec_splits(ctx) } else { 0 })
@@ -2062,7 +2075,7 @@ impl Engine {
                 .chain(rows.iter().map(|&i| group[i].pos as i32))
                 .chain(rows.iter().map(|&i| group[i].slot as i32)).collect();
             self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
-            for l in group { self.slots[l.slot].cut(l.pos); }
+            for l in group { self.slots[l.slot].cut(l.pos); self.slots[l.slot].ahead = true; }
             self.decode_batch(n)?;
             let reqs: Vec<(Sampling, u64)> = rows.iter().filter_map(|&i| group[i].sampling).collect();
             let c = &self.core;
@@ -2125,7 +2138,9 @@ impl Engine {
     fn forward_launches(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
         let t = toks.len();
         let Engine { core: c, b, slots, mtp, .. } = self;
-        let Slot { st, saved, .. } = &mut slots[slot];
+        let Slot { st, saved, ahead, .. } = &mut slots[slot];
+        if t > 1 && *ahead { return Err("a prompt can only be read after a reset or a restored state, not after decoded tokens".into()); }
+        *ahead = t == 1;
         let mut keep = Keep { at: snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + t).map(|&(p, i)| (p - pos0, i)).collect(), saved, lin: 0 };
         let hd = c.cfg.hidden;
         c.embed_rows(b, t)?;
