@@ -854,6 +854,8 @@ Up to 2,048 tokens a prompt is one call, which is also its last, so it cannot ga
 
 **One request.** With `--slots 1` the file is decoded by the kernels from before, at the speed from before (210 and 142 tok/s). With more slots every step runs the new ones, also when only one request is there, so that a request gets the same bits whatever runs beside it. One request alone is then 4 to 5% slower (200 against 210 tok/s on the RTX 3060, 137 against 142 on the RTX 3050). In a probe with one kernel the new ones are as fast; in a whole token they are not, because the DeltaNet leaves about 1 MB a layer in the L2 cache that still has to be written back, and the new kernels, which have less of W on its way at a time, wait for it longer. Launching `down` alone took 34.0 us, and 38.8 us behind the DeltaNet.
 
+With one slot nothing changed: every `verify`, `generate` and full-context set has the output hash from before the new kernels (commit c1b5fad), and prefill and decode from 64 to 262,016 tokens are within 1% of it on both cards, for the 0.8B, the 2B and the 4B (RTX 3060). One row is 1.1% lower, the 0.8B at 64 tokens on the RTX 3050 (5,485 against 5,546 tok/s). The changed kernel file made the tuner run again, and in four launches of that size it picked another tile among some that tie; earlier builds gave 5,491 to 5,570 there.
+
 **Accuracy.** Against Hugging Face fp32 on the same weights the last token's logits differ by 0.00132 with the new kernels, by 0.00125 with the old ones and by 0.00166 when the prefill kernels compute them (mean of nine prompts, `verify --slots 2` and `verify`).
 
 **Same output.** `batch-test` at 2, 4, 8 and 9 slots: 0 differing fp32 logit words against each request alone, on both cards.
