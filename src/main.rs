@@ -8,9 +8,11 @@ mod json;
 mod metrics;
 mod model;
 mod sample;
+mod sched;
 mod selftest;
 mod serve;
 mod tok;
+mod tools;
 #[cfg(test)]
 mod unit_tests;
 mod weights;
@@ -46,6 +48,12 @@ fn chunk_pin(a: &[String]) -> R<Option<usize>> {
         None | Some("auto") => Ok(None),
         Some(v) => Ok(Some(v.parse().map_err(|_| format!("--chunk {v}: expected a number or auto"))?)),
     }
+}
+
+/// `--slots N`: how many requests decode in one step (`serve`, `batch`); no flag is one.
+fn slots_pin(a: &[String]) -> R<usize> {
+    if !has(a, "--slots") { return Ok(1); }
+    opt(a, "--slots").and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or_else(|| "--slots: expected a number from 1".into())
 }
 
 /// `--think` / `--no-think`; neither takes the template's own default.
@@ -186,13 +194,14 @@ fn forced_scores(e: &mut Engine, refd: &str, t: usize, g32: &[u32], first: &[f32
     Ok(Some(json!({"positions": n, "ours_vs_fp32": sum(&ours), "hfbf16_vs_fp32": sum(&floor)})))
 }
 
-/// verify <model> <ref_dir>: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), teacher-forced KL, plus greedy tokens.
+/// verify <model> <ref_dir> [--slots N]: per-layer hidden state error and final logits vs HF (fp32 truth + bf16 baseline), those logits again with the last
+/// token run by the decode kernels (which are others for a quantized model with more than one slot), teacher-forced KL, plus greedy tokens.
 fn verify(a: &[String]) -> R {
     let (dir, refd) = (PathBuf::from(&a[1]), a[2].clone());
     let label = opt(a, "--label").unwrap_or("verify");
     let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(format!("{refd}/ids.json"))?)?;
     let t = ids.len();
-    let mut e = Engine::load(&dir, Some(t + 64), chunk_pin(a)?)?;
+    let mut e = Engine::load_slots(&dir, Some(t + 64), chunk_pin(a)?, slots_pin(a)?)?;
     let hd = e.core.cfg.hidden;
     e.reset(SLOT)?;
     let mut cap = Vec::new();
@@ -229,6 +238,11 @@ fn verify(a: &[String]) -> R {
     // a line of its own: eval/suite.sh and the runner compare the `logits:` line between builds
     let forced = forced_scores(&mut e, &refd, t, &g32, &lg)?;
     if let Some(f) = &forced { println!("forced: {f}"); }
+    e.reset(SLOT)?;
+    e.prefill(SLOT, &ids[..t - 1], None)?;
+    e.forward_decode(SLOT, ids[t - 1], t - 1)?;
+    let decoded = rel_l2(&e.read_logits()?, &l32);
+    println!("decoded: the last token by the decode kernels: rel_l2 to fp32 {decoded:.6}, by the prefill kernels {:.6}", rel_l2(&lg, &l32));
     let g = run(&mut e, SLOT, false, &ids, 32, &eos, None, |_| true)?;
     let common = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(p, q)| p == q).count();
     println!("greedy ours   : {:?}\ngreedy hf fp32: {g32:?}\ngreedy hf bf16: {gbf:?}", g.out);
@@ -237,6 +251,7 @@ fn verify(a: &[String]) -> R {
     row["layers"] = Value::Array(layers);
     row["logits"] = lj;
     if let Some(f) = forced { row["forced"] = f; }
+    row["decoded_rel_l2"] = json!(decoded);
     row["greedy"] = json!({"ours": g.out, "hf_fp32": g32, "hf_bf16": gbf,
         "match_prefix_vs_fp32": common(&g.out, &g32), "match_prefix_vs_bf16": common(&g.out, &gbf), "compared": g.out.len().min(g32.len())});
     metrics::append("results/accuracy.jsonl", &row)?;
@@ -421,8 +436,8 @@ fn render(a: &[String]) -> R {
     Ok(())
 }
 
-/// batch <model> --input F --output F: one request per JSONL line, one result per line in the same order, with the model loaded once.
-/// A line that fails gives an error line and the job goes on.
+/// batch <model> --input F --output F [--slots N]: one request per JSONL line, one result per line in the same order, with the model loaded once.
+/// A line that fails gives an error line and the job goes on. With --slots, N of them run at once; each gets what it gets alone.
 fn batch_cmd(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     let input = opt(a, "--input").ok_or("--input required")?;
@@ -435,65 +450,136 @@ fn batch_cmd(a: &[String]) -> R {
     let think = think_flag(a)?;
     let sampling = Sampling::parse(a)?;
     announce(sampling.as_ref());
+    let slots = slots_pin(a)?;
     let tk = tok::Tok::load(&dir)?;
     let template = chat::Template::load(&dir); // an unknown template fails only the lines that need it
-    let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    let mut e = Engine::load_slots(&dir, ctx_pin(a)?, chunk_pin(a)?, slots)?;
     let eos = e.core.cfg.eos.clone();
     let model = template.and_then(|t| chat::Model::new(t, |t| tk.id(t), &eos));
     let mut out = std::fs::File::create(output)?;
-    // requests in, results out by position: a later version can run several at once
+    // requests in, results out by position
     let total = jobs.len();
-    for (i, job) in jobs.into_iter().enumerate() {
-        let mut row = match job.request.and_then(|r| answer(&mut e, &tk, &model, r, n, think, sampling.as_ref()).map_err(|e| e.to_string())) {
-            Ok(row) => row,
-            Err(error) => {
-                e.forget(SLOT);
-                eprintln!("line {}: {error}", job.line);
-                json!({"error": error, "line": job.line})
+    let failed = |line: usize, error: String| {
+        eprintln!("line {line}: {error}");
+        json!({"error": error, "line": line})
+    };
+    if slots == 1 {
+        for (i, job) in jobs.into_iter().enumerate() {
+            let mut row = match job.request.and_then(|r| answer(&mut e, &tk, &model, r, n, think, sampling.as_ref()).map_err(|e| e.to_string())) {
+                Ok(row) => row,
+                Err(error) => {
+                    e.forget(SLOT);
+                    failed(job.line, error)
+                }
+            };
+            row["custom_id"] = job.id;
+            writeln!(out, "{row}")?;
+            eprintln!("{}/{total} done", i + 1);
+        }
+        return Ok(());
+    }
+    // a row waits here until every one before it is written
+    let mut rows: Vec<Option<Value>> = vec![None; total];
+    let mut ids: Vec<Value> = jobs.iter().map(|j| j.id.clone()).collect();
+    let lines: Vec<usize> = jobs.iter().map(|j| j.line).collect();
+    let mut queue = jobs.into_iter().enumerate();
+    let mut sched: sched::Sched<(usize, Line)> = sched::Sched::new(false);
+    let mut written = 0;
+    let mut on_tok = |job: &mut (usize, Line), t: u32| {
+        job.1.push(&tk, t);
+        true
+    };
+    while written < total {
+        let mut ended = Vec::new();
+        if sched.busy() < slots {
+            if let Some((i, job)) = queue.next() {
+                match job.request.and_then(|r| Line::new(&e, &tk, &model, r, n, think).map_err(|e| e.to_string())) {
+                    Ok((line, prompt, n, stops)) => {
+                        let slot = sched.free_slot(&e, slots, &prompt).expect("a slot is free");
+                        sched.admit(slot, sched::Request { job: (i, line), prompt, n, stops, sampling });
+                    }
+                    Err(error) => rows[i] = Some(failed(job.line, error)),
+                }
             }
-        };
-        row["custom_id"] = job.id;
-        writeln!(out, "{row}")?;
-        eprintln!("{}/{total} done", i + 1);
+        }
+        ended.extend(sched.read(&mut e, &mut on_tok, None));
+        ended.extend(sched.step(&mut e, &mut on_tok, None));
+        for ((i, line), r) in ended {
+            rows[i] = Some(match r.map_err(Into::into).and_then(|_| line.row(&tk)) {
+                Ok(row) => row,
+                Err(error) => failed(lines[i], error.to_string()),
+            });
+        }
+        while let Some(mut row) = rows.get_mut(written).and_then(Option::take) {
+            row["custom_id"] = std::mem::take(&mut ids[written]);
+            writeln!(out, "{row}")?;
+            written += 1;
+            eprintln!("{written}/{total} done");
+        }
     }
     Ok(())
 }
 
-/// The result of one batch request. `n` and `think` are the command line's, used where the line does not say.
-fn answer(e: &mut Engine, tk: &tok::Tok, model: &Result<chat::Model, String>, request: batch::Request, n: usize, think: Option<bool>, sampling: Option<&Sampling>) -> R<Value> {
-    let n = request.max_tokens.unwrap_or(n);
-    let (text, mut conv) = match request.input {
-        batch::Input::Prompt(p) => (p, None),
-        batch::Input::Chat { messages, tools, think: own } => {
-            let model = model.as_ref().map_err(String::clone)?;
-            let mut conv = chat::Conversation::new(model, own.or(think));
-            (conv.messages, conv.tools) = (messages, tools);
-            (conv.prompt(model)?, Some(conv))
+/// One batch request while it runs.
+struct Line {
+    conv: Option<chat::Conversation>,
+    stops: Vec<u32>,
+    out: Vec<u32>,
+    prompt_tokens: usize,
+}
+
+impl Line {
+    /// The request's state, prompt ids, token limit and stop ids. `n` and `think` are the command line's, used where the line does not say.
+    fn new(e: &Engine, tk: &tok::Tok, model: &Result<chat::Model, String>, request: batch::Request, n: usize, think: Option<bool>) -> R<(Self, Vec<u32>, usize, Vec<u32>)> {
+        let n = request.max_tokens.unwrap_or(n);
+        let (text, mut conv) = match request.input {
+            batch::Input::Prompt(p) => (p, None),
+            batch::Input::Chat { messages, tools, think: own } => {
+                let model = model.as_ref().map_err(String::clone)?;
+                let mut conv = chat::Conversation::new(model, own.or(think));
+                (conv.messages, conv.tools) = (messages, tools);
+                (conv.prompt(model)?, Some(conv))
+            }
+        };
+        let ids = tk.encode(&text)?;
+        if ids.is_empty() { return Err("empty prompt".into()); }
+        if ids.len() > e.core.max_ctx { return Err(format!("prompt of {} tokens, context of {}", ids.len(), e.core.max_ctx).into()); }
+        let stops = conv.as_ref().map_or_else(|| e.core.cfg.eos.clone(), |c| c.stops.clone());
+        if let Some(c) = &mut conv { c.begin(); }
+        Ok((Self { conv, stops: stops.clone(), out: Vec::new(), prompt_tokens: ids.len() }, ids, n, stops))
+    }
+
+    fn push(&mut self, tk: &tok::Tok, t: u32) {
+        self.out.push(t);
+        if let Some(c) = &mut self.conv { c.push(t, &|ids: &[u32]| tk.decode(ids).unwrap_or_default()); }
+    }
+
+    /// The result line.
+    fn row(self, tk: &tok::Tok) -> R<Value> {
+        let stopped = self.out.last().is_some_and(|t| self.stops.contains(t));
+        let mut row = json!({"tokens": self.out, "prompt_tokens": self.prompt_tokens, "finish": if stopped { "stop" } else { "length" }});
+        match self.conv {
+            Some(mut c) => {
+                c.end(&|ids: &[u32]| tk.decode(ids).unwrap_or_default());
+                let (thinking, answer) = c.reply();
+                (row["reasoning"], row["text"]) = (json!(thinking), json!(answer));
+            }
+            None => row["text"] = json!(tk.decode(&self.out[..self.out.len() - stopped as usize])?),
         }
-    };
-    let ids = tk.encode(&text)?;
-    if ids.is_empty() { return Err("empty prompt".into()); }
-    if ids.len() > e.core.max_ctx { return Err(format!("prompt of {} tokens, context of {}", ids.len(), e.core.max_ctx).into()); }
-    let stops = conv.as_ref().map_or_else(|| e.core.cfg.eos.clone(), |c| c.stops.clone());
-    let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
-    if let Some(c) = &mut conv { c.begin(); }
+        Ok(row)
+    }
+}
+
+/// The result of one batch request, run alone.
+fn answer(e: &mut Engine, tk: &tok::Tok, model: &Result<chat::Model, String>, request: batch::Request, n: usize, think: Option<bool>, sampling: Option<&Sampling>) -> R<Value> {
+    let (mut line, ids, n, stops) = Line::new(e, tk, model, request, n, think)?;
     // requests that start alike share what was read for the one before: the bits are those of reading each in full
     let r = run(e, SLOT, true, &ids, n, &stops, sampling, |t| {
-        if let Some(c) = &mut conv { c.push(t, &decode); }
+        line.push(tk, t);
         true
     })?;
     if r.reused > 0 { eprintln!("{} of {} prompt tokens reused", r.reused, ids.len()); }
-    let stopped = r.out.last().is_some_and(|t| stops.contains(t));
-    let mut row = json!({"tokens": r.out, "prompt_tokens": ids.len(), "finish": if stopped { "stop" } else { "length" }});
-    match conv {
-        Some(mut c) => {
-            c.end(&decode);
-            let (thinking, answer) = c.reply();
-            (row["reasoning"], row["text"]) = (json!(thinking), json!(answer));
-        }
-        None => row["text"] = json!(tk.decode(&r.out[..r.out.len() - stopped as usize])?),
-    }
-    Ok(row)
+    line.row(tk)
 }
 
 /// bench <model>: synthetic P-token prompt, N decoded tokens, R repetitions. One results/bench.jsonl row per prompt length:
@@ -840,6 +926,8 @@ fn main() -> R {
         Some("render") => render(&a),
         Some("chat") => chat_cmd(&a),
         Some("batch") => batch_cmd(&a),
+        Some("batch-speed") => selftest::batch_speed_test(&PathBuf::from(&a[1]), a.get(2).map(|s| s.parse()).transpose()?),
+        Some("batch-test") => selftest::batch_test(&PathBuf::from(&a[1]), a.get(2).map(|s| s.parse()).transpose()?),
         Some("serve") => serve::serve(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),

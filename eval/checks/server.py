@@ -35,7 +35,8 @@ def generate(*args):
 
 
 def raw(out):
-    return out.rsplit("\n---\nprompt ", 1)[0].removesuffix("<|endoftext|>")
+    # generate prints the token that ended the text; which ids end one is the model's own list
+    return out.rsplit("\n---\nprompt ", 1)[0].removesuffix("<|endoftext|>").removesuffix("<|im_end|>")
 
 
 POEM, CAPITAL, ASK = "Write a short poem about the sea.", "The capital of France is", "What is 7 times 8? Reply with the number only."
@@ -64,9 +65,20 @@ AGENTS = ["Name three colors.", "What is the capital of Italy?", "Say hello in G
 agent_answers = [generate("--chat", "--no-think", "--system", SYSTEM, "--prompt", q, "-n", "24")[0].removesuffix("\n") for q in AGENTS]
 
 # ---- the server ----
-log_path = os.path.join(OUT, "serve.log")
-with open(log_path, "w") as log_file:
-    server = subprocess.Popen([F, "serve", M, "--port", "0", "--ctx", "4096"], stderr=log_file)
+def start(name, *flags):
+    """A server process; `server`, `log_path`, NAME and PORT are those of the newest one."""
+    global server, log_path, NAME, PORT
+    log_path = os.path.join(OUT, name)
+    with open(log_path, "w") as log_file:
+        server = subprocess.Popen([F, "serve", M, "--port", "0", "--ctx", "4096", *flags], stderr=log_file)
+    for _ in range(1200):
+        found = re.search(r"serving (\S+) on http://127\.0\.0\.1:(\d+)", log())
+        if found:
+            break
+        check(server.poll() is None, "the server stopped while loading")
+        time.sleep(0.25)
+    check(found, "the server did not start in 300 s")
+    NAME, PORT = found.group(1), int(found.group(2))
 
 
 def log():
@@ -74,14 +86,7 @@ def log():
         return f.read()
 
 
-for _ in range(1200):
-    found = re.search(r"serving (\S+) on http://127\.0\.0\.1:(\d+)", log())
-    if found:
-        break
-    check(server.poll() is None, "the server stopped while loading")
-    time.sleep(0.25)
-check(found, "the server did not start in 300 s")
-NAME, PORT = found.group(1), int(found.group(2))
+start("serve.log")
 
 
 def connect():
@@ -175,27 +180,33 @@ print(f"HASH server-text {digest([poem, capital, thinking_ref, seeded_ref])}")
 jobs = []
 for i, (p, extra) in enumerate([(POEM, SAMPLED), (CAPITAL, {"temperature": 0}), ("def fibonacci(n):", {"temperature": 1.2, "top_p": 0.9, "seed": 3}),
                                  ("Once upon a time,", {"temperature": 0.8, "min_p": 0.05, "seed": 4})]):
-    jobs.append(lambda p=p, extra=extra: complete(p, max_tokens=40 + i, **extra))
+    jobs.append(lambda p=p, extra=extra, n=40 + i: complete(p, max_tokens=n, **extra))  # n bound now: `i` is reused below
 for q, extra in [("Name three colors.", {"temperature": 0}), ("Say hello in German.", {"temperature": 0.7, "seed": 5}),
                  ("What is the capital of Italy?", {"temperature": 1.0, "top_k": 20, "seed": 6}), (ASK, ask)]:
     jobs.append(lambda q=q, extra=extra: chat(q, **{"max_tokens": 48, **extra}))
 alone = [job() for job in jobs]
-together, errors = [None] * len(jobs), []
 
 
-def client(i):
-    try:
-        together[i] = jobs[i]()
-    except BaseException as e:  # SystemExit from fail() in a thread too
-        errors.append(repr(e))
+def at_once(calls):
+    """What each call returns when all run at the same time."""
+    out, errors = [None] * len(calls), []
+
+    def client(i):
+        try:
+            out[i] = calls[i]()
+        except BaseException as e:  # SystemExit from fail() in a thread too
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=client, args=(i,)) for i in range(len(calls))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check(not errors, "a concurrent client failed", errors, [])
+    return out
 
 
-threads = [threading.Thread(target=client, args=(i,)) for i in range(len(jobs))]
-for t in threads:
-    t.start()
-for t in threads:
-    t.join()
-check(not errors, "a concurrent client failed", errors, [])
+together = at_once(jobs)
 for i, (a, b) in enumerate(zip(alone, together)):
     check(a == b, f"client {i} got something else among 8 than alone", b, a)
 print("FEATURE server: 8 clients at once each got exactly the reply they get alone")
@@ -232,9 +243,10 @@ chunks, _ = stream("/v1/completions", {"prompt": COUNT, "stop": [stop], **greedy
 check(joined(chunks, "text") == want and chunks[-1]["choices"][0]["finish_reason"] == "stop", f"streamed stop {stop!r}", joined(chunks, "text"), want)
 text, finish, _ = complete(COUNT, stop=["\u0001never", full[-3:] + "\u0001"], **greedy)
 check((text, finish) == (full, "length"), "a stop string that never completes", (text, finish), (full, "length"))
-(_, listed), _, _ = chat("Name the days of the week.", max_tokens=60, temperature=0)
+# without thinking: the 4B thinks by default, and 60 tokens would all be reasoning
+(_, listed), _, _ = chat("Name the days of the week.", max_tokens=60, temperature=0, enable_thinking=False)
 mark = listed[len(listed) // 2:][:6]
-(_, cut), finish, _ = chat("Name the days of the week.", max_tokens=60, temperature=0, stop=mark)
+(_, cut), finish, _ = chat("Name the days of the week.", max_tokens=60, temperature=0, enable_thinking=False, stop=mark)
 check((cut, finish) == (listed[:listed.find(mark)], "stop"), f"chat stop {mark!r}", cut, listed[:listed.find(mark)])
 print(f"FEATURE server: stop strings cut the text, split over tokens too ({stop!r}), in completions, chat and streams; one that never completes changes nothing")
 print(f"HASH server-stop {digest([want, cut])}")
@@ -355,7 +367,9 @@ print(f"FEATURE server: {len(bad) + 1} bad requests refused with the right statu
 # ---- speed: through the server against bench, 128 prompt tokens and 128 generated ----
 from transformers import AutoTokenizer
 
-tok = AutoTokenizer.from_pretrained(M)
+# a GGUF file has no tokenizer folder: the 2B's gives the same ids and, for tool calls with object arguments, the same prompts
+TOK = os.environ["HF_2B"] if os.environ.get("MODEL_KIND") == "2b-q4" else M
+tok = AutoTokenizer.from_pretrained(TOK)
 ids = tok("The quick brown fox jumps over the lazy dog while the engine measures throughput. " * 64, add_special_tokens=False).input_ids[:128]
 first, rate = [], []
 for _ in range(4):
@@ -376,3 +390,21 @@ check(r.returncode == 0 and prefill and decode, "bench", r.stdout[-1000:] + r.st
 # the first round warms up, as in bench
 print(f"FEATURE server speed (128 in, {u['completion_tokens']} out): first token {statistics.median(first[1:]):.1f} ms (bench prefill {prefill.group(1)} ms), "
       f"{statistics.median(rate[1:]):.1f} tok/s through the server (bench {1000 / float(decode.group(1)):.1f} tok/s)")
+
+# ---- with --slots the clients share decode steps, and each still gets exactly the reply it gets alone ----
+# the 4B's 8 slots of 4,096 tokens and their saved states do not fit on 12 GB next to its weights
+SLOTS = 4 if os.environ.get("MODEL_KIND") == "4b" else 8
+start("serve-slots.log", "--slots", str(SLOTS))
+for n in (SLOTS // 2, SLOTS):
+    for i, (a, b) in enumerate(zip(alone, at_once(jobs[:n]))):
+        check(a == b, f"--slots {SLOTS}: client {i} got something else among {n} than alone", b, a)
+# one that stops at a stop string, and one whose client leaves in the middle, next to three that stay
+leave = start_long(True)
+got = at_once([lambda: complete(COUNT, stop=stop, **greedy)[:2], *jobs[:3]])
+leave()
+check(got == [(want, "stop"), *alone[:3]], f"--slots {SLOTS}: replies next to a long request", got, [(want, "stop"), *alone[:3]])
+wait_for("--slots: the engine did not log the client that left", lambda: len(left_lines()) == 1)
+check(left_lines()[0] < 3000 and complete(CAPITAL, max_tokens=32, temperature=0)[0] == capital and server.poll() is None, f"--slots {SLOTS}: the server after a client left", left_lines(), "under 3000")
+server.kill()
+server.wait()
+print(f"FEATURE server --slots {SLOTS}: {SLOTS // 2} and {SLOTS} clients at once each got exactly the reply they get alone; a stop string and a client that left ({left_lines()[0]} tokens) changed no other reply")

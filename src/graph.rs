@@ -45,6 +45,15 @@ fn nargs(k: Kind) -> usize {
     match k { Kind::Rope => 5, Kind::KvStore => 7, Kind::Attn => 9, Kind::DecPart => 8, Kind::DecMerge => 3 }
 }
 
+fn record(stream: &Arc<CudaStream>, body: impl FnOnce() -> R<u64>) -> R<(CudaGraph, u64)> {
+    stream.synchronize()?;
+    stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+    let launches = body();
+    let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
+    let launches = launches?;
+    Ok((graph.ok_or("decode graph: capture produced no graph")?, launches))
+}
+
 /// Function handles of the kernels whose arguments change per token.
 pub struct Kernels { pub rope: sys::CUfunction, pub kv_store: sys::CUfunction, pub attn: sys::CUfunction, pub dec_part: sys::CUfunction, pub dec_merge: sys::CUfunction }
 
@@ -52,17 +61,23 @@ impl DecodeGraph {
     /// Capture one decode token. `body` launches the token on `stream` and returns how many launches it made;
     /// `attn_layers` is the number of full-attention layers and `long` selects the split-KV attention topology.
     pub fn capture(stream: &Arc<CudaStream>, k: &Kernels, attn_layers: usize, long: bool, body: impl FnOnce() -> R<u64>) -> R<Self> {
-        stream.synchronize()?;
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let launches = body();
-        let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0))?;
-        let launches = launches?;
-        let graph = graph.ok_or("decode graph: capture produced no graph")?;
+        let (graph, launches) = record(stream, body)?;
         let al = attn_layers;
         let (plain, split) = if long { (0, al) } else { (al, 0) };
         let funcs = [(Kind::Rope, k.rope), (Kind::KvStore, k.kv_store), (Kind::Attn, k.attn), (Kind::DecPart, k.dec_part), (Kind::DecMerge, k.dec_merge)];
         let expect = [(Kind::Rope, 2 * al), (Kind::KvStore, al), (Kind::Attn, plain), (Kind::DecPart, split), (Kind::DecMerge, split)];
         Self::new(graph, &funcs, &expect, launches)
+    }
+
+    /// Capture a step whose launches never change (the batched decode reads its positions from device memory); `replay` runs it.
+    pub fn fixed(stream: &Arc<CudaStream>, body: impl FnOnce() -> R<u64>) -> R<Self> {
+        let (graph, launches) = record(stream, body)?;
+        Ok(Self { graph, nodes: Vec::new(), launches })
+    }
+
+    pub fn replay(&mut self) -> R {
+        self.graph.launch()?;
+        Ok(())
     }
 
     /// Index the kernel nodes of a captured graph. `funcs` maps each patched kernel to its function handle;

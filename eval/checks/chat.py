@@ -197,3 +197,10 @@ for i, (thinking, text) in want.items():
         fail(f"batch row {i} differs from generate", (r.get("reasoning"), r["text"]), (thinking, text))
 print("FEATURE batch: 6 lines, 1 broken gave an error line, 5 answers equal to generate, input order")
 print(f"HASH batch {hashlib.md5(body.encode()).hexdigest()}")
+slotted = os.path.join(OUT, "out-slots.jsonl")
+ferrix("batch", M, "--input", os.path.join(OUT, "in.jsonl"), "--output", slotted, "--slots", "4")
+with open(slotted, encoding="utf-8") as f:
+    got = f.read()
+if got != body:
+    fail("batch --slots 4 differs from one slot", got, body)
+print("FEATURE batch --slots 4: the same result lines, byte for byte")

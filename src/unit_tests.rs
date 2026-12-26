@@ -4,7 +4,7 @@ use crate::batch::{parse, Input, Request};
 use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
-use crate::model::{card_bytes, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
+use crate::model::{card_bytes, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
 use crate::model::mtp::{Guess, Hits};
 use crate::{kl, more, num, nums};
@@ -207,6 +207,23 @@ fn context_is_the_models_or_what_fits() {
 }
 
 #[test]
+fn slots_split_the_free_memory_or_are_refused() {
+    const GIB: usize = 1 << 30;
+    let (max, kv, state, tmax) = (262_144, 12_288, 95 << 20, 4096); // Qwen3.5 0.8B
+    for want in [None, Some(1024), Some(max)] {
+        let one = pick_ctx(want, max, kv, 11 * GIB, usize::MAX).map(|c| c.max(tmax));
+        assert_eq!(slot_ctx(want, max, kv, 11 * GIB, usize::MAX, 1, state, tmax), one, "one slot is what it was");
+    }
+    let four = slot_ctx(None, max, kv, 4 * GIB, usize::MAX, 4, state, tmax).unwrap();
+    assert!(four >= tmax && 4 * (four * kv) + 3 * state <= 4 * GIB, "four contexts and their state fit");
+    assert_eq!(slot_ctx(Some(four), max, kv, 4 * GIB, usize::MAX, 4, state, tmax), Ok(four), "--ctx is the context of one slot");
+    assert!(slot_ctx(Some(four + 1), max, kv, 4 * GIB, usize::MAX, 4, state, tmax).is_err());
+    let no = slot_ctx(None, max, kv, 4 * GIB, usize::MAX, 1000, state, tmax).unwrap_err();
+    assert!(no.contains("--slots 1000 does not fit"), "{no}");
+    assert!(slot_ctx(None, max, kv, 4 * GIB, usize::MAX, usize::MAX, state, tmax).is_err(), "no overflow");
+}
+
+#[test]
 fn weights_that_do_not_fit_are_refused_with_both_numbers() {
     let (weights, reserve) = (8000 << 20, 256 << 20);
     assert_eq!(check_weights(weights, weights + reserve), Ok(()));
@@ -257,12 +274,12 @@ fn msgs(json: &str) -> Vec<J> {
 
 #[test]
 fn template_writes_qwen35_turns() {
-    let off = Template { thinks_by_default: false };
+    let off = Template { thinks_by_default: false, skips_other_arguments: false };
     let one = [message("user", "  hi\n\n")];
     let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
     assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
     assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
-    assert_eq!(Template { thinks_by_default: true }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
+    assert_eq!(Template { thinks_by_default: true, skips_other_arguments: false }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
     // an old answer loses its thinking, whether it came as a field or inside the text; an empty system turn is kept
     for answer in [r#""content":"four","reasoning_content":"2+2""#, r#""content":"<think>\n2+2\n</think>\n\nfour""#] {
         let h = msgs(&format!(r#"[{{"role":"system","content":""}},{{"role":"user","content":"a"}},{{"role":"assistant",{answer}}},{{"role":"user","content":"b"}}]"#));
@@ -277,13 +294,44 @@ fn template_writes_qwen35_turns() {
 
 #[test]
 fn template_writes_tools_calls_and_results() {
-    let t = Template { thinks_by_default: false };
+    let t = Template { thinks_by_default: false, skips_other_arguments: false };
     let tools = msgs(r#"[{"type":"function","function":{"name":"f","parameters":{"z":1,"a":"é"}}}]"#);
     let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","reasoning_content":"r","tool_calls":[{"function":{"name":"f","arguments":{"z":1.0,"a":true,"l":[1,"x"]}}},{"name":"g","arguments":{}}]},{"role":"tool","content":"one"},{"role":"tool","content":"two"}]"#);
     let out = t.render(&h, &tools, None).unwrap();
     assert!(out.starts_with("<|im_start|>system\n# Tools\n\n"));
     assert!(out.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"z\": 1, \"a\": \"é\"}}}\n</tools>"), "key order is the request's");
     assert!(out.ends_with("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\nr\n</think>\n\n<tool_call>\n<function=f>\n<parameter=z>\n1.0\n</parameter>\n<parameter=a>\nTrue\n</parameter>\n<parameter=l>\n[1, \"x\"]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{out}");
+}
+
+#[test]
+fn the_gguf_template_leaves_out_arguments_that_are_not_an_object() {
+    let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","tool_calls":[{"name":"s","arguments":"{}"},{"name":"n","arguments":null},{"name":"o","arguments":{"a":1}}]}]"#);
+    let gguf = Template { thinks_by_default: false, skips_other_arguments: true };
+    let out = gguf.render(&h, &[], None).unwrap();
+    assert!(out.contains("<tool_call>\n<function=s>\n</function>\n</tool_call>\n<tool_call>\n<function=n>\n</function>\n</tool_call>\n<tool_call>\n<function=o>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"), "{out}");
+    let folder = Template { thinks_by_default: false, skips_other_arguments: false };
+    assert!(folder.render(&h, &[], None).unwrap_err().contains("must be a JSON object"));
+}
+
+/// The template of a GGUF file comes from its metadata: an unknown one there is refused like an unknown file.
+#[test]
+fn a_gguf_file_brings_its_own_template() {
+    let mut f = b"GGUF".to_vec();
+    f.extend(3u32.to_le_bytes());
+    f.extend([0u64, 1].map(u64::to_le_bytes).concat());
+    for (key, value) in [("tokenizer.chat_template", "{{ messages }}")] {
+        f.extend((key.len() as u64).to_le_bytes());
+        f.extend(key.as_bytes());
+        f.extend(8u32.to_le_bytes());
+        f.extend((value.len() as u64).to_le_bytes());
+        f.extend(value.as_bytes());
+    }
+    f.resize(f.len().next_multiple_of(32), 0);
+    let path = std::env::temp_dir().join(format!("ferrix-template-{}.gguf", std::process::id()));
+    std::fs::write(&path, f).unwrap();
+    let e = Template::load(&path).unwrap_err();
+    std::fs::remove_file(&path).unwrap();
+    assert!(e.contains("hash") && e.contains("chat is refused"), "{e}");
 }
 
 #[test]
@@ -323,7 +371,7 @@ fn bytes(ids: &[u32]) -> String {
 /// (thinking, answer) of a reply made of these pieces; `<` and `>` stand for the think tags and `.` for the end of the turn.
 /// Also checks that the pieces handed out add up to the two texts.
 fn split(thinking: bool, reply: &str) -> (String, String) {
-    let model = Model::new(Template { thinks_by_default: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), &[499]).unwrap();
+    let model = Model::new(Template { thinks_by_default: false, skips_other_arguments: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), &[499]).unwrap();
     let mut c = Conversation::new(&model, Some(thinking));
     c.begin();
     let mut out = [String::new(), String::new()];
@@ -350,7 +398,7 @@ fn a_reply_splits_into_thinking_and_answer() {
     assert_eq!(split(true, "t>."), pair("t", ""));
     assert_eq!(split(true, "t>a>b"), pair("t", "ab"), "a second end tag belongs to the answer (the fake decoder writes nothing for it)");
     assert_eq!(split(true, "né€>né€"), pair("né€", "né€"), "characters split over tokens");
-    let half = Conversation::new(&Model::new(Template { thinks_by_default: true }, |_| Some(0), &[1]).unwrap(), None);
+    let half = Conversation::new(&Model::new(Template { thinks_by_default: true, skips_other_arguments: false }, |_| Some(0), &[1]).unwrap(), None);
     assert!(half.thinking, "no --think: the template decides");
 }
 
@@ -404,7 +452,7 @@ fn mtp_hits_score_the_tokens_two_and_three_ahead() {
 fn session(saved: &mut [usize; SAVED_STATES], common: usize, len: usize) -> usize {
     let pos = resume_point(saved, common, len);
     for s in saved.iter_mut() { if *s > pos { *s = 0; } }
-    for at in save_points(pos, common, len) {
+    for at in save_points(pos, &[common, len]) {
         assert!(at % CHUNK_STEP == 0 && at > pos && at + CHUNK_STEP <= len, "save at {at}, read from {pos} of {len}");
         if let Some(i) = save_over(saved, at) { saved[i] = at; }
     }
@@ -437,10 +485,10 @@ fn saved_state_choice() {
     assert_eq!(resume_point(&[128, 0, 512, 320], 511, 1000), 320);
     assert_eq!(resume_point(&[128, 0, 512, 320], 600, 575), 320); // 512 would leave 63 tokens
     assert_eq!(resume_point(&[128, 0, 512, 320], 100, 1000), 0);
-    assert_eq!(save_points(0, 0, 127), Vec::<usize>::new());
-    assert_eq!(save_points(0, 0, 128), [64]);
-    assert_eq!(save_points(0, 1000, 2000), [896, 1920]);
-    assert_eq!(save_points(1920, 2000, 2000), Vec::<usize>::new());
+    assert_eq!(save_points(0, &[0, 127]), Vec::<usize>::new());
+    assert_eq!(save_points(0, &[0, 128]), [64]);
+    assert_eq!(save_points(0, &[1000, 300, 2000, 310]), [192, 896, 1920]);
+    assert_eq!(save_points(1920, &[2000, 2000]), Vec::<usize>::new());
     assert_eq!(save_over(&[64, 0, 0, 0], 64), None);
     assert_eq!(save_over(&[64, 0, 0, 0], 128), Some(1));
     // full: the closest after the one below goes, never the furthest
@@ -736,8 +784,8 @@ fn gpu_quantized_tiles_match_the_fp16_ones() {
     }
 }
 
-/// GPU: the planes that decode reads hold the values of the file, every q_gemv and q_swiglu kernel gives the same bits for any number of blocks, and
-/// the products are those of a sum in fp64.
+/// GPU: the planes that decode reads hold the values of the file, and the q_* and qt_* kernels give the products of a sum in fp64. Each kernel gives the
+/// same bits for any number of blocks, and on tensor cores for any number of requests.
 #[test]
 #[ignore = "needs a CUDA card"]
 fn gpu_quantized_gemv_matches_fp64() {
@@ -760,40 +808,213 @@ fn gpu_quantized_gemv_matches_fp64() {
         let (w, h) = (s.clone_dtoh(&w)?, s.clone_dtoh(&half)?);
         assert!(w.iter().zip(&h).all(|(w, &h)| f16_bits(*w) == h), "{dtype:?} {n}x{k}: planes and file differ");
 
-        let x: Vec<u16> = (0..k).map(|_| f16_bits(rnd() as i32 as f32 / i32::MAX as f32)).collect();
-        // y = W x and the sum of |w x|, which bounds the rounding error
+        const B: usize = 8;
+        let x: Vec<u16> = (0..B * k).map(|_| f16_bits(rnd() as i32 as f32 / i32::MAX as f32)).collect();
+        // y = x W^T and the sum of |w x|, which bounds the rounding error
         let sums = |w: &dyn Fn(usize) -> f64| -> Vec<(f64, f64)> {
-            (0..n).map(|r| (0..k).map(|j| w(r * k + j) * f16_value(x[j])).fold((0.0, 0.0), |a, p| (a.0 + p, a.1 + p.abs()))).collect()
+            (0..B * n).map(|i| (0..k).map(|j| w(i % n * k + j) * f16_value(x[i / n * k + j])).fold((0.0, 0.0), |a, p| (a.0 + p, a.1 + p.abs()))).collect()
         };
         let (want, want_half) = (sums(&|i| w[i] as f64), sums(&|i| f16_value(h[i])));
         let dx = s.clone_htod(&x)?;
-        let mut first: Option<Vec<Vec<u32>>> = None;
-        for (name, warps) in Q_KERNELS {
-            for blocks in [1i32, 3, 40] {
+        for tc in [false, true] {
+            if tc && (!gpu.tc_capable() || n % 16 != 0) { continue; }
+            let mut first: Option<Vec<Vec<u32>>> = None; // of all rows
+            let q = |blocks: i32| Q_KERNELS.map(|(name, warps)| (name, warps, 1usize, blocks));
+            let cases = if tc { [(8, 1), (8, 3), (8, 40), (5, 3), (1, 3), (1, 40)].map(|(rows, blocks)| ("tensor cores", 8, rows, blocks)).to_vec() } else { [q(1), q(3), q(40)].concat() };
+            for (name, warps, rows, blocks) in cases {
                 // the matrix twice and its fp16 copy, as in_qkv, in_z and in_ab share a launch
-                let mut y = [s.alloc_zeros::<f32>(n)?, s.alloc_zeros::<f32>(n)?, s.alloc_zeros::<f32>(n)?];
+                let mut y = [s.alloc_zeros::<f32>(rows * n)?, s.alloc_zeros::<f32>(rows * n)?, s.alloc_zeros::<f32>(rows * n)?];
                 let d = QDims { ty: [ty, ty, 1], n: [ni; 3], end: [blocks, blocks + 1, blocks * 2 + 1], f32: 1 };
-                let (g, threads, smem) = if k == 2048 { (f(&format!("q_gemv_{name}")), 32 * warps, 0) } else { (f(&format!("q_gemv3_{name}")), 48 * warps, n * 12) };
+                let (mut act, zero, ri) = (s.alloc_zeros::<u16>(rows * n)?, 0u64, rows as i32);
+                let swiglu = dtype == Dtype::Q4K && k == 2048;
                 let [y0, y1, y2] = &mut y;
-                launch!(gpu, g, (blocks * 2 + 1, 1), threads, smem; &dx, &planes, &planes, &half, y0, y1, y2, &d)?;
+                if tc {
+                    let (g, gs) = (f(if k == 2048 { "qt_gemv" } else { "qt_gemv3" }), f("qt_swiglu"));
+                    launch!(gpu, g, (blocks * 2 + 1, 1), 256, 0; &dx, &planes, &planes, &half, y0, y1, y2, &d, &ri)?;
+                    if swiglu { launch!(gpu, gs, (blocks, 1), 128, 0; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d, &ri)?; }
+                } else {
+                    let (g, threads, smem) = if k == 2048 { (f(&format!("q_gemv_{name}")), 32 * warps, 0) } else { (f(&format!("q_gemv3_{name}")), 48 * warps, n * 12) };
+                    let gs = f(&format!("q_swiglu_{name}"));
+                    launch!(gpu, g, (blocks * 2 + 1, 1), threads, smem; &dx, &planes, &planes, &half, y0, y1, y2, &d)?;
+                    if swiglu { launch!(gpu, gs, (blocks, 1), 32 * warps, 0; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d)?; }
+                }
+                let what = format!("{dtype:?} {n}x{k} {name}, {rows} requests, {blocks} blocks");
                 let y = y.iter().map(|y| Ok(s.clone_dtoh(y)?)).collect::<crate::gpu::R<Vec<Vec<f32>>>>()?;
                 for (y, want) in [(&y[0], &want), (&y[1], &want), (&y[2], &want_half)] {
-                    for (r, (y, w)) in y.iter().zip(want).enumerate() { assert!((*y as f64 - w.0).abs() <= 1e-6 * w.1, "{dtype:?} {n}x{k} {name} row {r}: {y} for {}", w.0); }
+                    for (r, (y, w)) in y.iter().zip(want).enumerate() { assert!((*y as f64 - w.0).abs() <= 1e-6 * w.1, "{what}, value {r}: {y} for {}", w.0); }
                 }
                 let bits: Vec<Vec<u32>> = y.iter().map(|y| y.iter().map(|v| v.to_bits()).collect()).collect();
-                assert!(*first.get_or_insert_with(|| bits.clone()) == bits, "{dtype:?} {n}x{k}: {name} with {blocks} blocks gives other bits");
-                if dtype != Dtype::Q4K || k != 2048 { continue; }
-                let (g, mut act, zero) = (f(&format!("q_swiglu_{name}")), s.alloc_zeros::<u16>(n)?, 0u64);
-                launch!(gpu, g, (blocks, 1), 32 * warps, 0; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d)?;
+                let first = first.get_or_insert_with(|| bits.clone());
+                assert!(first.iter().zip(&bits).all(|(a, b)| a[..b.len()] == b[..]), "{what}: other bits");
+                if !swiglu { continue; }
                 for (r, (&a, y)) in s.clone_dtoh(&act)?.iter().zip(&y[0]).enumerate() {
                     let v = f16_value(f16_bits(*y)) as f32;
-                    assert_eq!(a, f16_bits(v / (1.0 + (-v).exp()) * v), "{name} swiglu row {r}");
+                    assert_eq!(a, f16_bits(v / (1.0 + (-v).exp()) * v), "{what}: swiglu value {r}");
                 }
             }
         }
         Ok(())
     };
     for dtype in [Dtype::Q4K, Dtype::Q5K, Dtype::Q6K] {
-        for (n, k) in [(37, 2048), (21, 6144)] { run(n, k, dtype, &mut rnd).unwrap(); }
+        for (n, k) in [(37, 2048), (21, 6144), (112, 2048), (64, 6144)] { run(n, k, dtype, &mut rnd).unwrap(); }
     }
+}
+
+// ---- tool calls ----
+const TOOL_SET: &str = r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string"},"t":{"type":"string"},"i":{"type":"integer"},"x":{"type":"number"},"b":{"type":"boolean"},"z":{"type":"null"},"o":{"type":"object"},"a":{"type":"array"},"m":{"anyOf":[{"type":"integer"},{"type":"null"}]},"u":{"type":["string","null"]}}}}},{"type":"function","function":{"name":"g"}}]"#;
+
+fn dumped(v: &J) -> String {
+    let mut s = String::new();
+    v.dump(&mut s);
+    s
+}
+
+/// The assistant turn the model's template writes for calls sent back over the API: what the model learned to write.
+fn written(content: &str, calls: &[(&str, &str)]) -> String {
+    let calls: Vec<_> = calls.iter().map(|(name, args)| serde_json::json!({"id": "call_1", "type": "function", "function": {"name": name, "arguments": args}})).collect();
+    let body = format!(r#"{{"messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":{},"tool_calls":{}}},{{"role":"tool","tool_call_id":"call_1","content":"ok"}}],"tools":{TOOL_SET}}}"#,
+        serde_json::json!(content), serde_json::Value::Array(calls));
+    let crate::serve::Input::Chat { messages, tools, .. } = crate::serve::params(true, body.as_bytes(), "m").unwrap().input else { panic!("not a chat") };
+    let out = Template { thinks_by_default: false, skips_other_arguments: false }.render(&messages, &tools, None).unwrap();
+    let turn = out.split_once("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n").unwrap().1;
+    turn.split_once("<|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response>").unwrap().0.to_string()
+}
+
+#[test]
+fn tool_calls_survive_the_template_and_the_parser() {
+    let tools = msgs(TOOL_SET);
+    let sets = [
+        r#"{}"#, r#"{"s":""}"#, r#"{"s":"Paris"}"#, r#"{"s":"line one\nline two\n\nline four"}"#, r#"{"s":"ends in a newline\n"}"#, r#"{"s":"\nstarts with one"}"#,
+        r#"{"s":"\n\n"}"#, r#"{"s":"  spaced  "}"#, r#"{"s":"héllo 日本語 🎉 \" \\ \t"}"#, r#"{"s":"a < b && c > d <b>"}"#, r#"{"s":"x</parameter>y","t":"</function>"}"#,
+        r#"{"s":"<tool_call>\n<function=g>\n</function>\n</tool_call>"}"#, r#"{"s":"null","t":"true"}"#, r#"{"s":"None","t":"123"}"#, r#"{"s":"{\"k\": 1}"}"#,
+        r#"{"i":0}"#, r#"{"i":-42}"#, r#"{"i":9007199254740993}"#, r#"{"x":1.5}"#, r#"{"x":-0.25}"#, r#"{"x":1e-7}"#, r#"{"x":3}"#, r#"{"x":1.0}"#,
+        r#"{"b":true}"#, r#"{"b":false}"#, r#"{"z":null}"#, r#"{"m":null}"#, r#"{"m":7}"#, r#"{"u":null}"#, r#"{"u":"text"}"#,
+        r#"{"o":{"k":{"n":[1,2,{"q":null}]},"é":"\n"}}"#, r#"{"o":{}}"#, r#"{"a":[]}"#, r#"{"a":[1,"two",true,null,[3.5]]}"#,
+        r#"{"s":"first","i":2,"b":true,"a":[0],"t":"last"}"#, r#"{"not_declared":"5"}"#,
+    ];
+    for set in sets {
+        let text = written("", &[("f", set)]);
+        let (content, calls) = crate::tools::parse(&text, &tools);
+        assert_eq!((content, calls.len()), ("", 1), "{set}: {text:?}");
+        assert_eq!((calls[0].name.as_str(), dumped(&calls[0].args)), ("f", dumped(&J::parse(set).unwrap())), "{set}: {text:?}");
+    }
+    let text = written("Let me look.", &[("f", r#"{"s":"a","i":1}"#), ("g", "{}"), ("f", r#"{"b":false}"#)]);
+    let (content, calls) = crate::tools::parse(&text, &tools);
+    assert_eq!(content, "Let me look.");
+    assert_eq!(calls.iter().map(|c| (c.name.as_str(), dumped(&c.args))).collect::<Vec<_>>(), [("f", r#"{"s": "a", "i": 1}"#.to_string()), ("g", "{}".to_string()), ("f", r#"{"b": false}"#.to_string())]);
+}
+
+#[test]
+fn a_reply_that_is_not_a_well_formed_call_stays_text() {
+    let tools = msgs(TOOL_SET);
+    let good = "<tool_call>\n<function=f>\n<parameter=s>\nParis\n</parameter>\n</function>\n</tool_call>";
+    for bad in [
+        "", "plain text", "</tool_call>", "<tool_call>", "<tool_call>\n</tool_call>", "<function=f>\n</function>", "<tool_call>\n{\"name\": \"f\"}\n</tool_call>",
+        "<tool_call>\n<function=>\n</function>\n</tool_call>", "<tool_call>\n<function=f\n</function>\n</tool_call>", "<tool_call>\n<function=f>\n</tool_call>",
+        "<tool_call>\n<function=f>\n<parameter=s>\nParis\n</parameter>\n</function>\n", "<tool_call>\n<function=f>\n<parameter=s>\nParis\n",
+        "<tool_call>\n<function=f>\n<parameter=s>\nParis\n</function>\n</tool_call>", "<tool_call>\n<function=f>\n<parameter=s>\n1\n<parameter=t>\n2\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\nwords\n</function>\n</tool_call>", &format!("{good} That is all."), &format!("{good}\nand\n<tool_call>\n</tool_call>"),
+    ] {
+        assert_eq!(crate::tools::parse(bad, &tools), (bad, Vec::new()), "{bad:?}");
+    }
+    // forms the template does not write but that still say one thing; a value that is not of its type stays text
+    for (text, args) in [
+        ("<tool_call><function=f><parameter=s>Paris</parameter></function></tool_call>", r#"{"s": "Paris"}"#),
+        ("<tool_call>\n<function=f>\n<parameter=s>\n</parameter>\n</function>\n</tool_call>\n\n", r#"{"s": ""}"#),
+        ("<tool_call>\n<function=f>\n<parameter=i>\nfive\n</parameter>\n<parameter=x>\n1e999\n</parameter>\n<parameter=b>\nyes\n</parameter>\n</function>\n</tool_call>", r#"{"i": "five", "x": "1e999", "b": "yes"}"#),
+        ("<tool_call>\n<function=f>\n<parameter=i>\n1.5\n</parameter>\n<parameter=o>\n[1]\n</parameter>\n<parameter=b>\ntrue\n</parameter>\n</function>\n</tool_call>", r#"{"i": "1.5", "o": "[1]", "b": true}"#),
+        ("<tool_call>\n<function=f>\n<parameter=i>\n1\n</parameter>\n<parameter=i>\n2\n</parameter>\n</function>\n</tool_call>", r#"{"i": 2}"#),
+        ("<tool_call>\n<function=unknown>\n<parameter=i>\n1\n</parameter>\n</function>\n</tool_call>", r#"{"i": "1"}"#),
+    ] {
+        let (content, calls) = crate::tools::parse(text, &tools);
+        assert_eq!((content, calls.len()), ("", 1), "{text:?}");
+        assert_eq!(dumped(&calls[0].args), args, "{text:?}");
+    }
+    // text that opens a call and does not finish it, in front of a whole one
+    let (content, calls) = crate::tools::parse("I write <tool_call> blocks.\n\n<tool_call>\n<function=g>\n</function>\n</tool_call>", &tools);
+    assert_eq!((content, calls.len()), ("I write <tool_call> blocks.", 1));
+}
+
+#[test]
+fn a_streamed_reply_holds_back_what_could_be_a_call() {
+    let tools = msgs(TOOL_SET);
+    let good = "<tool_call>\n<function=f>\n<parameter=s>\né\n</parameter>\n</function>\n</tool_call>";
+    let replies = [
+        good.to_string(), format!("Sure.\n\n{good}"), format!("Two: {good}\n{good}"), format!("{good} no"), format!("é <tool_call> é\n\n{good}"),
+        "a < b <tool_cal and <tool\n\n".into(), "<tool_call>\n<function=f>\n<parameter=s>\ncut off".into(), "ünï  <".into(), "  \n ".into(), String::new(),
+    ];
+    for reply in &replies {
+        let (content, calls) = crate::tools::parse(reply, &tools);
+        let cuts: Vec<usize> = (0..=reply.len()).filter(|&i| reply.is_char_boundary(i)).collect();
+        // every split into three pieces, which holds every split into two; then one character at a time
+        let mut splits: Vec<Vec<usize>> = cuts.iter().flat_map(|&a| cuts.iter().filter(move |&&b| b >= a).map(move |&b| vec![0, a, b, reply.len()])).collect();
+        splits.push(cuts.clone());
+        for split in splits {
+            let mut hold = crate::tools::Hold::new(tools.clone(), usize::MAX);
+            let mut sent = String::new();
+            for w in split.windows(2) { sent += &hold.push(&reply[w[0]..w[1]]); }
+            assert!(!sent.contains("<tool_call>") && content.starts_with(&sent), "{reply:?} split {split:?}: sent {sent:?} of {content:?}");
+            let (rest, got) = hold.end();
+            assert_eq!((sent + &rest, &got), (content.to_string(), &calls), "{reply:?} split {split:?}");
+        }
+    }
+    let mut hold = crate::tools::Hold::new(tools, usize::MAX);
+    assert_eq!((hold.push("Hi a < b"), hold.push(" x\n"), hold.push("<tool"), hold.push("s>")), ("Hi a < b".into(), " x".into(), "".into(), "\n<tools>".into()));
+}
+
+#[test]
+fn tool_fields_are_honoured_or_named() {
+    use crate::serve::{params, Input};
+    let tool = r#"{"type":"function","function":{"name":"f","parameters":{"z":1,"a":2}}}"#;
+    let ask = r#"{"role":"user","content":"u"}"#;
+    let tools_of = |more: &str| match params(true, format!(r#"{{"messages":[{ask}]{more}}}"#).as_bytes(), "m").unwrap().input { Input::Chat { tools, .. } => tools, i => panic!("{i:?}") };
+    for more in [format!(r#","tools":[{tool}]"#), format!(r#","tools":[{tool}],"tool_choice":"auto""#)] {
+        assert_eq!(tools_of(&more).iter().map(dumped).collect::<Vec<_>>(), [r#"{"type": "function", "function": {"name": "f", "parameters": {"z": 1, "a": 2}}}"#], "key order is the request's");
+    }
+    for more in ["".to_string(), format!(r#","tools":[{tool}],"tool_choice":"none""#), r#","tool_choice":"auto""#.into(), r#","tools":null"#.into()] {
+        assert!(tools_of(&more).is_empty(), "{more}");
+    }
+    for (more, named) in [
+        (r#""tool_choice":"required""#.to_string(), "tool_choice"), (r#""tool_choice":{"type":"function","function":{"name":"f"}}"#.into(), "tool_choice"),
+        (r#""tools":[]"#.into(), "tools"), (r#""tools":{}"#.into(), "tools"), (r#""tools":[1]"#.into(), "tools"), (r#""tools":[{"type":"function","function":{}}]"#.into(), "tools"),
+        (r#""tools":[{"function":{"name":"f"}}]"#.into(), "tools"),
+    ] {
+        let e = params(true, format!(r#"{{"messages":[{ask}],{more}}}"#).as_bytes(), "m").unwrap_err();
+        assert_eq!((e.status, e.param.as_deref()), (400, Some(named)), "{more}: {}", e.message);
+        if named == "tool_choice" { assert!(e.message.contains("cannot force a call"), "{}", e.message); }
+    }
+    assert_eq!(params(false, br#"{"prompt":"a","tools":[]}"#, "m").unwrap_err().param.as_deref(), Some("tools"));
+    for message in [
+        r#"{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{}}}]}"#, r#"{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"[1]"}}]}"#,
+        r#"{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"{"}}]}"#, r#"{"role":"assistant","tool_calls":[{"function":{"arguments":"{}"}}]}"#,
+        r#"{"role":"assistant","tool_calls":[{"type":"custom","function":{"name":"f","arguments":"{}"}}]}"#, r#"{"role":"assistant","tool_calls":[1]}"#,
+        r#"{"role":"assistant","tool_calls":"f"}"#, r#"{"role":"user","content":"u","tool_calls":[]}"#, r#"{"role":"user","content":"u","tool_call_id":"1"}"#,
+    ] {
+        let e = params(true, format!(r#"{{"messages":[{message}]}}"#).as_bytes(), "m").unwrap_err();
+        assert_eq!((e.status, e.param.as_deref()), (400, Some("messages")), "{message}: {}", e.message);
+    }
+}
+
+/// Every refusal in serve.rs goes out under its own code: a 403 once went out as 500, because `status_line` did not know it.
+#[test]
+fn every_refusal_has_its_status_line() {
+    let source = include_str!("serve.rs");
+    let codes: std::collections::BTreeSet<u16> = source.split("refusal(").skip(1).filter_map(|s| s.get(..3)?.parse().ok()).collect();
+    assert!(codes.len() > 5 && codes.contains(&403), "{codes:?}");
+    for c in codes { assert!(crate::serve::status_line(c).starts_with(&format!("{c} ")), "{c} goes out as {}", crate::serve::status_line(c)); }
+}
+
+#[test]
+fn parallel_tool_calls_false_brings_one_call() {
+    let tool = r#"{"type":"function","function":{"name":"f","parameters":{"properties":{"x":{"type":"string"}}}}}"#;
+    let ask = |more: &str| crate::serve::params(true, format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{tool}]{more}}}"#).as_bytes(), "m");
+    let call = "<tool_call>\n<function=f>\n<parameter=x>\na\n</parameter>\n</function>\n</tool_call>";
+    for (more, calls) in [("", 2), (r#","parallel_tool_calls":true"#, 2), (r#","parallel_tool_calls":false"#, 1)] {
+        let crate::serve::Input::Chat { tools, most_calls, .. } = ask(more).unwrap().input else { panic!("not a chat") };
+        let mut hold = crate::tools::Hold::new(tools, most_calls);
+        assert_eq!(hold.push(&format!("{call}\n{call}")), "");
+        let (text, got) = hold.end();
+        assert_eq!((text.as_str(), got.len()), ("", calls), "{more}");
+    }
+    assert!(ask(r#","parallel_tool_calls":1"#).is_err());
 }

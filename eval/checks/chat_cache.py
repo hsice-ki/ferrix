@@ -37,7 +37,9 @@ def u(c): return {"role": "user", "content": c}
 def a(c): return {"role": "assistant", "content": c, "reasoning_content": ""}
 
 
-tok = AutoTokenizer.from_pretrained(M)
+# a GGUF file has no tokenizer folder: the 2B's gives the same ids and, for tool calls with object arguments, the same prompts
+TOK = os.environ["HF_2B"] if os.environ.get("MODEL_KIND") == "2b-q4" else M
+tok = AutoTokenizer.from_pretrained(TOK)
 facts = []
 while len(tok("".join(facts)).input_ids) < 8192:
     facts += [f"Box {i} in the store room holds {i * 37 % 101} glass marbles. " for i in range(len(facts), len(facts) + 50)]
@@ -99,4 +101,12 @@ if len(reused) < 5 or min(reused) < 8000:
     fail("batch: the shared start was not reused", reused, "at least five requests over 8000 tokens")
 print(f"FEATURE chat-cache batch: {len(jobs)} requests, {len(reused)} resumed ({min(reused)} to {max(reused)} tokens reused), answers equal to the chat's")
 print(f"HASH chat-cache-batch {hashlib.md5(body.encode()).hexdigest()}")
+# with slots each request resumes from a slot's own prefix, and no result line may differ
+result = os.path.join(OUT, "out-slots.jsonl")
+ferrix("batch", M, "--input", os.path.join(OUT, "in.jsonl"), "--output", result, "--slots", "4")
+with open(result, encoding="utf-8") as f:
+    slotted = f.read()
+if slotted != body:
+    fail("batch --slots 4 differs from one slot", slotted, body)
+print(f"FEATURE chat-cache batch --slots 4: {len(jobs)} result lines equal to one slot, byte for byte")
 print(f"FEATURE chat-cache chat and batch took {time.monotonic() - START:.0f} s")
