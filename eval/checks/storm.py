@@ -5,7 +5,8 @@ import http.client, json, os, random, re, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
 SLOTS, CLIENTS, ROUNDS = 8, 32, 3
-LEAST_SPEED, LONGEST_PAUSE = 0.6, 0.35  # beside a long prompt: the share of its speed that an answer keeps, and seconds without a token
+EXPERTS = "35b" in M.lower()  # experts that run on the CPU: the shortest prefill call takes most of a second
+LEAST_SPEED, LONGEST_PAUSE = 0.6, 2.0 if EXPERTS else 0.35  # beside a long prompt: the share of its speed that an answer keeps, and seconds without a token
 log_path = os.path.join(OUT, "storm.log")
 server = None
 
@@ -109,7 +110,8 @@ def together(calls):
 
 def main():
     global server
-    for ctx, long in ((32768, 30000), (16384, 14000)):  # the bf16 2B on 8 GB has no room for 8 slots of 32,768 tokens
+    # the bf16 2B on 8 GB has no room for 8 slots of 32,768 tokens; slots take the room of experts
+    for ctx, long in ((8192, 7000),) if EXPERTS else ((32768, 30000), (16384, 14000)):
         with open(log_path, "w") as f:
             server = subprocess.Popen([F, "serve", M, "--port", "0", "--slots", str(SLOTS), "--ctx", str(ctx)], stderr=f)
         found = None

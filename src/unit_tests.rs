@@ -4,7 +4,7 @@ use crate::batch::{parse, Input, Request};
 use crate::chat::{message, Conversation, Model, Part, Template};
 use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
-use crate::model::{card_bytes, DN_TAIL, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
+use crate::model::{card_bytes, DN_TAIL, resume_point, save_over, save_points, SAVED_STATES, call_cap, call_within, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
 use crate::model::{mtp::{Guess, Hits}, multi::plan_pair};
 use crate::{kl, more, num, nums};
@@ -278,6 +278,19 @@ fn the_best_layout_for_two_cards() {
     assert!(matches!(best(&large, cards, link, 1, Some(4096), Some("pipe")).0, Layout::Pipe(_)));
     assert!(best(&large, cards, link, 4, Some(16_640), None).1 >= 16_640);
     assert!(plans(&tensors(&large), &large, cards, link, 1, None, Some("columns")).is_empty());
+}
+
+#[test]
+fn a_call_beside_answers_is_short_but_not_wasteful() {
+    let calls = |c: &[(usize, f64)]| -> Vec<CallRec> { c.iter().map(|&(tokens, ms)| CallRec { tokens, ms, ms_per_ki: 1.0 }).collect() };
+    let card = calls(&[(64, 10.0), (128, 18.0), (256, 33.0), (512, 60.0)]);
+    assert_eq!(call_within(&card, 50.0, 0), Some((256, 33.0)));
+    assert_eq!(call_within(&card, 50.0, 20 * 1024), Some((128, 38.0)), "deeper in a prompt a call takes longer");
+    // experts on the CPU: no call is short, and 64 tokens at a time would read a prompt eight times slower for nearly the same pause
+    let experts = calls(&[(64, 770.0), (128, 850.0), (256, 950.0), (512, 1100.0), (1024, 1700.0)]);
+    assert_eq!(call_within(&experts, 50.0, 0), Some((512, 1100.0)));
+    assert_eq!(call_within(&experts[..1], 50.0, 0), Some((64, 770.0)));
+    assert_eq!(call_within(&[], 50.0, 0), None);
 }
 
 #[test]
