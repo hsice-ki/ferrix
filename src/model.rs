@@ -141,6 +141,8 @@ pub const DEC_PART: usize = 258;
 const _: () = assert!(DEC_SPLIT_KEYS == 256 && DEC_MAX_SPLITS == 64);
 /// Static shared memory of the simple attention kernel (red[32] + qs[256] floats), on top of its per-key scores.
 pub const ATTN_STATIC_SMEM: usize = 1152;
+/// Context of a model with experts when none is asked for. With the 35B every 1024 tokens cost 11 of about 4,700 places for experts on a 12 GB card.
+const MOE_CTX: usize = 32_768;
 /// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
 const VRAM_RESERVE: usize = 256 << 20;
 /// Refuse a model whose `weights` bytes do not leave VRAM_RESERVE of the `free` bytes, before anything is uploaded.
@@ -1042,6 +1044,9 @@ impl Core {
         self.best(logits, next, n)
     }
 
+    /// The experts of a mixture of experts.
+    pub fn experts(&self) -> Option<&moe::Moe> { self.moe.as_ref() }
+
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
     pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_fp16_q32k32" } else { "simple_fp32" } }
     pub fn gemm_name(&self) -> &'static str {
@@ -1377,8 +1382,9 @@ impl Engine {
         let (kv, st) = decoder.map_or((0, 0), |d| (d.kv_token(), d.state_bytes(0)));
         // live and saved states of one slot, and what the sampler takes per row
         let state = self.state_bytes(SAVED_STATES) + st + c.cfg.vocab * 8;
-        // with experts the prefill buffers are small, but the checks at load need the context that every other model has at least
-        let want = if c.moe.is_some() { want.map(|n| n.max(TMAX)) } else { want };
+        // With experts the prefill buffers are small, but the checks at load need the context that every other model has at least. Without --ctx most of the
+        // memory goes to the experts: most texts are short.
+        let want = if c.moe.is_some() { Some(want.unwrap_or(MOE_CTX.min(c.cfg.max_pos)).max(TMAX)) } else { want };
         // the tuner prefills prompts of one of the longest calls, so the context must hold one
         Ok(slot_ctx(want, c.cfg.max_pos, self.kv_token() + kv, c.gpu.vram_free()?.saturating_sub(st), smem_keys, self.slots.len(), state, c.tmax)?)
     }
@@ -1420,6 +1426,10 @@ impl Engine {
         c.ws = RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?);
         c.dec_partials = RefCell::new(s.alloc_zeros::<f32>(dec_part_len(cfg.heads))?);
         *diff = s.alloc_zeros::<i32>(1)?;
+        if let Some(m) = &mut c.moe {
+            s.synchronize()?;
+            m.open(c.gpu.vram_free()?.saturating_sub(VRAM_RESERVE))?;
+        }
         Ok(())
     }
 

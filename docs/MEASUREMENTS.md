@@ -23,6 +23,7 @@ kernel-info [--label L]                    registers, spills, smem, resident blo
 autotune <model_dir> [--label L]           run the load-time tuner, print and record the table
 census <model_dir> --phase prefill|decode  run one phase inside the profiler region (for ncu / nsys capture; see COMPUTE.md). Decode runs the CUDA graph: nsys needs --cuda-graph-trace=node
 pair-test <model> [layout ...]             two cards against the first of them: every token and fp32 logit bit for bit, one by one, in slots, with a flipped bit and with a card that stays away; then the speed of both
+expert-test <model>                        a model with experts: the logits of 160 tokens, bit for bit, with no expert on the card, with 37 places per layer and with all that fit; hit rate, copies and speed of each
 #   layouts, also for FERRIX_PAR (tests only, the engine picks its own): one:<card>, pipe:<layers of the first card>, rows:<32nds of the rows on the first card>, both:<layers>:<32nds>, or only the first word
 # dev overrides for A-B-A runs only (not user settings): FERRIX_GEMM=fp32 (CUDA-core kernel) or =tc64 (pin the 64x64x32 tile, no autotune), FERRIX_DELTANET=seq, FERRIX_ATTN=simple
 verify   <model_dir> <ref_dir> [--label L] [--slots N]   # N > 1: the kernels that a server with slots decodes a Q4_K_M file with
@@ -54,6 +55,7 @@ References: `eval/dump_reference.py` dumps HF activations (fp32 and bf16) into `
 | `decode.roofline_ms_per_tok` | est_bytes / peak bandwidth: the fastest a purely bandwidth-bound decode could go |
 | `gemm_tuning` | autotune time in ms and, for every (N x K @ M bucket), the chosen tile and every candidate's time in ms. Compare these between rows: different picks explain different speeds |
 | `memory` | VRAM used after load and after the run (whole GPU, MiB), model load seconds |
+| `experts` | only for a model with experts: experts that tokens picked, how many of them were not on the card (`misses`), and copies to the card, over all runs |
 | `profile_run.{prefill,decode}.ops[]` | per op, from CUDA events in a separate profiled pass, prefill and decode kept apart: `calls`, `gpu_ms`, `share_pct`, `avg_us`, `bytes`, `gb_s`, `bw_pct_peak`, `gflop_s`, `fp32_pct_peak` |
 | `gpu` | name, sm, SM count, clocks, bus width, smem, L2, VRAM, `peak_bw_gbs` (2 x mem clock x bus bytes; in bench rows the speed at which the tuner's decode kernel read the lm_head, when that is higher), `peak_fp32_tflops` (SMs x cores/SM x 2 x clock; cuda cores only, tensor cores not counted) |
 

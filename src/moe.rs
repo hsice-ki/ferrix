@@ -1,15 +1,16 @@
-//! Mixture of experts (Qwen3.5 MoE from a GGUF file). The router and the shared expert run on the card; the chosen experts lie in RAM and a team of CPU
-//! threads runs them. The card posts a token's choice and its hidden row to page-locked memory, runs the shared expert meanwhile, and a kernel that waits for
-//! the answer adds everything up. Nothing on the host launches between layers, so one CUDA graph holds the whole token (graph.rs).
+//! Mixture of experts (Qwen3.5 MoE from a GGUF file). All experts lie in RAM; those that the running texts use most have a copy on the card. The router and the
+//! shared expert run on the card. It posts a token's choice to page-locked memory, with the hidden row where chosen experts are not on the card: a team of CPU
+//! threads runs those while the card runs its own, and a kernel that waits for the answer adds everything up. Nothing on the host launches between layers, so
+//! one CUDA graph holds the whole token (graph.rs). Meanwhile the team's leader counts the picks and swaps experts of the card for ones in more use.
 //!
 //! The bits do not depend on where an expert runs: the CPU adds in the order of the kernels, 32 lanes and then the tree of `warp_sum`, with the same fused
 //! multiply-adds, and takes silu from a table that the card computed.
 use crate::gpu::{Gpu, HostMem, Prof, R};
 use crate::weights::{f16_bits, f16_value, Dtype, Weights};
-use cudarc::driver::{CudaFunction, CudaSlice, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, DevicePtr, PushKernelArg};
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Most experts of a token that the kernels take.
@@ -399,8 +400,8 @@ impl Math {
 /// Where the matrices of one layer's experts are: bytes in the experts' memory.
 struct LayerAt { gate: Planes, up: Planes, down: Planes, at: usize, each: usize }
 
-/// Every expert of the model, in RAM that the cards can copy from.
-struct Experts { mem: HostMem, layers: Vec<LayerAt> }
+/// Every expert of the model, in RAM that the cards can copy from, and the `word_sum` of each.
+struct Experts { mem: HostMem, layers: Vec<LayerAt>, sums: Vec<AtomicU64> }
 // SAFETY: nothing writes to the memory after `load`
 unsafe impl Sync for Experts {}
 
@@ -417,6 +418,8 @@ impl Experts {
                 Ok((Planes::new(t.dtype, n, k)?, st.bytes(&name).unwrap()))
             };
             let [gate, up, down] = [part("gate", c.inter, WIDE)?, part("up", c.inter, WIDE)?, part("down", WIDE, c.inter)?];
+            // one launch runs both
+            if gate.0.ty != up.0.ty { return Err(format!("experts of layer {l}: gate is {:?} and up is {:?}, expected one type", gate.0.ty, up.0.ty).into()); }
             let each = (gate.0.bytes() + up.0.bytes() + down.0.bytes()).next_multiple_of(128);
             files.push([gate.1, up.1, down.1]);
             found.push(LayerAt { gate: gate.0, up: up.0, down: down.0, at, each });
@@ -425,8 +428,9 @@ impl Experts {
         if let Some(free) = ram_free().filter(|&f| f < at) { return Err(format!("the experts of this model need {} MiB of RAM, and {} MiB are free", at >> 20, free >> 20).into()); }
         // on the memory of the CPUs that read it
         let mem = std::thread::scope(|s| s.spawn(|| { pin(&cpus[..1]); HostMem::raw(gpu, at).map_err(|e| e.to_string()) }).join()).map_err(|_| "the allocation of the experts' memory failed")??;
-        let e = Self { mem, layers: found };
-        let (next, all) = (AtomicUsize::new(0), e.layers.len() * c.experts);
+        let all = found.len() * c.experts;
+        let e = Self { mem, layers: found, sums: (0..all).map(|_| AtomicU64::new(0)).collect() };
+        let next = AtomicUsize::new(0);
         std::thread::scope(|s| for &cpu in cpus {
             let (e, next, files) = (&e, &next, &files);
             s.spawn(move || {
@@ -442,23 +446,33 @@ impl Experts {
                         p.pack(&f[x * p.bytes()..][..p.bytes()], a);
                         to = rest;
                     }
+                    to.fill(0);
+                    e.sums[i].store(word_sum(e.bytes(i / c.experts, x)), Relaxed);
                 }
             });
         });
         Ok(e)
     }
 
+    fn bytes(&self, layer: usize, id: usize) -> &[u8] {
+        let l = &self.layers[layer];
+        assert!((id + 1) * l.each + l.at <= self.mem.len());
+        // SAFETY: in range, and written before `load` returned
+        unsafe { std::slice::from_raw_parts((self.mem.at() as *const u8).add(l.at + id * l.each), l.each) }
+    }
+
     /// gate, up and down of an expert.
     fn mats(&self, layer: usize, id: usize) -> [&[u8]; 3] {
         let l = &self.layers[layer];
-        let at = l.at + id * l.each;
-        assert!((id + 1) * l.each + l.at <= self.mem.len());
-        // SAFETY: in range, and written before `load` returned
-        let all = unsafe { std::slice::from_raw_parts((self.mem.at() as *const u8).add(at), l.each) };
-        let (gate, rest) = all.split_at(l.gate.bytes());
+        let (gate, rest) = self.bytes(layer, id).split_at(l.gate.bytes());
         let (up, down) = rest.split_at(l.up.bytes());
         [gate, up, &down[..l.down.bytes()]]
     }
+}
+
+/// The sum of the kernel of this name in ferrix.cu.
+fn word_sum(b: &[u8]) -> u64 {
+    b.chunks_exact(4).enumerate().fold(0u64, |s, (i, w)| s.wrapping_add(u64::from(u32::from_le_bytes([w[0], w[1], w[2], w[3]])).wrapping_mul(2 * i as u64 + 1)))
 }
 
 /// Bytes of RAM that can be taken; None: this system does not tell.
@@ -507,10 +521,60 @@ pub fn team_cpus() -> Vec<usize> {
     (0..std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))).collect()
 }
 
-/// Page-locked memory that the card and the team share, in 32-bit words (`moe_post` and `moe_merge` in ferrix.cu): number of the last post, its layer, its
-/// experts; from DONE on the last post answered, on a cache line of its own; from ROWS on the hidden row in fp16, then one fp32 row per expert.
+/// Page-locked memory that the card and the team share, in 32-bit words (`moe_post` and `moe_merge` in ferrix.cu): number of the last post; at DONE the last
+/// post answered, on a cache line of its own; from POSTS on the last POSTS_KEPT posts; from ROWS on the hidden row in fp16, then one fp32 row per rank.
 const DONE: usize = 32;
-const ROWS: usize = 64;
+const POSTS: usize = 64;
+const POSTS_KEPT: u32 = 64;
+const ROWS: usize = POSTS + POSTS_KEPT as usize * 16;
+
+/// How the card's experts are chosen. The use of an expert counts one per token that picks it, and halves every HALF tokens. One that a token misses takes the
+/// place of the least used one if its count is MARGIN times higher and a bit more. By a trace of 8 texts these numbers put 88% of the picks on the card with
+/// 118 places for 256 experts, at 6 copies per token; a half-life of 32 gives 89% at 16 copies.
+const HALF: f64 = 128.0;
+const MARGIN: f64 = 1.5;
+const MORE: f64 = 0.25;
+/// Swaps under way at a time. A copy takes 0.2 ms.
+const MOVES: usize = 64;
+
+/// The experts of one layer that are on the card.
+struct Seats {
+    /// use of each expert, in units of `unit`, which grows instead of the counts getting smaller
+    used: Vec<f64>,
+    unit: f64,
+    /// who has each place; None: empty
+    held: Vec<Option<usize>>,
+    /// a copy into this place is under way
+    busy: Vec<bool>,
+}
+
+impl Seats {
+    pub fn new(experts: usize, places: usize) -> Self { Self { used: vec![0.0; experts], unit: 1.0, held: vec![None; places], busy: vec![false; places] } }
+
+    /// A token picked these.
+    fn count(&mut self, ids: impl Iterator<Item = usize>) {
+        self.unit *= 2f64.powf(1.0 / HALF);
+        for id in ids { self.used[id] += self.unit; }
+        if self.unit > 1e100 { for u in &mut self.used { *u /= self.unit; } self.unit = 1.0; }
+    }
+
+    /// The place that expert `id`, not on the card, should have, and who loses it.
+    fn place_for(&mut self, id: usize) -> Option<(usize, Option<usize>)> {
+        if self.held.contains(&Some(id)) { return None; } // on its way
+        let use_of = |p: usize| self.held[p].map_or(-1.0, |h| self.used[h]);
+        let p = (0..self.held.len()).filter(|&p| !self.busy[p]).min_by(|&a, &b| use_of(a).total_cmp(&use_of(b)))?;
+        let loser = self.held[p];
+        if loser.is_some() && self.used[id] <= use_of(p) * MARGIN + MORE * self.unit { return None; }
+        (self.held[p], self.busy[p]) = (Some(id), true);
+        Some((p, loser))
+    }
+
+    /// The copy into place `p` is over.
+    fn settle(&mut self, p: usize, good: bool) { self.busy[p] = false; if !good { self.held[p] = None; } }
+}
+
+/// Copy expert `id` of layer `layer` into place `place`, once the card has posted number `after`.
+struct Move { layer: usize, id: usize, place: usize, after: u32 }
 
 /// A thread of the team that finds nothing to do for this long sleeps: between the tokens of an answer it must not, a core takes 50 ms and more to reach
 /// its clock again.
@@ -547,6 +611,16 @@ struct Shared {
     asleep: Line<AtomicUsize>,
     awake: AtomicBool,
     stop: AtomicBool,
+    /// where each expert is on the card, [layers][experts], -1: not there; the kernels read it
+    places: HostMem,
+    /// places per layer; a change with `renew` empties all of them (Moe::seat)
+    seats: AtomicUsize,
+    renew: AtomicBool,
+    picks: AtomicU64,
+    misses: AtomicU64,
+    copies: AtomicU64,
+    /// nanoseconds from seeing a post to answering it
+    work: AtomicU64,
 }
 // SAFETY: see above; the pointers of a job stay valid until the leader has counted all its chunks
 unsafe impl Sync for Shared {}
@@ -565,6 +639,13 @@ impl Drop for Alive {
 }
 
 impl Shared {
+    fn place(&self, layer: usize, id: usize, c: &Cfg) -> &AtomicI32 {
+        let i = layer * c.experts + id;
+        assert!(id < c.experts && i * 4 < self.places.len());
+        // SAFETY: in range and aligned; the host only touches it this way
+        unsafe { AtomicI32::from_ptr((self.places.at() as *mut i32).add(i)) }
+    }
+
     /// This thread's share of the job.
     fn share(&self, d: &mut Desk) {
         // SAFETY: the leader does not touch the job while its chunks are not all counted
@@ -632,19 +713,38 @@ impl Shared {
         }
     }
 
-    /// Answer the posts at `mail` until `stop`. `team`: the other threads.
-    fn lead(&self, mail: *mut u32, c: &Cfg, team: &[std::thread::Thread]) {
+    /// Answer the posts at `mail` until `stop`, and keep the experts in most use on the card. `team`: the other threads. `movers`: takes the copies, and gives
+    /// each back with whether it is good.
+    fn lead(&self, mail: *mut u32, c: &Cfg, team: &[std::thread::Thread], movers: &(mpsc::Sender<Move>, mpsc::Receiver<(Move, bool)>)) {
         let _alive = Alive;
         let mut desk = Desk::new();
         // SAFETY: the mail outlives the team, and the card writes the number of a post after everything else of it
         let word = |i: usize| unsafe { AtomicU32::from_ptr(mail.add(i)) };
         // SAFETY: as above
         let (x, rows) = unsafe { (mail.add(ROWS) as *const u16, mail.add(ROWS + WIDE / 2) as *mut f32) };
-        let (mut seen, mut spins, mut last) = (0, 0u32, Instant::now());
+        let (mut seen, mut spins, mut last) = (0u32, 0u32, Instant::now());
+        let empty = || self.experts.layers.iter().map(|_| Seats::new(c.experts, self.seats.load(Relaxed))).collect::<Vec<_>>();
+        let (mut seats, mut waiting, mut under_way) = (empty(), std::collections::VecDeque::<Move>::new(), 0);
         loop {
             let post = word(0).load(Acquire);
+            // copies that are there, and those that may begin: nothing on the card uses the place any more
+            while let Ok((m, good)) = movers.1.try_recv() {
+                under_way -= 1;
+                seats[m.layer].settle(m.place, good);
+                if good { self.place(m.layer, m.id, c).store(m.place as i32, SeqCst); self.copies.fetch_add(1, Relaxed); }
+            }
+            while waiting.front().is_some_and(|m| post.wrapping_sub(m.after) as i32 >= 0) { let _ = movers.0.send(waiting.pop_front().unwrap()); }
             if post == seen {
                 if self.stop.load(Relaxed) { return; }
+                if self.renew.load(Acquire) {
+                    // the card is idle (Moe::seat)
+                    under_way -= waiting.len();
+                    waiting.clear();
+                    while under_way > 0 { if movers.1.recv().is_err() { return; } under_way -= 1; }
+                    for l in 0..seats.len() { for id in 0..c.experts { self.place(l, id, c).store(-1, SeqCst); } }
+                    seats = empty();
+                    self.renew.store(false, Release);
+                }
                 std::hint::spin_loop();
                 spins += 1;
                 if spins % 4096 == 0 {
@@ -654,33 +754,99 @@ impl Shared {
                 }
                 continue;
             }
-            seen = post;
-            // SAFETY: the others are idle (below)
-            let job = unsafe { &mut *self.job.get() };
-            (job.layer, job.x) = (word(1).load(Relaxed) as usize, x);
-            job.tasks.clear();
-            for k in 0..c.used {
-                let (id, out) = (word(2 + k).load(Relaxed) as usize, unsafe { rows.add(k * WIDE) });
-                if id < c.experts { job.tasks.push(Task { id, out }); }
-                // the router gave a NaN: so does the token
-                else { unsafe { std::slice::from_raw_parts_mut(out, WIDE) }.fill(f32::NAN); }
+            // posts without work for the team do not wait for it: some may be gone, which only the counts miss
+            if post.wrapping_sub(seen) > POSTS_KEPT / 2 { seen = post.wrapping_sub(POSTS_KEPT / 2); }
+            seen = seen.wrapping_add(1);
+            let at = POSTS + (seen.wrapping_sub(1) % POSTS_KEPT) as usize * 16;
+            let (layer, miss) = (word(at).load(Relaxed) as usize, word(at + 9).load(Relaxed));
+            let ids: [usize; USED_MAX] = std::array::from_fn(|k| word(at + 1 + k).load(Relaxed) as usize);
+            if layer >= seats.len() { continue; } // overwritten while it was read
+            if miss != 0 {
+                let t0 = Instant::now();
+                // SAFETY: the others are idle (below)
+                let job = unsafe { &mut *self.job.get() };
+                (job.layer, job.x) = (layer, x);
+                job.tasks.clear();
+                for (k, &id) in ids.iter().enumerate().filter(|(k, _)| miss >> k & 1 == 1) {
+                    // SAFETY: the mail has a row for every rank
+                    let out = unsafe { rows.add(k * WIDE) };
+                    if id < c.experts { job.tasks.push(Task { id, out }); }
+                    // the router gave a NaN: so does the token
+                    else { unsafe { std::slice::from_raw_parts_mut(out, WIDE) }.fill(f32::NAN); }
+                }
+                let chunks = job.tasks.len() * (WIDE / DOWN_ROWS);
+                for r in &self.ready { r.0.store(0, Relaxed); }
+                for n in [&self.gate_next, &self.down_next, &self.down_done, &self.idle] { n.0.store(0, Relaxed); }
+                self.epoch.0.fetch_add(1, SeqCst);
+                if self.asleep.0.load(SeqCst) > 0 { for t in team { t.unpark(); } }
+                self.share(&mut desk);
+                while self.down_done.0.load(Acquire) < chunks { std::hint::spin_loop(); }
+                word(DONE).store(seen, Release);
+                self.work.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
-            let chunks = job.tasks.len() * (WIDE / DOWN_ROWS);
-            for r in &self.ready { r.0.store(0, Relaxed); }
-            for n in [&self.gate_next, &self.down_next, &self.down_done, &self.idle] { n.0.store(0, Relaxed); }
-            self.epoch.0.fetch_add(1, SeqCst);
-            if self.asleep.0.load(SeqCst) > 0 { for t in team { t.unpark(); } }
-            self.share(&mut desk);
-            while self.down_done.0.load(Acquire) < chunks { std::hint::spin_loop(); }
-            word(DONE).store(post, Release);
-            while self.idle.0.load(Acquire) < team.len() { std::hint::spin_loop(); }
+            // while the card goes on
+            let ids = ids[..c.used].iter().copied().filter(|&id| id < c.experts);
+            seats[layer].count(ids.clone());
+            self.picks.fetch_add(c.used as u64, Relaxed);
+            self.misses.fetch_add(u64::from(miss.count_ones()), Relaxed);
+            for id in ids.enumerate().filter(|(k, _)| miss >> k & 1 == 1).map(|i| i.1) {
+                if under_way >= MOVES { break; }
+                let Some((place, loser)) = seats[layer].place_for(id) else { continue };
+                let mut after = post;
+                if let Some(loser) = loser {
+                    self.place(layer, loser, c).store(-1, SeqCst);
+                    // a post that read the place before this is the last one that came, or the one after it: when a second one follows, its launches are over
+                    after = word(0).load(SeqCst).wrapping_add(2);
+                }
+                under_way += 1;
+                waiting.push_back(Move { layer, id, place, after });
+            }
+            if miss != 0 { while self.idle.0.load(Acquire) < team.len() { std::hint::spin_loop(); } }
             last = Instant::now();
         }
+    }
+
+    /// Do the copies to the card that the leader asks for, on a stream of their own. Each is checked there: this path can flip a bit (issue #64).
+    fn carry(&self, gpu: &Gpu, sum: &CudaFunction, pool: &[u64], moves: mpsc::Receiver<Move>, back: mpsc::Sender<(Move, bool)>) -> R {
+        gpu.ctx.bind_to_thread()?;
+        let mut got = gpu.stream.alloc_zeros::<u64>(1)?;
+        for m in moves {
+            let (bytes, want) = (self.experts.bytes(m.layer, m.id), self.experts.sums[m.layer * (self.experts.sums.len() / self.experts.layers.len()) + m.id].load(Relaxed));
+            let (to, words) = (pool[m.layer] + (m.place * bytes.len()) as u64, (bytes.len() / 4) as i64);
+            let mut good = false;
+            for attempt in 1..=crate::gpu::UPLOAD_TRIES {
+                // SAFETY: the place is this copy's alone (Seats::busy), and the source lives as long as `self`
+                unsafe { cudarc::driver::result::memcpy_htod_async(to, bytes, gpu.stream.cu_stream())?; }
+                gpu.stream.memset_zeros(&mut got)?;
+                launch!(gpu, sum, (32, 1), 256, 0; &to, &words, &mut got)?;
+                gpu.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?.synchronize()?;
+                good = gpu.stream.clone_dtoh(&got)?[0] == want;
+                if good { break; }
+                eprintln!("ferrix: expert {} of layer {} arrived wrong on the card (try {attempt} of {})", m.id, m.layer, crate::gpu::UPLOAD_TRIES);
+            }
+            if back.send((m, good)).is_err() { break; }
+        }
+        Ok(())
     }
 }
 
 /// The router of layer `layer` (counted on this card): fp32 rows [experts, hidden], then the row of the shared expert's gate.
 pub struct Route { pub layer: i32, pub w: CudaSlice<f32> }
+
+/// The copies of experts on the card: `each` layer has the same number of places.
+struct Pool {
+    /// owns the places
+    _mem: CudaSlice<u8>,
+    /// address of every layer's first place
+    at: Vec<u64>,
+    /// gate and up of the experts on the card, and their output rows by rank
+    mid: CudaSlice<u16>,
+    out: CudaSlice<f32>,
+    /// moe_gate_up_q4 and q5, moe_down_q4, q5 and q6
+    gate_up: [CudaFunction; 2],
+    down: [CudaFunction; 3],
+    mover: Option<std::thread::JoinHandle<()>>,
+}
 
 /// The experts of the layers of one card.
 pub struct Moe {
@@ -692,18 +858,20 @@ pub struct Moe {
     merge: CudaFunction,
     /// router logits, the shared expert's gate behind them
     z: CudaSlice<f32>,
-    /// experts, weights, and the shared expert's weight (MoePick in ferrix.cu)
+    /// what the router chose (MoePick in ferrix.cu)
     pick: CudaSlice<u32>,
     /// number of the last post
     seq: CudaSlice<u32>,
     shared: Arc<Shared>,
     leader: Option<std::thread::JoinHandle<()>>,
+    pool: Option<Pool>,
+    cpus: Vec<usize>,
     /// behind the threads that use it
     mail: HostMem,
 }
 
 impl Moe {
-    /// Read the experts of `layers` into RAM and start the team.
+    /// Read the experts of `layers` into RAM.
     pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>) -> R<Self> {
         if hidden != WIDE || cfg.inter != NARROW || cfg.used == 0 || cfg.used > USED_MAX || cfg.experts > 256 { return Err(format!("unsupported experts for the current kernels: {cfg:?}").into()); }
         let (t0, s, cpus, math) = (Instant::now(), &gpu.stream, team_cpus(), Math::best());
@@ -712,23 +880,59 @@ impl Moe {
         launch!(gpu, f, (256, 1), 256, 0; &mut table)?;
         let silu = gpu.read_verified("silu table", &table)?.into_iter().map(f32::from_bits).collect();
         let experts = Experts::load(gpu, st, &cfg, layers, &cpus)?;
-        eprintln!("ferrix: {} experts of {} layers in {} MiB of RAM, run by {} CPU threads ({math:?}), read in {:.1} s", cfg.experts, experts.layers.len(), experts.mem.len() >> 20, cpus.len(), t0.elapsed().as_secs_f64());
+        eprintln!("ferrix: {} experts of {} layers in {} MiB of RAM, read in {:.1} s; {} CPU threads run those that are not on the card ({math:?})", cfg.experts, experts.layers.len(), experts.mem.len() >> 20, t0.elapsed().as_secs_f64(), cpus.len());
+        let mut places = HostMem::raw(gpu, experts.layers.len() * cfg.experts * 4)?;
+        places.words(experts.layers.len() * cfg.experts).fill(f32::from_bits(u32::MAX)); // -1: none is on the card
         let shared = Arc::new(Shared {
             experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(USED_MAX), x: std::ptr::null() }), mid: UnsafeCell::new(vec![0.0; USED_MAX * cfg.inter]),
             epoch: Line::default(), gate_next: Line::default(), down_next: Line::default(), down_done: Line::default(), ready: Default::default(), idle: Line::default(), asleep: Line::default(),
-            awake: AtomicBool::new(false), stop: AtomicBool::new(false),
+            awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, seats: AtomicUsize::new(0), renew: AtomicBool::new(false),
+            picks: AtomicU64::new(0), misses: AtomicU64::new(0), copies: AtomicU64::new(0), work: AtomicU64::new(0),
         });
         let mail = HostMem::new(gpu, ROWS * 4 + WIDE * 2 + USED_MAX * WIDE * 4)?;
-        let (sh, at) = (shared.clone(), mail.at());
-        let leader = std::thread::Builder::new().name("experts".into()).spawn(move || {
+        Ok(Self { gpu: gpu.clone(), cfg, hidden: hidden as i32, route: gpu.func("gemv_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
+            z: s.alloc_zeros(cfg.experts + 1)?, pick: s.alloc_zeros(4 * USED_MAX + 2)?, seq: s.alloc_zeros(1)?, shared, leader: None, pool: None, cpus, mail })
+    }
+
+    /// Take `free` bytes of the card for experts and start the team. Once, before the first launch.
+    pub fn open(&mut self, free: usize) -> R {
+        let (gpu, s, layers) = (&self.gpu, &self.gpu.stream, &self.shared.experts.layers);
+        let places = (free / layers.iter().map(|l| l.each).sum::<usize>()).min(self.cfg.experts);
+        self.shared.seats.store(places, Relaxed);
+        eprintln!("ferrix: places for {places} of the {} experts of each layer on the card", self.cfg.experts);
+        let mem = s.alloc_zeros::<u8>(layers.iter().map(|l| l.each * places).sum::<usize>().max(1))?;
+        let at: Vec<u64> = layers.iter().scan(mem.device_ptr(s).0, |next, l| { let at = *next; *next += (l.each * places) as u64; Some(at) }).collect();
+        // SAFETY of Send: the threads are joined before the mail and the pool go (Drop)
+        let (moves, todo) = mpsc::channel();
+        let (back, done) = mpsc::channel();
+        let (sh, own, sum, pool) = (self.shared.clone(), Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, gpu.func("word_sum")?, at.clone());
+        let mover = std::thread::Builder::new().name("expert copies".into()).spawn(move || {
+            let _alive = Alive;
+            if let Err(e) = sh.carry(&own, &sum, &pool, todo, back) { panic!("a copy to the card failed: {e}"); }
+        })?;
+        let (sh, mail, cpus, cfg) = (self.shared.clone(), self.mail.at(), self.cpus.clone(), self.cfg);
+        self.leader = Some(std::thread::Builder::new().name("experts".into()).spawn(move || {
             let team: Vec<_> = cpus[1..].iter().map(|&cpu| { let sh = sh.clone(); std::thread::spawn(move || { pin(&[cpu]); sh.work(); }) }).collect();
             pin(&cpus[..1]);
-            sh.lead(at as *mut u32, &cfg, &team.iter().map(|t| t.thread().clone()).collect::<Vec<_>>());
+            sh.lead(mail as *mut u32, &cfg, &team.iter().map(|t| t.thread().clone()).collect::<Vec<_>>(), &(moves, done));
             for t in team { t.thread().unpark(); let _ = t.join(); }
-        })?;
-        Ok(Self { gpu: gpu.clone(), cfg, hidden: hidden as i32, route: gpu.func("gemv_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
-            z: s.alloc_zeros(cfg.experts + 1)?, pick: s.alloc_zeros(2 * USED_MAX + 1)?, seq: s.alloc_zeros(1)?, shared, leader: Some(leader), mail })
+        })?);
+        self.pool = Some(Pool { _mem: mem, at, mid: s.alloc_zeros(USED_MAX * self.cfg.inter)?, out: s.alloc_zeros(USED_MAX * WIDE)?,
+            gate_up: [gpu.func("moe_gate_up_q4")?, gpu.func("moe_gate_up_q5")?], down: [gpu.func("moe_down_q4")?, gpu.func("moe_down_q5")?, gpu.func("moe_down_q6")?], mover: Some(mover) });
+        Ok(())
     }
+
+    /// Use at most `places` of the places of each layer, all of them empty now. For tests: the card must be idle. Returns the number before.
+    pub fn seat(&self, places: usize) -> R<usize> {
+        self.gpu.stream.synchronize()?;
+        let before = self.shared.seats.swap(places, Relaxed);
+        self.shared.renew.store(true, Release);
+        while self.shared.renew.load(Acquire) { self.wake(); std::thread::yield_now(); }
+        Ok(before)
+    }
+
+    /// Since the last call: experts that tokens picked, how many of them were not on the card, copies made, and nanoseconds of the CPU team.
+    pub fn counts(&self) -> [u64; 4] { [&self.shared.picks, &self.shared.misses, &self.shared.copies, &self.shared.work].map(|n| n.swap(0, Relaxed)) }
 
     /// A token is about to be launched: the team should be spinning when its first post comes.
     pub fn wake(&self) {
@@ -736,18 +940,28 @@ impl Moe {
         if let Some(l) = &self.leader { l.thread().unpark(); }
     }
 
-    /// Choose the experts of a layer for the normed row `xn` and post it to the team.
+    /// Choose the experts of a layer for the normed row `xn`, post them to the team, and run those that are on the card.
     pub fn post(&self, prof: &Prof, r: &Route, xn: &CudaSlice<u16>) -> R {
         let (rows, hd, li, mail) = (self.cfg.experts as i32 + 1, self.hidden, r.layer, self.mail.at());
-        let (experts, used) = (self.cfg.experts as i32, self.cfg.used as i32);
+        let (experts, used, places) = (self.cfg.experts as i32, self.cfg.used as i32, self.shared.places.at() + (r.layer as usize * self.cfg.experts * 4) as u64);
         prof.timed(&self.gpu, "moe.route", (rows * hd * 4) as u64, (rows * hd * 2) as u64, || launch!(self.gpu, self.route, ((rows + 3) / 4, 1), 128, 0; xn, &r.w, &self.z, &rows, &hd))?;
-        prof.timed(&self.gpu, "moe.post", (hd * 2) as u64, 0, || launch!(self.gpu, self.post, (1, 1), 256, 0; xn, &self.z, &hd, &experts, &used, &li, &self.seq, &self.pick, &mail))
+        prof.timed(&self.gpu, "moe.post", (hd * 2) as u64, 0, || launch!(self.gpu, self.post, (1, 1), 256, 0; xn, &self.z, &hd, &experts, &used, &li, &self.seq, &self.pick, &mail, &places))?;
+        let Some(p) = &self.pool else { return Err("the experts are not open".into()) };
+        let l = &self.shared.experts.layers[r.layer as usize];
+        let (pool, each, down_at) = (p.at[r.layer as usize], l.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
+        // shortcut: one shape of launch for every card, the best of a probe on the RTX 3060; tune it when #115 is worked on
+        let blocks = self.gpu.info.sms * 2;
+        // all of them, as if they were on the card
+        let (bytes, flops) = (|b: usize| b as u64 * self.cfg.used as u64, |p: &Planes| (2 * p.n * p.k * self.cfg.used) as u64);
+        prof.timed(&self.gpu, "moe.gate_up", bytes(l.gate.bytes() + l.up.bytes()), 2 * flops(&l.gate), || launch!(self.gpu, p.gate_up[l.gate.high()], (blocks, 1), 256, 0; xn, &pool, &each, &p.mid, &self.pick))?;
+        prof.timed(&self.gpu, "moe.down", bytes(l.down.bytes()), flops(&l.down), || launch!(self.gpu, p.down[l.down.high()], (blocks, 1), 256, 0; &p.mid, &pool, &each, &down_at, &p.out, &self.pick))
     }
 
     /// `y`, the output of the shared expert, becomes the output of the layer: waits for the team.
     pub fn merge(&self, prof: &Prof, y: &mut CudaSlice<u16>) -> R {
         let (hd, used, mail) = (self.hidden, self.cfg.used as i32, self.mail.at());
-        prof.timed(&self.gpu, "moe.merge", (hd * used * 4) as u64, 0, || launch!(self.gpu, self.merge, (4, 1), 128, 0; y, &hd, &used, &self.seq, &self.pick, &mail))
+        let Some(p) = &self.pool else { return Err("the experts are not open".into()) };
+        prof.timed(&self.gpu, "moe.merge", (hd * used * 4) as u64, 0, || launch!(self.gpu, self.merge, (4, 1), 128, 0; y, &hd, &used, &self.seq, &self.pick, &mail, &p.out))
     }
 }
 
@@ -757,5 +971,7 @@ impl Drop for Moe {
         let _ = self.gpu.stream.synchronize();
         self.shared.stop.store(true, SeqCst);
         if let Some(l) = self.leader.take() { l.thread().unpark(); let _ = l.join(); }
+        // the leader's end of the channel is gone: the last copy ends it
+        if let Some(m) = self.pool.as_mut().and_then(|p| p.mover.take()) { let _ = m.join(); }
     }
 }

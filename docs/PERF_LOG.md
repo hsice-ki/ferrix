@@ -1043,3 +1043,27 @@ Prompts go through token by token for now, at about the speed of decode; llama.c
 **Other models.** The attention kernels take 4 or 8 query heads per KV head now. The bits of the other models are unchanged.
 
 **Verdict.** Keep.
+
+## 2026-12-26 The busiest experts on the card (#109, second step)
+
+The memory that the model leaves free holds copies of experts: 115 of the 256 of each layer on the RTX 3060 and 59 on the RTX 3050, next to 32,768 tokens of context. The router's kernel looks up which of its 8 experts are there. Those run on the card while the CPU team runs the others.
+
+**Swapping.** The use of an expert counts one per token that picks it, and halves every 128 tokens. An expert that a token misses takes the place of the least used one if its count is 1.5 times higher and a bit more. On a trace of 8 texts of 1,024 tokens, recorded from this model, a fixed set of 118 places holds 67% of the picks and this rule 88%. A shorter memory of 32 tokens gives 89%, with 16 copies per token instead of 6.
+
+**No waiting for a copy.** The token that misses an expert gets it from the CPU, and the copy goes on beside it on a stream of its own. A place is overwritten only when the card has posted two more layers, so no kernel can still read it. Each copy is summed up on the card and compared with the sum of its source.
+
+**Speed**, one answer of 160 tokens from empty places (`expert-test`), 12 cores of a Xeon E5-2650 v4:
+
+| | RTX 3060 | RTX 3050 |
+|---|---|---|
+| No expert on the card | 22.3 tok/s | 23.3 tok/s |
+| 37 places per layer | 43.1 tok/s | 38.9 tok/s |
+| All that fit | 68.5 tok/s | 45.0 tok/s |
+| Picks on the card, all that fit | 87.7% | 71.2% |
+| Copies per token, all that fit | 20.8 | 12.4 |
+
+llama.cpp, whose placement is fixed, gives 23.0 on the RTX 3060. The CPU part moves by up to 20% from one launch to the next: 97 to 116 us per expert, by where the system puts the 18 GiB in RAM.
+
+**Accuracy.** 0 of 160 tokens have other logits with 0, 37 and all places, on both cards. So the errors are those of the first step.
+
+**Verdict.** Keep. Prompts are still read token by token; that is the next step.
