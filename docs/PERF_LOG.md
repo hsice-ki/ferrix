@@ -1012,3 +1012,34 @@ One process uses the RTX 3060 and the RTX 3050 together. The cards have no peer 
 **One card.** The logit errors of the 0.8B (six lengths), 2B, 4B and 2B Q4_K_M are those of `main` to the last digit, on both cards (the 4B on the RTX 3060, the only one that holds it). Back to back with `main` on the RTX 3060 (`bench` at 128, 512, 1,024 and 4,096 tokens, two runs each), prefill and decode are within 0.5% either way.
 
 **Verdict.** Keep.
+
+## 2026-12-26 Qwen3.5-35B-A3B, a model with experts that does not fit the card (#109, first step)
+
+The UD-Q4_K_XL GGUF file, 20.7 GiB: 40 layers with 256 experts each, 8 per token. The experts (Q4_K, Q5_K and one layer of Q6_K, 18.2 GiB) stay in RAM. The router, the shared expert and the mixers (Q8_0) run on the card.
+
+**One token.** The router's kernel posts its choice and the hidden row to page-locked memory. A team of one thread per core of one socket runs the 8 experts and writes 8 rows back, and a kernel that spins on the answer adds them up. Nothing on the host launches between layers, so the whole token is one CUDA graph, as for the other models. Without experts to run, the hand-over takes 8 us per layer.
+
+**The same bits on the CPU.** A row is summed in 32 lanes and then in the tree of `warp_sum`, with the same fused multiply-adds; silu comes from a table that the card computed. `expert_rows` compares AVX2 with plain code bit for bit, and a probe found 0 different values in 409,600 between CPU and card.
+
+**Accuracy**, nine suite prompts against the exact result of the file (Hugging Face fp32, unpacked weights):
+
+| | mean logit error | mean KL, 288 positions | same top token |
+|---|---|---|---|
+| Ferrix | 0.034 | 0.0027 | 287 of 288 |
+| Hugging Face bf16 | 0.060 | 0.0060 | 285 of 288 |
+| llama.cpp (experts on the CPU) | 0.068 | not measured | not measured |
+
+Near ties between the 8th and the 9th expert make this error, not the arithmetic (FINDINGS F52): with Ferrix's choice of experts, Hugging Face's fp32 model is 0.0010 and 0.0006 away on two prompts.
+
+**Speed**, 12 cores of a Xeon E5-2650 v4:
+
+| | RTX 3060 | RTX 3050 |
+|---|---|---|
+| Decode, all experts on the CPU | 23.5 tok/s | 20.2 tok/s |
+| llama.cpp, the best of `-ncmoe` 22, 23, 24 and 26 | 23.0 tok/s | not measured |
+
+Prompts go through token by token for now, at about the speed of decode; llama.cpp reads 80, 344 and 894 tokens per second at 64, 512 and 4,096 tokens. The next steps of #109 bring experts to the card and prompts in calls.
+
+**Other models.** The attention kernels take 4 or 8 query heads per KV head now. The bits of the other models are unchanged.
+
+**Verdict.** Keep.

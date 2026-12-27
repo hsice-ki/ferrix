@@ -108,6 +108,20 @@ Decode, tokens per second of all requests together at 128 tokens of context, RTX
 
 Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kernel self-tests `gemm-test`, `gemm-tune`, `deltanet-test`, `attn-test`, `sample-test`, `kernel-info`, `cache-test <model>`, `batch-test <model>`. Every command and every measured field is described in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
 
+## Models with experts
+
+Qwen3.5-35B-A3B has 256 small networks ("experts") in each of its 40 layers, and a token uses 8 of them per layer. They are 18.2 GiB of the 20.7 GiB file, so they do not fit a 12 GB card. Ferrix keeps them in the memory of the computer, where the CPU runs the ones that a token picks. The card runs everything else.
+
+```
+cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --prompt "The capital of France is" -n 32
+```
+
+- It needs 19 GiB of free RAM. Any 64-bit PC gives the same output; AVX2 gives the speed.
+- Decode runs at 23.5 tokens per second on an RTX 3060 and 20.2 on an RTX 3050, with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement on the RTX 3060 gives 23.0.
+- The output has the bits that it would have if the card ran the experts too: the CPU adds in the order of the kernels.
+- The mean logit error against the exact result of the file is 0.034 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
+- For now it takes one request at a time (`--slots 1`), runs on one card and reads a prompt token by token, so long prompts are slow. Experts on the card, fast prompts and the rest are [issue #109](https://github.com/hsice-ki/ferrix/issues/109).
+
 ## Which GPUs work
 
 - Tested: RTX 3060 and RTX 3050 (sm_86).

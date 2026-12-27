@@ -120,6 +120,8 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F53. Compare tables that hold NaN as integers.** The table of silu for every fp16 value has a NaN for each NaN. Read back as floats, no copy of it is equal to another, and the check for flipped bits reported a broken memory on three reads of a sound one.
 
+**F54. Check where the threads run.** The CPU threads for the experts took 130 us per expert, and a probe with the same arithmetic took 75. The probe named its cores. The engine asked the system which ones it may use, took the answer 0 ("no error") for a failure, and fell back to the first half of the machine: the wrong socket, 14.5 GB/s from the experts. On the right one it is 29 GB/s and 66 us. `expert_cpus` tests it.
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.
