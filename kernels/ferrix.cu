@@ -3230,17 +3230,52 @@ extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const 
 #define MOE_C 8  // tokens that a tensor core instruction takes
 #define MOE_MAGIC 0x4b400000u  // the bits of 1.5 * 2^23: an integer below 2^22 in size that is added to the bits is added to the value
 #define MOE_MAGICF 12582912.f
-// A [16, 32] times B [32, 8], both 8-bit integers. The lane gets rows lane / 4 and lane / 4 + 8, columns 2 (lane % 4) and the next, as fp32 with 1.5 * 2^23 on top.
-// Its a: bytes 4 (lane % 4) to + 3 of both rows, then those 16 columns on. Its b: the same bytes of column lane / 4.
-#define MOE_MMA(name, at, bt) FD void name(float* d, const uint* a, const uint2 b) { \
+// The sums q X over a half for rows lane / 4 and lane / 4 + 8 of 16 and tokens 2 (lane % 4) and the next of 8: S[2 row + token]. a: q of columns 8 (lane % 4) on for
+// both rows, first 4 columns of each, then the next 4. x: the integers of the half (moe_ints), those of token c at 4 c.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define MOE_MMA(name, at, bt) FD void name(float* d, const uint* a, uint b0, uint b1) { \
     uint r[4]; \
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32." at "." bt ".s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n" \
-        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(MOE_MAGIC)); \
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(MOE_MAGIC)); \
     d[0] = __uint_as_float(r[0]); d[1] = __uint_as_float(r[1]); d[2] = __uint_as_float(r[2]); d[3] = __uint_as_float(r[3]); }
 MOE_MMA(mma_u8u8, "u8", "u8")
 MOE_MMA(mma_u8s8, "u8", "s8")
 MOE_MMA(mma_s8u8, "s8", "u8")
 MOE_MMA(mma_s8s8, "s8", "s8")
+template <bool SIGNED> FD void moe_products(float* S, const uint* a, const uint4* x, int lane) {
+    const uint4 v = x[lane];
+    float lo[4], up[4];
+    if (SIGNED) { mma_s8u8(lo, a, v.x, v.y); mma_s8s8(up, a, v.z, v.w); } else { mma_u8u8(lo, a, v.x, v.y); mma_u8s8(up, a, v.z, v.w); }
+#pragma unroll
+    for (int k = 0; k < 4; k++) S[k] = fmaf(256.f, up[k] - MOE_MAGICF, lo[k] - MOE_MAGICF);
+}
+#else
+template <bool SIGNED> FD void moe_products(float* S, const uint* a, const uint4* x, int lane) {
+    int s[2][8];
+#pragma unroll
+    for (int c = 0; c < 8; c++) {
+        const uint4 v = x[c * 4 + (lane & 3)];
+        s[0][c] = s[1][c] = 0;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int at = 8 * (i & 3), X = (int)((&v.x)[i / 4] >> at & 255) + 256 * (signed char)((&v.z)[i / 4] >> at);
+#pragma unroll
+            for (int r = 0; r < 2; r++) { const uint q = a[i / 4 * 2 + r] >> at; s[r][c] += (SIGNED ? (int)(signed char)q : (int)(q & 255)) * X; }
+        }
+    }
+    // four lanes have the columns; each gets the sums of two tokens
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+#pragma unroll
+        for (int n = 4; n > 1; n /= 2) {
+            const bool up = lane & n / 2;
+#pragma unroll
+            for (int c = 0; c < n; c++) { const int p = s[r][c], q = s[r][c + n]; s[r][c] = (up ? q : p) + __shfl_xor_sync(~0u, up ? p : q, n / 2); }
+        }
+        S[2 * r] = (float)s[r][0]; S[2 * r + 1] = (float)s[r][1];
+    }
+}
+#endif
 
 // The scales (low half) and mins (high half) of halves 2 c and 2 c + 1 of a block, a byte each, for c = 0 to 3.
 FD void moe_six(uint4 h, uint* u) {
@@ -3344,7 +3379,6 @@ template <int H, int K, int G, int P> FD void moe_panels(const char* m, int N, i
                 }
 #pragma unroll
             for (int n = 0; n < G; n++) {
-                const uint4 xv = x[(n * 8 + h) * 32 + lane];
                 const float4 v = *(const float4*)&pz[(n * 8 + h) * MOE_C + 2 * t];
 #pragma unroll
                 for (int j = 0; j < P; j++)
@@ -3353,14 +3387,12 @@ template <int H, int K, int G, int P> FD void moe_panels(const char* m, int N, i
                         uint f[4];
 #pragma unroll
                         for (int k = 0; k < 4; k++) f[k] = H < 2 || t / 2 == e ? q[j][k] : 0;
-                        float lo[4], up[4];
-                        if (H == 2) { mma_s8u8(lo, f, make_uint2(xv.x, xv.y)); mma_s8s8(up, f, make_uint2(xv.z, xv.w)); }
-                        else { mma_u8u8(lo, f, make_uint2(xv.x, xv.y)); mma_u8s8(up, f, make_uint2(xv.z, xv.w)); }
+                        float S[4];
+                        moe_products<H == 2>(S, f, x + (n * 8 + h) * 32, lane);
 #pragma unroll
                         for (int k = 0; k < 4; k++) {
                             float& to = acc[j][4 * n + k];
-                            const float S = fmaf(256.f, up[k] - MOE_MAGICF, lo[k] - MOE_MAGICF) * (k & 1 ? v.z : v.x);
-                            to = fmaf(a[j][k >> 1][s][e], S, to);
+                            to = fmaf(a[j][k >> 1][s][e], S[k] * (k & 1 ? v.z : v.x), to);
                             if (H < 2) to = fmaf(mn[j][k >> 1][s], k & 1 ? v.w : v.y, to);
                         }
                     }
