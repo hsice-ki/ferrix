@@ -627,8 +627,8 @@ pub fn serve(a: &[String]) -> R {
             "--port" => port = value.parse().map_err(|_| format!("--port {value}: expected a port number"))?,
             "--ctx" => ctx = crate::ctx_pin(a)?,
             "--chunk" => chunk = crate::chunk_pin(a)?,
-            "--slots" => {}
-            _ => return Err(format!("serve takes --port, --ctx, --chunk and --slots, not {flag} (sampling settings come with each request)").into()),
+            "--slots" | "--expert-ram" => {}
+            _ => return Err(format!("serve takes --port, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
         }
     }
     let tk = Tok::load(&dir)?;
