@@ -105,7 +105,8 @@ print(f"FEATURE chat-cache batch: {len(jobs)} requests, {len(reused)} resumed ({
 print(f"HASH chat-cache-batch {hashlib.md5(body.encode()).hexdigest()}")
 # with slots each request resumes from a slot's own prefix, and no result line may differ
 result = os.path.join(OUT, "out-slots.jsonl")
-ferrix("batch", M, "--input", os.path.join(OUT, "in.jsonl"), "--output", result, "--slots", "4")
+# the default context of a slot is 8,192 tokens for a model with experts, and these prompts are a little longer
+ferrix("batch", M, "--input", os.path.join(OUT, "in.jsonl"), "--output", result, "--slots", "4", "--ctx", "9216")
 with open(result, encoding="utf-8") as f:
     slotted = f.read()
 if slotted != body:
