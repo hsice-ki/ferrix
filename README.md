@@ -57,7 +57,7 @@ The first launch of a model on a card times the kernels (45 s for the 0.8B and 7
 - CUDA toolkit 12.x (tested with 12.9). CUDA 13 is not supported because it drops Pascal.
 - A host compiler that nvcc accepts: `g++-12`, `g++-13` or `g++-14`.
 - Rust (edition 2024) and cargo.
-- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a Qwen3.5 `.gguf` file, which needs no other file: Q8_0 (0.8B, 2B, 4B), Q4_K_M (2B) or UD-Q4_K_XL (35B-A3B, with 19 GiB of free RAM). Other types are refused by name.
+- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a Qwen3.5 `.gguf` file, which needs no other file: Q8_0 (0.8B, 2B, 4B), Q4_K_M (2B) or UD-Q4_K_XL (35B-A3B, best with 19 GiB of free RAM). Other types are refused by name.
 
 ## How to run
 
@@ -117,7 +117,8 @@ Qwen3.5-35B-A3B has 256 small networks ("experts") in each of its 40 layers, and
 cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --prompt "The capital of France is" -n 32
 ```
 
-- It needs 19 GiB of free RAM. Any 64-bit PC gives the same output; AVX2 gives the speed.
+- It takes 19 GiB of RAM if that much is free. With less, the experts used most stay in RAM and the others are read from the file when a token wants them, so put the file on an SSD. `--expert-ram 8` limits the experts to 8 GiB; the least is 3.5 GiB. The output has the same bits.
+- Any 64-bit PC gives the same output; AVX2 gives the speed.
 - Decode runs at 70 tokens per second on an RTX 3060, where 109 of the 256 experts of each layer fit and 88% of the picks are on the card, and at 46 on an RTX 3050 (56 of 256, 70%), with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement gives 43 and 32.
 - The output has the same bits wherever an expert runs and however a prompt is cut: the CPU adds in the order of the kernels. So moving experts changes only the speed.
 - The context is 32,768 tokens unless `--ctx` asks for another one, because every 1,024 tokens take the memory of 11 experts.
@@ -131,6 +132,15 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
 
 - `--slots N` works, and each request gets the bits it gets alone. Without `--ctx` the slots share 32,768 tokens of context, with at least 8,192 for each. But the total speed rises little: 8 requests together get 24% of eight times one request, where the other models get 70% and more. llama.cpp gets 25% (70 tokens per second in total). Eight different texts need about 53 different experts per layer, most of them are not on the card, and the CPU reads each from RAM. Each slot also takes memory from the experts on the card (about 160 MB for saved states and 160 MB per 8,192 tokens of context), so a request that runs alone is slower with many slots: use only as many as you need. While `serve` reads a prompt of 7,000 tokens beside three answers, they keep 62% of their speed or more on the RTX 3060 and pause for up to 0.3 s (RTX 3050: 65% and 0.6 s), but the prompt takes 65 s instead of 5 (172 instead of 12). Making this faster is [issue #113](https://github.com/hsice-ki/ferrix/issues/113).
 - A second card holds more experts and runs them in answers: with an RTX 3050 beside the RTX 3060, 210 of the 256 experts of each layer are on a card, and decode runs at 77 tokens per second. Several requests gain more: 8 together get 229 tokens per second instead of 90, with 9 slots of 8,192 tokens. Prompts still run on the first card alone. As with other models there is nothing to set.
+
+Decode on an RTX 3060 by the RAM for experts, with the file on a Samsung 970 EVO:
+
+| `--expert-ram` | all (18.2 GiB) | 12 | 8 | 4 |
+|---|---|---|---|---|
+| Tokens per second in a text that goes on | 75 | 73 | 69 | 52 |
+| The first 160 tokens with nothing on the card yet | 70 | 51 | 31 | 27 |
+| Experts read from the file per token | 0 | 0.3 | 1.1 | 6.0 |
+| Prompt of 4,096 tokens in a text that goes on, tokens per second | 1,332 | 1,329 | 1,286 | 783 |
 
 ## Which GPUs work
 

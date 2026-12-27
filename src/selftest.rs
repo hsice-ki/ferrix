@@ -1473,13 +1473,15 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     let mut want: Vec<u64> = Vec::new();
     let mut bad = 0;
     // no places twice: the second time decides whether a difference comes from the places or from the run
-    for places in [0, 0, 37.min(all), all, all] {
-        e.core.experts().unwrap().seat(places)?;
+    // the last time with what the one before left on the card
+    for (run, places) in [0, 0, 37.min(all), all, all, all].into_iter().enumerate() {
+        if run < 5 { e.core.experts().unwrap().seat(places)?; }
         e.reset(0)?;
         e.prefill(0, &prompt, None)?;
         let first = e.read_token()?;
         if answer.is_empty() { answer.push(first); }
         e.core.experts().unwrap().counts();
+        e.core.experts().unwrap().read_ns();
         let mut got = Vec::new();
         // the logits are read for every token, but not timed
         let mut ms = 0.0;
@@ -1493,12 +1495,13 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             for x in e.read_logits()? { h.write_u32(x.to_bits()); }
             got.push(h.finish());
         }
-        let [picks, misses, copies, work] = e.core.experts().unwrap().counts();
+        let [picks, misses, copies, work, reads] = e.core.experts().unwrap().counts();
+        let [file, bytes] = e.core.experts().unwrap().read_ns();
         if want.is_empty() { want.clone_from(&got); }
         let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
         bad += differ;
-        println!("{places:3} places: {differ} of {N} tokens have other logits, {:.1}% of the picks on the card, {:.1} copies per token, {:.1} tok/s; CPU {:.1} us per expert, {:.2} ms per token", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64, copies as f64 / N as f64, N as f64 * 1e3 / ms,
-            work as f64 / 1e3 / misses.max(1) as f64, work as f64 / 1e6 / N as f64);
+        println!("{places:3} places: {differ} of {N} tokens have other logits, {:.1}% of the picks on the card, {:.1} copies per token, {:.1} tok/s; CPU {:.1} us per expert, {:.2} ms per token; {:.1} reads of the file per token, {:.2} ms in it and {:.2} ms at the bytes for each", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64, copies as f64 / N as f64, N as f64 * 1e3 / ms,
+            work as f64 / 1e3 / misses.max(1) as f64, work as f64 / 1e6 / N as f64, reads as f64 / N as f64, file as f64 / 1e6 / reads.max(1) as f64, bytes as f64 / 1e6 / reads.max(1) as f64);
     }
     for places in [0, all] {
         e.core.experts().unwrap().seat(places)?;

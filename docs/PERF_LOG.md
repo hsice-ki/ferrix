@@ -1172,3 +1172,44 @@ Ferrix's prompts are the first ones after a load. No single placement of llama.c
 **Several requests**, llama.cpp's `llama-batched-bench` on the RTX 3060, prompts and answers of 128 tokens, `-ncmoe 23 -lm none`: 35.0, 49.8, 63.7 and 70.4 tokens per second for 1, 2, 4 and 8 requests in total. That is 25% of eight times one, as in Ferrix (46.2, 65.9, 78.9 and 90.4, or 24%).
 
 Runner v87 drops the pages before each run of this benchmark. FINDINGS F56.
+
+## 2026-12-27 Experts on the SSD (#119)
+
+`--expert-ram N` gives the experts N GiB of RAM; without it they take all that they need, or what is free less 2 GiB. Every layer gets the same number of frames for its experts. One that is wanted and not there is read from the model file, past the page cache, which would keep a second copy in the RAM that is short.
+
+**Which expert leaves RAM.** One that has a place on a card first, then the least used one. An expert that loses its place on a card is copied back to RAM. On the trace of 8 texts, with 109 places on the card and 8 GiB of RAM, a token needs 29 reads if use alone decides, 5.5 if experts on the card go first, and 2.6 with the copy back.
+
+**Reads.** 12 threads read a quarter of a matrix each and sort its bytes. The SSD needs 0.68 ms for an expert in 3 pieces and 0.45 ms in 9.
+
+**Nobody waits for the card.** The card waits for the CPU team, so the team must never wait for a copy from the card: the first version did, and stopped for ever with 4 GiB. An expert that is on its way back from the card is read from the file instead if a token wants it.
+
+**Speed** on the RTX 3060 (`expert-test`), 12 cores of a Xeon E5-2650 v4, Samsung 970 EVO:
+
+| RAM for experts | all | 12 GiB | 8 GiB | 4 GiB |
+|---|---|---|---|---|
+| Decode, 160 tokens from empty places | 70.5 | 50.6 | 31.5 | 27.5 |
+| Decode, the next 160 tokens | 75.1 | 73.3 | 69.1 | 52.2 |
+| Reads per token in these | 0 | 0.3 | 1.1 | 6.0 |
+| Prompt of 64 tokens, the text goes on | 480 | 270 | 224 | 168 |
+| 512 tokens | 928 | 833 | 676 | 286 |
+| 4,096 tokens | 1,332 | 1,329 | 1,286 | 783 |
+
+On the RTX 3050 with 8 GiB: 25.5 tokens per second from empty places and 40.0 in the next 160 tokens, with 5.3 reads per token (46.5 from empty places with all experts in RAM). With both cards and 8 GiB the next 160 tokens run at 83.7, without a read.
+
+llama.cpp with the file mapped, 23 layers of experts on the CPU, and 10 GiB for the whole process: 40.9 tokens per second for decode, and 34, 175 and 245 for prompts of 64, 512 and 4,096 tokens (without a limit 42.6, 89, 382 and 371 with the same placement and a mapped file). So while the card is still empty llama.cpp is faster than Ferrix with 8 GiB, and once it has filled Ferrix is.
+
+**The same bits** with every budget, and the logits of the nine accuracy prompts with 8 GiB are those with all experts in RAM.
+
+**Guessing experts (#118), tried and left out.** The router of the layer two ahead, applied to the current hidden state, names 41% of the missing experts on a trace, with 2.6 wrong ones per right one. Its best 8 went to the CPU with each choice, and those that were neither on a card nor in RAM were read when nothing else was. Same bits, but it pays only while the card fills up:
+
+| tokens per second, off and on | from empty places | the next 160 tokens |
+|---|---|---|
+| RTX 3060, 4 GiB | 27.7, 29.3 | 52.0, 49.5 |
+| RTX 3060, 8 GiB | 31.2, 32.6 | 68.9, 65.6 |
+| RTX 3050, 8 GiB | 25.4, 26.8 | 40.0, 38.4 |
+
+Later few experts are missing, and the wrong guesses (16 instead of 6 reads per token with 4 GiB) take cores and RAM bandwidth from the CPU team.
+
+**Several requests** with 8 GiB (`storm`, 8 slots, 32 clients): all 76 replies equal to those alone, in 152 s (110 s with all experts in RAM). A prompt of 7,000 tokens beside three answers takes 122 s (65 s), and the answers keep 62% of their speed.
+
+**Verdict.** Keep. Without `--expert-ram` nothing changes on a machine that has the RAM.

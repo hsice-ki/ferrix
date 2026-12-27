@@ -1267,6 +1267,17 @@ fn expert_rows() {
     }
 }
 
+/// All experts lie in RAM when it has room for them, or when nobody knows; else as many as the user allows or the free RAM holds, and never too few.
+#[test]
+fn expert_ram() {
+    use crate::model::moe::frames_for;
+    let (one, gib) = (73 << 20, 1 << 30);
+    assert_eq!([Some(19 * gib), None, Some(12 * gib)].map(|free| frames_for(one, 256, 0, free).unwrap()), [256, 256, 140]);
+    assert_eq!([8 * gib, 100 * gib].map(|asked| frames_for(one, 256, asked, Some(40 * gib)).unwrap()), [112, 256]);
+    assert!(frames_for(one, 256, gib, Some(40 * gib)).unwrap_err().contains("at least 3504 MiB"));
+    assert!(frames_for(one, 256, 0, Some(4 * gib)).is_err());
+}
+
 /// The threads for the experts run on cores of one socket that this process may use, one on each.
 #[cfg(target_os = "linux")]
 #[test]

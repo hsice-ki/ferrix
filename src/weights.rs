@@ -1,7 +1,7 @@
 //! Model weights, mapped with no copy: safetensors (8-byte LE header length, JSON header, raw data) or one GGUF file (gguf.rs).
 use crate::gguf::{self, Meta};
 use memmap2::Mmap;
-use std::{collections::BTreeMap, fs::File, path::Path};
+use std::{collections::BTreeMap, fs::File, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dtype { Bf16, F16, F32, Q8_0, Q4K, Q5K, Q6K }
@@ -28,7 +28,7 @@ impl TensorInfo {
 
 /// The weights of a model: one mapped file per shard (`(mmap, data_start)`), and every tensor with the shard it lives in.
 /// `meta` is the metadata of a GGUF file; a Hugging Face folder has none here.
-pub struct Weights { shards: Vec<(Mmap, usize)>, pub tensors: BTreeMap<String, TensorInfo>, pub meta: Option<Meta> }
+pub struct Weights { shards: Vec<(Mmap, usize)>, paths: Vec<PathBuf>, pub tensors: BTreeMap<String, TensorInfo>, pub meta: Option<Meta> }
 
 type Err = Box<dyn std::error::Error>;
 
@@ -55,7 +55,7 @@ impl Weights {
     pub fn open(dir: &Path) -> Result<Self, Err> {
         if dir.is_file() {
             let (map, start, found, meta) = gguf::parse(dir)?;
-            return Ok(Self { shards: vec![(map, start)], tensors: found.into_iter().collect(), meta: Some(meta) });
+            return Ok(Self { shards: vec![(map, start)], paths: vec![dir.to_path_buf()], tensors: found.into_iter().collect(), meta: Some(meta) });
         }
         let single = dir.join("model.safetensors");
         if single.exists() { return Self::open_files(&[single]); }
@@ -67,7 +67,7 @@ impl Weights {
         Self::open_files(&files.iter().map(|f| dir.join(f)).collect::<Vec<_>>())
     }
 
-    fn open_files(paths: &[std::path::PathBuf]) -> Result<Self, Err> {
+    fn open_files(paths: &[PathBuf]) -> Result<Self, Err> {
         let mut shards = Vec::new();
         let mut tensors = BTreeMap::new();
         for path in paths {
@@ -79,7 +79,7 @@ impl Weights {
             }
             shards.push((mmap, data_start));
         }
-        Ok(Self { shards, tensors, meta: None })
+        Ok(Self { shards, paths: paths.to_vec(), tensors, meta: None })
     }
 
     /// One safetensors file: its map, the start of its data, and its tensors (the caller sets the shard index).
@@ -112,5 +112,11 @@ impl Weights {
         let t = self.tensors.get(name)?;
         let (mmap, data_start) = &self.shards[t.shard];
         Some(&mmap[data_start + t.start..data_start + t.end])
+    }
+
+    /// The file that holds a tensor, and where in it the tensor begins.
+    pub fn place(&self, name: &str) -> Option<(&Path, u64)> {
+        let t = self.tensors.get(name)?;
+        Some((&self.paths[t.shard], (self.shards[t.shard].1 + t.start) as u64))
     }
 }
