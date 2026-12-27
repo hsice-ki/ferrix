@@ -1266,3 +1266,18 @@ fn expert_rows() {
         }
     }
 }
+
+/// The threads for the experts run on cores of one socket that this process may use, one on each.
+#[cfg(target_os = "linux")]
+#[test]
+fn expert_cpus() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim();
+    let allowed: Vec<usize> = list.split(',').flat_map(|r| { let (a, b) = r.split_once('-').unwrap_or((r, r)); a.parse().unwrap()..=b.parse::<usize>().unwrap() }).collect();
+    let id = |cpu: usize, what: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{what}")).unwrap().trim().to_string();
+    let team = crate::model::moe::team_cpus();
+    assert!(!team.is_empty() && team.iter().all(|c| allowed.contains(c)), "team {team:?}, allowed {list}");
+    assert!(team.iter().all(|&c| id(c, "physical_package_id") == id(team[0], "physical_package_id")), "team {team:?} is on more than one socket");
+    let cores: std::collections::HashSet<String> = team.iter().map(|&c| id(c, "core_id")).collect();
+    assert_eq!(cores.len(), team.len(), "team {team:?} has two threads on a core");
+}

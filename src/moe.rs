@@ -490,12 +490,12 @@ fn pin(cpus: &[usize]) {
 
 /// A logical CPU for each thread of the team: one per core, of the socket where this process may use the most. The second thread of a core adds nothing to
 /// arithmetic that waits for memory, and memory of another socket is slower.
-fn team_cpus() -> Vec<usize> {
+pub fn team_cpus() -> Vec<usize> {
     #[cfg(target_os = "linux")]
     {
         let mut mask = [0u64; 16];
         // SAFETY: the mask has the size it is said to have
-        let ok = unsafe { sched::sched_getaffinity(0, 128, mask.as_mut_ptr()) } > 0;
+        let ok = unsafe { sched::sched_getaffinity(0, 128, mask.as_mut_ptr()) } == 0;
         let id = |cpu: usize, what: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{what}")).ok()?.trim().parse::<usize>().ok();
         let mut sockets: std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, usize>> = Default::default();
         for cpu in (0..1024).filter(|c| ok && mask[c / 64] >> (c % 64) & 1 == 1) {
