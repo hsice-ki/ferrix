@@ -1518,6 +1518,23 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             println!("{places:3} places, prompt cut at {ends:?}: {differ} logits differ");
         }
     }
+    if e.core.experts().unwrap().two() {
+        // the second card does not take part in a step: an error within seconds, and the next request is right again
+        let step = |e: &mut Engine, i: usize| -> R<u32> { e.forward_decode(0, answer[i], prompt.len() + i)?; e.read_token() };
+        e.reset(0)?;
+        e.prefill(0, &prompt, None)?;
+        for i in 0..20 { step(&mut e, i)?; }
+        let t = std::time::Instant::now();
+        e.core.experts().unwrap().absent.set(true);
+        let error = step(&mut e, 20).is_err() && t.elapsed().as_secs() < 15;
+        e.core.experts().unwrap().absent.set(false);
+        e.reset(0)?;
+        e.prefill(0, &prompt, None)?;
+        let mut differ = usize::from(e.read_token()? != answer[0]);
+        for i in 0..N - 1 { differ += usize::from(step(&mut e, i)? != answer[i + 1]); }
+        bad += differ + usize::from(!error);
+        println!("a second card that stays away is an error: {}; {differ} of {N} tokens differ in the next answer", if error { "yes" } else { "no" });
+    }
     for n in [64, 512, 4096] {
         let mut read = |e: &mut Engine, i: usize| -> R<f64> {
             e.reset(0)?;

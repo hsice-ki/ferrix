@@ -3127,14 +3127,18 @@ extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, cons
 }
 
 // ---- Mixture of experts (src/moe.rs) ----
-// What the router chose for the token of each request (row), by row * 8 + rank: weights and places on the card (-1: the CPU team runs it), and by row the weight of
-// the shared expert. Then the `n` numbers row * 8 + rank whose experts are on the card. done: rows that are there.
-struct MoePick { float p[64]; int at[64]; float gate[8]; int n, done; int rank[64]; };
-// The page-locked memory that the card and the CPU team share, in 32-bit words: 0 number of the last post, 32 the last post that the team has answered, from
-// 64 on the last MOE_POSTS posts of MOE_POST words each (layer, rows, two words with a bit for each row * 8 + rank that the team runs, then its experts in 16 bits
-// each, -1: a logit was NaN), then 8 hidden rows in fp16 and an fp32 row for each row * 8 + rank. A hidden row is only there if the team has work with it.
+// What the router chose for the token of each request (row), by row * 8 + rank: weights and places (-1: the CPU team runs it; from MOE_FAR on: a place on the
+// second card), and by row the weight of the shared expert. Then the `n` numbers row * 8 + rank whose experts are on the card. done: rows that are there. cpu,
+// far: choices that the team and the second card run.
+struct MoePick { float p[64]; int at[64]; float gate[8]; int n, done, cpu, far; int rank[64]; };
+#define MOE_FAR 0x8000
+// The page-locked memory that the cards and the CPU team share, in 32-bit words: 0 number of the last post, 32 the last post that the team has answered, 40 the
+// last one that the second card has answered, 48 not 0: a card waited in vain, nobody waits any more; from 64 on the last MOE_POSTS posts of MOE_POST words each
+// (layer, rows, two words with a bit for each row * 8 + rank that the team runs, then for each of them its expert in the low 16 bits, -1: a logit was NaN, and in
+// the high ones its place on the second card, 0: not there, else counted from 1), then 8 hidden rows in fp16 and an fp32 row for each row * 8 + rank. A hidden
+// row is only there if the team or the second card has work with it.
 #define MOE_POSTS 64
-#define MOE_POST 40
+#define MOE_POST 68
 #define MOE_ROW (64 + MOE_POSTS * MOE_POST)
 #define MOE_OUT (MOE_ROW + 8 * 1024)
 
@@ -3173,8 +3177,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const 
         if (rank < used) { id[rank] = t; at[rank] = places[t]; }
     }
     __syncthreads();
-    bool miss = false;
-    for (int k = 0; k < used; k++) miss |= at[k] < 0;
+    bool away = false;
+    for (int k = 0; k < used; k++) away |= (unsigned)at[k] >= MOE_FAR;
     if (t == 0) {
         float p[8], sum = 0.f;
         for (int k = 0; k < used; k++) {
@@ -3182,10 +3186,10 @@ extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const 
             sum += p[k];
         }
         for (int k = 0; k < used; k++) { pick->p[row * 8 + k] = p[k] / sum; pick->at[row * 8 + k] = at[k]; }
-        for (int k = 0; k < 8; k += 2) post[4 + row * 4 + k / 2] = (id[k] & 0xffff) | id[k + 1] << 16;
+        for (int k = 0; k < 8; k++) post[4 + row * 8 + k] = (id[k] & 0xffff) | (at[k] >= MOE_FAR ? at[k] - MOE_FAR + 1 : 0) << 16;
         pick->gate[row] = 1.f / (1.f + expf(-z[E]));
     }
-    if (miss) for (int i = t * 8; i < D; i += 256 * 8) *(uint4*)((half*)(mail + MOE_ROW) + (size_t)row * D + i) = *(const uint4*)(x + i);
+    if (away) for (int i = t * 8; i < D; i += 256 * 8) *(uint4*)((half*)(mail + MOE_ROW) + (size_t)row * D + i) = *(const uint4*)(x + i);
     __threadfence_system();
     __syncthreads();
     if (n > 1) { // the block whose row is the last to be there posts all of them
@@ -3196,16 +3200,16 @@ extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const 
         if (t < n * 8 && t % 8 < used) at[t] = pick->at[t];
         __syncthreads();
     }
-    if (t < n * 8 && t % 8 < used && at[t] >= 0) {
+    if (t < n * 8 && t % 8 < used && (unsigned)at[t] < MOE_FAR) {
         int before = 0;
-        for (int j = 0; j < t; j++) before += j % 8 < used && at[j] >= 0;
+        for (int j = 0; j < t; j++) before += j % 8 < used && (unsigned)at[j] < MOE_FAR;
         pick->rank[before] = t;
     }
     if (t == 0) {
-        int here = 0;
+        int here = 0, cpu = 0;
         unsigned gone[2] = {0, 0};
-        for (int j = 0; j < n * 8; j++) if (j % 8 < used) { if (at[j] >= 0) here++; else gone[j / 32] |= 1u << j % 32; }
-        pick->n = here; pick->done = 0;
+        for (int j = 0; j < n * 8; j++) if (j % 8 < used) { if (at[j] < 0) { cpu++; gone[j / 32] |= 1u << j % 32; } else here += at[j] < MOE_FAR; }
+        pick->n = here; pick->done = 0; pick->cpu = cpu; pick->far = n * used - here - cpu;
         post[0] = layer; post[1] = n; post[2] = gone[0]; post[3] = gone[1];
     }
     __threadfence_system();
@@ -3319,24 +3323,77 @@ extern "C" __global__ void __launch_bounds__(256) moe_down_q4(const half* mid, c
 extern "C" __global__ void __launch_bounds__(256) moe_down_q5(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<1>(mid, pool, each, down, y, pick); }
 extern "C" __global__ void __launch_bounds__(256) moe_down_q6(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<2>(mid, pool, each, down, y, pick); }
 
-// Wait for the team's answer to the last post if it has a part in it, then for each row (blockIdx.y) y[D] (the shared expert's output) = the sum of p_k times
-// expert k's row, in the order of the ranks, plus gate * y. `card`: the rows of the experts on the card, by row * 8 + rank.
-extern "C" __global__ void __launch_bounds__(128) moe_merge(half* y, int D, int used, const unsigned* seq, const MoePick* pick, const unsigned* mail, const float* card) {
-    const int row = blockIdx.y;
-    if (pick->n < used * (int)gridDim.y) {
-        if (threadIdx.x == 0) {
-            const unsigned want = *seq;
-            while ((int)(*(const volatile unsigned*)(mail + 32) - want) < 0) { }
-        }
-        __syncthreads();
-        __threadfence_system();
+// On the second card, for each layer of a decode step: wait for the next post, and take the experts in it that are here, with the rows x[row][D] that they need.
+// Its launches are those of the first card's layers, in the same order; a post of another layer than `layer` means that they are not. One block.
+FD bool moe_wait(const unsigned* mail, int word, unsigned want) {  // false: in vain
+    const long long t0 = clock64();
+    while ((int)(*(const volatile unsigned*)(mail + word) - want) < 0) if (*(const volatile unsigned*)(mail + 48) || clock64() - t0 > TRADE_WAIT) return false;
+    return true;
+}
+extern "C" __global__ void __launch_bounds__(256) moe_take(unsigned* mail, unsigned* seq, MoePick* pick, half* x, int D, int layer) {
+    __shared__ int at[64];
+    __shared__ bool rows[8], good;
+    const int t = threadIdx.x;
+    const unsigned number = *seq + 1;
+    const unsigned* post = mail + 64 + (number - 1) % MOE_POSTS * MOE_POST;
+    if (t == 0) { good = moe_wait(mail, 0, number); __threadfence_system(); good = good && *(const volatile int*)post == layer; }
+    __syncthreads();
+    if (!good) {
+        if (t == 0) { pick->n = 0; *(volatile unsigned*)(mail + 48) = 1; }
+        return;
     }
+    __threadfence_system();
+    const int n = post[1];
+    if (t < 8) rows[t] = false;
+    if (t < 64) at[t] = t < n * 8 ? (int)(post[4 + t] >> 16) - 1 : -1;
+    __syncthreads();
+    if (t < 64 && at[t] >= 0) {
+        int before = 0;
+        for (int j = 0; j < t; j++) before += at[j] >= 0;
+        pick->rank[before] = t; pick->at[t] = at[t];
+        rows[t / 8] = true;
+    }
+    __syncthreads();
+    if (t == 0) {
+        int here = 0;
+        for (int j = 0; j < 64; j++) here += at[j] >= 0;
+        pick->n = here; *seq = number;
+    }
+    for (int r = 0; r < n; r++) if (rows[r]) for (int i = t * 8; i < D; i += 256 * 8) *(uint4*)(x + (size_t)r * D + i) = *(const uint4*)((const half*)(mail + MOE_ROW) + (size_t)r * D + i);
+}
+// Then the rows of these experts, by row * 8 + rank, back to the first card. One block.
+extern "C" __global__ void __launch_bounds__(256) moe_send(unsigned* mail, const unsigned* seq, const MoePick* pick, const float* y, int D) {
+    const int n = pick->n;
+    if (n == 0) return;
+    for (int e = 0; e < n; e++) {
+        const size_t row = (size_t)pick->rank[e] * D;
+        for (int i = threadIdx.x * 4; i < D; i += 256 * 4) *(float4*)((float*)(mail + MOE_OUT) + row + i) = *(const float4*)(y + row + i);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*)(mail + 40) = *seq;
+}
+
+// Wait for the answers to the last post of those that have a part in it, the team and the second card, then for each row (blockIdx.y) y[D] (the shared expert's
+// output) = the sum of p_k times expert k's row, in the order of the ranks, plus gate * y. `card`: the rows of the experts on the card, by row * 8 + rank.
+extern "C" __global__ void __launch_bounds__(128) moe_merge(half* y, int D, int used, const unsigned* seq, const MoePick* pick, unsigned* mail, const float* card) {
+    const int row = blockIdx.y;
+    __shared__ bool good;
+    if (threadIdx.x == 0) {
+        // the team never stays away: a thread of it that dies ends the program
+        if (pick->cpu) while ((int)(*(const volatile unsigned*)(mail + 32) - *seq) < 0) { }
+        good = !pick->far || moe_wait(mail, 40, *seq);
+        if (!good) *(volatile unsigned*)(mail + 48) = 1;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (!good) return; // the host finds the word
     const float4* rows[2] = {(const float4*)(mail + MOE_OUT), (const float4*)card};
     y += (size_t)row * D;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D / 4; i += gridDim.x * blockDim.x) {
         float a[4] = {0.f, 0.f, 0.f, 0.f};
         for (int k = 0; k < used; k++) {
-            const float4 v = rows[pick->at[row * 8 + k] >= 0][(size_t)(row * 8 + k) * (D / 4) + i];
+            const float4 v = rows[(unsigned)pick->at[row * 8 + k] < MOE_FAR][(size_t)(row * 8 + k) * (D / 4) + i];
             const float p = pick->p[row * 8 + k];
             a[0] = fmaf(p, v.x, a[0]); a[1] = fmaf(p, v.y, a[1]); a[2] = fmaf(p, v.z, a[2]); a[3] = fmaf(p, v.w, a[3]);
         }

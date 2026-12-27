@@ -1142,9 +1142,9 @@ impl Engine {
         if cfg.moe.is_some() && draft { return Err("this model has experts, which run without a draft for now".into()); }
         let first = gpus.remove(0);
         let mut e = match gpus.pop() {
-            // shortcut: a model with experts or an lm_head of its own runs on the first card; the second one is to hold experts (#109)
+            // shortcut: a model with an lm_head of its own runs on the first card
             Some(second) if !draft && cfg.moe.is_none() && !st.tensors.contains_key(HEAD) => Self::load_pair(&st, &cfg, [first, second], max_ctx, chunk, nslots, par)?,
-            _ => Self::load_part(&st, cfg, first, max_ctx, chunk, draft, nslots, &|ctx| Ok(ctx))?,
+            second => Self::load_part(&st, cfg, first, second, max_ctx, chunk, draft, nslots, &|ctx| Ok(ctx))?,
         };
         e.graph_identity()?;
         Ok(e)
@@ -1152,8 +1152,10 @@ impl Engine {
 
     /// The layers of `cfg` on one card, tuned as a model of their own. `agree` turns the context that fits here into the one to allocate.
     #[allow(clippy::too_many_arguments)]
-    fn load_part(st: &Weights, cfg: Cfg, gpu: Gpu, max_ctx: Option<usize>, chunk: Option<usize>, draft: bool, nslots: usize, agree: &dyn Fn(usize) -> R<usize>) -> R<Self> {
+    /// `second`: another card, for experts only.
+    fn load_part(st: &Weights, cfg: Cfg, gpu: Gpu, second: Option<Gpu>, max_ctx: Option<usize>, chunk: Option<usize>, draft: bool, nslots: usize, agree: &dyn Fn(usize) -> R<usize>) -> R<Self> {
         let mut e = Self::begin(st, cfg, gpu, chunk, draft, nslots, Beside::Nothing)?;
+        if let Some(m) = &mut e.core.moe { m.second = second; }
         let ctx = agree(e.room(max_ctx, None)?)?;
         e.open(ctx, None)?;
         e.tune(chunk)?;
@@ -2362,7 +2364,7 @@ impl Engine {
         let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         self.slots[slot].cut(pos0);
-        if let Some(m) = &self.core.moe { m.wake(); }
+        if let Some(m) = &self.core.moe { if toks.len() == 1 { m.step()?; } else { m.wake(); } }
         self.launch_all(slot, toks.len(), pos0, logits, cap, snaps)
     }
 
@@ -2401,7 +2403,7 @@ impl Engine {
         let g = self.slots[slot].graphs[long as usize].as_mut().unwrap();
         self.core.prof.launches.set(self.core.prof.launches.get() + g.launches);
         self.core.gpu.ctx.bind_to_thread()?;
-        if let Some(m) = &self.core.moe { m.wake(); }
+        if let Some(m) = &self.core.moe { m.step()?; }
         g.run(pos, ctx, if long { dec_splits(ctx) } else { 0 })?;
         self.pass_on(1, false, |e| e.replay(slot, pos))
     }
@@ -2482,8 +2484,10 @@ impl Engine {
 
     /// The launches of `decode_rows`, ids, positions and slots already in `b.tok`: a CUDA graph per `n`, or plain launches.
     fn decode_batch(&mut self, n: usize) -> R {
-        if let Some(m) = &self.core.moe { m.wake(); }
-        if !self.use_graph || !self.core.graph_ok() { return self.batch_launches(n); }
+        if !self.use_graph || !self.core.graph_ok() {
+            if let Some(m) = &self.core.moe { m.step()?; }
+            return self.batch_launches(n);
+        }
         if self.batch.as_ref().is_some_and(|bt| bt.graphs[n - 2].is_none()) {
             let stream = self.core.gpu.stream.clone();
             let g = DecodeGraph::fixed(&stream, || {
@@ -2495,6 +2499,7 @@ impl Engine {
         }
         let g = self.batch.as_mut().and_then(|bt| bt.graphs[n - 2].as_mut()).ok_or("step: one slot")?;
         self.core.prof.launches.set(self.core.prof.launches.get() + g.launches);
+        if let Some(m) = &self.core.moe { m.step()?; }
         g.replay()
     }
 

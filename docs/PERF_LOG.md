@@ -1127,3 +1127,26 @@ A decode step posts the choices of up to 8 requests in one post: 64 experts and 
 The shortest call stays: a long prompt must not hold up the answers. The other way is in issue #113. The best would be to run steps of the answers between the layers of a long call.
 
 **Verdict.** Keep, with these numbers in the README.
+
+## 2026-12-27 Experts on a second card (#109, fifth step)
+
+The second card holds experts only, those that the first card has no room for: 101 of each layer on the RTX 3050 next to 109 on the RTX 3060. Attention, router and the rest stay on the first card. For each layer a kernel on the second card waits for the post of the first one, runs the chosen experts that it has, and writes their rows to page-locked memory, as the CPU team does. The first card adds everything in the usual order. The launches of a whole step are one CUDA graph on each card.
+
+**The same bits.** 0 of 160 tokens, 0 of 75 rows and 0 logits of four cuts of a prompt differ, with 0, 37 and 210 places. The logits of the nine accuracy prompts are those of one card.
+
+**Speed**, RTX 3060 alone and with the RTX 3050 beside it, 12 cores of a Xeon E5-2650 v4:
+
+| | RTX 3060 | both cards |
+|---|---|---|
+| Places for the 256 experts of a layer | 109 | 210 |
+| Picks that a card runs | 87.6% | 93.5% |
+| Decode, one answer of 160 tokens | 70.5 tok/s | 77.4 tok/s |
+| Prompt of 64, 512 and 4,096 tokens, first after a load | 262, 748 and 1,308 tok/s | 274, 773 and 1,313 tok/s |
+| 1, 2, 4, 8 requests together, 9 slots, 128 tokens of context | 46.2, 65.9, 78.9, 90.4 tok/s | 75.0, 123.9, 177.2, 228.6 tok/s |
+| the same at 1,024 tokens | 49.1, 63.8, 69.5, 74.1 tok/s | 78.3, 121.7, 169.3, 215.5 tok/s |
+
+Eight requests gain most, because the picks that no card has are what holds them up: with 9 slots 56 places are left on the RTX 3060, and the RTX 3050 adds 101.
+
+**A card that stops** does not block the other one: each wait ends after some seconds, the request ends with an error, and the next one is right again. `expert-test` leaves the second card out of a step to check it.
+
+**Verdict.** Keep. Prompts do not use the second card yet; they copy its experts to the first one as they need them.
