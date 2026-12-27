@@ -907,7 +907,7 @@ impl Core {
         let moe = c.moe.as_ref().zip(l.route.as_ref());
         let grouped = match moe {
             Some((m, route)) if t > 1 => Some(m.post_rows(&c.prof, route, &b.xn, t)?),
-            Some((m, route)) => { m.post(&c.prof, route, &b.xn)?; None }
+            Some((m, route)) => { m.post(&c.prof, route, &b.xn, 1)?; None }
             None => None,
         };
         if !c.gate_up(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
@@ -923,7 +923,7 @@ impl Core {
                 let out = moe::RowsOut { of: [&b.dq, &b.dk, &b.dv, &b.du].map(|d| d.device_ptr(s).0) };
                 m.merge_rows(&c.prof, route.layer, &b.xn, &mut b.tmp, t, grouped, b.daq.device_ptr(s).0, out)?;
             }
-            (Some((m, _)), None) => m.merge(&c.prof, &mut b.tmp)?,
+            (Some((m, _)), None) => m.merge(&c.prof, &mut b.tmp, 1)?,
             _ => {}
         }
         Ok(())
@@ -1009,6 +1009,8 @@ impl Core {
             }
         }
         c.add_rms("add.mixer+norm.post", &mut b.h, c.whole(Part::Hidden, &b.tmp, &mut b.all, n)?, &mut b.xn, &l.post_norm, n, hd)?;
+        let moe = c.moe.as_ref().zip(l.route.as_ref());
+        if let Some((m, route)) = moe { m.post(&c.prof, route, &b.xn, n)?; }
         if l.gate.swiglu_q(&l.up) {
             c.gemv_q("mlp.gate_up_swiglu", true, &b.xn, &[&l.gate, &l.up], &[&b.ma], n)?;
         } else if l.gate.quantized() || l.up.quantized() {
@@ -1021,7 +1023,9 @@ impl Core {
             let f = &bt.gemv[n - 2][2];
             c.prof.timed(&c.gpu, "mlp.gate_up_swiglu", (2 * l.gate.n * l.gate.k * 2) as u64, (4 * n * l.gate.n * l.gate.k) as u64, || launch!(c.gpu, f, (div_ceil(l.gate.n, 8), 1), 256, 0; &b.xn, &l.gate.buf, &l.up.buf, &mut b.ma, &ni, &ki))?;
         }
-        c.gemv_batch("mlp.down", bt, n, false, c.whole(Part::Inter, &b.ma, &mut b.all, n)?, &l.down, &b.tmp)
+        c.gemv_batch("mlp.down", bt, n, false, c.whole(Part::Inter, &b.ma, &mut b.all, n)?, &l.down, &b.tmp)?;
+        if let Some((m, _)) = moe { m.merge(&c.prof, &mut b.tmp, n)?; }
+        Ok(())
     }
 
     /// Final norm of the last of `t` rows of `h` (into `last_n`), logits and greedy argmax.
@@ -1080,6 +1084,17 @@ impl Core {
             c => chunk_ends(len, c.unwrap_or(CHUNK_REF)),
         }
     }
+
+    /// With experts the time of a call depends on where they are, so `calls` has a running mean of what calls took, by powers of two of their tokens. The
+    /// engine waits for the card in every layer of such a call, so its time is that of the call.
+    fn time_call(&mut self, tokens: usize, took: std::time::Duration) {
+        if tokens < CHUNK_STEP { return; }
+        let (tokens, ms) = (1 << tokens.ilog2(), took.as_secs_f64() * 1e3);
+        match self.calls.binary_search_by_key(&tokens, |c| c.tokens) {
+            Ok(i) => self.calls[i].ms += (ms - self.calls[i].ms) / 4.0,
+            Err(i) => self.calls.insert(i, CallRec { tokens, ms, ms_per_ki: 0.0 }),
+        }
+    }
 }
 
 /// Ends of the prefill calls of `chunk` tokens each for a prompt of `len` tokens.
@@ -1124,7 +1139,7 @@ impl Engine {
         if nslots == 0 { return Err("--slots 0: at least one".into()); }
         let st = Weights::open(dir)?;
         let cfg = Cfg::load(dir, &st)?;
-        if cfg.moe.is_some() && (nslots > 1 || draft) { return Err("this model has experts, which run with one slot and without a draft for now".into()); }
+        if cfg.moe.is_some() && draft { return Err("this model has experts, which run without a draft for now".into()); }
         let first = gpus.remove(0);
         let mut e = match gpus.pop() {
             // shortcut: a model with experts or an lm_head of its own runs on the first card; the second one is to hold experts (#109)
@@ -1407,7 +1422,7 @@ impl Engine {
         let state = self.state_bytes(SAVED_STATES) + st + c.cfg.vocab * 8;
         // With experts the prefill buffers are small, but the checks at load need the context that every other model has at least. Without --ctx most of the
         // memory goes to the experts: most texts are short.
-        let want = if c.moe.is_some() { Some(want.unwrap_or(MOE_CTX.min(c.cfg.max_pos)).max(TMAX)) } else { want };
+        let want = if c.moe.is_some() { Some(want.unwrap_or((MOE_CTX / self.slots.len()).max(MOE_CTX / 4).min(c.cfg.max_pos)).max(TMAX)) } else { want };
         // the tuner prefills prompts of one of the longest calls, so the context must hold one
         Ok(slot_ctx(want, c.cfg.max_pos, self.kv_token() + kv, c.gpu.vram_free()?.saturating_sub(st), smem_keys, self.slots.len(), state, c.tmax)?)
     }
@@ -1468,9 +1483,14 @@ impl Engine {
     }
 
     /// With experts: read the first tokens of the vocabulary, short pieces that every text has, so that experts in much use are on the card when a prompt comes.
+    /// And time a short call, which is all that a prompt may take between two steps of answers until longer ones are known.
     pub fn warm(&mut self) -> R {
         if self.core.moe.is_none() { return Ok(()); }
-        self.forward(0, &(0..TMAX as u32).collect::<Vec<_>>(), 0, false, None)?;
+        let toks: Vec<u32> = (0..TMAX as u32).collect();
+        self.forward(0, &toks, 0, false, None)?;
+        let t = std::time::Instant::now();
+        self.forward(0, &toks[..CHUNK_STEP], 0, false, None)?;
+        self.core.time_call(CHUNK_STEP, t.elapsed());
         self.reset(0)
     }
 
@@ -1987,7 +2007,9 @@ impl Engine {
         let inside: Vec<usize> = r.saves().filter(|&p| p <= end).collect();
         if inside.len() > 2 { end = inside[1]; }
         if end < planned { r.ends.push_front(planned); }
+        let t = std::time::Instant::now();
         self.forward_saving(slot, &toks[r.at..end], r.at, end == toks.len(), None, &r.snaps)?;
+        if self.core.moe.is_some() { self.core.time_call(end - r.at, t.elapsed()); }
         let s = &mut self.slots[slot];
         s.held.extend_from_slice(&toks[s.held.len()..end]);
         for &(p, i) in &r.snaps { if p > r.at && p <= end { s.saved[i].pos = p; } }
@@ -2460,6 +2482,7 @@ impl Engine {
 
     /// The launches of `decode_rows`, ids, positions and slots already in `b.tok`: a CUDA graph per `n`, or plain launches.
     fn decode_batch(&mut self, n: usize) -> R {
+        if let Some(m) = &self.core.moe { m.wake(); }
         if !self.use_graph || !self.core.graph_ok() { return self.batch_launches(n); }
         if self.batch.as_ref().is_some_and(|bt| bt.graphs[n - 2].is_none()) {
             let stream = self.core.gpu.stream.clone();
