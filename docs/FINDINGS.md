@@ -122,6 +122,8 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F54. Check where the threads run.** The CPU threads for the experts took 130 us per expert, and a probe with the same arithmetic took 75. The probe named its cores. The engine asked the system which ones it may use, took the answer 0 ("no error") for a failure, and fell back to the first half of the machine: the wrong socket, 14.5 GB/s from the experts. On the right one it is 29 GB/s and 66 us. `expert_cpus` tests it.
 
+**F55. An unrolled kernel can be too long for the instruction caches.** The first kernels for the experts of a prompt were fully unrolled, 170 KB of code each. They ran at less than half of what their instructions should take, and no memory counter explained it. With the outer loop rolled up again, the code fits: gate and up went from 1,313 to 3,081 GFLOP/s on the RTX 3050 and down from 1,356 to 2,051, with the same bits. `cuobjdump -sass` shows the size; look at it when a compute-bound kernel is slow.
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.

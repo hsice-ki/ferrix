@@ -1067,3 +1067,29 @@ llama.cpp, whose placement is fixed, gives 23.0 on the RTX 3060. The CPU part mo
 **Accuracy.** 0 of 160 tokens have other logits with 0, 37 and all places, on both cards. So the errors are those of the first step.
 
 **Verdict.** Keep. Prompts are still read token by token; that is the next step.
+
+## 2026-12-26 Prompts in calls with experts (#109, third step)
+
+A call of up to 2,048 tokens (1,024 on the RTX 3050, whose memory is smaller) groups its tokens by expert, and each expert runs once for all of its tokens.
+
+**Who runs an expert.** Those on the card run there. Of the others, the most used ones move into places of the card and stay. The rest are guests: they are copied to one of 32 places kept for them, run, and are overwritten. Copies go on while the card runs other experts. The CPU team takes the guests with the fewest tokens, as long as its part is over before the copies are: at load a copy is timed, and the team's time per row is a running mean.
+
+**The same bits.** A row of a prompt call has the bits that a decode step gives it: 0 of 75 random rows differ, for both layers tested, and four cuts of a prompt of 600 tokens give the same logits, with no expert on the card and with all that fit, on both cards.
+
+**The kernels.** One tile is an expert and up to 8 of its tokens, so 8 tokens share a read of the weights. Unrolled they were too long for the instruction caches (FINDINGS F55).
+
+**After a load** the engine reads the first 1,024 tokens of the vocabulary, which are short pieces that every text has. So the first prompt already finds experts on the card.
+
+**Speed**, tokens per second for a prompt of a text that goes on (`expert-test`, this file as the text), 12 cores of a Xeon E5-2650 v4:
+
+| | 64 tokens | 512 | 4,096 |
+|---|---|---|---|
+| RTX 3060, first prompt after a load | 249 | 757 | 1,301 |
+| RTX 3060, the text goes on | 339 to 472 | 897 to 930 | 1,331 to 1,349 |
+| RTX 3060, no expert on the card | 83 | 466 | 1,119 |
+| llama.cpp on the RTX 3060, the best of `-ncmoe` 22, 23, 24 and 26 | 80 | 344 | 894 |
+| RTX 3050, first prompt after a load | 159 | 388 | 550 |
+| RTX 3050, the text goes on | 187 to 273 | 413 to 434 | 567 to 569 |
+| RTX 3050, no expert on the card | 75 | 282 | 511 |
+
+**Verdict.** Keep.
