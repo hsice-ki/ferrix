@@ -3407,11 +3407,14 @@ extern "C" __global__ void __launch_bounds__(256) moe_list(const int* id, int n,
     if (i < n && id[i] >= 0) list[atomicAdd(next + id[i], 1)] = i;
 }
 
-struct MoeTile { const char* m; uint from, n; };  // an expert and up to MOE_C of its tokens
-FD MoeTile moe_tile(const MoeJobs& J, int q, const char* pool, long each, const char* guests, long guest, const uint* off) {
+FD MoeJob moe_job(const MoeJobs& J, int q) {  // the job with number q of the tiles
     int lo = 0, hi = J.n - 1;
     while (lo < hi) { const int c = (lo + hi + 1) / 2; if (J.job[c].first <= q) lo = c; else hi = c - 1; }
-    const MoeJob j = J.job[lo];
+    return J.job[lo];
+}
+struct MoeTile { const char* m; uint from, n; };  // an expert and up to MOE_C of its tokens
+FD MoeTile moe_tile(const MoeJobs& J, int q, const char* pool, long each, const char* guests, long guest, const uint* off) {
+    const MoeJob j = moe_job(J, q);
     const uint from = off[j.id] + (q - j.first) * MOE_C;
     return {j.slot >> 15 ? guests + (size_t)(j.slot & 0x7fff) * guest : pool + (size_t)j.slot * each, from, min((uint)MOE_C, off[j.id + 1] - from)};
 }
@@ -3595,6 +3598,21 @@ MOE_ROWS_GATE_UP(moe_rows_gate_up_q5, 1)
 MOE_ROWS_DOWN(moe_rows_down_q4, 0)
 MOE_ROWS_DOWN(moe_rows_down_q5, 1)
 MOE_ROWS_DOWN(moe_rows_down_q6, 2)
+
+// For the experts of a prompt call that the CPU team runs: their hidden rows to page-locked memory, and their output rows from there. One block per entry of the
+// list; here the jobs count entries, not tiles.
+extern "C" __global__ void __launch_bounds__(256) moe_get_rows(const half* x, const uint* list, const uint* off, half* host, const MoeJobs J) {
+    const MoeJob j = moe_job(J, blockIdx.x);
+    const uint t = list[off[j.id] + blockIdx.x - j.first] >> 3;
+    ((uint4*)(host + (size_t)blockIdx.x * 2048))[threadIdx.x] = ((const uint4*)(x + (size_t)t * 2048))[threadIdx.x];
+}
+extern "C" __global__ void __launch_bounds__(256) moe_put_rows(const float* host, const MoeRows y, const uint* list, const uint* off, const MoeJobs J) {
+    const MoeJob j = moe_job(J, blockIdx.x);
+    const uint to = list[off[j.id] + blockIdx.x - j.first];
+    float4* out = (float4*)(y.of[to >> 1 & 3] + ((size_t)(to >> 3) * 2 + (to & 1)) * 2048);
+    const float4* in = (const float4*)(host + (size_t)blockIdx.x * 2048);
+    for (int i = threadIdx.x; i < 512; i += 256) out[i] = in[i];
+}
 
 // moe_merge for every token of a call.
 extern "C" __global__ void __launch_bounds__(256) moe_merge_rows(half* y, int D, int used, const float* p, const MoeRows rows) {
