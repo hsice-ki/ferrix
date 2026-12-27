@@ -5,12 +5,12 @@
 //!
 //! The bits do not depend on where an expert runs: the CPU adds in the order of the kernels, 32 lanes and then the tree of `warp_sum`, with the same fused
 //! multiply-adds, and takes silu from a table that the card computed.
-use crate::gpu::{Gpu, HostMem, Prof, R};
+use crate::gpu::{Gpu, HostMem, Prof, HUGE, R};
 use crate::weights::{f16_bits, f16_value, Dtype, Weights};
-use cudarc::driver::{CudaFunction, CudaSlice, DevicePtr, PushKernelArg};
-use std::cell::UnsafeCell;
+use cudarc::driver::{result, CudaEvent, CudaFunction, CudaSlice, DevicePtr, PushKernelArg};
+use std::cell::{RefCell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Most experts of a token that the kernels take.
@@ -427,7 +427,13 @@ impl Experts {
         }
         if let Some(free) = ram_free().filter(|&f| f < at) { return Err(format!("the experts of this model need {} MiB of RAM, and {} MiB are free", at >> 20, free >> 20).into()); }
         // on the memory of the CPUs that read it
-        let mem = std::thread::scope(|s| s.spawn(|| { pin(&cpus[..1]); HostMem::raw(gpu, at).map_err(|e| e.to_string()) }).join()).map_err(|_| "the allocation of the experts' memory failed")??;
+        let mem = HostMem::huge(gpu, at, |to| std::thread::scope(|s| for (i, &cpu) in cpus.iter().enumerate() {
+            s.spawn(move || {
+                pin(&[cpu]);
+                // SAFETY: in the new allocation, and every page is one thread's
+                for page in (i * HUGE..at).step_by(cpus.len() * HUGE) { unsafe { (to as *mut u8).add(page).write_volatile(0); } }
+            });
+        }))?;
         let all = found.len() * c.experts;
         let e = Self { mem, layers: found, sums: (0..all).map(|_| AtomicU64::new(0)).collect() };
         let next = AtomicUsize::new(0);
@@ -527,6 +533,8 @@ const DONE: usize = 32;
 const POSTS: usize = 64;
 const POSTS_KEPT: u32 = 64;
 const ROWS: usize = POSTS + POSTS_KEPT as usize * 16;
+/// Words of Rows::host in front of the sums: 256 counts and their total, up to an even number.
+const ROWS_SUMS: usize = 258;
 
 /// How the card's experts are chosen. The use of an expert counts one per token that picks it, and halves every HALF tokens. One that a token misses takes the
 /// place of the least used one if its count is MARGIN times higher and a bit more. By a trace of 8 texts these numbers put 88% of the picks on the card with
@@ -571,7 +579,42 @@ impl Seats {
 
     /// The copy into place `p` is over.
     fn settle(&mut self, p: usize, good: bool) { self.busy[p] = false; if !good { self.held[p] = None; } }
+
+    /// `t` tokens of a prompt picked each expert `n` times. As if they had picked it evenly.
+    fn count_rows(&mut self, n: &[i32], t: usize) {
+        let grow = 2f64.powf(1.0 / HALF);
+        let all = self.unit * grow * (grow.powi(t as i32) - 1.0) / (grow - 1.0) / t as f64;
+        for (u, &n) in self.used.iter_mut().zip(n) { *u += all * f64::from(n); }
+        self.unit *= grow.powi(t as i32);
+        if self.unit > 1e100 { for u in &mut self.used { *u /= self.unit; } self.unit = 1.0; }
+    }
 }
+
+/// Rows of the hidden state that a kernel of a prompt call takes at a time, and tokens of an expert (MOE_C in ferrix.cu).
+const TILE: usize = 8;
+/// Experts that a prompt copies at a time. There are places for twice as many guests: one half arrives while the card runs the other.
+const GUESTS: usize = 16;
+/// Most rows of a prompt call and layer that the CPU team takes.
+const CPU_ROWS: usize = 256;
+/// The slot of a guest (MoeJob in ferrix.cu).
+const GUEST: u16 = 1 << 15;
+
+/// The experts of a launch of a prompt call (MoeJobs in ferrix.cu): number, slot, token tiles in front of its first one.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct OneJob { id: u16, slot: u16, first: i32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Jobs { n: i32, tiles: i32, job: [OneJob; 256] }
+// SAFETY: plain numbers in the layout of the kernels' struct
+unsafe impl cudarc::driver::DeviceRepr for Jobs {}
+/// Buffers of the engine that a prompt call uses between two mixers (MoeRows in ferrix.cu): fp16 rows of the experts' hidden layer, and fp32 output rows, two
+/// ranks of every token in each buffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RowsOut { pub of: [u64; USED_MAX / 2] }
+// SAFETY: as above
+unsafe impl cudarc::driver::DeviceRepr for RowsOut {}
 
 /// Copy expert `id` of layer `layer` into place `place`, once the card has posted number `after`.
 struct Move { layer: usize, id: usize, place: usize, after: u32 }
@@ -588,10 +631,11 @@ const DOWN_ROWS: usize = 32;
 #[derive(Default)]
 struct Line<T>(T);
 
+/// An expert for one hidden row `x`.
 #[derive(Clone, Copy)]
-struct Task { id: usize, out: *mut f32 }
+struct Task { id: usize, x: *const u16, out: *mut f32 }
 
-struct Job { layer: usize, tasks: Vec<Task>, x: *const u16 }
+struct Job { layer: usize, tasks: Vec<Task> }
 
 /// What the threads of the team share. The leader writes `job` while the others wait for `epoch`; `mid` is written in the parts that the counters hand out.
 struct Shared {
@@ -613,6 +657,8 @@ struct Shared {
     stop: AtomicBool,
     /// where each expert is on the card, [layers][experts], -1: not there; the kernels read it
     places: HostMem,
+    /// by layer. A place whose expert `places` names is written only after two more posts, or by a prompt behind the launches that read it.
+    held: Mutex<Vec<Seats>>,
     /// places per layer; a change with `renew` empties all of them (Moe::seat)
     seats: AtomicUsize,
     renew: AtomicBool,
@@ -621,6 +667,12 @@ struct Shared {
     copies: AtomicU64,
     /// nanoseconds from seeing a post to answering it
     work: AtomicU64,
+    /// tasks of a prompt call and their layer: the engine puts them here and counts `rows_put` up, the leader `rows_done` when their rows are there
+    rows: Mutex<(usize, Vec<Task>)>,
+    rows_put: AtomicU32,
+    rows_done: AtomicU32,
+    /// nanoseconds that the team takes for a task, a running mean; 0: not known yet
+    task_ns: AtomicU64,
 }
 // SAFETY: see above; the pointers of a job stay valid until the leader has counted all its chunks
 unsafe impl Sync for Shared {}
@@ -652,15 +704,19 @@ impl Shared {
         let job = unsafe { &*self.job.get() };
         let l = &self.experts.layers[job.layer];
         let inter = l.gate.n;
-        // SAFETY: the mail holds a row of WIDE values
-        self.math.widen(unsafe { std::slice::from_raw_parts(job.x, WIDE) }, &mut d.wide);
-        d.x.set(&l.gate, &d.wide);
+        let mut row = std::ptr::null();
         let (gates, downs) = (inter / GATE_ROWS, l.down.n / DOWN_ROWS);
         let mid = |t: usize| unsafe { (*self.mid.get()).as_mut_ptr().add(t * inter) };
         loop {
             let i = self.gate_next.0.fetch_add(1, Relaxed);
             if i >= gates * job.tasks.len() { break; }
             let (t, from) = (i / gates, i % gates * GATE_ROWS);
+            if job.tasks[t].x != row {
+                row = job.tasks[t].x;
+                // SAFETY: a row has WIDE values
+                self.math.widen(unsafe { std::slice::from_raw_parts(row, WIDE) }, &mut d.wide);
+                d.x.set(&l.gate, &d.wide);
+            }
             let [gate, up, _] = self.experts.mats(job.layer, job.tasks[t].id);
             for r in from..from + GATE_ROWS {
                 let (g, u) = (self.math.row(&l.gate, gate, r, &d.x), self.math.row(&l.up, up, r, &d.x));
@@ -713,6 +769,30 @@ impl Shared {
         }
     }
 
+    /// Run up to USED_MAX tasks with the whole team, which is idle before and after. `done`: all rows are there.
+    fn run(&self, desk: &mut Desk, team: &[std::thread::Thread], layer: usize, tasks: impl Iterator<Item = Task>, done: impl FnOnce()) {
+        let t0 = Instant::now();
+        // SAFETY: the others are idle
+        let job = unsafe { &mut *self.job.get() };
+        job.layer = layer;
+        job.tasks.clear();
+        job.tasks.extend(tasks);
+        let n = job.tasks.len();
+        assert!(n <= USED_MAX);
+        for r in &self.ready { r.0.store(0, Relaxed); }
+        for n in [&self.gate_next, &self.down_next, &self.down_done, &self.idle] { n.0.store(0, Relaxed); }
+        self.epoch.0.fetch_add(1, SeqCst);
+        if self.asleep.0.load(SeqCst) > 0 { for t in team { t.unpark(); } }
+        self.share(desk);
+        while self.down_done.0.load(Acquire) < n * (WIDE / DOWN_ROWS) { std::hint::spin_loop(); }
+        done();
+        if n > 0 {
+            let (ns, mean) = (t0.elapsed().as_nanos() as u64 / n as u64, self.task_ns.load(Relaxed));
+            self.task_ns.store(if mean == 0 { ns } else { (mean * 15 + ns) / 16 }, Relaxed);
+        }
+        while self.idle.0.load(Acquire) < team.len() { std::hint::spin_loop(); }
+    }
+
     /// Answer the posts at `mail` until `stop`, and keep the experts in most use on the card. `team`: the other threads. `movers`: takes the copies, and gives
     /// each back with whether it is good.
     fn lead(&self, mail: *mut u32, c: &Cfg, team: &[std::thread::Thread], movers: &(mpsc::Sender<Move>, mpsc::Receiver<(Move, bool)>)) {
@@ -724,13 +804,14 @@ impl Shared {
         let (x, rows) = unsafe { (mail.add(ROWS) as *const u16, mail.add(ROWS + WIDE / 2) as *mut f32) };
         let (mut seen, mut spins, mut last) = (0u32, 0u32, Instant::now());
         let empty = || self.experts.layers.iter().map(|_| Seats::new(c.experts, self.seats.load(Relaxed))).collect::<Vec<_>>();
-        let (mut seats, mut waiting, mut under_way) = (empty(), std::collections::VecDeque::<Move>::new(), 0);
+        let (mut waiting, mut under_way) = (std::collections::VecDeque::<Move>::new(), 0);
+        *self.held.lock().unwrap() = empty();
         loop {
             let post = word(0).load(Acquire);
             // copies that are there, and those that may begin: nothing on the card uses the place any more
             while let Ok((m, good)) = movers.1.try_recv() {
                 under_way -= 1;
-                seats[m.layer].settle(m.place, good);
+                self.held.lock().unwrap()[m.layer].settle(m.place, good);
                 if good { self.place(m.layer, m.id, c).store(m.place as i32, SeqCst); self.copies.fetch_add(1, Relaxed); }
             }
             while waiting.front().is_some_and(|m| post.wrapping_sub(m.after) as i32 >= 0) { let _ = movers.0.send(waiting.pop_front().unwrap()); }
@@ -741,9 +822,16 @@ impl Shared {
                     under_way -= waiting.len();
                     waiting.clear();
                     while under_way > 0 { if movers.1.recv().is_err() { return; } under_way -= 1; }
-                    for l in 0..seats.len() { for id in 0..c.experts { self.place(l, id, c).store(-1, SeqCst); } }
-                    seats = empty();
+                    for l in 0..self.experts.layers.len() { for id in 0..c.experts { self.place(l, id, c).store(-1, SeqCst); } }
+                    *self.held.lock().unwrap() = empty();
                     self.renew.store(false, Release);
+                }
+                let put = self.rows_put.load(Acquire);
+                if put != self.rows_done.load(Relaxed) {
+                    let (layer, tasks) = &*self.rows.lock().unwrap();
+                    for t in tasks.chunks(USED_MAX) { self.run(&mut desk, team, *layer, t.iter().copied(), || ()); }
+                    self.rows_done.store(put, Release);
+                    last = Instant::now();
                 }
                 std::hint::spin_loop();
                 spins += 1;
@@ -760,38 +848,29 @@ impl Shared {
             let at = POSTS + (seen.wrapping_sub(1) % POSTS_KEPT) as usize * 16;
             let (layer, miss) = (word(at).load(Relaxed) as usize, word(at + 9).load(Relaxed));
             let ids: [usize; USED_MAX] = std::array::from_fn(|k| word(at + 1 + k).load(Relaxed) as usize);
-            if layer >= seats.len() { continue; } // overwritten while it was read
+            if layer >= self.experts.layers.len() { continue; } // overwritten while it was read
             if miss != 0 {
                 let t0 = Instant::now();
-                // SAFETY: the others are idle (below)
-                let job = unsafe { &mut *self.job.get() };
-                (job.layer, job.x) = (layer, x);
-                job.tasks.clear();
-                for (k, &id) in ids.iter().enumerate().filter(|(k, _)| miss >> k & 1 == 1) {
+                let tasks = ids.iter().enumerate().filter(|(k, _)| miss >> k & 1 == 1).filter_map(|(k, &id)| {
                     // SAFETY: the mail has a row for every rank
                     let out = unsafe { rows.add(k * WIDE) };
-                    if id < c.experts { job.tasks.push(Task { id, out }); }
+                    if id < c.experts { return Some(Task { id, x, out }); }
                     // the router gave a NaN: so does the token
-                    else { unsafe { std::slice::from_raw_parts_mut(out, WIDE) }.fill(f32::NAN); }
-                }
-                let chunks = job.tasks.len() * (WIDE / DOWN_ROWS);
-                for r in &self.ready { r.0.store(0, Relaxed); }
-                for n in [&self.gate_next, &self.down_next, &self.down_done, &self.idle] { n.0.store(0, Relaxed); }
-                self.epoch.0.fetch_add(1, SeqCst);
-                if self.asleep.0.load(SeqCst) > 0 { for t in team { t.unpark(); } }
-                self.share(&mut desk);
-                while self.down_done.0.load(Acquire) < chunks { std::hint::spin_loop(); }
-                word(DONE).store(seen, Release);
+                    unsafe { std::slice::from_raw_parts_mut(out, WIDE) }.fill(f32::NAN);
+                    None
+                });
+                self.run(&mut desk, team, layer, tasks, || word(DONE).store(seen, Release));
                 self.work.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
             // while the card goes on
             let ids = ids[..c.used].iter().copied().filter(|&id| id < c.experts);
-            seats[layer].count(ids.clone());
+            let seats = &mut self.held.lock().unwrap()[layer];
+            seats.count(ids.clone());
             self.picks.fetch_add(c.used as u64, Relaxed);
             self.misses.fetch_add(u64::from(miss.count_ones()), Relaxed);
             for id in ids.enumerate().filter(|(k, _)| miss >> k & 1 == 1).map(|i| i.1) {
                 if under_way >= MOVES { break; }
-                let Some((place, loser)) = seats[layer].place_for(id) else { continue };
+                let Some((place, loser)) = seats.place_for(id) else { continue };
                 let mut after = post;
                 if let Some(loser) = loser {
                     self.place(layer, loser, c).store(-1, SeqCst);
@@ -801,7 +880,6 @@ impl Shared {
                 under_way += 1;
                 waiting.push_back(Move { layer, id, place, after });
             }
-            if miss != 0 { while self.idle.0.load(Acquire) < team.len() { std::hint::spin_loop(); } }
             last = Instant::now();
         }
     }
@@ -848,6 +926,50 @@ struct Pool {
     mover: Option<std::thread::JoinHandle<()>>,
 }
 
+/// What the calls of a prompt need. A call groups its tokens by expert, and the engine's thread launches the experts: those that are on the card, and others as
+/// their copies arrive. The CPU team runs those with the fewest tokens meanwhile, as many as it can while the copies take.
+struct Rows {
+    /// router logits [tokens][experts + 1], the choice per token (moe_pick_rows), tokens per expert, and the tokens by expert (moe_group, moe_list)
+    z: CudaSlice<f32>,
+    id: CudaSlice<i32>,
+    p: CudaSlice<f32>,
+    cnt: CudaSlice<i32>,
+    off: CudaSlice<i32>,
+    next: CudaSlice<i32>,
+    list: CudaSlice<u32>,
+    /// tokens per expert and their total; behind them two times GUESTS sums of copies
+    host: HostMem,
+    /// owns the guests' places, `each` bytes apart
+    _mem: CudaSlice<u8>,
+    guests: u64,
+    each: usize,
+    /// a stream for the copies, and their sums on the card
+    copy: Gpu,
+    _sums: CudaSlice<u64>,
+    sums: u64,
+    /// the last launch that read each half of the guests
+    read: RefCell<[Option<CudaEvent>; 2]>,
+    /// the end of the copies under way, by half of the sums
+    sent: RefCell<[Option<CudaEvent>; 2]>,
+    /// for the CPU team: CPU_ROWS hidden rows in fp16, then as many output rows in fp32
+    cpu: HostMem,
+    /// nanoseconds that the copy of an expert takes
+    copy_ns: u64,
+    route: CudaFunction,
+    get: CudaFunction,
+    put: CudaFunction,
+    pick: CudaFunction,
+    group: CudaFunction,
+    fill: CudaFunction,
+    sum: CudaFunction,
+    merge: CudaFunction,
+    gate_up: [CudaFunction; 2],
+    down: [CudaFunction; 3],
+}
+
+/// An expert to copy to the card for a prompt: number, slot, address there.
+type Load = (usize, u16, u64);
+
 /// The experts of the layers of one card.
 pub struct Moe {
     gpu: Gpu,
@@ -865,6 +987,7 @@ pub struct Moe {
     shared: Arc<Shared>,
     leader: Option<std::thread::JoinHandle<()>>,
     pool: Option<Pool>,
+    rows: Option<Rows>,
     cpus: Vec<usize>,
     /// behind the threads that use it
     mail: HostMem,
@@ -884,19 +1007,34 @@ impl Moe {
         let mut places = HostMem::raw(gpu, experts.layers.len() * cfg.experts * 4)?;
         places.words(experts.layers.len() * cfg.experts).fill(f32::from_bits(u32::MAX)); // -1: none is on the card
         let shared = Arc::new(Shared {
-            experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(USED_MAX), x: std::ptr::null() }), mid: UnsafeCell::new(vec![0.0; USED_MAX * cfg.inter]),
+            experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(USED_MAX) }), mid: UnsafeCell::new(vec![0.0; USED_MAX * cfg.inter]),
             epoch: Line::default(), gate_next: Line::default(), down_next: Line::default(), down_done: Line::default(), ready: Default::default(), idle: Line::default(), asleep: Line::default(),
-            awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, seats: AtomicUsize::new(0), renew: AtomicBool::new(false),
+            awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, held: Mutex::new(Vec::new()), seats: AtomicUsize::new(0), renew: AtomicBool::new(false),
             picks: AtomicU64::new(0), misses: AtomicU64::new(0), copies: AtomicU64::new(0), work: AtomicU64::new(0),
+            rows: Mutex::new((0, Vec::new())), rows_put: AtomicU32::new(0), rows_done: AtomicU32::new(0), task_ns: AtomicU64::new(0),
         });
         let mail = HostMem::new(gpu, ROWS * 4 + WIDE * 2 + USED_MAX * WIDE * 4)?;
         Ok(Self { gpu: gpu.clone(), cfg, hidden: hidden as i32, route: gpu.func("gemv_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
-            z: s.alloc_zeros(cfg.experts + 1)?, pick: s.alloc_zeros(4 * USED_MAX + 2)?, seq: s.alloc_zeros(1)?, shared, leader: None, pool: None, cpus, mail })
+            z: s.alloc_zeros(cfg.experts + 1)?, pick: s.alloc_zeros(4 * USED_MAX + 2)?, seq: s.alloc_zeros(1)?, shared, leader: None, pool: None, rows: None, cpus, mail })
     }
 
-    /// Take `free` bytes of the card for experts and start the team. Once, before the first launch.
-    pub fn open(&mut self, free: usize) -> R {
+    /// Take what prompt calls of up to `tmax` tokens need, and the rest of the card but `reserve` bytes for experts, and start the team. Once, before the first launch.
+    pub fn open(&mut self, tmax: usize, reserve: usize) -> R {
         let (gpu, s, layers) = (&self.gpu, &self.gpu.stream, &self.shared.experts.layers);
+        {
+            let (each, picks) = (layers.iter().map(|l| l.each).max().unwrap_or(0), tmax * USED_MAX);
+            let (mem, sums) = (s.alloc_zeros::<u8>(2 * GUESTS * each)?, s.alloc_zeros::<u64>(2 * GUESTS)?);
+            let (guests, sums_at) = (mem.device_ptr(s).0, sums.device_ptr(s).0);
+            self.rows = Some(Rows {
+                z: s.alloc_zeros(tmax * (self.cfg.experts + 1))?, id: s.alloc_zeros(picks)?, p: s.alloc_zeros(tmax * (USED_MAX + 1))?, cnt: s.alloc_zeros(256)?, off: s.alloc_zeros(257)?, next: s.alloc_zeros(256)?,
+                list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + 2 * GUESTS * 8)?, guests, _mem: mem, each, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
+                sums: sums_at, _sums: sums, read: RefCell::new([None, None]), sent: RefCell::new([None, None]), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
+                sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, gate_up: [gpu.func("moe_rows_gate_up_q4")?, gpu.func("moe_rows_gate_up_q5")?],
+                down: [gpu.func("moe_rows_down_q4")?, gpu.func("moe_rows_down_q5")?, gpu.func("moe_rows_down_q6")?],
+            });
+            s.synchronize()?;
+        }
+        let free = gpu.vram_free()?.saturating_sub(reserve);
         let places = (free / layers.iter().map(|l| l.each).sum::<usize>()).min(self.cfg.experts);
         self.shared.seats.store(places, Relaxed);
         eprintln!("ferrix: places for {places} of the {} experts of each layer on the card", self.cfg.experts);
@@ -919,6 +1057,15 @@ impl Moe {
         })?);
         self.pool = Some(Pool { _mem: mem, at, mid: s.alloc_zeros(USED_MAX * self.cfg.inter)?, out: s.alloc_zeros(USED_MAX * WIDE)?,
             gate_up: [gpu.func("moe_gate_up_q4")?, gpu.func("moe_gate_up_q5")?], down: [gpu.func("moe_down_q4")?, gpu.func("moe_down_q5")?, gpu.func("moe_down_q6")?], mover: Some(mover) });
+        // twice: the first time wakes the link up
+        for _ in 0..2 {
+            let w = self.rows.as_ref().unwrap();
+            let loads: Vec<Load> = (0..GUESTS.min(self.cfg.experts)).map(|i| (i, GUEST | i as u16, w.guests + (i * w.each) as u64)).collect();
+            let t0 = Instant::now();
+            self.send(w, 0, (&loads, true), 0)?;
+            self.arrive(w, 0, (&loads, true), 0)?;
+            self.rows.as_mut().unwrap().copy_ns = t0.elapsed().as_nanos() as u64 / loads.len() as u64;
+        }
         Ok(())
     }
 
@@ -929,6 +1076,34 @@ impl Moe {
         self.shared.renew.store(true, Release);
         while self.shared.renew.load(Acquire) { self.wake(); std::thread::yield_now(); }
         Ok(before)
+    }
+
+    /// The file types of the experts of a layer.
+    pub fn kind(&self, r: &Route) -> (usize, usize) { let l = &self.shared.experts.layers[r.layer as usize]; (l.gate.high(), l.down.high()) }
+
+    /// Values of 75 random rows for which a prompt call and decode steps have other bits.
+    pub fn check_rows(&self, r: &Route) -> R<usize> {
+        const T: usize = 75;
+        let (s, prof) = (&self.gpu.stream, Prof::default());
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = |n: usize| -> Vec<u16> { (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; f16_bits((seed >> 40) as f32 / (1 << 23) as f32 - 1.0) }).collect() };
+        let (x, y) = (noise(T * WIDE), noise(T * WIDE));
+        let (mid, out) = (s.alloc_zeros::<u16>(T * USED_MAX * NARROW)?, s.alloc_zeros::<f32>(T * USED_MAX * WIDE)?);
+        let (xn, mut to) = (s.clone_htod(&x)?, s.clone_htod(&y)?);
+        let grouped = self.post_rows(&prof, r, &xn, T)?;
+        let of = std::array::from_fn(|i| out.device_ptr(s).0 + (i * 2 * T * WIDE * 4) as u64);
+        self.merge_rows(&prof, r.layer, &xn, &mut to, T, grouped, mid.device_ptr(s).0, RowsOut { of })?;
+        let rows = self.gpu.read_verified("rows", &to)?;
+        let mut differ = 0;
+        for t in 0..T {
+            let at = t * WIDE..(t + 1) * WIDE;
+            let (xn, mut to) = (s.clone_htod(&x[at.clone()])?, s.clone_htod(&y[at.clone()])?);
+            self.wake();
+            self.post(&prof, r, &xn)?;
+            self.merge(&prof, &mut to)?;
+            differ += self.gpu.read_verified("row", &to)?.iter().zip(&rows[at]).filter(|(a, b)| a != b).count();
+        }
+        Ok(differ)
     }
 
     /// Since the last call: experts that tokens picked, how many of them were not on the card, copies made, and nanoseconds of the CPU team.
@@ -955,6 +1130,163 @@ impl Moe {
         let (bytes, flops) = (|b: usize| b as u64 * self.cfg.used as u64, |p: &Planes| (2 * p.n * p.k * self.cfg.used) as u64);
         prof.timed(&self.gpu, "moe.gate_up", bytes(l.gate.bytes() + l.up.bytes()), 2 * flops(&l.gate), || launch!(self.gpu, p.gate_up[l.gate.high()], (blocks, 1), 256, 0; xn, &pool, &each, &p.mid, &self.pick))?;
         prof.timed(&self.gpu, "moe.down", bytes(l.down.bytes()), flops(&l.down), || launch!(self.gpu, p.down[l.down.high()], (blocks, 1), 256, 0; &p.mid, &pool, &each, &down_at, &p.out, &self.pick))
+    }
+
+    /// `post` for the `t` rows of a prompt call: choose the experts of every token and group the tokens by expert. Give the event to `merge_rows`.
+    pub fn post_rows(&self, prof: &Prof, r: &Route, xn: &CudaSlice<u16>, t: usize) -> R<CudaEvent> {
+        let Some(w) = &self.rows else { return Err("the experts are not open for prompts".into()) };
+        let (g, rows, ti, picks) = (&self.gpu, self.cfg.experts as i32 + 1, t as i32, (t * USED_MAX) as i32);
+        let (experts, used, host) = (self.cfg.experts as i32, self.cfg.used as i32, w.host.at());
+        prof.timed(g, "moe.route", (rows * self.hidden * 4) as u64 * t.div_ceil(TILE) as u64, (rows * self.hidden * 2) as u64 * t as u64, || launch!(g, w.route, (t.div_ceil(TILE), 1), 256, 0; xn, &r.w, &w.z, &ti, &rows))?;
+        prof.timed(g, "moe.group", 0, 0, || {
+            launch!(g, w.pick, (t, 1), 256, 0; &w.z, &experts, &used, &w.id, &w.p, &w.cnt)?;
+            launch!(g, w.group, (1, 1), 256, 0; &w.cnt, &w.off, &w.next, &host)?;
+            launch!(g, w.fill, ((picks as usize).div_ceil(256), 1), 256, 0; &w.id, &picks, &w.next, &w.list)
+        })?;
+        Ok(g.stream.record_event(None)?)
+    }
+
+    /// Run the experts of `layer` for the rows that `post_rows` grouped, and add them to `y`, the output of the shared expert, as `merge` does. `mid` (fp16,
+    /// NARROW values for every rank of every token) and `out` are free memory of the card.
+    pub fn merge_rows(&self, prof: &Prof, layer: i32, xn: &CudaSlice<u16>, y: &mut CudaSlice<u16>, t: usize, grouped: CudaEvent, mid: u64, out: RowsOut) -> R {
+        let (Some(w), Some(pool)) = (&self.rows, &self.pool) else { return Err("the experts are not open for prompts".into()) };
+        let (g, layer, c) = (&self.gpu, layer as usize, &self.cfg);
+        let (l, at) = (&self.shared.experts.layers[layer], pool.at[layer]);
+        grouped.synchronize()?;
+        let mut n: Vec<i32> = (0..257).map(|i| w.host.word(i) as i32).collect();
+        if n[..256].iter().map(|&x| i64::from(x)).sum::<i64>() != i64::from(n[256]) || n.iter().any(|&x| x < 0) {
+            // a bit flipped on the way: the card still has them
+            let off = g.read_verified("tokens per expert", &w.off)?;
+            n = off.windows(2).map(|p| p[1] - p[0]).collect();
+        }
+        n.truncate(c.experts);
+        let (mut here, mut guests, mut stay): (Vec<(usize, u16)>, Vec<Load>, Vec<Load>) = Default::default();
+        {
+            let seats = &mut self.shared.held.lock().unwrap()[layer];
+            seats.count_rows(&n, t);
+            let mut away = Vec::new();
+            for id in (0..c.experts).filter(|&id| n[id] > 0) {
+                let p = self.shared.place(layer, id, c).load(SeqCst);
+                if p >= 0 { here.push((id, p as u16)); } else { away.push(id); }
+            }
+            // by use: none of them takes the place of one that got it here
+            away.sort_by(|&a, &b| seats.used[b].total_cmp(&seats.used[a]));
+            for id in away {
+                match seats.place_for(id) {
+                    Some((p, loser)) => {
+                        if let Some(loser) = loser { self.shared.place(layer, loser, c).store(-1, SeqCst); }
+                        stay.push((id, p as u16, at + (p * l.each) as u64));
+                    }
+                    None => guests.push((id, 0, 0)),
+                }
+            }
+        }
+        // from the back: the guests are sorted by use, but the CPU wants those with the fewest tokens
+        guests.sort_by_key(|g| std::cmp::Reverse(n[g.0]));
+        let (mut left, mut busy, mut cpu) = ((guests.len() + stay.len()) as u64 * w.copy_ns, 0, Jobs { n: 0, tiles: 0, job: [OneJob::default(); 256] });
+        while let Some(&(id, ..)) = guests.last() {
+            busy += n[id] as u64 * self.shared.task_ns.load(Relaxed).max(1);
+            left -= w.copy_ns;
+            if busy > left || cpu.tiles + n[id] > CPU_ROWS as i32 { break; }
+            cpu.job[cpu.n as usize] = OneJob { id: id as u16, slot: 0, first: cpu.tiles };
+            (cpu.n, cpu.tiles) = (cpu.n + 1, cpu.tiles + n[id]);
+            guests.pop();
+        }
+        for (i, g) in guests.iter_mut().enumerate() { let i = i % (2 * GUESTS); (g.1, g.2) = (GUEST | i as u16, w.guests + (i * w.each) as u64); }
+        let (get, put) = (w.cpu.at(), w.cpu.at() + (CPU_ROWS * WIDE * 2) as u64);
+        let rows = if cpu.n == 0 { None } else {
+            launch!(w.copy, w.get, (cpu.tiles, 1), 256, 0; xn, &w.list, &w.off, &get, &cpu)?;
+            Some(w.copy.stream.record_event(None)?)
+        };
+        let run = |jobs: &[(usize, u16)]| -> R {
+            if jobs.is_empty() { return Ok(()); }
+            let mut j = Jobs { n: jobs.len() as i32, tiles: 0, job: [OneJob::default(); 256] };
+            for (to, &(id, slot)) in j.job.iter_mut().zip(jobs) {
+                *to = OneJob { id: id as u16, slot, first: j.tiles };
+                j.tiles += (n[id] as usize).div_ceil(TILE) as i32;
+            }
+            let (each, guest, down_at) = (l.each as i64, w.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
+            let (picks, bytes) = (jobs.iter().map(|j| n[j.0] as u64).sum::<u64>(), |b: usize| b as u64 * j.tiles as u64);
+            prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes()), picks * (4 * NARROW * WIDE) as u64, || launch!(g, w.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
+            prof.timed(g, "moe.rows_down", bytes(l.down.bytes()), picks * (2 * NARROW * WIDE) as u64, || launch!(g, w.down[l.down.high()], (j.tiles as usize * 8, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &j))
+        };
+        // The guests, with an equal part of the experts that are on the card behind each load of them: so the card has work while the next load comes, and the
+        // places of the last one are soon free again. Then those that take a place, whose expert was needed until then.
+        let loads: Vec<(&[Load], bool)> = guests.chunks(GUESTS).map(|c| (c, true)).chain(stay.chunks(GUESTS).map(|c| (c, false))).collect();
+        let parts = guests.len().div_ceil(GUESTS).max(1);
+        let each = here.iter().map(|h| n[h.0] as usize).sum::<usize>().div_ceil(parts).max(1);
+        let mut part = vec![Vec::new(); parts];
+        let mut sum = 0;
+        for &h in &here { part[sum / each].push(h); sum += n[h.0] as usize; }
+        if !guests.is_empty() { self.send(w, layer, loads[0], 0)?; }
+        run(&part[0])?;
+        if let Some(e) = &rows {
+            e.synchronize()?;
+            let tasks = cpu.job[..cpu.n as usize].iter().flat_map(|j| (0..n[j.id as usize]).map(move |i| (j.id as usize, (j.first + i) as usize)))
+                // SAFETY of the pointers: inside w.cpu, which lives until the team has answered (below)
+                .map(|(id, i)| Task { id, x: (get as usize + i * WIDE * 2) as *const u16, out: (put as usize + i * WIDE * 4) as *mut f32 }).collect();
+            *self.shared.rows.lock().unwrap() = (layer, tasks);
+            self.shared.rows_put.fetch_add(1, Release);
+            self.wake();
+        }
+        if guests.is_empty() && !stay.is_empty() { self.send(w, layer, loads[0], 0)?; }
+        for i in 0..loads.len() {
+            if let Some(&next) = loads.get(i + 1) { self.send(w, layer, next, (i + 1) % 2)?; }
+            self.arrive(w, layer, loads[i], i % 2)?;
+            run(&loads[i].0.iter().map(|l| (l.0, l.1)).collect::<Vec<_>>())?;
+            if loads[i].1 { w.read.borrow_mut()[usize::from((loads[i].0[0].1 & !GUEST) as usize >= GUESTS)] = Some(g.stream.record_event(None)?); }
+            if let Some(p) = part.get(i + 1) { run(p)?; }
+        }
+        self.shared.copies.fetch_add((guests.len() + stay.len()) as u64, Relaxed);
+        if rows.is_some() {
+            while self.shared.rows_done.load(Acquire) != self.shared.rows_put.load(Relaxed) { std::hint::spin_loop(); }
+            prof.timed(g, "moe.put_rows", (cpu.tiles as usize * WIDE * 4) as u64, 0, || launch!(g, w.put, (cpu.tiles, 1), 256, 0; &put, &out, &w.list, &w.off, &cpu))?;
+        }
+        let (hd, used) = (self.hidden, c.used as i32);
+        prof.timed(g, "moe.merge_rows", (self.hidden * used * 4) as u64 * t as u64, 0, || launch!(g, w.merge, (t, 1), 256, 0; y, &hd, &used, &w.p, &out))
+    }
+
+    /// Begin the copies of `loads` on their own stream, once nothing on the card reads what they overwrite, and sum up each on the card. `half`: of the sums.
+    fn send(&self, w: &Rows, layer: usize, (loads, guests): (&[Load], bool), half: usize) -> R {
+        let s = &w.copy.stream;
+        if guests {
+            if let Some(e) = &w.read.borrow()[usize::from((loads[0].1 & !GUEST) as usize >= GUESTS)] { s.wait(e)?; }
+        } else {
+            s.wait(&self.gpu.stream.record_event(None)?)?;
+        }
+        let (sums, words) = (w.sums + (half * GUESTS * 8) as u64, (self.shared.experts.layers[layer].each / 4) as i64);
+        // SAFETY: the kernels that read these places are over (above), others are launched after `arrive`; the source is never written; `sums` and its copy on
+        // the host have 2 * GUESTS numbers, and the host reads its half in `arrive` only
+        unsafe {
+            for l in loads { result::memcpy_htod_async(l.2, self.shared.experts.bytes(layer, l.0), s.cu_stream())?; }
+            result::memset_d8_async(sums, 0, loads.len() * 8, s.cu_stream())?;
+            for (i, l) in loads.iter().enumerate() {
+                let to = sums + i as u64 * 8;
+                launch!(w.copy, w.sum, (32, 1), 256, 0; &l.2, &words, &to)?;
+            }
+            let to = std::slice::from_raw_parts_mut((w.host.at() as *mut u64).add(ROWS_SUMS / 2 + half * GUESTS), loads.len());
+            result::memcpy_dtoh_async(to, sums, s.cu_stream())?;
+        }
+        w.sent.borrow_mut()[half] = Some(s.record_event(None)?);
+        Ok(())
+    }
+
+    /// Wait for the copies that `send` began and check them: this path can flip a bit (issue #64). Those that keep their place are on the card from now on.
+    fn arrive(&self, w: &Rows, layer: usize, (loads, guests): (&[Load], bool), half: usize) -> R {
+        for attempt in 1.. {
+            if let Some(e) = w.sent.borrow_mut()[half].take() { e.synchronize()?; }
+            let sum = |i: usize| { let at = ROWS_SUMS + (half * GUESTS + i) * 2; u64::from(w.host.word(at)) | u64::from(w.host.word(at + 1)) << 32 };
+            let bad: Vec<usize> = (0..loads.len()).filter(|&i| sum(i) != self.shared.experts.sums[layer * self.cfg.experts + loads[i].0].load(Relaxed)).map(|i| loads[i].0).collect();
+            if bad.is_empty() { break; }
+            eprintln!("ferrix: experts {bad:?} of layer {layer} arrived wrong on the card (try {attempt} of {})", crate::gpu::UPLOAD_TRIES);
+            if attempt == crate::gpu::UPLOAD_TRIES { return Err(format!("experts of layer {layer} arrive wrong on the card").into()); }
+            self.send(w, layer, (loads, guests), half)?;
+        }
+        if !guests {
+            let seats = &mut self.shared.held.lock().unwrap()[layer];
+            for l in loads { seats.settle(l.1 as usize, true); self.shared.place(layer, l.0, &self.cfg).store(i32::from(l.1), SeqCst); }
+        }
+        Ok(())
     }
 
     /// `y`, the output of the shared expert, becomes the output of the layer: waits for the team.

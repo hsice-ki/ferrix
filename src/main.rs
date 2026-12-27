@@ -947,7 +947,7 @@ fn main() -> R {
         Some("chunk-test") => selftest::chunk_test(&PathBuf::from(&a[1])),
         Some("mtp-probe") => mtp_probe(&a),
         Some("pair-test") => selftest::pair_test(&PathBuf::from(&a[1]), &a[2..]),
-        Some("expert-test") => selftest::expert_test(&PathBuf::from(&a[1])),
+        Some("expert-test") => selftest::expert_test(&PathBuf::from(&a[1]), &PathBuf::from(a.get(2).ok_or("expert-test <model> <text file>")?)),
         Some("cache-test") => selftest::cache_test(&PathBuf::from(&a[1])),
         _ => probe(),
     }

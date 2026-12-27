@@ -118,9 +118,24 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F52. With experts, near ties set the logit error.** Each layer of Qwen3.5-35B-A3B takes the 8 experts with the largest router logits out of 256. The 8th and the 9th are often close: the median gap is 0.03 to 0.04 and one token in a hundred has a gap below 0.0005, so a rounding error of 0.0005 now and then picks another 8th expert. That moves one token by 2 to 10% in one layer, and the layers behind it pick others too. Hugging Face's own fp32 model does the same: with a relative noise of 0.001 on the embeddings, 5% (58 tokens) and 26% (245 tokens) of its picks change and the logits move by 0.006 and 0.041. With the picks held, the same noise moves them by 0.0002. So a logit error says little about such a model. The test that does: give Hugging Face's fp32 model the picks that Ferrix made. Against that, Ferrix's logits are off by 0.0010 and 0.0006, less than for the 2B.
 
+  In plain words: both sides use the same Q4 file, so what Q4 loses is not in the number. The arithmetic is as accurate as with the other models, about 0.1%. But a choice between two experts with equal scores is a photo finish, and any rounding decides it. Then another expert does the work, which was as good by the model's own scores, and the logits move by a few percent. How much of this is luck, measured with Hugging Face's fp32 model against itself, with 8 different noises on the embeddings, mean over the nine prompts:
+
+  | | mean logit error |
+  |---|---|
+  | Hugging Face fp32, noise 0.001 | 0.0315 to 0.0383, median 0.0347 |
+  | Hugging Face fp32, noise 0.0005 | 0.0222 to 0.0321, median 0.0285 |
+  | Ferrix, prompt token by token | 0.0337 |
+  | Ferrix, prompt in calls | 0.0348 |
+  | Hugging Face bf16 | 0.060 |
+  | llama.cpp | 0.068 |
+
+  All 144 runs with noise kept the most likely token. On one prompt (308 tokens) the exact model moves by 0.059 without any noise when nine copies of the prompt are computed at once instead of one.
+
 **F53. Compare tables that hold NaN as integers.** The table of silu for every fp16 value has a NaN for each NaN. Read back as floats, no copy of it is equal to another, and the check for flipped bits reported a broken memory on three reads of a sound one.
 
 **F54. Check where the threads run.** The CPU threads for the experts took 130 us per expert, and a probe with the same arithmetic took 75. The probe named its cores. The engine asked the system which ones it may use, took the answer 0 ("no error") for a failure, and fell back to the first half of the machine: the wrong socket, 14.5 GB/s from the experts. On the right one it is 29 GB/s and 66 us. `expert_cpus` tests it.
+
+**F55. An unrolled kernel can be too long for the instruction caches.** The first kernels for the experts of a prompt were fully unrolled, 170 KB of code each. They ran at less than half of what their instructions should take, and no memory counter explained it. With the outer loop rolled up again, the code fits: gate and up went from 1,313 to 3,081 GFLOP/s on the RTX 3050 and down from 1,356 to 2,051, with the same bits. `cuobjdump -sass` shows the size; look at it when a compute-bound kernel is slow.
 
 ## What worked
 

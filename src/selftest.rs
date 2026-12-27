@@ -1458,12 +1458,14 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
 
 /// expert-test <model>: the logits must not depend on where the experts run. The same answer is decoded with no place for them on the card, with a few, and
 /// with all that fit, each time from empty places, so that experts move in and out meanwhile.
-pub fn expert_test(dir: &std::path::Path) -> R {
+pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     use std::hash::Hasher;
     const N: usize = 160;
     let tk = crate::tok::Tok::load(dir)?;
     let prompt = tk.encode("Explain step by step how a refrigerator moves heat from a cold place to a warm one, then write a short Python function that converts Celsius to Kelvin.")?;
-    let mut e = Engine::load(dir, Some(4096), None)?;
+    let text = tk.encode(&std::fs::read_to_string(text)?)?;
+    if text.len() < 4 * 4096 { return Err(format!("the text has {} tokens, and the prompts take {}", text.len(), 4 * 4096).into()); }
+    let mut e = Engine::load(dir, Some(4160), None)?;
     if e.core.experts().is_none() { return Err("this model has no experts".into()); }
     let all = e.core.experts().unwrap().seat(0)?;
     let mut answer: Vec<u32> = Vec::new();
@@ -1497,6 +1499,50 @@ pub fn expert_test(dir: &std::path::Path) -> R {
         println!("{places:3} places: {differ} of {N} tokens have other logits, {:.1}% of the picks on the card, {:.1} copies per token, {:.1} tok/s; CPU {:.1} us per expert, {:.2} ms per token", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64, copies as f64 / N as f64, N as f64 * 1e3 / ms,
             work as f64 / 1e3 / misses.max(1) as f64, work as f64 / 1e6 / N as f64);
     }
+    for places in [0, all] {
+        e.core.experts().unwrap().seat(places)?;
+        for (l, differ) in e.core.check_rows()? {
+            bad += differ;
+            println!("{places:3} places, layer {l}: {differ} values of 75 rows differ between a prompt call and decode steps");
+        }
+        // every cut of a prompt, with whatever the ones before left on the card
+        let mut want = None;
+        for ends in [&[600][..], &[64, 600], &[512, 600], &[64, 128, 320, 576, 600]] {
+            e.reset(0)?;
+            e.prefill_calls(0, &text[..600], ends)?;
+            let got: Vec<u32> = e.read_logits()?.iter().map(|x| x.to_bits()).collect();
+            let want = want.get_or_insert_with(|| got.clone());
+            let differ = got.iter().zip(want.iter()).filter(|(a, b)| a != b).count();
+            bad += differ;
+            println!("{places:3} places, prompt cut at {ends:?}: {differ} logits differ");
+        }
+    }
+    for n in [64, 512, 4096] {
+        let mut read = |e: &mut Engine, i: usize| -> R<f64> {
+            e.reset(0)?;
+            e.core.gpu.stream.synchronize()?;
+            let t = std::time::Instant::now();
+            e.prefill(0, &text[i * n..(i + 1) * n], None)?;
+            e.read_token()?;
+            Ok(n as f64 / t.elapsed().as_secs_f64())
+        };
+        e.core.experts().unwrap().seat(all)?;
+        let mut speeds = vec![read(&mut e, 0)?];
+        e.core.experts().unwrap().seat(all)?;
+        e.warm()?;
+        for i in 0..4 { speeds.push(read(&mut e, i)?); }
+        println!("prompt of {n} tokens: {:.0} tok/s with no expert on the card, {:.0} tok/s as the first one after a load, then {:.0}, {:.0} and {:.0} tok/s for the next parts of the text", speeds[0], speeds[1], speeds[2], speeds[3], speeds[4]);
+        e.profile(true);
+        read(&mut e, 0)?;
+        let (table, total) = metrics::prof_table(&e.take_prof()?, &e.core.gpu.info);
+        e.profile(false);
+        println!("kernels of a prompt of {n} tokens, {total:.1} ms:");
+        metrics::print_prof(&table);
+    }
+    e.reset(0)?;
+    e.prefill(0, &prompt, None)?;
+    for i in 0..N - 40 { e.forward_decode(0, answer[i], prompt.len() + i)?; }
+    e.core.gpu.stream.synchronize()?;
     e.profile(true);
     let from = N - 40;
     for i in from..N { e.forward_decode(0, answer[i], prompt.len() + i)?; }

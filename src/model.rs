@@ -562,7 +562,7 @@ pub struct Core {
     pub tune_ms: f64,
     /// bytes of weights touched once per decoded token (all layer matrices + lm_head)
     pub weight_bytes: u64,
-    /// prefill chunk pinned by --chunk
+    /// prefill chunk pinned by --chunk, or the longest call for a model with experts
     pin: Option<usize>,
     /// measured prefill calls, every multiple of CHUNK_STEP up to `cap`; empty until tuned
     pub calls: Vec<CallRec>,
@@ -905,14 +905,27 @@ impl Core {
         }
         c.add_rms("add.mixer+norm.post", &mut b.h, c.whole(Part::Hidden, &b.tmp, &mut b.all, t)?, &mut b.xn, &l.post_norm, t, hd)?;
         let moe = c.moe.as_ref().zip(l.route.as_ref());
-        if let Some((m, route)) = moe { m.post(&c.prof, route, &b.xn)?; }
+        let grouped = match moe {
+            Some((m, route)) if t > 1 => Some(m.post_rows(&c.prof, route, &b.xn, t)?),
+            Some((m, route)) => { m.post(&c.prof, route, &b.xn)?; None }
+            None => None,
+        };
         if !c.gate_up(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
             c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
             c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
             c.swiglu(b, t)?;
         }
         c.gemm("mlp.down", c.whole(Part::Inter, &b.ma, &mut b.all, t)?, &l.down, &mut b.tmp, t)?;
-        if let Some((m, _)) = moe { m.merge(&c.prof, &mut b.tmp)?; }
+        match (moe, grouped) {
+            // the DeltaNet's buffers are free until the next layer
+            (Some((m, route)), Some(grouped)) => {
+                let s = &c.gpu.stream;
+                let out = moe::RowsOut { of: [&b.dq, &b.dk, &b.dv, &b.du].map(|d| d.device_ptr(s).0) };
+                m.merge_rows(&c.prof, route.layer, &b.xn, &mut b.tmp, t, grouped, b.daq.device_ptr(s).0, out)?;
+            }
+            (Some((m, _)), None) => m.merge(&c.prof, &mut b.tmp)?,
+            _ => {}
+        }
         Ok(())
     }
 
@@ -1046,6 +1059,13 @@ impl Core {
 
     /// The experts of a mixture of experts.
     pub fn experts(&self) -> Option<&moe::Moe> { self.moe.as_ref() }
+
+    /// For tests: values that the experts of a prompt call give other bits than those of decode steps, by layer. One layer of each kind of file types.
+    pub fn check_rows(&self) -> R<Vec<(i32, usize)>> {
+        let Some(m) = &self.moe else { return Ok(Vec::new()) };
+        let mut kinds = std::collections::HashSet::new();
+        self.layers.iter().filter_map(|l| l.route.as_ref()).filter(|r| kinds.insert(m.kind(r))).map(|r| Ok((r.layer, m.check_rows(r)?))).collect()
+    }
 
     pub fn deltanet_name(&self) -> &'static str { if self.use_chunked { "chunked64_fp32" } else { "recurrent_seq" } }
     pub fn attn_name(&self) -> &'static str { if self.use_tc && self.use_fa { "flash_mma_fp16_q32k32" } else { "simple_fp32" } }
@@ -1309,7 +1329,7 @@ impl Engine {
         let kv_bytes = kv_bytes(&cfg, cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft));
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
-        let mut cap = if lender.is_some() || cfg.moe.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
+        let mut cap = if lender.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
         let (b, tmax) = loop {
             let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
             let b = bufs(tmax);
@@ -1338,7 +1358,10 @@ impl Engine {
         let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> { Ok(mtp::Mtp { layer, st: LState::Attn { k: s.null()?, v: s.null()? }, fc, norm, pre_emb, pre_hid }) }).transpose()?;
         let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers)).transpose()?;
         let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, moe, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
+        let cfg_moe = cfg.moe.is_some();
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, moe, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
+            // the time of a call depends on the experts it finds on the card: nothing to tune, and a long call copies the fewest
+            pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         Ok(Self { core, b, slots, batch, mtp, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None })
     }
@@ -1428,7 +1451,7 @@ impl Engine {
         *diff = s.alloc_zeros::<i32>(1)?;
         if let Some(m) = &mut c.moe {
             s.synchronize()?;
-            m.open(c.gpu.vram_free()?.saturating_sub(VRAM_RESERVE))?;
+            m.open(c.tmax, VRAM_RESERVE)?;
         }
         Ok(())
     }
@@ -1441,7 +1464,14 @@ impl Engine {
             self.core.qt = Some([self.core.gpu.func("qt_gemv")?, self.core.gpu.func("qt_gemv3")?, self.core.gpu.func("qt_swiglu")?]);
             self.slots[0].graphs = [None, None];
         }
-        Ok(())
+        self.warm()
+    }
+
+    /// With experts: read the first tokens of the vocabulary, short pieces that every text has, so that experts in much use are on the card when a prompt comes.
+    pub fn warm(&mut self) -> R {
+        if self.core.moe.is_none() { return Ok(()); }
+        self.forward(0, &(0..TMAX as u32).collect::<Vec<_>>(), 0, false, None)?;
+        self.reset(0)
     }
 
     /// Tuning at load: replay a table (FERRIX_TUNE_FILE, or the per-GPU cache when its fingerprint matches), or time everything and
@@ -1474,15 +1504,11 @@ impl Engine {
             self.clear_tuning();
         }
         eprintln!("ferrix: timing the kernels for this model and card; this takes a while on the first launch");
-        // a model with experts reads its prompts token by token (forward_saving): it has no prefill kernels to time
-        let prefill = self.core.moe.is_none();
-        if prefill {
-            self.autotune()?;
-            self.autotune_dual()?;
-            if self.core.use_chunked { self.autotune_scan()?; }
-        }
+        self.autotune()?;
+        self.autotune_dual()?;
+        if self.core.use_chunked { self.autotune_scan()?; }
         self.autotune_gemv()?;
-        if prefill && chunk.is_none() { self.autotune_calls()?; }
+        if chunk.is_none() && self.core.moe.is_none() { self.autotune_calls()?; }
         // a pinned run writes no cache: a cache file always holds the prefill calls
         if let Some(p) = cache.filter(|_| chunk.is_none()) {
             let mut row = crate::metrics::header("cache", "autotune", &self.core.gpu.info, &self.core.gpu.module_kind);
@@ -1567,11 +1593,9 @@ impl Engine {
         if !self.use_graph { return Ok(()); }
         use std::hash::Hasher;
         let toks: Vec<u32> = (0..262u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        // read token by token, 250 of them take seconds: the last ten then start on the KV entries that are there, the same ones both times
-        let read = if self.core.moe.is_some() { 0 } else { 250 };
         let run = |e: &mut Self, graph: bool| -> R<Vec<u64>> {
             e.reset(0)?;
-            if read > 0 { e.forward(0, &toks[..read], 0, false, None)?; }
+            e.forward(0, &toks[..250], 0, false, None)?;
             let mut hs = Vec::new();
             for (i, &t) in toks[250..].iter().enumerate() {
                 if graph { e.forward_decode(0, t, 250 + i)?; } else { e.forward(0, &[t], 250 + i, true, None)?; }
@@ -2309,17 +2333,6 @@ impl Engine {
         if self.by_rows() {
             let mut other = cap.is_some().then(Vec::new); // both cards must run the same layers
             return self.both(|e| e.forward_saving(slot, toks, pos0, logits, cap, snaps), |e| e.forward_saving(slot, toks, pos0, logits, other.as_mut(), snaps));
-        }
-        if self.core.moe.is_some() && toks.len() > 1 {
-            // shortcut: a prompt goes through a model with experts token by token; #109 brings calls whose tokens are grouped by expert
-            let mut all: Vec<Vec<f32>> = Vec::new();
-            for (i, tok) in toks.iter().enumerate() {
-                let mut one = cap.is_some().then(Vec::new);
-                self.forward_saving(slot, &[*tok], pos0 + i, logits && i + 1 == toks.len(), one.as_mut(), &[])?;
-                for (l, h) in one.into_iter().flatten().enumerate() { if i == 0 { all.push(h); } else { all[l].extend(h); } }
-            }
-            if let Some(cap) = cap { cap.extend(all); }
-            return Ok(());
         }
         if toks.is_empty() || toks.len() > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
             return Err(format!("forward: t={} pos0={pos0} out of range (tmax {}, max_ctx {})", toks.len(), self.core.tmax, self.core.max_ctx).into());
