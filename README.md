@@ -110,17 +110,18 @@ Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kerne
 
 ## Models with experts
 
-Qwen3.5-35B-A3B has 256 small networks ("experts") in each of its 40 layers, and a token uses 8 of them per layer. They are 18.2 GiB of the 20.7 GiB file, so they do not fit a 12 GB card. Ferrix keeps them in the memory of the computer, where the CPU runs the ones that a token picks. The card runs everything else.
+Qwen3.5-35B-A3B has 256 small networks ("experts") in each of its 40 layers, and a token uses 8 of them per layer. They are 18.2 GiB of the 20.7 GiB file, so they do not fit a 12 GB card. Ferrix keeps them in the memory of the computer, and as many as fit also on the card. When a token picks an expert that is not on the card, the CPU runs it. While Ferrix answers, the experts that the text uses most move onto the card, in the place of those it uses least.
 
 ```
 cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --prompt "The capital of France is" -n 32
 ```
 
 - It needs 19 GiB of free RAM. Any 64-bit PC gives the same output; AVX2 gives the speed.
-- Decode runs at 23.5 tokens per second on an RTX 3060 and 20.2 on an RTX 3050, with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement on the RTX 3060 gives 23.0.
-- The output has the bits that it would have if the card ran the experts too: the CPU adds in the order of the kernels.
+- Decode runs at 68 tokens per second on an RTX 3060, where 115 of the 256 experts of each layer fit and 88% of the picks are on the card, and at 45 on an RTX 3050 (59 of 256, 71%), with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement on the RTX 3060 gives 23.
+- The output has the same bits wherever an expert runs: the CPU adds in the order of the kernels. So moving experts changes only the speed.
+- The context is 32,768 tokens unless `--ctx` asks for another one, because every 1,024 tokens take the memory of 11 experts.
 - The mean logit error against the exact result of the file is 0.034 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
-- For now it takes one request at a time (`--slots 1`), runs on one card and reads a prompt token by token, so long prompts are slow. Experts on the card, fast prompts and the rest are [issue #109](https://github.com/hsice-ki/ferrix/issues/109).
+- For now it takes one request at a time (`--slots 1`), runs on one card and reads a prompt token by token, so long prompts are slow. Fast prompts and the rest are [issue #109](https://github.com/hsice-ki/ferrix/issues/109).
 
 ## Which GPUs work
 
