@@ -137,6 +137,8 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F55. An unrolled kernel can be too long for the instruction caches.** The first kernels for the experts of a prompt were fully unrolled, 170 KB of code each. They ran at less than half of what their instructions should take, and no memory counter explained it. With the outer loop rolled up again, the code fits: gate and up went from 1,313 to 3,081 GFLOP/s on the RTX 3050 and down from 1,356 to 2,051, with the same bits. `cuobjdump -sass` shows the size; look at it when a compute-bound kernel is slow.
 
+**F56. Drop a mapped file from the page cache before a benchmark.** llama.cpp with experts on the CPU decoded at 23 tokens per second with the pages that earlier programs had left in the cache, and at 43 after they were dropped. A run with a RAM limit, which has to drop them first, was suddenly faster than the unlimited one; that is how we found it. On a machine with two CPUs a mapped file is read from wherever its pages already are, also when `numactl` binds the program to the other side, which is the most likely reason. `dd if=<file> iflag=nocache count=0` drops the pages.
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.
