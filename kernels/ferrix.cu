@@ -3325,16 +3325,12 @@ struct MoeRows { float* of[4]; };  // output rows by token and rank: ranks 2 i a
 
 FD int rev5(int l) { return (l & 1) << 4 | (l & 2) << 2 | (l & 4) | (l & 8) >> 2 | (l & 16) >> 4; }
 // 32 values per lane: lane l gets warp_sum of value rev5(l), with the same additions.
-FD float warp_sums(float* v) {
-    const int lane = threadIdx.x & 31;
+template <int S> FD void sums_step(float* v) {
+    const bool up = threadIdx.x & S;
 #pragma unroll
-    for (int b = 4; b >= 0; b--) {
-        const bool up = lane >> b & 1;
-#pragma unroll
-        for (int j = 0; j < 1 << b; j++) v[j] = (up ? v[2 * j + 1] : v[2 * j]) + __shfl_xor_sync(~0u, up ? v[2 * j] : v[2 * j + 1], 1 << b);
-    }
-    return v[0];
+    for (int j = 0; j < S; j++) { const float a = v[2 * j], b = v[2 * j + 1]; v[j] = (up ? b : a) + __shfl_xor_sync(~0u, up ? a : b, S); }
 }
+FD float warp_sums(float* v) { sums_step<16>(v); sums_step<8>(v); sums_step<4>(v); sums_step<2>(v); sums_step<1>(v); return v[0]; }
 FD float2 h2f2(uint w) { return __half22float2(*(const half2*)&w); }
 // A small integer as fp32, by an addition: faster than a conversion.
 FD float small(uint q) { return __uint_as_float(0x4b000000u | q) - 8388608.f; }
@@ -3429,8 +3425,8 @@ template <int H> FD void moe_wide_tile(const char* m, int N, int r0, int lane, c
     for (int i = 0; i < 32; i++) s0[i] = s1[i] = 0.f;
 #pragma unroll
     for (int r = 0; r < 4; r++) h[r] = H ? ((const uint2*)(rest + (size_t)(r0 + r) * 256))[lane] : make_uint2(0, 0);
-#pragma unroll
-    for (int e = 0; e < 4; e++) {
+#pragma unroll 1
+    for (int e = 0; e < 4; e++) { // a loop: unrolled, the kernel does not fit the instruction caches and runs at half the speed
         uint2 a[4];
         uint4 p[MOE_C], q[MOE_C];
 #pragma unroll
@@ -3492,11 +3488,14 @@ template <int H> FD void moe_rows_gate_up(const half* x, const char* pool, long 
             }
         }
         for (int r0 = u % (N / B) * B + (threadIdx.x >> 5) * 4, end = (u % (N / B) + 1) * B; r0 < end; r0 += 32) {
-            float s[32];
-            moe_wide_tile<H>(q.m, N, r0, lane, sx, x0, x1, s);
-            const float g = warp_sums(s);
-            moe_wide_tile<H>(q.m + up, N, r0, lane, sx, x0, x1, s);
-            const float v = warp_sums(s);
+            float g = 0.f, v = 0.f;
+#pragma unroll 1
+            for (int k = 0; k < 2; k++) {
+                float s[32];
+                moe_wide_tile<H>(q.m + k * up, N, r0, lane, sx, x0, x1, s);
+                g = v;
+                v = warp_sums(s);
+            }
             if (c0 < (int)q.n) mid[(size_t)(q.from + c0) * N + r0 + row] = f2h(silu(rh(g)) * rh(v));
         }
     }
