@@ -10,7 +10,7 @@ use crate::graph::DecodeGraph;
 use crate::gpu::{Gpu, HostMem, Prof, HUGE, R};
 use crate::weights::{f16_bits, f16_value, Dtype, Weights};
 use cudarc::driver::{result, CudaEvent, CudaFunction, CudaSlice, DevicePtr, PushKernelArg};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1001,7 +1001,8 @@ impl Far {
     fn launch(&self, c: &Cfg, of: &[LayerAt], layers: std::ops::Range<usize>, mail: u64) -> R<u64> {
         let (g, d, prof) = (&self.gpu, WIDE as i32, Prof::default());
         for li in layers.clone() {
-            launch!(g, self.take, (1, 1), 256, 0; &mail, &self.seq, &self.pick, &self.x, &d)?;
+            let layer = li as i32;
+            launch!(g, self.take, (1, 1), 256, 0; &mail, &self.seq, &self.pick, &self.x, &d, &layer)?;
             self.places.run(g, &prof, c, of, li, &self.x, &self.pick, 0)?;
             launch!(g, self.send, (1, 1), 256, 0; &mail, &self.seq, &self.pick, &self.places.out, &d)?;
         }
@@ -1078,6 +1079,8 @@ pub struct Moe {
     /// a card that `open` is to put experts on too
     pub second: Option<Gpu>,
     far: Option<Far>,
+    /// for expert-test: the second card gets no part of a step
+    pub absent: Cell<bool>,
     rows: Option<Rows>,
     cpus: Vec<usize>,
     /// behind the threads that use it
@@ -1106,7 +1109,7 @@ impl Moe {
         });
         let mail = HostMem::new(gpu, (OUTS + CHOICES * WIDE) * 4)?;
         Ok(Self { gpu: gpu.clone(), cfg, hidden: hidden as i32, route: gpu.func("gemv_f32")?, route_rows: gpu.func("gemm_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
-            z: s.alloc_zeros(BATCH_MAX * (cfg.experts + 1))?, pick: s.alloc_zeros(PICK_WORDS)?, seq: s.alloc_zeros(1)?, shared, leader: None, mover: None, pool: None, second: None, far: None, rows: None, cpus, mail })
+            z: s.alloc_zeros(BATCH_MAX * (cfg.experts + 1))?, pick: s.alloc_zeros(PICK_WORDS)?, seq: s.alloc_zeros(1)?, shared, leader: None, mover: None, pool: None, second: None, far: None, absent: Cell::new(false), rows: None, cpus, mail })
     }
 
     /// Take what prompt calls of up to `tmax` tokens need, and the rest of the card but `reserve` bytes for experts, and start the team. Once, before the first launch.
@@ -1223,7 +1226,7 @@ impl Moe {
     /// `wake` before the launches of a whole decode step, which the second card gets its part of here.
     pub fn step(&self) -> R {
         self.wake();
-        let Some(f) = &self.far else { return Ok(()) };
+        let Some(f) = self.far.as_ref().filter(|_| !self.absent.get()) else { return Ok(()) };
         f.gpu.ctx.bind_to_thread()?;
         let mut step = f.step.borrow_mut();
         if step.is_none() {
@@ -1243,8 +1246,24 @@ impl Moe {
         Ok(self.gpu.ctx.bind_to_thread()?)
     }
 
-    /// Whether every wait of the cards so far found what it waited for: if not, tokens since then are wrong.
-    pub fn whole(&self) -> bool { self.mail.word(LOST) == 0 }
+    /// Whether there is a second card.
+    pub fn two(&self) -> bool { self.far.is_some() }
+
+    /// Whether every wait of the cards since the last call found what it waited for: if not, the tokens since then are wrong. The second card then goes on with
+    /// the next post. The first card must be idle.
+    pub fn whole(&self) -> R<bool> {
+        let Some(f) = self.far.as_ref().filter(|_| self.mail.word(LOST) != 0) else { return Ok(true) };
+        f.gpu.ctx.bind_to_thread()?;
+        f.gpu.stream.synchronize()?; // it waits for nobody while LOST is set
+        let last = [self.mail.word(0)];
+        // SAFETY: the card is idle, and `last` lives until the copy is over
+        unsafe { result::memcpy_htod_async(f.seq.device_ptr(&f.gpu.stream).0, &last, f.gpu.stream.cu_stream())?; }
+        f.gpu.stream.synchronize()?;
+        // SAFETY: both cards are idle, and the team does not use this word
+        unsafe { AtomicU32::from_ptr((self.mail.at() as *mut u32).add(LOST)) }.store(0, SeqCst);
+        self.gpu.ctx.bind_to_thread()?;
+        Ok(false)
+    }
 
     /// Choose the experts of a layer for the `n` normed rows `xn`, one of each request, post them to the team, and run those that are on the card.
     pub fn post(&self, prof: &Prof, r: &Route, xn: &CudaSlice<u16>, n: usize) -> R {

@@ -3324,25 +3324,25 @@ extern "C" __global__ void __launch_bounds__(256) moe_down_q5(const half* mid, c
 extern "C" __global__ void __launch_bounds__(256) moe_down_q6(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<2>(mid, pool, each, down, y, pick); }
 
 // On the second card, for each layer of a decode step: wait for the next post, and take the experts in it that are here, with the rows x[row][D] that they need.
-// Its launches are those of the first card's layers, in the same order. One block.
+// Its launches are those of the first card's layers, in the same order; a post of another layer than `layer` means that they are not. One block.
 FD bool moe_wait(const unsigned* mail, int word, unsigned want) {  // false: in vain
     const long long t0 = clock64();
     while ((int)(*(const volatile unsigned*)(mail + word) - want) < 0) if (*(const volatile unsigned*)(mail + 48) || clock64() - t0 > TRADE_WAIT) return false;
     return true;
 }
-extern "C" __global__ void __launch_bounds__(256) moe_take(unsigned* mail, unsigned* seq, MoePick* pick, half* x, int D) {
+extern "C" __global__ void __launch_bounds__(256) moe_take(unsigned* mail, unsigned* seq, MoePick* pick, half* x, int D, int layer) {
     __shared__ int at[64];
     __shared__ bool rows[8], good;
     const int t = threadIdx.x;
     const unsigned number = *seq + 1;
-    if (t == 0) good = moe_wait(mail, 0, number);
+    const unsigned* post = mail + 64 + (number - 1) % MOE_POSTS * MOE_POST;
+    if (t == 0) { good = moe_wait(mail, 0, number); __threadfence_system(); good = good && *(const volatile int*)post == layer; }
     __syncthreads();
     if (!good) {
         if (t == 0) { pick->n = 0; *(volatile unsigned*)(mail + 48) = 1; }
         return;
     }
     __threadfence_system();
-    const unsigned* post = mail + 64 + (number - 1) % MOE_POSTS * MOE_POST;
     const int n = post[1];
     if (t < 8) rows[t] = false;
     if (t < 64) at[t] = t < n * 8 ? (int)(post[4 + t] >> 16) - 1 : -1;

@@ -780,7 +780,7 @@ impl Engine {
     /// Wait for the tokens and logits of the last step here. On two cards that share the rows: an error if one of them gave up.
     pub(super) fn settle(&self) -> R {
         self.core.gpu.stream.synchronize()?;
-        if self.core.moe.as_ref().is_some_and(|m| !m.whole()) { return Err("one card waited 5 seconds for the other's part of the experts".into()); }
+        if let Some(m) = &self.core.moe && !m.whole()? { return Err("one card waited 5 seconds for the other's part of the experts".into()); }
         let Some(Next { host: Some(h), flips, .. }) = self.next.as_deref() else { return Ok(()) };
         if self.lost() { return Err("one card waited 5 seconds for the other's part of an activation".into()); }
         let seen = [0, h.words_len() / 2].iter().map(|at| h.word(at + 4 * TRADE_BLOCKS + 1) as u64).sum();
