@@ -1036,9 +1036,9 @@ Near ties between the 8th and the 9th expert make this error, not the arithmetic
 | | RTX 3060 | RTX 3050 |
 |---|---|---|
 | Decode, all experts on the CPU | 23.5 tok/s | 20.2 tok/s |
-| llama.cpp, the best of `-ncmoe` 22, 23, 24 and 26 | 23.0 tok/s | not measured |
+| llama.cpp, its best placement (corrected on 2026-12-27, see below) | 42.9 tok/s | 31.6 tok/s |
 
-Prompts go through token by token for now, at about the speed of decode; llama.cpp reads 80, 344 and 894 tokens per second at 64, 512 and 4,096 tokens. The next steps of #109 bring experts to the card and prompts in calls.
+Prompts go through token by token for now, at about the speed of decode; llama.cpp reads 139, 550 and 1,256 tokens per second at 64, 512 and 4,096 tokens on the RTX 3060. The next steps of #109 bring experts to the card and prompts in calls.
 
 **Other models.** The attention kernels take 4 or 8 query heads per KV head now. The bits of the other models are unchanged.
 
@@ -1062,7 +1062,7 @@ The memory that the model leaves free holds copies of experts: 115 of the 256 of
 | Picks on the card, all that fit | 87.7% | 71.2% |
 | Copies per token, all that fit | 20.8 | 12.4 |
 
-llama.cpp, whose placement is fixed, gives 23.0 on the RTX 3060. The CPU part moves by up to 20% from one launch to the next: 97 to 116 us per expert, by where the system puts the 18 GiB in RAM.
+llama.cpp, whose placement is fixed, gives 42.9 on the RTX 3060 and 31.6 on the RTX 3050. The CPU part moves by up to 20% from one launch to the next: 97 to 116 us per expert, by where the system puts the 18 GiB in RAM.
 
 **Accuracy.** 0 of 160 tokens have other logits with 0, 37 and all places, on both cards. So the errors are those of the first step.
 
@@ -1089,10 +1089,11 @@ A call of up to 2,048 tokens (1,024 on the RTX 3050, whose memory is smaller) gr
 | RTX 3060, first prompt after a load | 249 | 757 | 1,301 |
 | RTX 3060, the text goes on | 339 to 472 | 897 to 930 | 1,331 to 1,349 |
 | RTX 3060, no expert on the card | 83 | 466 | 1,119 |
-| llama.cpp on the RTX 3060, the best of `-ncmoe` 22, 23, 24 and 26 | 80 | 344 | 894 |
+| llama.cpp on the RTX 3060, its best placement (corrected on 2026-12-27, see below) | 139 | 550 | 1,256 |
 | RTX 3050, first prompt after a load | 159 | 388 | 550 |
 | RTX 3050, the text goes on | 187 to 273 | 413 to 434 | 567 to 569 |
 | RTX 3050, no expert on the card | 75 | 282 | 511 |
+| llama.cpp on the RTX 3050, its best placement | 65 | 257 | 622 |
 
 **Verdict.** Keep.
 
@@ -1150,3 +1151,24 @@ Eight requests gain most, because the picks that no card has are what holds them
 **A card that stops** does not block the other one: each wait ends after some seconds, the request ends with an error, and the next one is right again. `expert-test` leaves the second card out of a step to check it.
 
 **Verdict.** Keep. Prompts do not use the second card yet; they copy its experts to the first one as they need them.
+
+## 2026-12-27 Correction: llama.cpp is faster on the 35B than we wrote (#109)
+
+The logs of 2026-12-26, the README and the pull requests #122, #123 and #125 gave llama.cpp 23.0 tokens per second for decode and 80, 344 and 894 for prompts. These numbers are too low. llama.cpp maps the model file and reads it from the page cache. With nothing changed but the file's pages dropped from the cache before the run, the same placement decodes at 42.6 instead of 23.0. The most likely reason: the test machine has two CPUs, each with its own RAM, and an earlier program had left the pages on the side of the other CPU, so each expert came over the link between them. We did not look at where the pages were. Ferrix copies the experts into memory of its own and is not affected.
+
+Measured again: the file's pages leave the cache before each run, and llama.cpp also runs with `-lm none`, which reads the file into its own memory. Both cards, `-ncmoe` from 22 to 25 and from 29 to 34, `-ub` 512 and 2,048, flash attention, 12 threads. The best of all of them for each column:
+
+| tokens per second | decode | prompt of 64 tokens | 512 | 4,096 |
+|---|---|---|---|---|
+| RTX 3060, llama.cpp | 42.9 | 139 | 550 | 1,256 |
+| RTX 3060, Ferrix | 70.5 | 262 | 748 | 1,308 |
+| RTX 3050, llama.cpp | 31.6 | 65 | 257 | 622 |
+| RTX 3050, Ferrix | 46.5 | 163 | 392 | 546 |
+
+Ferrix's prompts are the first ones after a load. No single placement of llama.cpp gives its whole row: 4,096 tokens need `-ub 2048`, which leaves room for fewer layers on the card.
+
+**Where Ferrix is behind.** At 4,096 tokens on the RTX 3050, by 12%. The goal of #109, to be at least as fast at every length, holds for the RTX 3060 only. The work goes on in #129.
+
+**Several requests**, llama.cpp's `llama-batched-bench` on the RTX 3060, prompts and answers of 128 tokens, `-ncmoe 23 -lm none`: 35.0, 49.8, 63.7 and 70.4 tokens per second for 1, 2, 4 and 8 requests in total. That is 25% of eight times one, as in Ferrix (46.2, 65.9, 78.9 and 90.4, or 24%).
+
+Runner v87 drops the pages before each run of this benchmark. FINDINGS F56.
