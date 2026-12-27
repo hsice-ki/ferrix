@@ -3453,8 +3453,8 @@ template <int H, int K, int MATS, int T, int B, class Tile, class Row, class Out
         }
     }
 }
-// What gate and up give: silu(gate x) * (up x).
-FD void moe_gated(half& to, const float* y) { to = f2h(silu(rh(y[0])) * rh(y[1])); }
+// What gate and up give: silu(gate x) * (up x). gate x is rounded to fp16, because the CPU has silu only for those values (moe_silu).
+FD void moe_gated(half& to, const float* y) { to = f2h(silu(rh(y[0])) * y[1]); }
 FD void moe_plain(float& to, const float* y) { to = y[0]; }
 // mid[e][512] for the e-th choice that is on the card: a tile of one token.
 template <int H> FD void moe_gate_up(const half* x, const char* pool, long each, half* mid, const MoePick* pick) {
@@ -3468,6 +3468,7 @@ template <int H> FD void moe_down(const half* mid, const char* pool, long each, 
 }
 extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q4(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<0>(x, pool, each, mid, pick); }
 extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q5(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<1>(x, pool, each, mid, pick); }
+// down has room for two blocks on an SM, which is 5 to 9% faster; gate and up are faster with one block and more registers
 extern "C" __global__ void __launch_bounds__(256, 2) moe_down_q4(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<0>(mid, pool, each, down, y, pick); }
 extern "C" __global__ void __launch_bounds__(256, 2) moe_down_q5(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<1>(mid, pool, each, down, y, pick); }
 extern "C" __global__ void __launch_bounds__(256, 2) moe_down_q6(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<2>(mid, pool, each, down, y, pick); }

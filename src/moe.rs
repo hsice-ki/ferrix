@@ -861,9 +861,9 @@ impl Shared {
             self.math.rows(&l.up, up, from, &d.x, &mut u);
             for r in 0..GATE_ROWS {
                 // rounded to fp16 where the kernels do
-                let m = self.silu[self.math.half(g[r]) as usize] * f16_value(self.math.half(u[r])) as f32;
+                let m = self.math.half(self.silu[self.math.half(g[r]) as usize] * u[r]);
                 // SAFETY: this chunk is this thread's
-                unsafe { *mid(t).add(from + r) = self.math.half(m); }
+                unsafe { *mid(t).add(from + r) = m; }
             }
             self.ready[t].0.fetch_add(1, Release);
         }
