@@ -1527,8 +1527,11 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             Ok(n as f64 / t.elapsed().as_secs_f64())
         };
         e.core.experts().unwrap().seat(all)?;
-        let speeds = (0..4).map(|i| read(&mut e, i)).collect::<R<Vec<_>>>()?;
-        println!("prompt of {n} tokens: {:.0} tok/s with no expert on the card, then {:.0}, {:.0} and {:.0} tok/s for the next parts of the text", speeds[0], speeds[1], speeds[2], speeds[3]);
+        let mut speeds = vec![read(&mut e, 0)?];
+        e.core.experts().unwrap().seat(all)?;
+        e.warm()?;
+        for i in 0..4 { speeds.push(read(&mut e, i)?); }
+        println!("prompt of {n} tokens: {:.0} tok/s with no expert on the card, {:.0} tok/s as the first one after a load, then {:.0}, {:.0} and {:.0} tok/s for the next parts of the text", speeds[0], speeds[1], speeds[2], speeds[3], speeds[4]);
         e.profile(true);
         read(&mut e, 0)?;
         let (table, total) = metrics::prof_table(&e.take_prof()?, &e.core.gpu.info);

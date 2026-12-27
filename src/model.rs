@@ -1464,7 +1464,14 @@ impl Engine {
             self.core.qt = Some([self.core.gpu.func("qt_gemv")?, self.core.gpu.func("qt_gemv3")?, self.core.gpu.func("qt_swiglu")?]);
             self.slots[0].graphs = [None, None];
         }
-        Ok(())
+        self.warm()
+    }
+
+    /// With experts: read the first tokens of the vocabulary, short pieces that every text has, so that experts in much use are on the card when a prompt comes.
+    pub fn warm(&mut self) -> R {
+        if self.core.moe.is_none() { return Ok(()); }
+        self.forward(0, &(0..TMAX as u32).collect::<Vec<_>>(), 0, false, None)?;
+        self.reset(0)
     }
 
     /// Tuning at load: replay a table (FERRIX_TUNE_FILE, or the per-GPU cache when its fingerprint matches), or time everything and
