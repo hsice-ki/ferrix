@@ -1213,3 +1213,72 @@ Later few experts are missing, and the wrong guesses (16 instead of 6 reads per 
 **Several requests** with 8 GiB (`storm`, 8 slots, 32 clients): all 76 replies equal to those alone, in 152 s (110 s with all experts in RAM). A prompt of 7,000 tokens beside three answers takes 122 s (65 s), and the answers keep 62% of their speed.
 
 **Verdict.** Keep. Without `--expert-ram` nothing changes on a machine that has the RAM.
+
+## 2026-12-27 The experts of a prompt on tensor cores (#109, #129)
+
+A flame graph of a prompt of 4,096 tokens on the RTX 3060 showed the experts at 2,109 of 3,153 ms. They ran on the fp32 cores, at 4.4 TFLOP/s for gate and up and 2.9 for down, and the tensor cores had nothing to do in that time.
+
+**Why not in fp16.** A row of an expert must have the same bits in a prompt call, in a decode step and on the CPU, because the place of an expert changes from token to token. How tensor cores add fp16 products is not specified (the PTX manual leaves order and rounding of `mma` with f16 open), so no other kernel and no CPU can repeat it. Their 8-bit integer products are exact (FINDINGS F57).
+
+**The arithmetic.** A matrix has a scale and a min for each 32 columns. The 32 values of x there become 16-bit integers X times one power of two. Then the sum of q X over the 32 columns is an exact integer. The tensor cores compute it in two parts, from the low and the high byte of X; the CPU does it with 16-bit integers. Only what is left, 16 products per 256 columns and the sum of the blocks, is fp32 in a fixed order. The same arithmetic now runs in prompts, in decode steps and on the CPU, so nothing had to be given up: 0 of 75 random rows differ between the three, for both layers tested, four cuts of a prompt of 600 tokens give the same logits, and 160 tokens have the same logits with 0, 37 and all places, on both cards.
+
+**The kernels**, 16,384 rows of 24 experts in 2,170 tiles, against the old ones, each with the bits of a plain C++ version of the arithmetic:
+
+| | gate and up, Q4_K | down, Q5_K |
+|---|---|---|
+| RTX 3060, before and after | 16.7 and 4.1 ms (4.1x) | 11.7 to 13.0 and 1.9 ms (6x) |
+| RTX 3050 | 22.8 and 6.8 ms (3.4x) | 17.6 and 2.9 ms (6x) |
+
+Leaving out one part of the work at a time (the fp32 rest, the reads of x, the reads of the weights, unpacking them) saves at most 40%, so no single part holds them up any more. Down has tiles of 16 tokens instead of 8. In a decode step a tile has one token, and 7 of the 8 columns of an instruction are empty, but down still takes half the time (43 to 22 us for 8 experts on the RTX 3060) and gate and up the same.
+
+**Speed**, tokens per second (`expert-test`), 12 cores of a Xeon E5-2650 v4:
+
+| before and after | 64 tokens | 512 | 4,096 |
+|---|---|---|---|
+| RTX 3060, first prompt after a load | 264, 283 | 762, 906 | 1,306, 1,989 |
+| RTX 3060, the text goes on | 342 to 480, 387 to 588 | 900 to 933, 1,143 to 1,180 | 1,332 to 1,342, 2,087 to 2,119 |
+| RTX 3060, no expert on the card | 83, 83 | 467, 465 | 1,118, 1,487 |
+| RTX 3050, first prompt after a load | 163, 198 | 392, 408 | 546, 579 |
+| RTX 3050, the text goes on | 193 to 288, 233 to 340 | 423 to 446, 452 to 475 | 561 to 564, 595 to 603 |
+| RTX 3050, no expert on the card | 75, 74 | 281, 284 | 507, 534 |
+
+| decode, before and after | RTX 3060 | RTX 3050 |
+|---|---|---|
+| 160 tokens from empty places | 70.5, 78.3 | 46.5, 52.0 |
+| No expert on the card | 28.2, 36.3 | 25.8, 32.1 |
+| Both cards, 210 places | 77.3, 84.2 | |
+| CPU team, us per expert | 94, 65 | 88, 62 |
+
+The rows with no expert on the card are a test, where every expert is copied. At 64 and 512 tokens the copies set the pace there, so they stay level (repeats of one build differ by as much).
+
+**The CPU team** gained as much as the card. Its time per expert was thought to be the speed of the RAM. It was not: counters of the memory controllers showed 18 to 21 GB/s while it worked, and the machine's RAM gives 38 (two channels of DDR4-2400, FINDINGS F58). About a third of the time was arithmetic, 32 chains of fp32 additions that wait for each other. With every expert on the CPU, one takes 60 us now and took 85 before; for its 1.9 MB that is 32 GB/s instead of 22.
+
+**Accuracy.** The mean logit error on the nine prompts is 0.0300 by the prompt kernels and 0.0335 by the decode kernels; it was 0.0348 and 0.0354. Most of the difference is luck, because near ties between experts make this number (FINDINGS F52). What is not luck: the error after the first layer is the same or lower on each of the nine prompts. Rounding x to 16 bits for 32 columns adds a little (the hidden row of an expert is off by 3.46e-4 instead of 3.38e-4), and one rounding fewer takes more away: `up x` now stays in fp32 until it is multiplied, which gives 2.81e-4. In a build without that last step the exact model got Ferrix's picks: the hidden states of the median token were within 7% of those of the old kernels on three of four prompts, some above and some below, and equal or lower on the fourth (layers 1, 2, 4, 8, 16, 24, 32 and 39); the logits of the last token were off by 0.0010 on average, before by 0.0009.
+
+**With less RAM** (RTX 3060; before and after):
+
+| RAM for experts | 12 GiB | 8 GiB | 4 GiB |
+|---|---|---|---|
+| Decode, 160 tokens from empty places | 50.6, 53.2 | 31.5, 32.3 | 27.5, 28.9 |
+| Decode, the next 160 tokens (all in RAM: 75.1, 82.9) | 73.3, 80.5 | 69.1, 75.4 | 52.2, 54.5 |
+| Prompt of 64 tokens, the text goes on | 270, 276 | 224, 226 | 168, 166 |
+| 512 tokens | 833, 928 | 676, 713 | 286, 291 |
+| 4,096 tokens | 1,329, 1,974 | 1,286, 1,566 | 783, 793 |
+
+With 4 GiB the SSD sets the pace, and prompts stay level. On the RTX 3050 with 8 GiB: 26.5 from empty places (25.5) and 42.2 in the next 160 tokens (40.0).
+
+**Several requests**, decode tokens per second of all together (`batch-test`, 9 slots, 128 tokens of context), 0 differing words of fp32 logits against each request alone:
+
+| requests, before and after | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| RTX 3060 | 46.0, 59.7 | 65.9, 89.6 | 78.7, 113.6 | 90.2, 135.5 |
+| RTX 3050 | 25.6, 34.6 | 30.9, 44.5 | 34.1, 51.9 | 36.1, 58.3 |
+| both cards | 74.2, 80.5 | 123.6, 132.7 | 176.5, 187.8 | 227.7, 240.9 |
+
+`storm` with 8 slots: all 76 replies equal to those alone, in 83 s on the RTX 3060 (110) and 159 s on the RTX 3050 (224). A prompt of 7,000 tokens beside three answers takes 60 s (65) and 133 s (172), alone 3.3 s (5.1) and 11.0 s (11.5); the answers keep 61% (62) and 62% (65) of a speed that is now higher, and pause for 0.28 s (0.27) and 0.49 s (0.59) at most.
+
+**What sets the pace now.** On the RTX 3060 the kernels of a prompt of 4,096 tokens take 1,229 instead of 2,884 ms, and the prompt 1,950: the rest is waiting for copies of experts. On the RTX 3050 the copies take most of the time (32 GB at 5 GB/s, four calls of 1,024 tokens that each bring nearly the same experts), so halving the kernels' time (4,210 to 2,070 ms) gains only 6%, and llama.cpp stays ahead at that length (622). #129 goes on with the copies.
+
+**Cards without the instruction** (older than Ampere, or run from PTX) compute the same integers on the normal cores. Run that way on the RTX 3060, prompts take the time they took before, and the experts of a decode step 15 to 20% longer. No such card was tested.
+
+**Verdict.** Keep.
