@@ -6,9 +6,10 @@
 use crate::{json::J, weights::Weights};
 use std::path::Path;
 
-/// FNV-1a 64 of each ported template, whether it thinks when the request does not say (0.8B and 2B: no; 4B: yes), and whether it leaves out arguments that are
-/// not an object (the template in the 2B's GGUF file asks `is mapping`; the others fail on them).
-const PORTED: [(u64, bool, bool); 3] = [(0x407bbcdeb62737b7, false, false), (0xf07c510f47fbaca0, true, false), (0xec78de75eacfb478, false, true)];
+/// FNV-1a 64 of each ported template, whether it thinks when the request does not say (0.8B and 2B: no; 4B and 35B-A3B: yes), and whether it leaves out arguments
+/// that are not an object (the templates in the GGUF files of the 2B and the 35B-A3B ask `is mapping`; the others fail on them).
+const PORTED: [(u64, bool, bool); 4] =
+    [(0x407bbcdeb62737b7, false, false), (0xf07c510f47fbaca0, true, false), (0xec78de75eacfb478, false, true), (0x6092d7fdd32bf5d5, true, true)];
 
 const TOOLS_HEAD: &str = "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
 const TOOLS_TAIL: &str = "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -75,7 +76,7 @@ impl Template {
 
     fn ported(text: &str) -> Result<Self, String> {
         let hash = fnv1a(text.as_bytes());
-        let ported = PORTED.iter().find(|p| p.0 == hash).ok_or_else(|| format!("this model's chat template (hash {hash:016x}) differs from the ones Ferrix has ported (Qwen3.5 0.8B, 2B, 4B), so chat is refused; `generate --prompt` still takes raw text"))?;
+        let ported = PORTED.iter().find(|p| p.0 == hash).ok_or_else(|| format!("this model's chat template (hash {hash:016x}) differs from the ones Ferrix has ported (Qwen3.5 0.8B, 2B, 4B, 35B-A3B), so chat is refused; `generate --prompt` still takes raw text"))?;
         Ok(Self { thinks_by_default: ported.1, skips_other_arguments: ported.2 })
     }
 
