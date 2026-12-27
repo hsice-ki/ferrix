@@ -120,7 +120,7 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
 - Decode runs at 68 tokens per second on an RTX 3060, where 109 of the 256 experts of each layer fit and 88% of the picks are on the card, and at 44 on an RTX 3050 (56 of 256, 70%), with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement on the RTX 3060 gives 23.
 - The output has the same bits wherever an expert runs and however a prompt is cut: the CPU adds in the order of the kernels. So moving experts changes only the speed.
 - The context is 32,768 tokens unless `--ctx` asks for another one, because every 1,024 tokens take the memory of 11 experts.
-- The mean logit error against the exact result of the file is 0.034 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
+- The mean logit error against the exact result of the file is 0.035 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
 - The first prompt after a load is read at 249, 757 or 1,301 tokens per second on the RTX 3060 if it has 64, 512 or 4,096 tokens (llama.cpp: 80, 344 and 894), and at 159, 388 or 550 on the RTX 3050. Later prompts are faster, because their experts are on the card by then.
 - For now it takes one request at a time (`--slots 1`) and runs on one card. The rest is [issue #109](https://github.com/hsice-ki/ferrix/issues/109).
 

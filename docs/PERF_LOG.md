@@ -1076,6 +1076,8 @@ A call of up to 2,048 tokens (1,024 on the RTX 3050, whose memory is smaller) gr
 
 **The same bits.** A row of a prompt call has the bits that a decode step gives it: 0 of 75 random rows differ, for both layers tested, and four cuts of a prompt of 600 tokens give the same logits, with no expert on the card and with all that fit, on both cards.
 
+**Accuracy.** The mean logit error on the nine prompts is 0.0348 with prompt calls; token by token it was 0.0337. Both are near ties between experts (FINDINGS F52), which every rounding decides anew: single prompts moved from 0.032 to 0.011 and from 0.045 to 0.072. On the prompt with the 0.072 Hugging Face's own fp32 model moves by 0.079 when its embeddings get a noise of 0.001. With the choice of experts held equal, prompt calls are 0.0009, 0.0009, 0.0009 and 0.0010 away from the exact result on the four prompts tested, and single tokens 0.0010 and 0.0006 on two of them.
+
 **The kernels.** One tile is an expert and up to 8 of its tokens, so 8 tokens share a read of the weights. Unrolled they were too long for the instruction caches (FINDINGS F55).
 
 **After a load** the engine reads the first 1,024 tokens of the vocabulary, which are short pieces that every text has. So the first prompt already finds experts on the card.
