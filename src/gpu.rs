@@ -507,8 +507,11 @@ impl Gpu {
     pub fn vram_free(&self) -> R<usize> { Ok(self.ctx.mem_get_info()?.0) }
 }
 
+/// A large page of the host.
+pub const HUGE: usize = 2 << 20;
 /// Page-locked memory of the host that every card reaches.
-pub struct HostMem { ptr: *mut u8, bytes: usize }
+/// `own`: allocated here and registered with the driver, not by it.
+pub struct HostMem { ptr: *mut u8, bytes: usize, own: Option<std::alloc::Layout> }
 // SAFETY: the allocation belongs to the driver, not to a thread, and only this struct points to it
 unsafe impl Send for HostMem {}
 
@@ -525,7 +528,31 @@ impl HostMem {
         use cudarc::driver::{result, sys};
         gpu.ctx.bind_to_thread()?;
         let ptr = unsafe { result::malloc_host(bytes, sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP)? } as *mut u8;
-        Ok(Self { ptr, bytes })
+        Ok(Self { ptr, bytes, own: None })
+    }
+
+    /// `raw` in pages of 2 MiB where the system gives them: a CPU core that walks through many MiB finds its way there twice as fast as in the driver's
+    /// 4 KiB pages. `touch` gets the address and must write to every page, on the CPUs that will use it: that decides which memory it is.
+    pub fn huge(gpu: &Gpu, bytes: usize, touch: impl FnOnce(u64)) -> R<Self> {
+        use cudarc::driver::sys;
+        let own = std::alloc::Layout::from_size_align(bytes.max(1).next_multiple_of(HUGE), HUGE)?;
+        // SAFETY: the size is not 0
+        let ptr = unsafe { std::alloc::alloc(own) };
+        if ptr.is_null() { return Err(format!("no memory for {} MiB", bytes >> 20).into()); }
+        #[cfg(target_os = "linux")]
+        {
+            unsafe extern "C" { fn madvise(at: *mut u8, bytes: usize, advice: i32) -> i32; }
+            // SAFETY: the allocation above. 14 is MADV_HUGEPAGE; without it the pages are small and the rest works as well
+            unsafe { madvise(ptr, own.size(), 14); }
+        }
+        touch(ptr as u64);
+        gpu.ctx.bind_to_thread()?;
+        // SAFETY: as above
+        if let Err(e) = unsafe { sys::cuMemHostRegister_v2(ptr as *mut _, own.size(), sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP) }.result() {
+            unsafe { std::alloc::dealloc(ptr, own); }
+            return Err(e.into());
+        }
+        Ok(Self { ptr, bytes, own: Some(own) })
     }
 
     pub fn len(&self) -> usize { self.bytes }
@@ -551,7 +578,13 @@ impl HostMem {
 }
 
 impl Drop for HostMem {
-    fn drop(&mut self) { let _ = unsafe { cudarc::driver::result::free_host(self.ptr as *mut _) }; }
+    fn drop(&mut self) {
+        // SAFETY: allocated in `raw` or `huge`, and nothing uses it any more
+        match self.own {
+            Some(own) => unsafe { let _ = cudarc::driver::sys::cuMemHostUnregister(self.ptr as *mut _); std::alloc::dealloc(self.ptr, own); },
+            None => { let _ = unsafe { cudarc::driver::result::free_host(self.ptr as *mut _) }; }
+        }
+    }
 }
 
 #[derive(Default, Clone, Debug)]

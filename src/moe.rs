@@ -5,7 +5,7 @@
 //!
 //! The bits do not depend on where an expert runs: the CPU adds in the order of the kernels, 32 lanes and then the tree of `warp_sum`, with the same fused
 //! multiply-adds, and takes silu from a table that the card computed.
-use crate::gpu::{Gpu, HostMem, Prof, R};
+use crate::gpu::{Gpu, HostMem, Prof, HUGE, R};
 use crate::weights::{f16_bits, f16_value, Dtype, Weights};
 use cudarc::driver::{result, CudaEvent, CudaFunction, CudaSlice, DevicePtr, PushKernelArg};
 use std::cell::{RefCell, UnsafeCell};
@@ -427,7 +427,13 @@ impl Experts {
         }
         if let Some(free) = ram_free().filter(|&f| f < at) { return Err(format!("the experts of this model need {} MiB of RAM, and {} MiB are free", at >> 20, free >> 20).into()); }
         // on the memory of the CPUs that read it
-        let mem = std::thread::scope(|s| s.spawn(|| { pin(&cpus[..1]); HostMem::raw(gpu, at).map_err(|e| e.to_string()) }).join()).map_err(|_| "the allocation of the experts' memory failed")??;
+        let mem = HostMem::huge(gpu, at, |to| std::thread::scope(|s| for (i, &cpu) in cpus.iter().enumerate() {
+            s.spawn(move || {
+                pin(&[cpu]);
+                // SAFETY: in the new allocation, and every page is one thread's
+                for page in (i * HUGE..at).step_by(cpus.len() * HUGE) { unsafe { (to as *mut u8).add(page).write_volatile(0); } }
+            });
+        }))?;
         let all = found.len() * c.experts;
         let e = Self { mem, layers: found, sums: (0..all).map(|_| AtomicU64::new(0)).collect() };
         let next = AtomicUsize::new(0);
@@ -1126,7 +1132,6 @@ impl Moe {
                 }
             }
         }
-        // those that are on the card, then the guests, then those that take a place: until then its expert was needed
         let run = |jobs: &[(usize, u16)]| -> R {
             if jobs.is_empty() { return Ok(()); }
             let mut j = Jobs { n: jobs.len() as i32, tiles: 0, job: [OneJob::default(); 256] };
@@ -1139,14 +1144,23 @@ impl Moe {
             prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes()), picks * (4 * NARROW * WIDE) as u64, || launch!(g, w.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
             prof.timed(g, "moe.rows_down", bytes(l.down.bytes()), picks * (2 * NARROW * WIDE) as u64, || launch!(g, w.down[l.down.high()], (j.tiles as usize * 8, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &j))
         };
-        run(&here)?;
+        // The guests, with an equal part of the experts that are on the card behind each load of them: so the card has work while the next load comes, and the
+        // places of the last one are soon free again. Then those that take a place, whose expert was needed until then.
         let loads: Vec<(&[Load], bool)> = guests.chunks(GUESTS).map(|c| (c, true)).chain(stay.chunks(GUESTS).map(|c| (c, false))).collect();
+        let parts = guests.len().div_ceil(GUESTS).max(1);
+        let each = here.iter().map(|h| n[h.0] as usize).sum::<usize>().div_ceil(parts).max(1);
+        let mut part = vec![Vec::new(); parts];
+        let mut sum = 0;
+        for &h in &here { part[sum / each].push(h); sum += n[h.0] as usize; }
+        if !guests.is_empty() { self.send(w, layer, loads[0], 0)?; }
+        run(&part[0])?;
+        if guests.is_empty() && !stay.is_empty() { self.send(w, layer, loads[0], 0)?; }
         for i in 0..loads.len() {
-            if i == 0 { self.send(w, layer, loads[0], 0)?; }
             if let Some(&next) = loads.get(i + 1) { self.send(w, layer, next, (i + 1) % 2)?; }
             self.arrive(w, layer, loads[i], i % 2)?;
             run(&loads[i].0.iter().map(|l| (l.0, l.1)).collect::<Vec<_>>())?;
             if loads[i].1 { w.read.borrow_mut()[usize::from((loads[i].0[0].1 & !GUEST) as usize >= GUESTS)] = Some(g.stream.record_event(None)?); }
+            if let Some(p) = part.get(i + 1) { run(p)?; }
         }
         self.shared.copies.fetch_add((guests.len() + stay.len()) as u64, Relaxed);
         let (hd, used) = (self.hidden, c.used as i32);
