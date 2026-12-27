@@ -1104,14 +1104,12 @@ fn chunk_ends(len: usize, chunk: usize) -> Vec<usize> {
     ends
 }
 
-/// The longest of the prefill `calls` at position `pos` that takes at most `ms` milliseconds: (tokens, its milliseconds). If even the shortest takes more,
-/// the longest that takes at most twice as long as that one: where experts run on the CPU, eight times the tokens take little more time than 64. None:
-/// nothing was timed.
-pub fn call_within(calls: &[CallRec], ms: f64, pos: usize) -> Option<(usize, f64)> {
-    let calls = calls.iter().map(|c| (c.tokens, c.ms + c.ms_per_ki * pos as f64 / 1024.0));
-    let first = calls.clone().next()?;
-    let most = if first.1 > ms { 2.0 * first.1 } else { ms };
-    calls.filter(|c| c.1 <= most).last()
+/// The longest of the prefill `calls` at position `pos` that takes at most `ms` milliseconds by the times of the load, the shortest if none does: (tokens, its
+/// milliseconds). None: nothing was timed.
+fn call_within(calls: &[CallRec], ms: f64, pos: usize) -> Option<(usize, f64)> {
+    let mut calls = calls.iter().map(|c| (c.tokens, c.ms + c.ms_per_ki * pos as f64 / 1024.0));
+    let first = calls.next()?;
+    Some(calls.filter(|c| c.1 <= ms).last().unwrap_or(first))
 }
 
 /// Prompt-length bucket for the dn_scan choice.
@@ -1485,17 +1483,14 @@ impl Engine {
     }
 
     /// With experts: read the first tokens of the vocabulary, short pieces that every text has, so that experts in much use are on the card when a prompt comes.
-    /// And time a short call and, where answers may run beside a prompt, the longer ones of which `call_within` takes one.
+    /// And time a short call, which is all that a prompt may take between two steps of answers until longer ones are known.
     pub fn warm(&mut self) -> R {
         if self.core.moe.is_none() { return Ok(()); }
         let toks: Vec<u32> = (0..TMAX as u32).collect();
         self.forward(0, &toks, 0, false, None)?;
-        let most = if self.slots.len() > 1 { CHUNK_REF } else { CHUNK_STEP };
-        for n in std::iter::successors(Some(CHUNK_STEP), |n| Some(2 * n)).take_while(|&n| n <= most) {
-            let t = std::time::Instant::now();
-            self.forward(0, &toks[..n], 0, false, None)?;
-            self.core.time_call(n, t.elapsed());
-        }
+        let t = std::time::Instant::now();
+        self.forward(0, &toks[..CHUNK_STEP], 0, false, None)?;
+        self.core.time_call(CHUNK_STEP, t.elapsed());
         self.reset(0)
     }
 

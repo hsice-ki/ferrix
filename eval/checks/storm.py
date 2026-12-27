@@ -5,9 +5,9 @@ import http.client, json, os, random, re, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
 SLOTS, CLIENTS, ROUNDS = 8, 32, 3
-EXPERTS = "35b" in M.lower()  # experts that run on the CPU: the shortest prefill call takes about half a second, and a prompt moves the answers' experts
+EXPERTS = "35b" in M.lower()  # experts that run on the CPU: the shortest prefill call takes a fraction of a second
 # beside a long prompt: the share of its speed that an answer keeps, and seconds without a token; and how long a client waits for one, in seconds
-LEAST_SPEED, LONGEST_PAUSE, PATIENCE = (0.45, 2.0, 600) if EXPERTS else (0.6, 0.35, 120)
+LEAST_SPEED, LONGEST_PAUSE, PATIENCE = (0.5, 1.0, 600) if EXPERTS else (0.6, 0.35, 120)
 log_path = os.path.join(OUT, "storm.log")
 server = None
 
