@@ -4,8 +4,8 @@
 //! threads runs those while the card runs its own, and a kernel that waits for the answer adds everything up. Nothing on the host launches between layers, so
 //! one CUDA graph holds the whole token (graph.rs). Meanwhile the team's leader counts the picks and swaps experts of the card for ones in more use.
 //!
-//! The bits do not depend on where an expert runs: the CPU adds in the order of the kernels, 32 lanes and then the tree of `warp_sum`, with the same fused
-//! multiply-adds, and takes silu from a table that the card computed.
+//! The bits do not depend on where an expert runs: most of a product is exact integer arithmetic (moe_ints in ferrix.cu), the CPU does the rest in the order of
+//! the kernels with the same fused multiply-adds, and it takes silu from a table that the card computed.
 use super::BATCH_MAX;
 use crate::disk::{Direct, Frames, Pages};
 use crate::graph::DecodeGraph;
@@ -33,16 +33,13 @@ pub struct Cfg {
     pub inter: usize,
 }
 
-/// A Q4_K, Q5_K or Q6_K matrix [n, k] of an expert, in planes with the bytes of the file. A row is summed in 32 lanes of two halves; each half lies in one
-/// row of 32 values of a block, so it has one scale and one min.
-///   low 4 bits  as in the file, which gives a lane k / 64 bytes in one piece: low nibbles the first half, high nibbles the second
-///   high bits   one per value for Q5_K, two for Q6_K, those of a lane side by side in the order of its values
+/// A Q4_K, Q5_K or Q6_K matrix [n, k] of an expert, in planes with the bytes of the file. A block of 256 columns is in 8 halves of 32: half h is the low (h even)
+/// or the high nibbles of bytes h / 2 * 32 on, and has one scale and one min (Q6_K: two scales).
+///   low 4 bits  as in the file
+///   high bits   one per value for Q5_K, two for Q6_K (`high_bits`)
 ///   headers     Q4_K, Q5_K: fp16 d, fp16 dmin, 6-bit scales and mins [12]; Q6_K: int8 scale[16], and the fp16 d of all blocks behind them
 #[derive(Clone, Copy, Debug)]
 pub struct Planes { pub ty: Dtype, pub n: usize, pub k: usize }
-
-/// What a lane multiplies its two sums with: scale and min of each half, and d and dmin of its block.
-struct Scale { sc: [f32; 2], mn: [f32; 2], d: f32, dm: f32 }
 
 impl Planes {
     fn new(ty: Dtype, n: usize, k: usize) -> Result<Self, String> {
@@ -57,12 +54,17 @@ impl Planes {
     /// Q6_K only
     fn d_at(&self) -> usize { self.head_at() + self.n * self.k / 16 }
 
-    /// The column of value `i` (of k / 32) of lane `lane`.
-    fn col(&self, lane: usize, i: usize) -> usize {
-        if self.k == WIDE { return lane * 64 + i; }
-        let (half, j, c, q) = (i / 8, i % 8, lane / 4 % 4, lane % 4);
-        let row = if self.ty == Dtype::Q6K { c / 2 * 128 + c % 2 * 32 + half * 64 } else { c * 64 + half * 32 };
-        lane / 16 * 256 + row + q * 8 + j
+    /// The column of a block where half `h` begins.
+    fn col(&self, h: usize) -> usize { if self.ty == Dtype::Q6K { h / 4 * 128 + h / 2 % 2 * 32 + h % 2 * 64 } else { h * 32 } }
+
+    /// The high bits of value `i` of half `h`: byte of the block's, and bit.
+    fn high_bits(&self, h: usize, i: usize) -> (usize, usize) {
+        let (c, s, t, j) = (h / 2, h % 2, i / 8, i % 8);
+        match (self.ty, self.k) {
+            (Dtype::Q6K, _) => (c * 16 + t * 4 + s * 2 + j / 4, j % 4 * 2),
+            (_, WIDE) => (c * 8 + s * 4 + t, j),
+            _ => (c * 8 + t * 2 + s, j),
+        }
     }
 
     /// Where the planes have `n` blocks from block `first` on: offset and length of their low bits, high bits, headers, and d of Q6_K.
@@ -95,9 +97,9 @@ impl Planes {
                 ds[i * 2..][..2].copy_from_slice(&b[208..]);
                 let to = &mut highs[i * 64..][..64];
                 to.fill(0);
-                for (lane, v) in (0..16).flat_map(|l| (0..16).map(move |v| (l, v))) {
-                    let c = self.col(lane, v);
-                    to[lane * 4 + v / 4] |= (b[128 + c / 128 * 32 + c % 32] >> (c / 32 % 4 * 2) & 3) << (v % 4 * 2);
+                for (h, v) in (0..8).flat_map(|h| (0..32).map(move |v| (h, v))) {
+                    let (c, (byte, bit)) = (self.col(h) + v, self.high_bits(h, v));
+                    to[byte] |= (b[128 + c / 128 * 32 + c % 32] >> (c / 32 % 4 * 2) & 3) << bit;
                 }
                 continue;
             }
@@ -116,264 +118,207 @@ impl Planes {
         }
     }
 
-    /// Bits of value `i` of lane `lane` in row `r`.
-    fn bits(&self, m: &[u8], r: usize, lane: usize, i: usize) -> u8 {
-        let (k, half) = (self.k, self.k / 64);
-        let low = m[r * k / 2 + lane * half + i % half] >> (i / half * 4) & 15;
-        let high = match self.high() {
-            0 => 0,
-            1 => m[self.high_at() + r * k / 8 + lane * k / 256 + i / 8] >> (i % 8) & 1,
-            _ => m[self.high_at() + r * k / 4 + lane * k / 128 + i / 4] >> (i % 4 * 2) & 3,
-        };
-        low | high << 4
-    }
-
-    fn scale(&self, m: &[u8], r: usize, lane: usize) -> Scale {
-        let per = if self.k == WIDE { 4 } else { 16 };
-        let (block, c) = (r * self.k / 256 + lane / per, lane % per * 4 / per);
+    /// Sums of blocks `first` to `first` + 7 times x, each as in moe_panels of ferrix.cu.
+    fn eight(&self, m: &[u8], first: usize, x: &Ints) -> [f32; 8] {
         let half = |at: usize| f16_value(u16::from_le_bytes([m[at], m[at + 1]])) as f32;
-        let h = &m[self.head_at() + block * 16..][..16];
-        if self.ty == Dtype::Q6K {
-            // d * sc * (q - 32): a min of 32 scales
-            let sc = [0, 4].map(|half| f32::from(h[c / 2 * 8 + c % 2 * 2 + lane % 4 / 2 + half] as i8));
-            let d = half(self.d_at() + block * 2);
-            return Scale { sc, mn: sc.map(|s| s * 32.0), d, dm: d };
-        }
-        // the scales are in bytes 4 to 7 and the mins in 8 to 11; their upper two bits belong to the last four rows, whose low bits follow
-        let six = |row: usize, at: usize, sh: usize| f32::from(if row < 4 { h[at + row] & 63 } else { (h[8 + row] >> sh & 15) | (h[at + row - 4] >> 2 & 48) });
-        let (rows, at) = ([2 * c, 2 * c + 1], self.head_at() + block * 16);
-        Scale { sc: rows.map(|r| six(r, 4, 0)), mn: rows.map(|r| six(r, 8, 4)), d: half(at), dm: half(at + 2) }
-    }
-
-    /// Row `r` times x, in the order of the kernels.
-    pub fn row(&self, m: &[u8], r: usize, x: &Lanes) -> f32 {
-        let half = self.k / 64;
-        let mut v: [f32; 32] = std::array::from_fn(|l| {
-            // the weight as `Lanes` wants it: at the place that it has in its 32-bit word
-            let sum = |h: usize| (0..half).fold(0f32, |s, j| ((u32::from(self.bits(m, r, l, h * half + j)) << (j % 4 * 8)) as f32).mul_add(x.v[h * half + j][l], s));
-            let (s0, s1, w) = (sum(0), sum(1), self.scale(m, r, l));
-            let (p, z) = (w.sc[1].mul_add(s1, w.sc[0] * s0), w.mn[1].mul_add(x.sum[1][l], w.mn[0] * x.sum[0][l]));
-            (-w.dm).mul_add(z, w.d * p)
-        });
-        for o in [16, 8, 4, 2, 1] { for l in 0..o { v[l] += v[l + o]; } }
-        v[0]
+        std::array::from_fn(|b| {
+            let (block, mut acc) = (first + b, 0f32);
+            let (low, high, hd) = (&m[block * 128..][..128], &m[self.high_at() + block * 32 * self.high()..], &m[self.head_at() + block * 16..][..16]);
+            for h in 0..8 {
+                let (c, s) = (h / 2, h % 2);
+                // q X of value i, with q - 32 for Q6_K
+                let term = |i: usize| {
+                    let (byte, bit) = self.high_bits(h, i);
+                    let top = match self.high() { 0 => 0, n => high[byte] >> bit & ((1 << n) - 1) };
+                    (i32::from((low[c * 32 + i] >> (4 * s) & 15) | top << 4) - if self.ty == Dtype::Q6K { 32 } else { 0 }) * i32::from(x.v[b][h][i % 2 * 16 + i / 2])
+                };
+                let (p, sum) = (x.p[h][b], |i: std::ops::Range<usize>| i.map(term).sum::<i32>() as f32);
+                if self.ty == Dtype::Q6K {
+                    let d = half(self.d_at() + block * 2);
+                    for e in 0..2 { acc = (d * f32::from(hd[c / 2 * 8 + c % 2 * 2 + s * 4 + e] as i8)).mul_add(sum(e * 16..e * 16 + 16) * p, acc); }
+                    continue;
+                }
+                // the scales are in bytes 4 to 7 and the mins in 8 to 11; their upper two bits belong to the last four halves, whose low bits follow
+                let six = |at: usize, sh: usize| f32::from(if h < 4 { hd[at + h] & 63 } else { (hd[8 + h] >> sh & 15) | (hd[at + h - 4] >> 2 & 48) });
+                let at = self.head_at() + block * 16;
+                acc = (half(at) * six(4, 0)).mul_add(sum(0..32) * p, acc);
+                acc = (-half(at + 2) * six(8, 4)).mul_add(x.z[h][b], acc);
+            }
+            acc
+        })
     }
 }
 
-/// x in the order in which the lanes take it: value i of every lane side by side, and the sum of each lane's halves. The weights of value i lie in byte i % 4
-/// of a 32-bit word, and stay there when they become floats: v has x / 256^(i % 4). Both are exact, so each product is the one of weight and x.
-#[repr(C, align(64))]
-pub struct Lanes { v: [[f32; 32]; 64], sum: [[f32; 32]; 2] }
+/// x as integers, for 8 blocks of a matrix side by side: a row of 2048 columns, or four rows of 512.
+#[repr(C, align(32))]
+#[derive(Default)]
+pub struct Ints {
+    /// by block and half: the even columns, then the odd ones
+    v: [[[i16; 32]; 8]; 8],
+    /// by half and block: x = v p, and p times the sum of v
+    p: [[f32; 8]; 8],
+    z: [[f32; 8]; 8],
+}
 
-impl Lanes {
-    pub fn new() -> Box<Self> { Box::new(Self { v: [[0.0; 32]; 64], sum: [[0.0; 32]; 2] }) }
-    pub fn set(&mut self, p: &Planes, x: &[f32]) {
-        let half = p.k / 64;
+impl Ints {
+    /// `x`: a row in fp16
+    pub fn set(&mut self, math: Math, p: &Planes, x: &[u16]) {
         assert!(x.len() == p.k);
-        for l in 0..32 {
-            for h in 0..2 {
-                self.sum[h][l] = 0.0;
-                for i in h * half..(h + 1) * half {
-                    let v = x[p.col(l, i)];
-                    self.sum[h][l] += v;
-                    self.v[i][l] = v * [1.0, 1.0 / 256.0, 1.0 / 65_536.0, 1.0 / 16_777_216.0][i % 4];
-                }
+        let per = p.k / 256;
+        for b in 0..8 {
+            if b >= per {
+                self.v[b] = self.v[b % per];
+                for h in 0..8 { (self.p[h][b], self.z[h][b]) = (self.p[h][b % per], self.z[h][b % per]); }
+                continue;
+            }
+            for h in 0..8 {
+                let x: &[u16; 32] = x[b * 256 + p.col(h)..][..32].try_into().unwrap();
+                // the largest exponent; 31 is that of infinity and NaN
+                let e = x.iter().map(|x| x & 0x7fff).max().unwrap().max(1 << 10) >> 10;
+                math.ints(x, f32::from_bits((156 - u32::from(e)) << 23), &mut self.v[b][h]);
+                self.p[h][b] = if e == 31 { f32::NAN } else { f32::from_bits((98 + u32::from(e)) << 23) };
+                self.z[h][b] = self.v[b][h].iter().map(|&v| i32::from(v)).sum::<i32>() as f32 * self.p[h][b];
             }
         }
     }
 }
 
-/// `Planes::row` with AVX2: the same operations on 8 lanes at a time, so the same bits.
+/// `Planes::eight` and the integers of x with AVX2: the same bits.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Dtype, Lanes, Planes};
+    use super::{Dtype, Ints, Planes, WIDE};
     use std::arch::x86_64::*;
 
     pub fn here() -> bool { is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") }
 
-    /// The tree of warp_sum over 32 lanes.
+    /// Words 0 to 3 of 8 headers of 16 bytes: each word of all of them side by side.
     #[target_feature(enable = "avx2,fma,f16c")]
-    fn tree(v: [__m256; 4]) -> f32 {
-        let s = _mm256_add_ps(_mm256_add_ps(v[0], v[2]), _mm256_add_ps(v[1], v[3]));
-        let q = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps::<1>(s));
-        let q = _mm_add_ps(q, _mm_movehl_ps(q, q));
-        _mm_cvtss_f32(_mm_add_ss(q, _mm_movehdup_ps(q)))
+    unsafe fn heads(at: *const u8) -> [__m256i; 4] {
+        // SAFETY: the caller has 128 bytes at `at`
+        let r: [__m256i; 4] = std::array::from_fn(|i| unsafe { _mm256_loadu2_m128i(at.add(i * 16 + 64).cast(), at.add(i * 16).cast()) });
+        let (a, b, c, d) = (_mm256_unpacklo_epi32(r[0], r[1]), _mm256_unpackhi_epi32(r[0], r[1]), _mm256_unpacklo_epi32(r[2], r[3]), _mm256_unpackhi_epi32(r[2], r[3]));
+        [_mm256_unpacklo_epi64(a, c), _mm256_unpackhi_epi64(a, c), _mm256_unpacklo_epi64(b, d), _mm256_unpackhi_epi64(b, d)]
     }
 
-    /// 8 lanes: dm and d of each, and the bytes scale 0, scale 1, min 0, min 1.
+    /// Byte `i` of every word, as fp32.
     #[target_feature(enable = "avx2,fma,f16c")]
-    fn lanes(s: [__m256; 2], x: [__m256; 2], w: __m256i, d: __m256, dm: __m256) -> __m256 {
-        let byte = |v: __m256i| _mm256_cvtepi32_ps(_mm256_and_si256(v, _mm256_set1_epi32(255)));
-        let p = _mm256_fmadd_ps(byte(_mm256_srli_epi32::<8>(w)), s[1], _mm256_mul_ps(byte(w), s[0]));
-        let z = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(w)), x[1], _mm256_mul_ps(byte(_mm256_srli_epi32::<16>(w)), x[0]));
-        _mm256_fnmadd_ps(dm, z, _mm256_mul_ps(d, p))
+    fn byte(v: __m256i, i: usize) -> __m256 { _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srl_epi32(v, _mm_cvtsi32_si128(i as i32 * 8)), _mm256_set1_epi32(255))) }
+    /// The same for signed bytes.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn signed(v: __m256i, i: usize) -> __m256 { _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_sll_epi32(v, _mm_cvtsi32_si128(24 - i as i32 * 8)))) }
+
+    /// The sum of each of 8 vectors, for its first and its last four numbers.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn sums(v: &[__m256i; 8]) -> [__m256i; 2] {
+        let four = |v: &[__m256i]| _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+        let (a, b) = (four(&v[..4]), four(&v[4..]));
+        [_mm256_permute2x128_si256::<0x20>(a, b), _mm256_permute2x128_si256::<0x31>(a, b)]
     }
 
-    /// The bytes that `lanes` wants for the four lanes of a wide block, from its header. Two headers at once.
+    /// `bit` in every byte that has a bit in common with the same byte of `at`.
     #[target_feature(enable = "avx2,fma,f16c")]
-    fn head(h: __m256i) -> __m256i {
-        let (a, m, u) = (_mm256_shuffle_epi32::<0x55>(h), _mm256_shuffle_epi32::<0xAA>(h), _mm256_shuffle_epi32::<0xFF>(h));
-        let (lo6, lo4, hi2) = (_mm256_set1_epi8(63), _mm256_set1_epi8(15), _mm256_set1_epi8(48));
-        let top = |v: __m256i| _mm256_and_si256(_mm256_srli_epi32::<2>(v), hi2);
-        let sc = _mm256_or_si256(_mm256_and_si256(u, lo4), top(a));
-        let mn = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32::<4>(u), lo4), top(m));
-        _mm256_unpacklo_epi64(_mm256_unpacklo_epi16(_mm256_and_si256(a, lo6), _mm256_and_si256(m, lo6)), _mm256_unpacklo_epi16(sc, mn))
-    }
-
-    /// 8 lanes of two 32-bit words each: the first words, the second words.
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn pairs(p: *const u8) -> [__m256i; 2] {
-        // SAFETY: the caller has 64 bytes at `p`
-        let (a, b) = unsafe { (_mm256_castsi256_ps(_mm256_loadu_si256(p.cast())), _mm256_castsi256_ps(_mm256_loadu_si256(p.add(32).cast()))) };
-        [_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0x88>(a, b))), _mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(a, b)))]
-    }
-
-    /// 8 lanes of eight 32-bit words each: word i of every lane.
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn words(p: *const u8) -> [__m256i; 8] {
-        // SAFETY: the caller has 256 bytes at `p`
-        let r: [__m256i; 8] = std::array::from_fn(|i| unsafe { _mm256_loadu_si256(p.add(i * 32).cast()) });
-        let mut t = r;
-        for i in 0..4 { t[i * 2] = _mm256_unpacklo_epi32(r[i * 2], r[i * 2 + 1]); t[i * 2 + 1] = _mm256_unpackhi_epi32(r[i * 2], r[i * 2 + 1]); }
-        let mut q = t;
-        for i in [0, 4] {
-            q[i] = _mm256_unpacklo_epi64(t[i], t[i + 2]);
-            q[i + 1] = _mm256_unpackhi_epi64(t[i], t[i + 2]);
-            q[i + 2] = _mm256_unpacklo_epi64(t[i + 1], t[i + 3]);
-            q[i + 3] = _mm256_unpackhi_epi64(t[i + 1], t[i + 3]);
-        }
-        let mut o = q;
-        for i in 0..4 { o[i] = _mm256_permute2x128_si256::<0x20>(q[i], q[i + 4]); o[i + 4] = _mm256_permute2x128_si256::<0x31>(q[i], q[i + 4]); }
-        o
-    }
-
-    /// For four values of each lane, a byte each: bit `bit` where the high bits in `h` have one. `byte` of the 32 bits of a lane in `h` holds them, value i at the
-    /// bit that is set in byte i of `at`.
-    #[target_feature(enable = "avx2,fma,f16c")]
-    fn high(h: __m256i, byte: usize, at: i32, bit: i8) -> __m256i {
-        let one = _mm256_set1_epi32(byte as i32 * 0x0101_0101);
-        let all = _mm256_shuffle_epi8(h, _mm256_add_epi8(one, _mm256_set_epi32(0x0c0c_0c0c, 0x0808_0808, 0x0404_0404, 0, 0x0c0c_0c0c, 0x0808_0808, 0x0404_0404, 0)));
-        let at = _mm256_set1_epi32(at);
-        _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(all, at), at), _mm256_set1_epi8(bit))
-    }
-
-    /// The two sums of all 32 lanes. `w`: for each word of a half, for each half, the weights of 4 x 8 lanes, a byte each. All eight chains of additions run
-    /// side by side: one alone would wait for itself most of the time.
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn sums<const WORDS: usize>(w: &[[[__m256i; 4]; 2]; WORDS], x: &Lanes) -> [[__m256; 4]; 2] {
-        let z = _mm256_setzero_ps();
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (z, z, z, z, z, z, z, z);
-        for (i, w) in w.iter().enumerate() {
-            for k in 0..4 {
-                let mask = _mm256_set1_epi32(255 << (8 * k));
-                let (u, v) = (&x.v[i * 4 + k], &x.v[(WORDS + i) * 4 + k]);
-                // SAFETY: a value has 32 lanes, and Lanes is aligned
-                macro_rules! add { ($s:ident, $q:expr, $x:ident, $at:expr) => { $s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256($q, mask)), unsafe { _mm256_load_ps($x.as_ptr().add($at)) }, $s) } }
-                add!(a, w[0][0], u, 0); add!(b, w[0][1], u, 8); add!(c, w[0][2], u, 16); add!(d, w[0][3], u, 24);
-                add!(e, w[1][0], v, 0); add!(f, w[1][1], v, 8); add!(g, w[1][2], v, 16); add!(h, w[1][3], v, 24);
-            }
-        }
-        [[a, b, c, d], [e, f, g, h]]
-    }
-
-    /// Row `r` of 2048 columns, Q4_K (H = 0) or Q5_K (H = 1).
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn wide<const H: usize>(p: &Planes, m: *const u8, r: usize, x: &Lanes) -> f32 {
-        // SAFETY: `m` is a whole matrix of `p` and r < p.n (row)
-        unsafe {
-            let (low, bits, heads) = (m.add(r * 1024), m.add(p.high_at() + r * 256), m.add(p.head_at() + r * 128));
-            let nib = _mm256_set1_epi8(15);
-            let mut w = [[[_mm256_setzero_si256(); 4]; 2]; 8];
-            for g in 0..4 {
-                for line in 0..4 { _mm_prefetch::<_MM_HINT_T0>(low.add(g * 256 + 1536 + line * 64).cast()); }
-                let q = words(low.add(g * 256));
-                for i in 0..8 { (w[i][0][g], w[i][1][g]) = (_mm256_and_si256(q[i], nib), _mm256_and_si256(_mm256_srli_epi32::<4>(q[i]), nib)); }
-                if H > 0 {
-                    let h = pairs(bits.add(g * 64));
-                    for i in 0..8 { for part in 0..2 { w[i][part][g] = _mm256_or_si256(w[i][part][g], high(h[part], i / 2, [0x0804_0201, 0x8040_2010u32 as i32][i % 2], 16)); } }
-                }
-            }
-            let s = sums::<8>(&w, x);
-            tree(std::array::from_fn(|g| {
-                let hd = _mm256_loadu_si256(heads.add(g * 32).cast());
-                // d and dmin of both blocks
-                let d = _mm256_castps128_ps256(_mm_cvtph_ps(_mm_unpacklo_epi32(_mm256_castsi256_si128(hd), _mm256_extracti128_si256::<1>(hd))));
-                let pick = |a: i32| _mm256_permutevar8x32_ps(d, _mm256_setr_epi32(a, a, a, a, a + 2, a + 2, a + 2, a + 2));
-                lanes([s[0][g], s[1][g]], [0, 1].map(|i| _mm256_load_ps(x.sum[i].as_ptr().add(g * 8))), head(hd), pick(0), pick(1))
-            }))
-        }
-    }
-
-    /// Row `r` of 512 columns, Q4_K (H = 0), Q5_K (H = 1) or Q6_K (H = 2).
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn narrow<const H: usize>(p: &Planes, m: *const u8, r: usize, x: &Lanes) -> f32 {
-        // SAFETY: as in `wide`
-        unsafe {
-            let (low, bits) = (m.add(r * 256), m.add(p.high_at() + r * 64 * H));
-            let nib = _mm256_set1_epi8(15);
-            let mut w = [[[_mm256_setzero_si256(); 4]; 2]; 2];
-            for g in 0..4 {
-                _mm_prefetch::<_MM_HINT_T0>(low.add(g * 64 + 768).cast());
-                let q = pairs(low.add(g * 64));
-                // the high bits of a lane: a byte per half for Q5_K, two for Q6_K
-                let h = if H == 2 { _mm256_loadu_si256(bits.add(g * 32).cast()) } else if H == 1 { _mm256_cvtepu16_epi32(_mm_loadu_si128(bits.add(g * 16).cast())) } else { nib };
-                for i in 0..2 {
-                    for part in 0..2 {
-                        let b = _mm256_and_si256(if part == 0 { q[i] } else { _mm256_srli_epi32::<4>(q[i]) }, nib);
-                        w[i][part][g] = match H {
-                            0 => b,
-                            1 => _mm256_or_si256(b, high(h, part, [0x0804_0201, 0x8040_2010u32 as i32][i], 16)),
-                            _ => _mm256_or_si256(b, _mm256_or_si256(high(h, part * 2 + i, 0x4010_0401, 16), high(h, part * 2 + i, 0x8020_0802u32 as i32, 32))),
-                        };
-                    }
-                }
-            }
-            let s = sums::<2>(&w, x);
-            tree(std::array::from_fn(|g| {
-                let (block, s, xs) = (r * 2 + g / 2, [s[0][g], s[1][g]], [0, 1].map(|i| _mm256_load_ps(x.sum[i].as_ptr().add(g * 8))));
-                let hd = m.add(p.head_at() + block * 16);
-                if H == 2 {
-                    let sc = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(hd.add(g % 2 * 8).cast())));
-                    let (a, b) = (_mm256_permutevar8x32_ps(sc, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3)), _mm256_permutevar8x32_ps(sc, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7)));
-                    let d = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(m.add(p.d_at() + block * 2).cast::<u16>().read_unaligned().into())));
-                    let k = _mm256_set1_ps(32.0);
-                    let (p, z) = (_mm256_fmadd_ps(b, s[1], _mm256_mul_ps(a, s[0])), _mm256_fmadd_ps(_mm256_mul_ps(b, k), xs[1], _mm256_mul_ps(_mm256_mul_ps(a, k), xs[0])));
-                    return _mm256_fnmadd_ps(d, z, _mm256_mul_ps(d, p));
-                }
-                let hd = _mm_loadu_si128(hd.cast());
-                let (w, at, d) = (head(_mm256_castsi128_si256(hd)), (g % 2 * 2) as i32, _mm_cvtph_ps(hd));
-                let w = _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(at, at, at, at, at + 1, at + 1, at + 1, at + 1));
-                lanes(s, xs, w, _mm256_broadcastss_ps(d), _mm256_broadcastss_ps(_mm_movehdup_ps(d)))
-            }))
-        }
+    fn mark(v: __m256i, at: i64, bit: i8) -> __m256i {
+        let at = _mm256_set1_epi64x(at);
+        _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(v, at), at), _mm256_set1_epi8(bit))
     }
 
     /// # Safety
-    /// The CPU has the features (`here`).
+    /// The CPU has the features (`here`), and `m` is a whole matrix of `p` with blocks `first` to `first` + 7.
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn row(p: &Planes, m: &[u8], r: usize, x: &Lanes) -> f32 {
-        assert!(m.len() == p.bytes() && r < p.n);
-        // SAFETY: just checked
+    pub unsafe fn eight(p: &Planes, m: *const u8, first: usize, x: &Ints) -> [f32; 8] {
+        // SAFETY: the caller's
         unsafe {
-            match (p.k == super::WIDE, p.ty) {
-                (true, Dtype::Q5K) => wide::<1>(p, m.as_ptr(), r, x),
-                (true, _) => wide::<0>(p, m.as_ptr(), r, x),
-                (_, Dtype::Q6K) => narrow::<2>(p, m.as_ptr(), r, x),
-                (_, Dtype::Q5K) => narrow::<1>(p, m.as_ptr(), r, x),
-                _ => narrow::<0>(p, m.as_ptr(), r, x),
+            match p.ty {
+                Dtype::Q6K => blocks::<2>(p, m, first, x),
+                Dtype::Q5K => blocks::<1>(p, m, first, x),
+                _ => blocks::<0>(p, m, first, x),
             }
         }
     }
 
-    /// x as fp32.
+    /// `eight` for a type with H high bits.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn blocks<const H: usize>(p: &Planes, m: *const u8, first: usize, x: &Ints) -> [f32; 8] {
+        // SAFETY: as for `eight`; Ints is aligned
+        unsafe {
+            let (low, high, h) = (m.add(first * 128), m.add(p.high_at() + first * 32 * H), heads(m.add(p.head_at() + first * 16)));
+            let (nib, six, two) = (_mm256_set1_epi8(15), _mm256_set1_epi8(63), _mm256_set1_epi8(48));
+            // d, -dmin; scales and mins of the first four halves, then of the last
+            let (d, dm, sc, mn);
+            if H == 2 {
+                d = _mm256_cvtph_ps(_mm_loadu_si128(m.add(p.d_at() + first * 2).cast()));
+                (dm, sc, mn) = (d, [h[0]; 2], [h[0]; 2]);
+            } else {
+                let both = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(_mm256_and_si256(h[0], _mm256_set1_epi32(0xffff)), _mm256_srli_epi32::<16>(h[0])));
+                d = _mm256_cvtph_ps(_mm256_castsi256_si128(both));
+                dm = _mm256_xor_ps(_mm256_cvtph_ps(_mm256_extracti128_si256::<1>(both)), _mm256_set1_ps(-0.0));
+                let last = |low: __m256i, high: __m256i| _mm256_or_si256(_mm256_and_si256(low, nib), _mm256_and_si256(_mm256_srli_epi32::<2>(high), two));
+                sc = [_mm256_and_si256(h[1], six), last(h[3], h[1])];
+                mn = [_mm256_and_si256(h[2], six), last(_mm256_srli_epi32::<4>(h[3]), h[2])];
+            }
+            // which byte of a block's high bits (8 bytes for a pair of halves of Q5_K, 16 for Q6_K) has the bits of a column, for the low nibbles
+            let from = match (H, p.k) {
+                (2, _) => _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 4, 4, 4, 4, 5, 5, 5, 5, 8, 8, 8, 8, 9, 9, 9, 9, 12, 12, 12, 12, 13, 13, 13, 13),
+                (_, WIDE) => _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3),
+                _ => _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6),
+            };
+            let step = if H == 2 { 2 } else if p.k == WIDE { 4 } else { 1 };
+            let mut acc = _mm256_setzero_ps();
+            for c in 0..4 {
+                let mut v = [[_mm256_setzero_si256(); 8]; 2];
+                for b in 0..8 {
+                    let w = _mm256_loadu_si256(low.add(b * 128 + c * 32).cast());
+                    if c % 2 == 0 { _mm_prefetch::<_MM_HINT_T0>(low.add(1536 + b * 128 + c * 32).cast()); }
+                    for s in 0..2 {
+                        let mut q = _mm256_and_si256(if s == 0 { w } else { _mm256_srli_epi16::<4>(w) }, nib);
+                        if H > 0 {
+                            let at = high.add(b * 32 * H + c * 8 * H);
+                            let bits = if H == 2 { _mm256_broadcastsi128_si256(_mm_loadu_si128(at.cast())) } else { _mm256_set1_epi64x(at.cast::<i64>().read_unaligned()) };
+                            let bits = _mm256_shuffle_epi8(bits, _mm256_add_epi8(from, _mm256_set1_epi8((s * step) as i8)));
+                            q = _mm256_or_si256(q, if H == 1 { mark(bits, 0x8040_2010_0804_0201u64 as i64, 16) } else { _mm256_or_si256(mark(bits, 0x4010_0401_4010_0401, 16), mark(bits, 0x8020_0802_8020_0802u64 as i64, 32)) });
+                        }
+                        let (mut even, mut odd) = (_mm256_and_si256(q, _mm256_set1_epi16(255)), _mm256_srli_epi16::<8>(q));
+                        if H == 2 { (even, odd) = (_mm256_sub_epi16(even, _mm256_set1_epi16(32)), _mm256_sub_epi16(odd, _mm256_set1_epi16(32))); }
+                        let x = x.v[b][2 * c + s].as_ptr();
+                        v[s][b] = _mm256_add_epi32(_mm256_madd_epi16(even, _mm256_load_si256(x.cast())), _mm256_madd_epi16(odd, _mm256_load_si256(x.add(16).cast())));
+                    }
+                }
+                for s in 0..2 {
+                    let (i, [a, b]) = (2 * c + s, sums(&v[s]));
+                    let (pow, z) = (_mm256_load_ps(x.p[i].as_ptr()), _mm256_load_ps(x.z[i].as_ptr()));
+                    let times = |s: __m256i| _mm256_mul_ps(_mm256_cvtepi32_ps(s), pow);
+                    if H == 2 {
+                        for (e, sum) in [a, b].into_iter().enumerate() { acc = _mm256_fmadd_ps(_mm256_mul_ps(d, signed(h[c / 2 * 2 + s], c % 2 * 2 + e)), times(sum), acc); }
+                    } else {
+                        acc = _mm256_fmadd_ps(_mm256_mul_ps(d, byte(sc[i / 4], i % 4)), times(_mm256_add_epi32(a, b)), acc);
+                        acc = _mm256_fmadd_ps(_mm256_mul_ps(dm, byte(mn[i / 4], i % 4)), z, acc);
+                    }
+                }
+            }
+            let mut to = [0f32; 8];
+            _mm256_storeu_ps(to.as_mut_ptr(), acc);
+            to
+        }
+    }
+
+    /// `Math::ints`.
     ///
     /// # Safety
     /// The CPU has the features (`here`).
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn widen(x: &[u16], to: &mut [f32]) {
-        assert!(x.len() == to.len() && x.len() % 8 == 0);
-        // SAFETY: just checked
-        for i in (0..x.len()).step_by(8) { unsafe { _mm256_storeu_ps(to.as_mut_ptr().add(i), _mm256_cvtph_ps(_mm_loadu_si128(x.as_ptr().add(i).cast()))); } }
+    pub unsafe fn ints(x: &[u16; 32], up: f32, to: &mut [i16; 32]) {
+        let up = _mm256_set1_ps(up);
+        // SAFETY: 8 of 32 values from i * 8 on
+        let v: [__m256i; 4] = std::array::from_fn(|i| _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_cvtph_ps(unsafe { _mm_loadu_si128(x.as_ptr().add(i * 8).cast()) }), up)));
+        // the columns in order, then in every 8 the even ones first
+        let mix = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15));
+        let two = |a, b| _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(_mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(a, b)), mix));
+        let (a, b) = (two(v[0], v[1]), two(v[2], v[3]));
+        // SAFETY: both halves of `to`
+        unsafe {
+            _mm256_storeu_si256(to.as_mut_ptr().cast(), _mm256_permute2x128_si256::<0x20>(a, b));
+            _mm256_storeu_si256(to.as_mut_ptr().add(16).cast(), _mm256_permute2x128_si256::<0x31>(a, b));
+        }
     }
 
     /// fp16 bits of `x`, rounded to nearest even.
@@ -394,12 +339,28 @@ impl Math {
         if avx2::here() { return Math::Avx2; }
         Math::Plain
     }
-    pub fn row(self, p: &Planes, m: &[u8], r: usize, x: &Lanes) -> f32 {
+    /// The products of the rows of `m` from `first` on with `x`, for as many as `to` holds: 8 blocks at a time, one row of gate or up, four of down.
+    pub fn rows(self, p: &Planes, m: &[u8], first: usize, x: &Ints, to: &mut [f32]) {
+        let per = p.k / 256;
+        assert!(m.len() == p.bytes() && first + to.len() <= p.n && to.len() * per % 8 == 0);
+        for (i, to) in to.chunks_exact_mut(8 / per).enumerate() {
+            let at = first * per + i * 8;
+            let v = match self {
+                Math::Plain => p.eight(m, at, x),
+                // SAFETY: `best` found the features, and the blocks are in the matrix (above)
+                #[cfg(target_arch = "x86_64")]
+                Math::Avx2 => unsafe { avx2::eight(p, m.as_ptr(), at, x) },
+            };
+            for (to, v) in to.iter_mut().zip(v.chunks_exact(per)) { *to = v[1..].iter().fold(v[0], |s, v| s + v); }
+        }
+    }
+    /// The integers of a half: x times `up`, in the order of `Ints`.
+    fn ints(self, x: &[u16; 32], up: f32, to: &mut [i16; 32]) {
         match self {
-            Math::Plain => p.row(m, r, x),
+            Math::Plain => for (i, x) in x.iter().enumerate() { to[i % 2 * 16 + i / 2] = (f16_value(*x) as f32 * up).round_ties_even() as i16; },
             // SAFETY: `best` found the features
             #[cfg(target_arch = "x86_64")]
-            Math::Avx2 => unsafe { avx2::row(p, m, r, x) },
+            Math::Avx2 => unsafe { avx2::ints(x, up, to) },
         }
     }
     fn half(self, x: f32) -> u16 {
@@ -408,14 +369,6 @@ impl Math {
             // SAFETY: as above
             #[cfg(target_arch = "x86_64")]
             Math::Avx2 => unsafe { avx2::half(x) },
-        }
-    }
-    fn widen(self, x: &[u16], to: &mut [f32]) {
-        match self {
-            Math::Plain => for (a, b) in x.iter().zip(to) { *b = f16_value(*a) as f32; },
-            // SAFETY: as above
-            #[cfg(target_arch = "x86_64")]
-            Math::Avx2 => unsafe { avx2::widen(x, to) },
         }
     }
 }
@@ -769,7 +722,7 @@ impl Seats {
     }
 }
 
-/// Rows of the hidden state that a kernel of a prompt call takes at a time, and tokens of an expert (MOE_C in ferrix.cu).
+/// Rows of the hidden state that a kernel of a prompt call takes at a time, and tokens of an expert that gate and up take (MOE_C in ferrix.cu); down: twice as many.
 const TILE: usize = 8;
 /// Experts that a prompt copies at a time. There are places for twice as many guests: one half arrives while the card runs the other.
 const GUESTS: usize = 16;
@@ -823,7 +776,7 @@ struct Shared {
     /// silu of every fp16 value, from the card
     silu: Vec<f32>,
     job: UnsafeCell<Job>,
-    mid: UnsafeCell<Vec<f32>>,
+    mid: UnsafeCell<Vec<u16>>,
     epoch: Line<AtomicU32>,
     gate_next: Line<AtomicUsize>,
     down_next: Line<AtomicUsize>,
@@ -862,8 +815,8 @@ unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
 /// What a thread of the team works with.
-struct Desk { x: Box<Lanes>, mid: Box<Lanes>, wide: Vec<f32> }
-impl Desk { fn new() -> Self { Self { x: Lanes::new(), mid: Lanes::new(), wide: vec![0.0; WIDE] } } }
+#[derive(Default)]
+struct Desk { x: Ints, mid: Ints }
 
 /// A thread of the team that dies would leave the card waiting for ever, and with it every program on it.
 struct Alive;
@@ -900,16 +853,17 @@ impl Shared {
             if job.tasks[t].x != row {
                 row = job.tasks[t].x;
                 // SAFETY: a row has WIDE values
-                self.math.widen(unsafe { std::slice::from_raw_parts(row, WIDE) }, &mut d.wide);
-                d.x.set(&l.gate, &d.wide);
+                d.x.set(self.math, &l.gate, unsafe { std::slice::from_raw_parts(row, WIDE) });
             }
             let [gate, up, _] = self.experts.mats(job.layer, job.tasks[t].id);
-            for r in from..from + GATE_ROWS {
-                let (g, u) = (self.math.row(&l.gate, gate, r, &d.x), self.math.row(&l.up, up, r, &d.x));
+            let (mut g, mut u) = ([0f32; GATE_ROWS], [0f32; GATE_ROWS]);
+            self.math.rows(&l.gate, gate, from, &d.x, &mut g);
+            self.math.rows(&l.up, up, from, &d.x, &mut u);
+            for r in 0..GATE_ROWS {
                 // rounded to fp16 where the kernels do
-                let m = self.silu[self.math.half(g) as usize] * f16_value(self.math.half(u)) as f32;
+                let m = self.silu[self.math.half(g[r]) as usize] * f16_value(self.math.half(u[r])) as f32;
                 // SAFETY: this chunk is this thread's
-                unsafe { *mid(t).add(r) = f16_value(self.math.half(m)) as f32; }
+                unsafe { *mid(t).add(from + r) = self.math.half(m); }
             }
             self.ready[t].0.fetch_add(1, Release);
         }
@@ -921,21 +875,19 @@ impl Shared {
             if have != Some(t) {
                 while self.ready[t].0.load(Acquire) < gates { std::hint::spin_loop(); }
                 // SAFETY: all of it is there
-                d.mid.set(&l.down, unsafe { std::slice::from_raw_parts(mid(t), inter) });
+                d.mid.set(self.math, &l.down, unsafe { std::slice::from_raw_parts(mid(t), inter) });
                 have = Some(t);
             }
             let [_, _, down] = self.experts.mats(job.layer, job.tasks[t].id);
-            for r in from..from + DOWN_ROWS {
-                // SAFETY: this chunk is this thread's
-                unsafe { *job.tasks[t].out.add(r) = self.math.row(&l.down, down, r, &d.mid); }
-            }
+            // SAFETY: this chunk is this thread's
+            self.math.rows(&l.down, down, from, &d.mid, unsafe { std::slice::from_raw_parts_mut(job.tasks[t].out.add(from), DOWN_ROWS) });
             self.down_done.0.fetch_add(1, Release);
         }
     }
 
     fn work(&self) {
         let _alive = Alive;
-        let mut desk = Desk::new();
+        let mut desk = Desk::default();
         let mut seen = 0;
         loop {
             let (mut spins, since) = (0u32, Instant::now());
@@ -983,7 +935,7 @@ impl Shared {
     /// each back with whether it is good.
     fn lead(&self, mail: *mut u32, c: &Cfg, team: &[std::thread::Thread], movers: &(mpsc::Sender<Move>, mpsc::Receiver<(Move, bool)>)) {
         let _alive = Alive;
-        let mut desk = Desk::new();
+        let mut desk = Desk::default();
         // SAFETY: the mail outlives the team, and the card writes the number of a post after everything else of it
         let word = |i: usize| unsafe { AtomicU32::from_ptr(mail.add(i)) };
         // SAFETY: as above
@@ -1215,9 +1167,7 @@ impl Places {
         let blocks = gpu.info.sms * 2;
         // all of them, as if they were on the card
         let (bytes, flops) = (|b: usize| (b * c.used * n) as u64, |p: &Planes| (2 * p.n * p.k * c.used * n) as u64);
-        // rows of gate and up that a warp takes at a time: with several requests, each needs another hidden row
-        let run = if n == 1 { 1i32 } else { 8 };
-        prof.timed(gpu, "moe.gate_up", bytes(l.gate.bytes() + l.up.bytes()), 2 * flops(&l.gate), || launch!(gpu, self.gate_up[l.gate.high()], (blocks, 1), 256, 0; x, &pool, &each, &self.mid, pick, &run))?;
+        prof.timed(gpu, "moe.gate_up", bytes(l.gate.bytes() + l.up.bytes()), 2 * flops(&l.gate), || launch!(gpu, self.gate_up[l.gate.high()], (blocks, 1), 256, 0; x, &pool, &each, &self.mid, pick))?;
         prof.timed(gpu, "moe.down", bytes(l.down.bytes()), flops(&l.down), || launch!(gpu, self.down[l.down.high()], (blocks, 1), 256, 0; &self.mid, &pool, &each, &down_at, &self.out, pick))
     }
 }
@@ -1344,7 +1294,7 @@ impl Moe {
         let mut places = HostMem::raw(gpu, experts.layers.len() * cfg.experts * 4)?;
         places.words(experts.layers.len() * cfg.experts).fill(f32::from_bits(u32::MAX)); // -1: none is on the card
         let shared = Arc::new(Shared {
-            experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(CHOICES) }), mid: UnsafeCell::new(vec![0.0; CHOICES * cfg.inter]),
+            experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(CHOICES) }), mid: UnsafeCell::new(vec![0; CHOICES * cfg.inter]),
             epoch: Line::default(), gate_next: Line::default(), down_next: Line::default(), down_done: Line::default(), ready: std::array::from_fn(|_| Line::default()), idle: Line::default(), asleep: Line::default(),
             awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, held: Mutex::new(Vec::new()), seats: AtomicUsize::new(0), near: AtomicUsize::new(0), wishes: Mutex::new(Vec::new()), renew: AtomicBool::new(false),
             picks: AtomicU64::new(0), misses: AtomicU64::new(0), copies: AtomicU64::new(0), work: AtomicU64::new(0),
@@ -1623,15 +1573,19 @@ impl Moe {
         };
         let run = |jobs: &[(usize, u16)]| -> R {
             if jobs.is_empty() { return Ok(()); }
-            let mut j = Jobs { n: jobs.len() as i32, tiles: 0, job: [OneJob::default(); 256] };
-            for (to, &(id, slot)) in j.job.iter_mut().zip(jobs) {
-                *to = OneJob { id: id as u16, slot, first: j.tiles };
-                j.tiles += (n[id] as usize).div_ceil(TILE) as i32;
-            }
+            let tiled = |tile: usize| {
+                let mut j = Jobs { n: jobs.len() as i32, tiles: 0, job: [OneJob::default(); 256] };
+                for (to, &(id, slot)) in j.job.iter_mut().zip(jobs) {
+                    *to = OneJob { id: id as u16, slot, first: j.tiles };
+                    j.tiles += (n[id] as usize).div_ceil(tile) as i32;
+                }
+                j
+            };
+            let (j, d) = (tiled(TILE), tiled(2 * TILE));
             let (each, guest, down_at) = (l.each as i64, w.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
-            let (picks, bytes) = (jobs.iter().map(|j| n[j.0] as u64).sum::<u64>(), |b: usize| b as u64 * j.tiles as u64);
-            prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes()), picks * (4 * NARROW * WIDE) as u64, || launch!(g, w.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
-            prof.timed(g, "moe.rows_down", bytes(l.down.bytes()), picks * (2 * NARROW * WIDE) as u64, || launch!(g, w.down[l.down.high()], (j.tiles as usize * 8, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &j))
+            let (picks, bytes) = (jobs.iter().map(|j| n[j.0] as u64).sum::<u64>(), |b: usize, j: &Jobs| b as u64 * j.tiles as u64);
+            prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes(), &j), picks * (4 * NARROW * WIDE) as u64, || launch!(g, w.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
+            prof.timed(g, "moe.rows_down", bytes(l.down.bytes(), &d), picks * (2 * NARROW * WIDE) as u64, || launch!(g, w.down[l.down.high()], (d.tiles as usize * 4, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &d))
         };
         // The guests, with an equal part of the experts that are on the card behind each load of them: so the card has work while the next load comes, and the
         // places of the last one are soon free again. Then those that take a place, whose expert was needed until then.

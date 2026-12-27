@@ -1248,21 +1248,36 @@ fn ggml_weight(src: &[u8], i: usize, ty: Dtype) -> f64 {
 /// An expert on the CPU: the packed matrix gives the product of the file's weights, and every arithmetic gives the same bits.
 #[test]
 fn expert_rows() {
-    use crate::model::moe::{Lanes, Math, Planes};
+    use crate::model::moe::{Ints, Math, Planes};
     let mut rnd = xorshift(0x9E37_79B9_7F4A_7C15);
     for (ty, n, k) in [(Dtype::Q4K, 24, 2048), (Dtype::Q5K, 24, 2048), (Dtype::Q4K, 64, 512), (Dtype::Q5K, 64, 512), (Dtype::Q6K, 64, 512)] {
         let (p, file) = (Planes { ty, n, k }, random_blocks(ty, n * k, &mut rnd));
         let mut m = vec![0xAAu8; p.bytes()];
         p.pack(&file, &mut m);
-        let x: Vec<f32> = (0..k).map(|_| f16_value(f16_bits((rnd() % 20_000) as f32 / 10_000.0 - 1.0)) as f32).collect();
-        let mut lanes = Lanes::new();
-        lanes.set(&p, &x);
-        for r in 0..n {
-            let terms: Vec<f64> = (0..k).map(|c| ggml_weight(&file, r * k + c, ty) * f64::from(x[c])).collect();
-            let (exact, size) = (terms.iter().sum::<f64>(), terms.iter().map(|t| t.abs()).sum::<f64>());
-            let y = Math::Plain.row(&p, &m, r, &lanes);
-            assert!((f64::from(y) - exact).abs() < size * 1e-6, "{ty:?} {n}x{k} row {r}: {y} instead of {exact}");
-            assert_eq!(Math::best().row(&p, &m, r, &lanes).to_bits(), y.to_bits(), "{ty:?} {n}x{k} row {r}: {:?} has other bits", Math::best());
+        // all of about the same size; and with one far larger than the rest, a half of zeros, and one of the smallest numbers
+        for uneven in [false, true] {
+            let mut x: Vec<u16> = (0..k).map(|_| f16_bits((rnd() % 20_000) as f32 / 10_000.0 - 1.0)).collect();
+            if uneven { x[300] = f16_bits(-900.0); x[..32].fill(0); x[128..160].fill(0x8003); }
+            let sums = [Math::Plain, Math::best()].map(|math| {
+                let (mut ints, mut y) = (Ints::default(), vec![0f32; n]);
+                ints.set(math, &p, &x);
+                math.rows(&p, &m, 0, &ints, &mut y);
+                y
+            });
+            for r in 0..n {
+                let terms: Vec<f64> = (0..k).map(|c| ggml_weight(&file, r * k + c, ty) * f16_value(x[c])).collect();
+                let (exact, size, y) = (terms.iter().sum::<f64>(), terms.iter().map(|t| t.abs()).sum::<f64>(), sums[0][r]);
+                assert!((f64::from(y) - exact).abs() < size * 1e-5, "{ty:?} {n}x{k} row {r}: {y} instead of {exact}");
+                assert_eq!(sums[1][r].to_bits(), y.to_bits(), "{ty:?} {n}x{k} row {r}: {:?} has other bits", Math::best());
+            }
+            // infinity and NaN stay visible in every row
+            x[k - 1] = 0x7c00;
+            for math in [Math::Plain, Math::best()] {
+                let (mut ints, mut y) = (Ints::default(), vec![0f32; n]);
+                ints.set(math, &p, &x);
+                math.rows(&p, &m, 0, &ints, &mut y);
+                assert!(y.iter().all(|y| y.is_nan()), "{ty:?} {n}x{k}: {math:?} hides an infinite value");
+            }
         }
     }
 }
