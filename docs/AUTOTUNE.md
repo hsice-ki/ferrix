@@ -16,7 +16,7 @@ The decode GEMV is tuned the same way (22 kernels: the shared-memory reference k
 
 The quantized matrices of a GGUF file have candidates of their own. Prefill has the 25 tiles of `Q_TILES` in `src/gpu.rs` (11 for one matrix, 7 for gate and up with SwiGLU, 7 for three matrices with the same input), timed per launch, weight type and prompt-size bucket. Decode of a Q4_K_M file with one slot has two kernels with 1, 2, 3 or 128 blocks per SM (`Q_VARIANTS`). With more slots it runs `qt_gemv`, `qt_gemv3` and `qt_swiglu`, which have one tile each and are not tuned. Decode of a Q8_0 file has one kernel per K for any number of slots (`Q8_KERNELS`), timed with 1, 2 and 3 blocks per SM. The table names such a launch by its matrices, for example `Q5K:6144+Q4K:2048+F16:32x2048`. The rule is the same: the winner must give the bits of the first candidate.
 
-Every prefill GEMM is covered, down to the 32- and 64-wide multiply that computes the DeltaNet's a and b together (`lin.in_ab`). A GPU where no variant fits uses the baseline tile. A GPU without tensor cores (before Ampere) tunes nothing: it runs the CUDA-core kernels.
+Every prefill GEMM is covered, down to the 32- and 64-wide multiply that computes the DeltaNet's a and b together (`lin.in_ab`). A GPU where no variant fits uses the baseline tile. A GPU without tensor cores (before Ampere) tunes nothing: it runs the CUDA-core kernels. A model with experts tunes only its decode kernels, because its prompts are read token by token for now (#109).
 
 ## The candidates
 

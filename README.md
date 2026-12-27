@@ -3,7 +3,7 @@
 An LLM inference engine written in Rust and CUDA, with no Python in the engine. NVIDIA GPUs only, CUDA 12.x.
 Ferrix measures your GPU when a model loads and picks its kernel variants (GEMM tiles, DeltaNet scan slicing, decode GEMV) from those measurements instead of from hard-coded values for one card.
 
-Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end, and so do GGUF files of them: Q8_0 of all three, Q4_K_M of the 2B. The kernels read the quantized weights directly. At a short context the 2B takes 2.5 GiB of GPU memory in Q8_0 and 1.7 GiB in Q4_K_M, where the bf16 model takes 4.0 GiB. The 4B takes 5.2 GiB in Q8_0 and so runs on an 8 GB card, where its bf16 model does not fit. Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
+Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end, and so do GGUF files of them: Q8_0 of all three, Q4_K_M of the 2B. The kernels read the quantized weights directly. At a short context the 2B takes 2.5 GiB of GPU memory in Q8_0 and 1.7 GiB in Q4_K_M, where the bf16 model takes 4.0 GiB. The 4B takes 5.2 GiB in Q8_0 and so runs on an 8 GB card, where its bf16 model does not fit. Qwen3.5-35B-A3B, a mixture of 256 experts per layer, runs from its 20.7 GiB UD-Q4_K_XL GGUF file on one card that cannot hold it (see [Models with experts](#models-with-experts)). Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
 
 ## Speed
 
@@ -57,7 +57,7 @@ The first launch of a model on a card times the kernels (45 s for the 0.8B and 7
 - CUDA toolkit 12.x (tested with 12.9). CUDA 13 is not supported because it drops Pascal.
 - A host compiler that nvcc accepts: `g++-12`, `g++-13` or `g++-14`.
 - Rust (edition 2024) and cargo.
-- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a Qwen3.5 `.gguf` file, which needs no other file: Q8_0 (0.8B, 2B, 4B) or Q4_K_M (2B). Other types are refused by name.
+- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a Qwen3.5 `.gguf` file, which needs no other file: Q8_0 (0.8B, 2B, 4B), Q4_K_M (2B) or UD-Q4_K_XL (35B-A3B, with 19 GiB of free RAM). Other types are refused by name.
 
 ## How to run
 
