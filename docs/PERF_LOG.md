@@ -1095,3 +1095,35 @@ A call of up to 2,048 tokens (1,024 on the RTX 3050, whose memory is smaller) gr
 | RTX 3050, no expert on the card | 75 | 282 | 511 |
 
 **Verdict.** Keep.
+
+## 2026-12-27 Several requests at once with experts (#109, fourth step)
+
+A decode step posts the choices of up to 8 requests in one post: 64 experts and 8 hidden rows. The CPU team runs those that are not on the card, each for its request, and the card runs the others. With more than 8 slots the requests run in groups of 8, as with the other models.
+
+**The same bits.** 320 steps of fp32 logits each with 2, 4, 8 and 9 slots, some of them beside a prompt that is still being read: 0 words differ from those of a request that runs alone. The same for 12 prompts with the same first 3,000 tokens, on both cards.
+
+**Speed**, decode tokens per second of all requests together (`batch-test`, 9 slots of 8,192 tokens, 56 places per layer on the RTX 3060 and 3 on the RTX 3050):
+
+| requests | 1 | 2 | 4 | 8 | share of 8 times one |
+|---|---|---|---|---|---|
+| RTX 3060, 128 tokens of context | 46.0 | 65.9 | 78.7 | 90.2 | 24% |
+| RTX 3060, 1,024 tokens | 49.0 | 63.7 | 69.4 | 74.0 | 19% |
+| RTX 3050, 128 tokens | 25.6 | 30.9 | 34.1 | 36.1 | 18% |
+| RTX 3050, 1,024 tokens | 25.7 | 30.4 | 32.6 | 34.1 | 17% |
+
+**Why it scales so little.** Requests with different texts pick different experts: 64 picks are 53 different ones per layer. An expert on the CPU costs a read of 1.8 MB from RAM for one hidden row, so eight requests need nearly eight times the RAM traffic, and the RAM of the test machine gives 34 GB/s. On the card the same holds for the video memory. With other models a step reads the weights once for all requests. The goal of 70% does not hold for this model; issue #113 collects what can be done.
+
+**A long prompt beside answers** (`storm`). Between two steps of the answers a prompt gets a call of at most 50 ms. With experts on the CPU no call is that short, so it gets the shortest, 64 tokens. That call costs much of what a long one does (0.77 s with no expert on the card, where 512 tokens take 1.1 s), so a prompt beside answers is read slowly. Tried: the longest call that takes at most twice as long as the shortest. Both ways on the same test, 8 slots of 8,192 tokens:
+
+| | RTX 3060, shortest call | up to twice as long | RTX 3050, shortest call | up to twice as long |
+|---|---|---|---|---|
+| 32 clients, 3 requests each: replies equal to those alone | 76 of 76 (20 left early) | the same | the same | the same |
+| time for all of them | 110 s | 112 s | 224 s | 208 s |
+| 7,000 tokens beside three answers | 65 s | 42 s | 172 s | 79 s |
+| the same prompt alone | 5.1 s | 5.2 s | 11.5 s | 11.5 s |
+| speed that the answers keep at least | 62% | 56% | 65% | 62% |
+| longest pause of an answer | 0.27 s | 0.62 s | 0.59 s | 1.04 s |
+
+The shortest call stays: a long prompt must not hold up the answers. The other way is in issue #113. The best would be to run steps of the answers between the layers of a long call.
+
+**Verdict.** Keep, with these numbers in the README.
