@@ -122,6 +122,8 @@ pub fn tc_ref_index(kp: usize) -> usize {
 }
 #[path = "mtp.rs"]
 pub mod mtp;
+#[path = "moe.rs"]
+pub mod moe;
 #[path = "multi.rs"]
 pub mod multi;
 use multi::Part;
@@ -156,13 +158,17 @@ fn keeps_planes(dtype: Dtype, n: usize, k: usize, q8: bool) -> bool {
     };
     has_kernel && n % 16 == 0
 }
-/// A matrix that is kept quantized also needs an fp16 copy for the CUDA-core prefill kernel; the embedding never goes through a prefill GEMM.
-fn needs_half(name: &str, use_tc: bool) -> bool { !use_tc && !name.ends_with("embed_tokens.weight") }
+/// The lm_head of a model that has one beside the embedding.
+const HEAD: &str = "lm_head.weight";
+/// A matrix that is kept quantized also needs an fp16 copy for the CUDA-core prefill kernel; the embedding and the lm_head never go through a prefill GEMM.
+fn needs_half(name: &str, use_tc: bool) -> bool { !use_tc && !name.ends_with("embed_tokens.weight") && name != HEAD }
 /// What one tensor of the file takes on the card: matrices as fp16 or as their quantized bytes, vectors and the conv filter as fp32.
 pub fn card_bytes(name: &str, dtype: Dtype, shape: &[usize], use_tc: bool, q8: bool) -> usize {
     let n = shape.iter().product::<usize>();
     match *shape {
         [rows, k] if keeps_planes(dtype, rows, k, q8) => dtype.bytes(n) + if needs_half(name, use_tc) { n * 2 } else { 0 },
+        _ if name.contains(".mlp.experts.") => 0, // those stay in RAM (moe.rs)
+        [_, _] if dtype == Dtype::F32 => n * 4,
         [_, _] => n * 2,
         _ => n * 4,
     }
@@ -194,11 +200,11 @@ pub fn slot_ctx(want: Option<usize>, max_pos: usize, kv_bytes: usize, free: usiz
 fn dn_token_bytes(heads: usize) -> u64 { (heads * LIN_DK * LIN_DK * 5) as u64 }
 /// Split-KV decode: splits for a context of `ctx` keys (one per DEC_SPLIT_KEYS, at most DEC_MAX_SPLITS).
 pub fn dec_splits(ctx: usize) -> usize { ctx.div_ceil(DEC_SPLIT_KEYS).min(DEC_MAX_SPLITS) }
-/// Floats in the split-KV partial buffer: one {m, l, acc[DEC_PART - 2]} per split and query head, for `kv_heads` KV heads.
-pub fn dec_part_len(kv_heads: usize) -> usize { kv_heads * DEC_MAX_SPLITS * 4 * DEC_PART }
+/// Floats in the split-KV partial buffer: one {m, l, acc[DEC_PART - 2]} per split and query head.
+pub fn dec_part_len(heads: usize) -> usize { heads * DEC_MAX_SPLITS * DEC_PART }
 /// dynamic smem of attn_fa: 3 pairs of a K and a V tile of 32 x 264 fp16 values
 pub const FA_SMEM: usize = 3 * 2 * 32 * 264 * 2;
-/// query rows per attn_fa block (one block per KV head and FA_ROWS positions)
+/// query rows per attn_fa block (one block per 4 query heads and FA_ROWS positions)
 pub const FA_ROWS: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -226,6 +232,8 @@ pub struct Cfg {
     /// where `layers` start in the model, and how many it has: a card of two holds some of them
     pub from: usize,
     pub of: usize,
+    /// a mixture of experts; `inter` is then the shared expert's
+    pub moe: Option<moe::Cfg>,
     /// this card holds some of the rows of every matrix: the counts above are its own, except `hidden`
     pub share: Option<multi::Share>,
 }
@@ -257,6 +265,7 @@ impl Cfg {
             precision: "bf16".into(),
             from: 0,
             of: u("num_hidden_layers")? as usize,
+            moe: None, // shortcut: experts run from a GGUF file only; the layout of a bf16 checkpoint is another one
             share: None,
         };
         c.supported(head_dim, u("linear_key_head_dim")? as usize, u("linear_value_head_dim")? as usize)
@@ -265,9 +274,10 @@ impl Cfg {
     fn from_gguf(m: &crate::gguf::Meta, st: &Weights) -> R<Self> {
         let get = |k: &str| m.get(k).ok_or_else(|| format!("GGUF: missing {k}"));
         let arch = get("general.architecture")?;
-        if arch != "qwen35" { return Err(format!("GGUF: architecture {arch} is not supported, only qwen35").into()); }
-        let u = |k: &str| -> R<usize> { Ok(get(&format!("qwen35.{k}"))?.as_u64().ok_or_else(|| format!("GGUF: {k} is not a count"))? as usize) };
-        let f = |k: &str| -> R<f64> { Ok(get(&format!("qwen35.{k}"))?.as_f64().ok_or_else(|| format!("GGUF: {k} is not a number"))?) };
+        let arch = arch.as_str().filter(|a| ["qwen35", "qwen35moe"].contains(a)).ok_or_else(|| format!("GGUF: architecture {arch} is not supported, only qwen35 and qwen35moe"))?;
+        let u = |k: &str| -> R<usize> { Ok(get(&format!("{arch}.{k}"))?.as_u64().ok_or_else(|| format!("GGUF: {k} is not a count"))? as usize) };
+        let f = |k: &str| -> R<f64> { Ok(get(&format!("{arch}.{k}"))?.as_f64().ok_or_else(|| format!("GGUF: {k} is not a number"))?) };
+        let moe = if arch == "qwen35moe" { Some(moe::Cfg { experts: u("expert_count")?, used: u("expert_used_count")?, inter: u("expert_feed_forward_length")? }) } else { None };
         let embed = st.tensors.get("model.language_model.embed_tokens.weight").ok_or("GGUF: no token_embd.weight")?;
         let layers = u("block_count")?;
         // the converter names <|im_end|> as the end; the base model ends a text with <|endoftext|>
@@ -275,7 +285,7 @@ impl Cfg {
         let eos = get("tokenizer.ggml.eos_token_id")?.as_u64().map(|x| x as u32);
         let c = Cfg {
             hidden: u("embedding_length")?,
-            inter: u("feed_forward_length")?,
+            inter: u(if moe.is_some() { "expert_shared_feed_forward_length" } else { "feed_forward_length" })?,
             layers,
             heads: u("attention.head_count")?,
             kv_heads: u("attention.head_count_kv")?,
@@ -296,6 +306,7 @@ impl Cfg {
             },
             from: 0,
             of: layers,
+            moe,
             share: None,
         };
         let lin_dv = u("ssm.inner_size")? / c.lin_heads.max(1);
@@ -304,10 +315,9 @@ impl Cfg {
 
     fn supported(self, head_dim: usize, lin_dk: usize, lin_dv: usize) -> R<Self> {
         let c = self;
-        // Shape family the kernels cover: 4:1 GQA attention, DeltaNet value heads a whole multiple of the key heads (0.8B and 2B: equal; 4B: 2x).
+        // Shape family the kernels cover: 4 or a multiple of 4 query heads per KV head, DeltaNet value heads a whole multiple of the key heads (0.8B and 2B: equal; 4B: 2x).
         let ok = head_dim == D_HEAD
-            && c.heads * 4 / 4 == c.heads
-            && c.heads == 4 * c.kv_heads
+            && c.kv_heads > 0 && c.heads % (4 * c.kv_heads) == 0
             && lin_dk == LIN_DK
             && lin_dv == LIN_DK
             && c.lin_k_heads > 0 && c.lin_heads % c.lin_k_heads == 0
@@ -321,6 +331,8 @@ impl Cfg {
         Ok(c)
     }
     fn conv_dim(&self) -> usize { (2 * self.lin_k_heads + self.lin_heads) * LIN_DK }
+    /// Groups of 4 query heads, which the attention kernels take per block, and how many of them share a KV head.
+    fn head_groups(&self) -> (i32, i32) { ((self.heads / 4) as i32, (self.heads / (4 * self.kv_heads)) as i32) }
     /// The model with only these of its layers.
     fn part(&self, r: std::ops::Range<usize>) -> Self { Self { layers: r.len(), linear: self.linear[r.clone()].to_vec(), from: r.start, ..self.clone() } }
 }
@@ -344,6 +356,7 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, cap: usize) -> Option<
     cfg.hidden.hash(&mut h); cfg.inter.hash(&mut h); cfg.layers.hash(&mut h); cfg.heads.hash(&mut h); cfg.kv_heads.hash(&mut h);
     cfg.precision.hash(&mut h); cfg.vocab.hash(&mut h); cfg.lin_k_heads.hash(&mut h); cfg.lin_heads.hash(&mut h); cfg.conv_k.hash(&mut h); cfg.rot_dim.hash(&mut h); cfg.linear.hash(&mut h);
     if cfg.from > 0 { cfg.from.hash(&mut h); }
+    if let Some(m) = &cfg.moe { m.hash(&mut h); }
     if let Some(s) = &cfg.share { s.rows().hash(&mut h); }
     let model = format!("h{}-i{}-l{}-q{}kv{}-lk{}lv{}", cfg.hidden, cfg.inter, cfg.layers, cfg.heads, cfg.kv_heads, cfg.lin_k_heads, cfg.lin_heads);
     let name: String = info.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
@@ -441,6 +454,8 @@ struct Layer {
     gate: W,
     up: W,
     down: W,
+    /// the router of a layer with experts; gate, up and down are then the shared expert's
+    route: Option<moe::Route>,
     mixer: Mixer,
 }
 
@@ -497,8 +512,10 @@ pub struct Core {
     pub prof: Prof,
     pub cfg: Cfg,
     embed: W,
-    /// the rows of the lm_head on a card with a share of them; None: `embed`
+    /// the lm_head where it is not the embedding, or the rows of it on a card with a share of them; None: `embed`
     table: Option<W>,
+    /// the experts of a mixture of experts and the CPU threads that run them
+    moe: Option<moe::Moe>,
     /// the way to the card with the other rows
     trade: Option<multi::Trade>,
     final_norm: CudaSlice<f32>,
@@ -869,12 +886,12 @@ impl Core {
                 // the simple kernel holds one score per key in shared memory, so next to the flash kernel it only gets short contexts (#31)
                 if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > DEC_SPLIT_KEYS)) {
                     c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * nh * D_HEAD * (t * pos0 + t * (t + 1) / 2)) as u64, || c.attn_flash(&b.q, kc, vc, &mut b.att, pos0, c.max_ctx, t))?;
-                } else if c.use_fa && t == 1 && nh == 4 * kvh && ctxlen > DEC_SPLIT_KEYS {
+                } else if c.use_fa && t == 1 && ctxlen > DEC_SPLIT_KEYS {
                     // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
                     let splits = dec_splits(ctxlen) as i32;
-                    let ctxi = ctxlen as i32;
+                    let (ctxi, (groups, per)) = (ctxlen as i32, c.cfg.head_groups());
                     let mut part = c.dec_partials.borrow_mut();
-                    c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, kvhi), 256, 0; &b.q, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &ATTN_SCALE))?;
+                    c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, groups), 256, 0; &b.q, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &ATTN_SCALE, &per))?;
                     c.prof.timed(&c.gpu, "attn.dec_merge", (nh * splits as usize * DEC_PART * 4) as u64, 0, || launch!(c.gpu, c.k.attn_dec_merge, (nh, 1), 256, 0; &*part, &mut b.att, &splits))?;
                 } else {
                     c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
@@ -885,12 +902,16 @@ impl Core {
             _ => return Err("layer kind / state mismatch".into()),
         }
         c.add_rms("add.mixer+norm.post", &mut b.h, c.whole(Part::Hidden, &b.tmp, &mut b.all, t)?, &mut b.xn, &l.post_norm, t, hd)?;
+        let moe = c.moe.as_ref().zip(l.route.as_ref());
+        if let Some((m, route)) = moe { m.post(&c.prof, route, &b.xn)?; }
         if !c.gate_up(&b.xn, &l.gate, &l.up, &mut b.ma, t)? {
             c.gemm("mlp.gate", &b.xn, &l.gate, &mut b.mg, t)?;
             c.gemm("mlp.up", &b.xn, &l.up, &mut b.mu, t)?;
             c.swiglu(b, t)?;
         }
-        c.gemm("mlp.down", c.whole(Part::Inter, &b.ma, &mut b.all, t)?, &l.down, &mut b.tmp, t)
+        c.gemm("mlp.down", c.whole(Part::Inter, &b.ma, &mut b.all, t)?, &l.down, &mut b.tmp, t)?;
+        if let Some((m, _)) = moe { m.merge(&c.prof, &mut b.tmp)?; }
+        Ok(())
     }
 
     /// ma = silu(mg) * mu for `t` rows.
@@ -964,8 +985,8 @@ impl Core {
                 // each row takes the path it takes alone: the plain kernel up to DEC_SPLIT_KEYS keys, the split-KV pair above; the other returns at once
                 c.prof.timed(&c.gpu, "attn.core", 0, 0, || launch!(c.gpu, bt.attn, (n, nh), 256, DEC_SPLIT_KEYS * 4; &b.q, kc, vc, &mut b.att, &pos, &slot, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
                 if c.max_ctx > DEC_SPLIT_KEYS {
-                    let (splits, len) = (dec_splits(c.max_ctx), dec_part_len(kvh) as i32);
-                    c.prof.timed(&c.gpu, "attn.dec_part", 0, 0, || launch!(c.gpu, bt.dec_part, (splits, n * kvh), 256, 0; &b.q, kc, vc, &mut bt.part, &pos, &slot, &mc, &kvhi, &len, &ATTN_SCALE))?;
+                    let (splits, len, (groups, per)) = (dec_splits(c.max_ctx), dec_part_len(nh) as i32, c.cfg.head_groups());
+                    c.prof.timed(&c.gpu, "attn.dec_part", 0, 0, || launch!(c.gpu, bt.dec_part, (splits, n * groups as usize), 256, 0; &b.q, kc, vc, &mut bt.part, &pos, &slot, &mc, &groups, &len, &ATTN_SCALE, &per))?;
                     c.prof.timed(&c.gpu, "attn.dec_merge", 0, 0, || launch!(c.gpu, bt.dec_merge, (nh, n), 256, 0; &bt.part, &mut b.att, &pos, &nhi, &len))?;
                 }
                 c.prof.timed(&c.gpu, "attn.gate", (n * nh * D_HEAD * 6) as u64, 0, || launch!(c.gpu, c.k.sigmoid_gate, (n, 1), 256, 0; &b.att, &b.qg, &mut b.att2, &nhi))?;
@@ -1078,9 +1099,11 @@ impl Engine {
         if nslots == 0 { return Err("--slots 0: at least one".into()); }
         let st = Weights::open(dir)?;
         let cfg = Cfg::load(dir, &st)?;
+        if cfg.moe.is_some() && (nslots > 1 || draft) { return Err("this model has experts, which run with one slot and without a draft for now".into()); }
         let first = gpus.remove(0);
         let mut e = match gpus.pop() {
-            Some(second) if !draft => Self::load_pair(&st, &cfg, [first, second], max_ctx, chunk, nslots, par)?,
+            // shortcut: a model with experts or an lm_head of its own runs on the first card; the second one is to hold experts (#109)
+            Some(second) if !draft && cfg.moe.is_none() && !st.tensors.contains_key(HEAD) => Self::load_pair(&st, &cfg, [first, second], max_ctx, chunk, nslots, par)?,
             _ => Self::load_part(&st, cfg, first, max_ctx, chunk, draft, nslots, &|ctx| Ok(ctx))?,
         };
         e.graph_identity()?;
@@ -1104,8 +1127,9 @@ impl Engine {
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let s = gpu.stream.clone();
         let p = "model.language_model.";
-        let q8 = use_tc && cfg.precision == "Q8_0";
-        let here = |n: &str| n.starts_with(p) && layer_of(n).is_none_or(|i| (cfg.from..cfg.from + cfg.layers).contains(&i));
+        // beside its experts such a model is Q8_0
+        let q8 = use_tc && (cfg.precision == "Q8_0" || cfg.moe.is_some());
+        let here = |n: &str| (n.starts_with(p) || n == HEAD) && layer_of(n).is_none_or(|i| (cfg.from..cfg.from + cfg.layers).contains(&i));
         let lent = |name: &str, n: usize, rows: Option<&[std::ops::Range<usize>]>| -> Option<W> {
             let w = lender?.matrix(name)?;
             match rows { None => w.rows(0..n), Some([r]) => w.rows(r.clone()), _ => None }
@@ -1200,12 +1224,22 @@ impl Engine {
                     k_norm: f(&format!("{l}self_attn.k_norm.weight"))?,
                 }
             };
+            let route = match &cfg.moe {
+                Some(_) => {
+                    let mut rows = f32s(&wh, st, &format!("{l}mlp.gate.weight"))?;
+                    rows.extend(f32s(&wh, st, &format!("{l}mlp.shared_expert_gate.weight"))?);
+                    Some(moe::Route { layer: i as i32, w: gpu.upload_verified("router", &rows)? })
+                }
+                None => None,
+            };
+            let mlp = format!("{l}mlp.{}", if route.is_some() { "shared_expert." } else { "" });
             layers.push(Layer {
                 in_norm: f(&format!("{l}input_layernorm.weight"))?,
                 post_norm: f(&format!("{l}post_attention_layernorm.weight"))?,
-                gate: w(&format!("{l}mlp.gate_proj.weight"), it, hd)?,
-                up: w(&format!("{l}mlp.up_proj.weight"), it, hd)?,
-                down: w(&format!("{l}mlp.down_proj.weight"), hd, it)?,
+                gate: w(&format!("{mlp}gate_proj.weight"), it, hd)?,
+                up: w(&format!("{mlp}up_proj.weight"), it, hd)?,
+                down: w(&format!("{mlp}down_proj.weight"), hd, it)?,
+                route,
                 mixer,
             });
         }
@@ -1216,9 +1250,10 @@ impl Engine {
         } else {
             None
         };
-        // lm_head is the tied embedding: already counted once in weight_bytes by `w`, and it is read once per token
+        // a tied lm_head is the embedding: already counted once in weight_bytes by `w`, and it is read once per token
         let own = match &cfg.share {
             Some(s) => Some(match embed.rows(s.vocab.clone()) { Some(w) => w, None => some(&table, wh.vocab, hd, Some(vec![s.vocab.clone()]))? }),
+            None if st.tensors.contains_key(HEAD) => Some(some(HEAD, wh.vocab, hd, None)?),
             None => None,
         };
         if let Some(t) = &own { weight_bytes -= (embed.bytes() - t.bytes()) as u64; }
@@ -1269,7 +1304,7 @@ impl Engine {
         let kv_bytes = kv_bytes(&cfg, cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft));
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
-        let mut cap = if lender.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
+        let mut cap = if lender.is_some() || cfg.moe.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
         let (b, tmax) = loop {
             let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
             let b = bufs(tmax);
@@ -1279,8 +1314,8 @@ impl Engine {
             cap /= 2;
         };
         let batch = if nslots > 1 {
-            // the batched decode is the flash-attention path's: split-KV attention with 4 query heads per KV head
-            if !use_fa || cfg.heads != 4 * cfg.kv_heads || wh.hidden % 256 != 0 || wh.inter % 256 != 0 { return Err(format!("--slots {nslots}: this model and these settings run with one slot only").into()); }
+            // the batched decode is the flash-attention path's: split-KV attention
+            if !use_fa || wh.hidden % 256 != 0 || wh.inter % 256 != 0 { return Err(format!("--slots {nslots}: this model and these settings run with one slot only").into()); }
             let rows = nslots.min(BATCH_MAX);
             Some(Batch {
                 tabs: Vec::new(),
@@ -1288,7 +1323,7 @@ impl Engine {
                 rope: gpu.func("rope_s")?, kv_store: gpu.func("kv_store_s")?, attn: gpu.func("attn_s")?, dec_part: gpu.func("attn_dec_part_s")?,
                 dec_merge: gpu.func("attn_dec_merge_s")?, conv_step: gpu.func("conv_step_s")?, deltanet: gpu.func("deltanet_s")?,
                 last_n: z(rows * hd)?, logits: s.alloc_zeros::<f32>(rows * cfg.vocab)?, next: s.alloc_zeros::<i32>(rows)?,
-                part: s.alloc_zeros::<f32>(rows * dec_part_len(cfg.kv_heads))?, graphs: Default::default(),
+                part: s.alloc_zeros::<f32>(rows * dec_part_len(cfg.heads))?, graphs: Default::default(),
             })
         } else {
             None
@@ -1296,8 +1331,9 @@ impl Engine {
         let mut saved = Some(saved);
         let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false }).collect();
         let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> { Ok(mtp::Mtp { layer, st: LState::Attn { k: s.null()?, v: s.null()? }, fc, norm, pre_emb, pre_hid }) }).transpose()?;
+        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers)).transpose()?;
         let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, moe, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes, pin: chunk, calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         Ok(Self { core, b, slots, batch, mtp, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None })
     }
@@ -1341,6 +1377,8 @@ impl Engine {
         let (kv, st) = decoder.map_or((0, 0), |d| (d.kv_token(), d.state_bytes(0)));
         // live and saved states of one slot, and what the sampler takes per row
         let state = self.state_bytes(SAVED_STATES) + st + c.cfg.vocab * 8;
+        // with experts the prefill buffers are small, but the checks at load need the context that every other model has at least
+        let want = if c.moe.is_some() { want.map(|n| n.max(TMAX)) } else { want };
         // the tuner prefills prompts of one of the longest calls, so the context must hold one
         Ok(slot_ctx(want, c.cfg.max_pos, self.kv_token() + kv, c.gpu.vram_free()?.saturating_sub(st), smem_keys, self.slots.len(), state, c.tmax)?)
     }
@@ -1380,7 +1418,7 @@ impl Engine {
         if let Some(m) = mtp { m.st = LState::Attn { k: z(cfg.kv_heads * keys)?, v: z(cfg.kv_heads * keys)? }; }
         s.synchronize()?;
         c.ws = RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?);
-        c.dec_partials = RefCell::new(s.alloc_zeros::<f32>(dec_part_len(cfg.kv_heads))?);
+        c.dec_partials = RefCell::new(s.alloc_zeros::<f32>(dec_part_len(cfg.heads))?);
         *diff = s.alloc_zeros::<i32>(1)?;
         Ok(())
     }
@@ -1426,11 +1464,15 @@ impl Engine {
             self.clear_tuning();
         }
         eprintln!("ferrix: timing the kernels for this model and card; this takes a while on the first launch");
-        self.autotune()?;
-        self.autotune_dual()?;
-        if self.core.use_chunked { self.autotune_scan()?; }
+        // a model with experts reads its prompts token by token (forward_saving): it has no prefill kernels to time
+        let prefill = self.core.moe.is_none();
+        if prefill {
+            self.autotune()?;
+            self.autotune_dual()?;
+            if self.core.use_chunked { self.autotune_scan()?; }
+        }
         self.autotune_gemv()?;
-        if chunk.is_none() { self.autotune_calls()?; }
+        if prefill && chunk.is_none() { self.autotune_calls()?; }
         // a pinned run writes no cache: a cache file always holds the prefill calls
         if let Some(p) = cache.filter(|_| chunk.is_none()) {
             let mut row = crate::metrics::header("cache", "autotune", &self.core.gpu.info, &self.core.gpu.module_kind);
@@ -1515,9 +1557,11 @@ impl Engine {
         if !self.use_graph { return Ok(()); }
         use std::hash::Hasher;
         let toks: Vec<u32> = (0..262u32).map(|i| (i * 7919 + 1) % 4096).collect();
+        // read token by token, 250 of them take seconds: the last ten then start on the KV entries that are there, the same ones both times
+        let read = if self.core.moe.is_some() { 0 } else { 250 };
         let run = |e: &mut Self, graph: bool| -> R<Vec<u64>> {
             e.reset(0)?;
-            e.forward(0, &toks[..250], 0, false, None)?;
+            if read > 0 { e.forward(0, &toks[..read], 0, false, None)?; }
             let mut hs = Vec::new();
             for (i, &t) in toks[250..].iter().enumerate() {
                 if graph { e.forward_decode(0, t, 250 + i)?; } else { e.forward(0, &[t], 250 + i, true, None)?; }
@@ -2256,12 +2300,24 @@ impl Engine {
             let mut other = cap.is_some().then(Vec::new); // both cards must run the same layers
             return self.both(|e| e.forward_saving(slot, toks, pos0, logits, cap, snaps), |e| e.forward_saving(slot, toks, pos0, logits, other.as_mut(), snaps));
         }
+        if self.core.moe.is_some() && toks.len() > 1 {
+            // shortcut: a prompt goes through a model with experts token by token; #109 brings calls whose tokens are grouped by expert
+            let mut all: Vec<Vec<f32>> = Vec::new();
+            for (i, tok) in toks.iter().enumerate() {
+                let mut one = cap.is_some().then(Vec::new);
+                self.forward_saving(slot, &[*tok], pos0 + i, logits && i + 1 == toks.len(), one.as_mut(), &[])?;
+                for (l, h) in one.into_iter().flatten().enumerate() { if i == 0 { all.push(h); } else { all[l].extend(h); } }
+            }
+            if let Some(cap) = cap { cap.extend(all); }
+            return Ok(());
+        }
         if toks.is_empty() || toks.len() > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
             return Err(format!("forward: t={} pos0={pos0} out of range (tmax {}, max_ctx {})", toks.len(), self.core.tmax, self.core.max_ctx).into());
         }
         let ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         self.slots[slot].cut(pos0);
+        if let Some(m) = &self.core.moe { m.wake(); }
         self.launch_all(slot, toks.len(), pos0, logits, cap, snaps)
     }
 
@@ -2300,6 +2356,7 @@ impl Engine {
         let g = self.slots[slot].graphs[long as usize].as_mut().unwrap();
         self.core.prof.launches.set(self.core.prof.launches.get() + g.launches);
         self.core.gpu.ctx.bind_to_thread()?;
+        if let Some(m) = &self.core.moe { m.wake(); }
         g.run(pos, ctx, if long { dec_splits(ctx) } else { 0 })?;
         self.pass_on(1, false, |e| e.replay(slot, pos))
     }
@@ -2493,7 +2550,7 @@ impl Core {
     }
 
     /// The decode graph needs the flash-attention path, 4 query heads per KV head, and no per-kernel profiling.
-    fn graph_ok(&self) -> bool { self.use_fa && self.cfg.heads == 4 * self.cfg.kv_heads && !self.prof.on.get() }
+    fn graph_ok(&self) -> bool { self.use_fa && !self.prof.on.get() }
 
     /// The a and b gate columns of the in_a | in_b output for `t` tokens. At t == 1 the row is [a | b] and is read in place;
     /// longer chunks are split into `a` and `bb` first.
@@ -2776,8 +2833,8 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     /// Flash attention (sm_80+) of the `t` queries at positions pos0.. over a KV cache with room for `maxlen` tokens.
     fn attn_flash(&self, q: &CudaSlice<u16>, kc: &CudaSlice<u16>, vc: &CudaSlice<u16>, out: &mut CudaSlice<u16>, pos0: usize, maxlen: usize, t: usize) -> R {
-        let (p0, mc, ti, nhi) = (pos0 as i32, maxlen as i32, t as i32, self.cfg.heads as i32);
-        launch!(self.gpu, self.k.attn_fa, (div_ceil(t, FA_ROWS), self.cfg.kv_heads), 256, FA_SMEM; q, kc, vc, &mut *out, &p0, &mc, &ti, &nhi, &ATTN_SCALE)
+        let (p0, mc, ti, nhi, (groups, per)) = (pos0 as i32, maxlen as i32, t as i32, self.cfg.heads as i32, self.cfg.head_groups());
+        launch!(self.gpu, self.k.attn_fa, (div_ceil(t, FA_ROWS), groups as usize), 256, FA_SMEM; q, kc, vc, &mut *out, &p0, &mc, &ti, &nhi, &ATTN_SCALE, &per)
     }
 
     fn rmsnorm(&self, name: &'static str, x: &CudaSlice<u16>, xs: usize, y: &mut CudaSlice<u16>, ys: usize, w: &CudaSlice<f32>, rows: usize, d: usize) -> R {

@@ -514,13 +514,21 @@ unsafe impl Send for HostMem {}
 
 impl HostMem {
     pub fn new(gpu: &Gpu, bytes: usize) -> R<Self> {
+        let m = Self::raw(gpu, bytes)?;
+        // SAFETY: the allocation has `bytes` bytes
+        unsafe { m.ptr.write_bytes(0, bytes); }
+        Ok(m)
+    }
+
+    /// `new` for memory that is written before it is read: not cleared.
+    pub fn raw(gpu: &Gpu, bytes: usize) -> R<Self> {
         use cudarc::driver::{result, sys};
         gpu.ctx.bind_to_thread()?;
         let ptr = unsafe { result::malloc_host(bytes, sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP)? } as *mut u8;
-        // SAFETY: the allocation has `bytes` bytes
-        unsafe { ptr.write_bytes(0, bytes); }
         Ok(Self { ptr, bytes })
     }
+
+    pub fn len(&self) -> usize { self.bytes }
 
     pub fn words_len(&self) -> usize { self.bytes / 4 }
 

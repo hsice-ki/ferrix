@@ -133,10 +133,10 @@ __global__ void attn(const half* q, const half* kc, const half* vc, half* out, i
     attn_row(q, kc, vc, out, t, h, pos0 + t + 1, maxlen, heads, kvheads, scale, sm);
 }
 
-// Split-KV decode attention for one query token (#31). Grid (splits, kv heads), block 256 = 8 warps. The 4 query heads of
-// a KV group share each K/V row load; each warp keeps an online softmax (m, l, acc) per head for its keys (lane = 8 dims).
-// The block merges its 8 warps in fixed order; attn_dec_merge combines the splits in fixed order. Partials are fp32:
-// part[(kvh * splits + split) * 4 + head_in_group] = { m, l, acc[256] } with stride DEC_PART.
+// Split-KV decode attention for one query token (#31). Grid (splits, groups of 4 query heads), block 256 = 8 warps. The 4 query heads of
+// a group share each K/V row load, and `per` groups in a row share a KV head; each warp keeps an online softmax (m, l, acc) per head for its keys
+// (lane = 8 dims). The block merges its 8 warps in fixed order; attn_dec_merge combines the splits in fixed order. Partials are fp32:
+// part[(group * splits + split) * 4 + head_in_group] = { m, l, acc[256] } with stride DEC_PART.
 #define DEC_PART 258
 FD void dec_key(uint4 ku, uint4 vu, const float (&qf)[4][8], float (&m)[4], float (&l)[4], float (&acc)[4][8], float scale) {
     const half* ke = (const half*)&ku;
@@ -159,19 +159,19 @@ FD void dec_key(uint4 ku, uint4 vu, const float (&qf)[4][8], float (&m)[4], floa
         m[hh] = mn;
     }
 }
-// Split `s` of `splits` for KV head `kvh`: q and part are those of one query token.
-FD void dec_split(const half* q, const half* kc, const half* vc, float* part, int s, int kvh, int L, int maxlen, int splits, float scale) {
+// Split `s` of `splits` for query head group `g`: q and part are those of one query token.
+FD void dec_split(const half* q, const half* kc, const half* vc, float* part, int s, int g, int L, int maxlen, int splits, float scale, int per) {
     __shared__ float sm_m[8][4], sm_l[8][4];
     __shared__ __align__(16) float sm_acc[8][4][256];
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int chunk = (L + splits - 1) / splits;
     int j0 = s * chunk, j1 = min(L, j0 + chunk);
-    const half* K = kc + (size_t)kvh * maxlen * 256;
-    const half* V = vc + (size_t)kvh * maxlen * 256;
+    const half* K = kc + (size_t)(g / per) * maxlen * 256;
+    const half* V = vc + (size_t)(g / per) * maxlen * 256;
     float qf[4][8], m[4], l[4], acc[4][8];
 #pragma unroll
     for (int hh = 0; hh < 4; hh++) {
-        uint4 qu = ((const uint4*)(q + (size_t)(kvh * 4 + hh) * 256))[lane];
+        uint4 qu = ((const uint4*)(q + (size_t)(g * 4 + hh) * 256))[lane];
         const half* qe = (const half*)&qu;
 #pragma unroll
         for (int i = 0; i < 8; i++) qf[hh][i] = h2f(qe[i]);
@@ -203,7 +203,7 @@ FD void dec_split(const half* q, const half* kc, const half* vc, float* part, in
     int d = tid;
 #pragma unroll
     for (int hh = 0; hh < 4; hh++) {
-        float* p = part + ((size_t)(kvh * splits + s) * 4 + hh) * DEC_PART;
+        float* p = part + ((size_t)(g * splits + s) * 4 + hh) * DEC_PART;
         float M = -INFINITY;
 #pragma unroll
         for (int w = 0; w < 8; w++) M = fmaxf(M, sm_m[w][hh]);
@@ -224,17 +224,17 @@ FD void dec_split(const half* q, const half* kc, const half* vc, float* part, in
     }
 }
 __global__ void __launch_bounds__(256) attn_dec_part(const half* q, const half* kc, const half* vc, float* part, int L, int maxlen,
-                                                    int splits, float scale) {
-    dec_split(q, kc, vc, part, blockIdx.x, blockIdx.y, L, maxlen, splits, scale);
+                                                    int splits, float scale, int per) {
+    dec_split(q, kc, vc, part, blockIdx.x, blockIdx.y, L, maxlen, splits, scale, per);
 }
 // out[head][d] = KV_V * sum_s acc_s e^(m_s - M) / sum_s l_s e^(m_s - M). Grid (heads), block 256 (one thread per dim).
 FD void dec_merge_head(const float* part, half* out, int h, int splits) {
-    int kvh = h / 4, hh = h % 4, d = threadIdx.x;
+    int g = h / 4, hh = h % 4, d = threadIdx.x;
     float M = -INFINITY;
-    for (int s = 0; s < splits; s++) M = fmaxf(M, part[((size_t)(kvh * splits + s) * 4 + hh) * DEC_PART]);
+    for (int s = 0; s < splits; s++) M = fmaxf(M, part[((size_t)(g * splits + s) * 4 + hh) * DEC_PART]);
     float Lsum = 0.f, O = 0.f;
     for (int s = 0; s < splits; s++) {
-        const float* p = part + ((size_t)(kvh * splits + s) * 4 + hh) * DEC_PART;
+        const float* p = part + ((size_t)(g * splits + s) * 4 + hh) * DEC_PART;
         float e = expf(p[0] - M);  // exp(-inf) = 0 for empty splits
         Lsum += p[1] * e;
         O += p[2 + d] * e;
@@ -452,8 +452,8 @@ FD float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : 
 #endif
 
 // Flash-style causal attention for prefill, sm_80+ (empty stub elsewhere: dispatch on tc_capable). head_dim 256, 4 query heads per KV head.
-// Block = 32 positions of the 4 query heads of one KV head: 8 warps, each 16 positions of one head with Q in registers, so 4 heads share every
-// K and V load. Grid (ceil(T / 32), kv heads). Keys come in tiles of 32 at absolute positions, in order.
+// Block = 32 positions of 4 query heads of one KV head: 8 warps, each 16 positions of one head with Q in registers, so 4 heads share every
+// K and V load. Grid (ceil(T / 32), groups of 4 query heads); `per` groups in a row have the same KV head. Keys come in tiles of 32 at absolute positions, in order.
 // S = Q K^T and O += P V run on tensor cores in fp16, twice their bf16 rate on GeForce cards. Each mma sums 16 products from zero and that sum is
 // added to an fp32 total, so fp16 never holds a longer sum; S, the softmax statistics and O are fp32. The factors are powers of two (exact) and keep
 // every sum in range: Q * scale (1/16, the score scale), V / KV_V (as cached), P * 16.
@@ -464,12 +464,12 @@ FD float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : 
 #define FA_LD 264
 #define FA_TILE (FA_BK * FA_LD)
 __global__ void __launch_bounds__(256) attn_fa(const half* q, const half* kc, const half* vc, half* out, int pos0,
-                                               int maxlen, int T, int heads, float scale) {
+                                               int maxlen, int T, int heads, float scale, int per) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char smraw[];
     half* sm = (half*)smraw;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
-    int kvh = blockIdx.y, h = kvh * 4 + (warp & 3), q0 = blockIdx.x * FA_ROWS, t0 = q0 + (warp >> 2) * 16;
+    int kvh = blockIdx.y / per, h = blockIdx.y * 4 + (warp & 3), q0 = blockIdx.x * FA_ROWS, t0 = q0 + (warp >> 2) * 16;
     int L = pos0 + T;
     int nkt = (pos0 + min(q0 + FA_ROWS, T) - 1) / FA_BK + 1;  // key tiles the block's last row sees
     auto load_pair = [&](int jt) {
@@ -2164,14 +2164,14 @@ extern "C" __global__ void attn_s(const half* q, half* const* kc, half* const* v
     attn_row(q, kc[s], vc[s], out, b, h, L, maxlen, heads, kvheads, scale, sm);
 }
 
-// Rows of more than 256 keys (the split-KV pair): each row takes its own split count, as alone. grid (most splits of any row, B * kvheads); `len`: the floats
-// of `part` that belong to one row
+// Rows of more than 256 keys (the split-KV pair): each row takes its own split count, as alone. grid (most splits of any row, B * groups of 4 query heads);
+// `len`: the floats of `part` that belong to one row
 extern "C" __global__ void __launch_bounds__(256) attn_dec_part_s(const half* q, half* const* kc, half* const* vc, float* part, const int* pos,
-                                                                  const int* slot, int maxlen, int kvheads, int len, float scale) {
-    int b = blockIdx.y / kvheads, kvh = blockIdx.y % kvheads, L = pos[b] + 1, sl = slot[b];
+                                                                  const int* slot, int maxlen, int groups, int len, float scale, int per) {
+    int b = blockIdx.y / groups, g = blockIdx.y % groups, L = pos[b] + 1, sl = slot[b];
     int splits = min((L + 255) / 256, 64);  // dec_splits in src/model.rs
     if (L <= 256 || (int)blockIdx.x >= splits) return;
-    dec_split(q + (size_t)b * kvheads * 4 * 256, kc[sl], vc[sl], part + (size_t)b * len, blockIdx.x, kvh, L, maxlen, splits, scale);
+    dec_split(q + (size_t)b * groups * 4 * 256, kc[sl], vc[sl], part + (size_t)b * len, blockIdx.x, g, L, maxlen, splits, scale, per);
 }
 // grid (heads, B)
 extern "C" __global__ void __launch_bounds__(256) attn_dec_merge_s(const float* part, half* out, const int* pos, int heads, int len) {
@@ -3126,3 +3126,87 @@ extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, cons
     for (int i = threadIdx.x; i < D; i += blockDim.x) y[base + i] = f2h(h[base + i] * inv * (1.f + w[i]));
 }
 
+// ---- Mixture of experts (src/moe.rs) ----
+// What the router chose for a token: experts (-1: none, a logit was NaN), their weights, and the weight of the shared expert.
+struct MoePick { int id[8]; float p[8]; float gate; };
+// The page-locked memory that the card and the CPU team share, in 32-bit words: 0 number of the last post, 1 its layer, 2 to 9 its experts, 32 the last post
+// that the team has answered, from 64 on the hidden row in fp16 and then one fp32 row per expert.
+
+// y[N] = W x in fp32, one warp per row (grid: N / 4 blocks): the router, whose weights are fp32 in the file.
+extern "C" __global__ void __launch_bounds__(128) gemv_f32(const half* __restrict__ x, const float* __restrict__ W, float* __restrict__ y, int N, int K) {
+    const int lane = threadIdx.x & 31, n = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (n >= N) return;
+    float acc = 0.f;
+    for (int k = lane * 4; k < K; k += 128) {
+        const float4 w = *(const float4*)(W + (size_t)n * K + k);
+        acc = fmaf(w.x, h2f(x[k]), acc);
+        acc = fmaf(w.y, h2f(x[k + 1]), acc);
+        acc = fmaf(w.z, h2f(x[k + 2]), acc);
+        acc = fmaf(w.w, h2f(x[k + 3]), acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[n] = acc;
+}
+
+// Choose the `used` most likely of E experts (z[E]: the shared expert's gate) and post them with the row x[D] to the CPU team. Of equal logits the lower index
+// wins. The weights are the softmax over the chosen ones: that over all, divided by the sum of the chosen, is the same.
+extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const float* z, int D, int E, int used, int layer, unsigned* seq, MoePick* pick, unsigned* mail) {
+    __shared__ float sz[256];
+    __shared__ int id[8];
+    const int t = threadIdx.x;
+    if (t < E) sz[t] = z[t];
+    if (t < 8) id[t] = -1;
+    __syncthreads();
+    if (t < E && sz[t] == sz[t]) {
+        int rank = 0;
+        for (int j = 0; j < E; j++) rank += sz[j] > sz[t] || (sz[j] == sz[t] && j < t);
+        if (rank < used) id[rank] = t;
+    }
+    __syncthreads();
+    if (t == 0) {
+        float p[8], sum = 0.f;
+        for (int k = 0; k < used; k++) {
+            p[k] = id[k] < 0 || id[0] < 0 ? NAN : expf(sz[id[k]] - sz[id[0]]);
+            sum += p[k];
+        }
+        for (int k = 0; k < used; k++) { pick->id[k] = id[k]; pick->p[k] = p[k] / sum; mail[2 + k] = id[k]; }
+        pick->gate = 1.f / (1.f + expf(-z[E]));
+        mail[1] = layer;
+    }
+    for (int i = t * 8; i < D; i += 256 * 8) *(uint4*)((half*)(mail + 64) + i) = *(const uint4*)(x + i);
+    __threadfence_system();
+    __syncthreads();
+    if (t == 0) {
+        const unsigned n = *seq + 1;
+        *seq = n;
+        *(volatile unsigned*)mail = n;
+        __threadfence_system();
+    }
+}
+
+// Wait for the team's answer to the last post, then y[D] (the shared expert's output) = the sum of p_k times expert k's row, in the order of the ranks, plus
+// gate * y.
+extern "C" __global__ void __launch_bounds__(128) moe_merge(half* y, int D, int used, const unsigned* seq, const MoePick* pick, const unsigned* mail) {
+    if (threadIdx.x == 0) {
+        const unsigned want = *seq;
+        while ((int)(*(const volatile unsigned*)(mail + 32) - want) < 0) { }
+    }
+    __syncthreads();
+    __threadfence_system();
+    const float4* rows = (const float4*)((const half*)(mail + 64) + D);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D / 4; i += gridDim.x * blockDim.x) {
+        float a[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k = 0; k < used; k++) {
+            const float4 v = rows[(size_t)k * (D / 4) + i];
+            const float p = pick->p[k];
+            a[0] = fmaf(p, v.x, a[0]); a[1] = fmaf(p, v.y, a[1]); a[2] = fmaf(p, v.z, a[2]); a[3] = fmaf(p, v.w, a[3]);
+        }
+        for (int c = 0; c < 4; c++) y[i * 4 + c] = f2h(fmaf(pick->gate, h2f(y[i * 4 + c]), a[c]));
+    }
+}
+
+// silu of every fp16 value, for the CPU team.
+extern "C" __global__ void moe_silu(float* t) {
+    const uint16_t i = (uint16_t)(blockIdx.x * blockDim.x + threadIdx.x);
+    t[i] = silu(h2f(*(const half*)&i));
+}

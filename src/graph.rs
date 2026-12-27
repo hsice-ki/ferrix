@@ -16,7 +16,7 @@ pub enum Kind {
     KvStore,
     /// attn(q, kc, vc, att, pos0, maxlen, heads, kvheads, scale): dynamic shared memory = 4 bytes per key
     Attn,
-    /// attn_dec_part(q, kc, vc, part, ctx, maxlen, splits, scale): grid x = splits
+    /// attn_dec_part(q, kc, vc, part, ctx, maxlen, splits, scale, per): grid x = splits
     DecPart,
     /// attn_dec_merge(part, att, splits)
     DecMerge,
@@ -45,7 +45,7 @@ fn ck(r: sys::CUresult, what: &str) -> R {
 }
 
 fn nargs(k: Kind) -> usize {
-    match k { Kind::Rope => 5, Kind::KvStore => 7, Kind::Attn => 9, Kind::DecPart => 8, Kind::DecMerge => 3 }
+    match k { Kind::Rope => 5, Kind::KvStore => 7, Kind::Attn => 9, Kind::DecPart => 9, Kind::DecMerge => 3 }
 }
 
 fn record(stream: &Arc<CudaStream>, body: impl FnOnce() -> R<u64>) -> R<(CudaGraph, u64)> {

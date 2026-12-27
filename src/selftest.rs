@@ -299,20 +299,26 @@ pub fn deltanet_test(label: &str) -> R {
 }
 
 /// attn-test: flash-style tensor-core attention vs the simple fp32 kernel vs an f64 host reference on sampled rows. Past SIMPLE_KEYS the
-/// simple kernel cannot run (its columns read NaN) and the f64 reference alone decides.
+/// simple kernel cannot run (its columns read NaN) and the f64 reference alone decides. 4 query heads per KV head, then 8 on some of the cases.
 pub fn attn_test(label: &str) -> R {
+    attn_shape(label, 8, usize::MAX)?;
+    attn_shape(label, 16, 5)
+}
+
+fn attn_shape(label: &str, heads: usize, most: usize) -> R {
     let g = Gpu::select()?;
     if !g.tc_capable() { println!("tensor-core path not available on this GPU/module: nothing to test"); return Ok(()); }
     let (simple, fa) = (g.func("attn")?, g.func("attn_fa")?);
     fa.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, crate::model::FA_SMEM as i32)?;
     // the device cache holds V / 16; the f64 reference uses V itself
     let cache = |v: &[u16], div: f64| -> Vec<u16> { v.iter().map(|&u| f16_bits((f16_value(u) / div) as f32)).collect() };
-    let (heads, kvh) = (8usize, 2usize);
+    let kvh = 2usize;
+    let per = (heads / (4 * kvh)) as i32;
     let mut rng = Rng(0xA5A5_1234_DEAD_BEEF);
     // the last four: short tails (t < 16), then the same past the simple kernel's reach (#31)
     let cases: [(usize, usize); 11] = [(16, 0), (100, 0), (512, 0), (37, 100), (128, 300), (64, 0), (200, 512), (2, 300), (15, 1000), (13, 25_050), (5, 65_000)];
     // then one dominant key in front of 65,000 faint ones, with small V: the fp16 partial sums of P V are smallest there
-    let cases: Vec<(usize, usize, bool)> = cases.iter().map(|&(t, pos0)| (t, pos0, false)).chain([(5, 65_000, true)]).collect();
+    let cases: Vec<(usize, usize, bool)> = cases.iter().map(|&(t, pos0)| (t, pos0, false)).chain([(5, 65_000, true)]).take(most).collect();
     let scale = 1.0f32 / 16.0;
     let mut rows = Vec::new();
     let mut pass_all = true;
@@ -333,7 +339,7 @@ pub fn attn_test(label: &str) -> R {
         let mut o_fa = g.stream.alloc_zeros::<u16>(t * heads * 256)?;
         let mut o_si = g.stream.alloc_zeros::<u16>(t * heads * 256)?;
         let (p0, ml, ti, hi, ki) = (pos0 as i32, maxlen as i32, t as i32, heads as i32, kvh as i32);
-        let run_fa = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, fa, (t.div_ceil(crate::model::FA_ROWS), kvh), 256, crate::model::FA_SMEM; &dq, &dk, &dv, o, &p0, &ml, &ti, &hi, &scale) };
+        let run_fa = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, fa, (t.div_ceil(crate::model::FA_ROWS), heads / 4), 256, crate::model::FA_SMEM; &dq, &dk, &dv, o, &p0, &ml, &ti, &hi, &scale, &per) };
         let run_si = |o: &mut cudarc::driver::CudaSlice<u16>| -> R { launch!(g, simple, (t, heads), 256, ctx * 4; &dq, &dk, &dv, o, &p0, &ml, &hi, &ki, &scale) };
         run_fa(&mut o_fa)?;
         if has_simple { run_si(&mut o_si)?; }
@@ -383,15 +389,15 @@ pub fn attn_test(label: &str) -> R {
     let (dq, dk, dv) = (g.stream.clone_htod(&qd)?, g.stream.clone_htod(&cache(&kcd, 1.0))?, g.stream.clone_htod(&cache(&vcd, 16.0))?);
     let mut o_new = g.stream.alloc_zeros::<u16>(heads * 256)?;
     let mut o_si = g.stream.alloc_zeros::<u16>(heads * 256)?;
-    let mut part = g.stream.alloc_zeros::<f32>(crate::model::dec_part_len(kvh))?;
+    let mut part = g.stream.alloc_zeros::<f32>(crate::model::dec_part_len(heads))?;
     println!("\n{:<12} {:>11} {:>11} | {:>9} {:>7}", "ctx (decode)", "relL2 dec", "relL2 simple", "repeats", "splits");
     let mut dec_pass = true;
-    for &ctx in &[1usize, 2, 37, 256, 257, 1025, 4097, 8193, 16385, SIMPLE_KEYS, 65_537] {
+    for &ctx in [1usize, 2, 37, 256, 257, 1025, 4097, 8193, 16385, SIMPLE_KEYS, 65_537].iter().take(most.saturating_add(1)) {
         let has_simple = ctx <= SIMPLE_KEYS;
         let (p0, ml, hi, ki, lc) = ((ctx - 1) as i32, maxd as i32, heads as i32, kvh as i32, ctx as i32);
         let splits = crate::model::dec_splits(ctx) as i32;
         let run_new = |part: &mut cudarc::driver::CudaSlice<f32>, o: &mut cudarc::driver::CudaSlice<u16>| -> R {
-            launch!(g, dec_part, (splits, ki), 256, 0; &dq, &dk, &dv, &mut *part, &lc, &ml, &splits, &scale)?;
+            launch!(g, dec_part, (splits, heads / 4), 256, 0; &dq, &dk, &dv, &mut *part, &lc, &ml, &splits, &scale, &per)?;
             launch!(g, dec_merge, (heads, 1), 256, 0; &*part, o, &splits)
         };
         run_new(&mut part, &mut o_new)?;
@@ -428,6 +434,7 @@ pub fn attn_test(label: &str) -> R {
     pass_all &= dec_pass;
     let mut row = metrics::header(label, "attn-test", &g.info, &g.module_kind);
     row["shapes"] = Value::Array(rows);
+    row["heads"] = json!([heads, kvh]);
     row["pass"] = Value::Bool(pass_all);
     metrics::append("results/kernels.jsonl", &row)?;
     println!("{}", if pass_all { "PASS" } else { "FAIL" });

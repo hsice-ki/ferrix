@@ -196,7 +196,7 @@ fn two_cards_overlap_the_calls_of_a_prompt() {
 fn two_models() -> [crate::model::Cfg; 2] {
     [(2560, 9216, 4, 16, 32, 32), (1024, 3584, 2, 16, 16, 24)].map(|(hidden, inter, kv_heads, lin_k_heads, lin_heads, layers)| crate::model::Cfg {
         hidden, inter, layers, heads: 4 * kv_heads, kv_heads, vocab: 248_320, eps: 1e-6, rope_theta: 1e7, rot_dim: 64, lin_heads, lin_k_heads, conv_k: 4, eos: vec![],
-        max_pos: 262_144, linear: (0..layers).map(|i| i % 4 != 3).collect(), precision: "bf16".into(), from: 0, of: layers, share: None,
+        max_pos: 262_144, linear: (0..layers).map(|i| i % 4 != 3).collect(), precision: "bf16".into(), from: 0, of: layers, moe: None, share: None,
     })
 }
 
@@ -1225,4 +1225,59 @@ fn parallel_tool_calls_false_brings_one_call() {
         assert_eq!((text.as_str(), got.len()), ("", calls), "{more}");
     }
     assert!(ask(r#","parallel_tool_calls":1"#).is_err());
+}
+
+/// Value `i` of a tensor in ggml's Q4_K, Q5_K or Q6_K, as ggml's dequantize_row computes it.
+fn ggml_weight(src: &[u8], i: usize, ty: Dtype) -> f64 {
+    let (b, j) = (&src[i / 256 * ty.block().1..], i % 256);
+    let half = |at: usize| f16_value(u16::from_le_bytes([b[at], b[at + 1]]));
+    if ty == Dtype::Q6K {
+        let (part, col) = (j / 128, j % 32);
+        let low = b[part * 64 + j % 64] >> (j % 128 / 64 * 4) & 15;
+        let high = b[128 + part * 32 + col] >> (j / 32 % 4 * 2) & 3;
+        return half(208) * f64::from(b[192 + j / 16] as i8) * (f64::from(low | high << 4) - 32.0);
+    }
+    let (row, col, five) = (j / 32, j % 32, ty == Dtype::Q5K);
+    let low = b[if five { 48 } else { 16 } + row / 2 * 32 + col] >> (row % 2 * 4) & 15;
+    let q = if five { low | (b[16 + col] >> row & 1) << 4 } else { low };
+    let (s, m, h) = (&b[4..8], &b[8..12], &b[12..16]);
+    let (sc, mn) = if row < 4 { (s[row] & 63, m[row] & 63) } else { ((h[row - 4] & 15) | (s[row - 4] >> 2 & 48), (h[row - 4] >> 4) | (m[row - 4] >> 2 & 48)) };
+    half(0) * f64::from(sc) * f64::from(q) - half(2) * f64::from(mn)
+}
+
+/// An expert on the CPU: the packed matrix gives the product of the file's weights, and every arithmetic gives the same bits.
+#[test]
+fn expert_rows() {
+    use crate::model::moe::{Lanes, Math, Planes};
+    let mut rnd = xorshift(0x9E37_79B9_7F4A_7C15);
+    for (ty, n, k) in [(Dtype::Q4K, 24, 2048), (Dtype::Q5K, 24, 2048), (Dtype::Q4K, 64, 512), (Dtype::Q5K, 64, 512), (Dtype::Q6K, 64, 512)] {
+        let (p, file) = (Planes { ty, n, k }, random_blocks(ty, n * k, &mut rnd));
+        let mut m = vec![0xAAu8; p.bytes()];
+        p.pack(&file, &mut m);
+        let x: Vec<f32> = (0..k).map(|_| f16_value(f16_bits((rnd() % 20_000) as f32 / 10_000.0 - 1.0)) as f32).collect();
+        let mut lanes = Lanes::new();
+        lanes.set(&p, &x);
+        for r in 0..n {
+            let terms: Vec<f64> = (0..k).map(|c| ggml_weight(&file, r * k + c, ty) * f64::from(x[c])).collect();
+            let (exact, size) = (terms.iter().sum::<f64>(), terms.iter().map(|t| t.abs()).sum::<f64>());
+            let y = Math::Plain.row(&p, &m, r, &lanes);
+            assert!((f64::from(y) - exact).abs() < size * 1e-6, "{ty:?} {n}x{k} row {r}: {y} instead of {exact}");
+            assert_eq!(Math::best().row(&p, &m, r, &lanes).to_bits(), y.to_bits(), "{ty:?} {n}x{k} row {r}: {:?} has other bits", Math::best());
+        }
+    }
+}
+
+/// The threads for the experts run on cores of one socket that this process may use, one on each.
+#[cfg(target_os = "linux")]
+#[test]
+fn expert_cpus() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim();
+    let allowed: Vec<usize> = list.split(',').flat_map(|r| { let (a, b) = r.split_once('-').unwrap_or((r, r)); a.parse().unwrap()..=b.parse::<usize>().unwrap() }).collect();
+    let id = |cpu: usize, what: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{what}")).unwrap().trim().to_string();
+    let team = crate::model::moe::team_cpus();
+    assert!(!team.is_empty() && team.iter().all(|c| allowed.contains(c)), "team {team:?}, allowed {list}");
+    assert!(team.iter().all(|&c| id(c, "physical_package_id") == id(team[0], "physical_package_id")), "team {team:?} is on more than one socket");
+    let cores: std::collections::HashSet<String> = team.iter().map(|&c| id(c, "core_id")).collect();
+    assert_eq!(cores.len(), team.len(), "team {team:?} has two threads on a core");
 }
