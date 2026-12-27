@@ -524,7 +524,7 @@ impl Engine {
             for g in &gpus { g.stream.synchronize()?; }
             eprintln!("ferrix: {} (an exchange between the cards takes {:.0} us; {} should hold {} tokens of context)", p.layout.describe(cfg.layers, names), trades.token * 1e3 / (4 * cfg.layers) as f64, p.layout, p.ctx);
             match p.layout {
-                Layout::One(c) => Self::load_part(st, cfg.clone(), gpus[c].clone(), max_ctx, chunk, false, nslots, &|ctx| Ok(ctx)),
+                Layout::One(c) => Self::load_part(st, cfg.clone(), gpus[c].clone(), None, max_ctx, chunk, false, nslots, &|ctx| Ok(ctx)),
                 l => Self::load_two(st, cfg, gpus.clone(), max_ctx, chunk, nslots, l),
             }
         };
@@ -614,7 +614,7 @@ impl Engine {
                     Ok(if max_ctx.is_some() { mine.max(other) } else { mine.min(other) })
                 };
                 let one = || -> R<(Engine, Option<Engine>)> {
-                    let Some(rows) = decode else { return Ok((Self::load_part(st, cfg, gpu, max_ctx, chunk, false, nslots, &agree)?, None)) };
+                    let Some(rows) = decode else { return Ok((Self::load_part(st, cfg, gpu, None, max_ctx, chunk, false, nslots, &agree)?, None)) };
                     let mut e = Self::begin(st, cfg, gpu.clone(), chunk, false, nslots, Beside::Decoder)?;
                     let mut d = Self::begin(st, rows, gpu, None, false, nslots, Beside::Reader(&e))?;
                     let ctx = agree(e.room(max_ctx, Some(&d))?)?;
@@ -780,6 +780,7 @@ impl Engine {
     /// Wait for the tokens and logits of the last step here. On two cards that share the rows: an error if one of them gave up.
     pub(super) fn settle(&self) -> R {
         self.core.gpu.stream.synchronize()?;
+        if self.core.moe.as_ref().is_some_and(|m| !m.whole()) { return Err("one card waited 5 seconds for the other's part of the experts".into()); }
         let Some(Next { host: Some(h), flips, .. }) = self.next.as_deref() else { return Ok(()) };
         if self.lost() { return Err("one card waited 5 seconds for the other's part of an activation".into()); }
         let seen = [0, h.words_len() / 2].iter().map(|at| h.word(at + 4 * TRADE_BLOCKS + 1) as u64).sum();
