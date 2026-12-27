@@ -40,6 +40,8 @@ def a(c): return {"role": "assistant", "content": c, "reasoning_content": ""}
 # a GGUF file has no tokenizer folder: HF_DIR, the unquantized model's, gives the same ids and, for tool calls with object arguments, the same prompts
 TOK = os.environ.get("HF_DIR", M)
 tok = AutoTokenizer.from_pretrained(TOK)
+if not tok("a").input_ids:
+    fail(f"the tokenizer of {TOK} gives no ids")  # a folder without its files; the loop below would never end
 facts = []
 while len(tok("".join(facts)).input_ids) < 8192:
     facts += [f"Box {i} in the store room holds {i * 37 % 101} glass marbles. " for i in range(len(facts), len(facts) + 50)]
@@ -103,7 +105,8 @@ print(f"FEATURE chat-cache batch: {len(jobs)} requests, {len(reused)} resumed ({
 print(f"HASH chat-cache-batch {hashlib.md5(body.encode()).hexdigest()}")
 # with slots each request resumes from a slot's own prefix, and no result line may differ
 result = os.path.join(OUT, "out-slots.jsonl")
-ferrix("batch", M, "--input", os.path.join(OUT, "in.jsonl"), "--output", result, "--slots", "4")
+# the default context of a slot is 8,192 tokens for a model with experts, and these prompts are a little longer
+ferrix("batch", M, "--input", os.path.join(OUT, "in.jsonl"), "--output", result, "--slots", "4", "--ctx", "9216")
 with open(result, encoding="utf-8") as f:
     slotted = f.read()
 if slotted != body:

@@ -3127,14 +3127,16 @@ extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_f32(float* h, cons
 }
 
 // ---- Mixture of experts (src/moe.rs) ----
-// What the router chose for a token, by rank: experts (-1: none, a logit was NaN), their weights and places on the card (-1: the CPU team runs it), and the
-// weight of the shared expert. Then the ranks of the `n` experts that are on the card.
-struct MoePick { int id[8]; float p[8]; int at[8]; float gate; int n; int rank[8]; };
+// What the router chose for the token of each request (row), by row * 8 + rank: weights and places on the card (-1: the CPU team runs it), and by row the weight of
+// the shared expert. Then the `n` numbers row * 8 + rank whose experts are on the card. done: rows that are there.
+struct MoePick { float p[64]; int at[64]; float gate[8]; int n, done; int rank[64]; };
 // The page-locked memory that the card and the CPU team share, in 32-bit words: 0 number of the last post, 32 the last post that the team has answered, from
-// 64 on the last MOE_POSTS posts of 16 words each (layer, experts by rank, bits of the ranks that the team runs), then the hidden row in fp16 and one fp32 row
-// per rank. The row is only there for a post with work for the team.
+// 64 on the last MOE_POSTS posts of MOE_POST words each (layer, rows, two words with a bit for each row * 8 + rank that the team runs, then its experts in 16 bits
+// each, -1: a logit was NaN), then 8 hidden rows in fp16 and an fp32 row for each row * 8 + rank. A hidden row is only there if the team has work with it.
 #define MOE_POSTS 64
-#define MOE_ROW (64 + MOE_POSTS * 16)
+#define MOE_POST 40
+#define MOE_ROW (64 + MOE_POSTS * MOE_POST)
+#define MOE_OUT (MOE_ROW + 8 * 1024)
 
 // y[N] = W x in fp32, one warp per row (grid: N / 4 blocks): the router, whose weights are fp32 in the file.
 extern "C" __global__ void __launch_bounds__(128) gemv_f32(const half* __restrict__ x, const float* __restrict__ W, float* __restrict__ y, int N, int K) {
@@ -3152,14 +3154,16 @@ extern "C" __global__ void __launch_bounds__(128) gemv_f32(const half* __restric
     if (lane == 0) y[n] = acc;
 }
 
-// Choose the `used` most likely of E experts (z[E]: the shared expert's gate) and post them with the row x[D] to the CPU team. Of equal logits the lower index
-// wins. The weights are the softmax over the chosen ones: that over all, divided by the sum of the chosen, is the same. `places`: where each expert of the
-// layer is on the card, page-locked memory that the team writes while no launch of this layer is on its way.
+// Choose the `used` most likely of E experts (z[row][E]: the shared expert's gate) for each row (block) and post them with the rows x[row][D] to the CPU team. Of
+// equal logits the lower index wins. The weights are the softmax over the chosen ones: that over all, divided by the sum of the chosen, is the same. `places`:
+// where each expert of the layer is on the card, page-locked memory that the team writes while no launch of this layer is on its way.
 extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const float* z, int D, int E, int used, int layer, unsigned* seq, MoePick* pick, unsigned* mail,
                                                            const volatile int* places) {
     __shared__ float sz[256];
-    __shared__ int id[8], at[8];
-    const int t = threadIdx.x;
+    __shared__ int id[8], at[64], last;
+    const int t = threadIdx.x, row = blockIdx.x, n = gridDim.x;
+    unsigned* post = mail + 64 + *seq % MOE_POSTS * MOE_POST;
+    x += (size_t)row * D; z += (size_t)row * (E + 1);
     if (t < E) sz[t] = z[t];
     if (t < 8) { id[t] = -1; at[t] = -1; }
     __syncthreads();
@@ -3169,31 +3173,47 @@ extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const 
         if (rank < used) { id[rank] = t; at[rank] = places[t]; }
     }
     __syncthreads();
-    int miss = 0;
-    for (int k = 0; k < used; k++) miss |= (at[k] < 0) << k;
+    bool miss = false;
+    for (int k = 0; k < used; k++) miss |= at[k] < 0;
     if (t == 0) {
         float p[8], sum = 0.f;
         for (int k = 0; k < used; k++) {
             p[k] = id[k] < 0 || id[0] < 0 ? NAN : expf(sz[id[k]] - sz[id[0]]);
             sum += p[k];
         }
-        unsigned* post = mail + 64 + *seq % MOE_POSTS * 16;
-        int n = 0;
-        for (int k = 0; k < used; k++) {
-            pick->id[k] = id[k]; pick->p[k] = p[k] / sum; pick->at[k] = at[k]; post[1 + k] = id[k];
-            if (at[k] >= 0) pick->rank[n++] = k;
-        }
-        pick->n = n;
-        pick->gate = 1.f / (1.f + expf(-z[E]));
-        post[0] = layer; post[9] = miss;
+        for (int k = 0; k < used; k++) { pick->p[row * 8 + k] = p[k] / sum; pick->at[row * 8 + k] = at[k]; }
+        for (int k = 0; k < 8; k += 2) post[4 + row * 4 + k / 2] = (id[k] & 0xffff) | id[k + 1] << 16;
+        pick->gate[row] = 1.f / (1.f + expf(-z[E]));
     }
-    if (miss) for (int i = t * 8; i < D; i += 256 * 8) *(uint4*)((half*)(mail + MOE_ROW) + i) = *(const uint4*)(x + i);
+    if (miss) for (int i = t * 8; i < D; i += 256 * 8) *(uint4*)((half*)(mail + MOE_ROW) + (size_t)row * D + i) = *(const uint4*)(x + i);
+    __threadfence_system();
+    __syncthreads();
+    if (n > 1) { // the block whose row is the last to be there posts all of them
+        if (t == 0) last = atomicAdd(&pick->done, 1) == n - 1;
+        __syncthreads();
+        if (!last) return;
+        __threadfence();
+        if (t < n * 8 && t % 8 < used) at[t] = pick->at[t];
+        __syncthreads();
+    }
+    if (t < n * 8 && t % 8 < used && at[t] >= 0) {
+        int before = 0;
+        for (int j = 0; j < t; j++) before += j % 8 < used && at[j] >= 0;
+        pick->rank[before] = t;
+    }
+    if (t == 0) {
+        int here = 0;
+        unsigned gone[2] = {0, 0};
+        for (int j = 0; j < n * 8; j++) if (j % 8 < used) { if (at[j] >= 0) here++; else gone[j / 32] |= 1u << j % 32; }
+        pick->n = here; pick->done = 0;
+        post[0] = layer; post[1] = n; post[2] = gone[0]; post[3] = gone[1];
+    }
     __threadfence_system();
     __syncthreads();
     if (t == 0) {
-        const unsigned n = *seq + 1;
-        *seq = n;
-        *(volatile unsigned*)mail = n;
+        const unsigned number = *seq + 1;
+        *seq = number;
+        *(volatile unsigned*)mail = number;
         __threadfence_system();
     }
 }
@@ -3250,23 +3270,31 @@ template <int H> FD float moe_narrow(const char* m, int N, int r, int lane, cons
     const uint4 hd = ((const uint4*)heads)[block];
     return moe_lane(s0, s1, x0, x1, moe_scales(hd, c), hd.x);
 }
-// mid[e][512] = silu(gate x) * (up x) for the e-th expert that is on the card. The rows of all of them are dealt out to the warps of the launch.
-template <int H> FD void moe_gate_up(const half* x, const char* pool, long each, half* mid, const MoePick* pick) {
-    const int N = 512, lane = threadIdx.x & 31, W = gridDim.x * (blockDim.x >> 5), rows = pick->n * N;
+// mid[e][512] = silu(gate x) * (up x) for the e-th choice that is on the card. The rows of all of them are dealt out to the warps of the launch, `run` at a time.
+template <int H> FD void moe_gate_up(const half* xs, const char* pool, long each, half* mid, const MoePick* pick, int run) {
+    const int N = 512, lane = threadIdx.x & 31, W = gridDim.x * (blockDim.x >> 5), last = pick->n * (N / run);
     const size_t up = (size_t)N * (1024 + 256 * H + 128);
     float xf[64], x0 = 0.f, x1 = 0.f;
+    int have = -1;
+    for (int q = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); q < last; q += W) {
+        const int e = q / (N / run), r0 = q % (N / run) * run, rank = pick->rank[e];
+        const char* m = pool + (size_t)pick->at[rank] * each;
+        if (have != rank >> 3) {
+            have = rank >> 3;
+            const half* x = xs + have * 2048 + lane * 64;
+            x0 = x1 = 0.f;
 #pragma unroll
-    for (int i = 0; i < 64; i++) xf[i] = h2f(x[lane * 64 + i]);
+            for (int i = 0; i < 64; i++) xf[i] = h2f(x[i]);
 #pragma unroll
-    for (int i = 0; i < 32; i++) { x0 += xf[i]; x1 += xf[32 + i]; }
-    for (int q = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); q < rows; q += W) {
-        const int e = q / N, r = q % N;
-        const char* m = pool + (size_t)pick->at[pick->rank[e]] * each;
-        const float g = warp_sum(moe_wide<H>(m, N, r, lane, xf, x0, x1)), u = warp_sum(moe_wide<H>(m + up, N, r, lane, xf, x0, x1));
-        if (lane == 0) mid[q] = f2h(silu(rh(g)) * rh(u));
+            for (int i = 0; i < 32; i++) { x0 += xf[i]; x1 += xf[32 + i]; }
+        }
+        for (int r = r0; r < r0 + run; r++) {
+            const float g = warp_sum(moe_wide<H>(m, N, r, lane, xf, x0, x1)), u = warp_sum(moe_wide<H>(m + up, N, r, lane, xf, x0, x1));
+            if (lane == 0) mid[e * N + r] = f2h(silu(rh(g)) * rh(u));
+        }
     }
 }
-// y[rank][2048] = down mid, for the same experts. `down`: where that matrix is in a place. A warp takes 32 rows in a run.
+// y[row * 8 + rank][2048] = down mid, for the same choices. `down`: where that matrix is in a place. A warp takes 32 rows in a run.
 template <int H> FD void moe_down(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) {
     const int N = 2048, run = 32, lane = threadIdx.x & 31, W = gridDim.x * (blockDim.x >> 5), c = lane / 4 & 3, last = pick->n * (N / run);
     const int from = lane / 16 * 256 + (H == 2 ? c / 2 * 128 + c % 2 * 32 : c * 64) + lane % 4 * 8, half1 = H == 2 ? 64 : 32;
@@ -3285,16 +3313,17 @@ template <int H> FD void moe_down(const half* mid, const char* pool, long each, 
         }
     }
 }
-extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q4(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<0>(x, pool, each, mid, pick); }
-extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q5(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<1>(x, pool, each, mid, pick); }
+extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q4(const half* x, const char* pool, long each, half* mid, const MoePick* pick, int run) { moe_gate_up<0>(x, pool, each, mid, pick, run); }
+extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q5(const half* x, const char* pool, long each, half* mid, const MoePick* pick, int run) { moe_gate_up<1>(x, pool, each, mid, pick, run); }
 extern "C" __global__ void __launch_bounds__(256) moe_down_q4(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<0>(mid, pool, each, down, y, pick); }
 extern "C" __global__ void __launch_bounds__(256) moe_down_q5(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<1>(mid, pool, each, down, y, pick); }
 extern "C" __global__ void __launch_bounds__(256) moe_down_q6(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<2>(mid, pool, each, down, y, pick); }
 
-// Wait for the team's answer to the last post if it has a part in it, then y[D] (the shared expert's output) = the sum of p_k times expert k's row, in the
-// order of the ranks, plus gate * y. `card`: the rows of the experts on the card, by rank.
+// Wait for the team's answer to the last post if it has a part in it, then for each row (blockIdx.y) y[D] (the shared expert's output) = the sum of p_k times
+// expert k's row, in the order of the ranks, plus gate * y. `card`: the rows of the experts on the card, by row * 8 + rank.
 extern "C" __global__ void __launch_bounds__(128) moe_merge(half* y, int D, int used, const unsigned* seq, const MoePick* pick, const unsigned* mail, const float* card) {
-    if (pick->n < used) {
+    const int row = blockIdx.y;
+    if (pick->n < used * (int)gridDim.y) {
         if (threadIdx.x == 0) {
             const unsigned want = *seq;
             while ((int)(*(const volatile unsigned*)(mail + 32) - want) < 0) { }
@@ -3302,15 +3331,16 @@ extern "C" __global__ void __launch_bounds__(128) moe_merge(half* y, int D, int 
         __syncthreads();
         __threadfence_system();
     }
-    const float4* rows[2] = {(const float4*)((const half*)(mail + MOE_ROW) + D), (const float4*)card};
+    const float4* rows[2] = {(const float4*)(mail + MOE_OUT), (const float4*)card};
+    y += (size_t)row * D;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D / 4; i += gridDim.x * blockDim.x) {
         float a[4] = {0.f, 0.f, 0.f, 0.f};
         for (int k = 0; k < used; k++) {
-            const float4 v = rows[pick->at[k] >= 0][(size_t)k * (D / 4) + i];
-            const float p = pick->p[k];
+            const float4 v = rows[pick->at[row * 8 + k] >= 0][(size_t)(row * 8 + k) * (D / 4) + i];
+            const float p = pick->p[row * 8 + k];
             a[0] = fmaf(p, v.x, a[0]); a[1] = fmaf(p, v.y, a[1]); a[2] = fmaf(p, v.z, a[2]); a[3] = fmaf(p, v.w, a[3]);
         }
-        for (int c = 0; c < 4; c++) y[i * 4 + c] = f2h(fmaf(pick->gate, h2f(y[i * 4 + c]), a[c]));
+        for (int c = 0; c < 4; c++) y[i * 4 + c] = f2h(fmaf(pick->gate[row], h2f(y[i * 4 + c]), a[c]));
     }
 }
 
@@ -3335,13 +3365,14 @@ FD float2 h2f2(uint w) { return __half22float2(*(const half2*)&w); }
 // A small integer as fp32, by an addition: faster than a conversion.
 FD float small(uint q) { return __uint_as_float(0x4b000000u | q) - 8388608.f; }
 
-// z[T][N] = X W^T in fp32 (K = 2048), summed as gemv_f32 does. A block takes MOE_C rows of x, a warp 4 rows of W at a time.
+// z[T][N] = X W^T in fp32 (K = 2048), summed as gemv_f32 does. A block takes MOE_C rows of x, a warp 4 rows of W at a time; the gridDim.y blocks with the same
+// rows of x share the rows of W.
 extern "C" __global__ void __launch_bounds__(256) gemm_f32(const half* __restrict__ x, const float* __restrict__ W, float* __restrict__ z, int T, int N) {
     __shared__ uint2 sx[MOE_C * 512];
     const int K = 2048, lane = threadIdx.x & 31, t0 = blockIdx.x * MOE_C, idx = rev5(lane), row = idx & 3, c0 = idx >> 2;
     for (int i = threadIdx.x; i < MOE_C * 512; i += 256) sx[i] = t0 + (i >> 9) < T ? ((const uint2*)(x + (size_t)(t0 + (i >> 9)) * K))[i & 511] : make_uint2(0, 0);
     __syncthreads();
-    for (int n0 = (threadIdx.x >> 5) * 4; n0 < N; n0 += 32) {
+    for (int n0 = (blockIdx.y * 8 + (threadIdx.x >> 5)) * 4; n0 < N; n0 += 32 * gridDim.y) {
         float s[32];
 #pragma unroll
         for (int i = 0; i < 32; i++) s[i] = 0.f;

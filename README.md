@@ -103,6 +103,7 @@ Decode, tokens per second of all requests together at 128 tokens of context, RTX
 | 2B Q4_K_M | 206 / 139 | 399 / 269 | 754 / 512 | 1,331 / 927 |
 | 4B | 39 / does not fit | 76 / - | 148 / - | not measured |
 | 4B Q8_0 | 69 / 45 | 134 / 87 | 255 / 167 | 464 / does not fit |
+| 35B-A3B Q4_K_XL, 9 slots of 8,192 tokens | 46 / 26 | 66 / 31 | 79 / 34 | 90 / 36 |
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine, `FERRIX_GPU=0,1` two of them.
 
@@ -122,7 +123,8 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
 - The context is 32,768 tokens unless `--ctx` asks for another one, because every 1,024 tokens take the memory of 11 experts.
 - The mean logit error against the exact result of the file is 0.035 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
 - The first prompt after a load is read at 249, 757 or 1,301 tokens per second on the RTX 3060 if it has 64, 512 or 4,096 tokens (llama.cpp: 80, 344 and 894), and at 159, 388 or 550 on the RTX 3050. Later prompts are faster, because their experts are on the card by then.
-- For now it takes one request at a time (`--slots 1`) and runs on one card. The rest is [issue #109](https://github.com/hsice-ki/ferrix/issues/109).
+- `--slots N` works, and each request gets the bits it gets alone. Without `--ctx` the slots share 32,768 tokens of context, with at least 8,192 for each. But the total speed rises little: 8 requests together get 24% of eight times one request, where the other models get 70% and more. Eight different texts need about 53 different experts per layer, most of them are not on the card, and the CPU reads each from RAM. Each slot also takes memory from the experts on the card (about 160 MB for saved states and 160 MB per 8,192 tokens of context), so a request that runs alone is slower with many slots: use only as many as you need. While `serve` reads a prompt of 7,000 tokens beside three answers, they keep 62% of their speed or more on the RTX 3060 and pause for up to 0.3 s (RTX 3050: 65% and 0.6 s), but the prompt takes 65 s instead of 5 (172 instead of 12). Making this faster is [issue #113](https://github.com/hsice-ki/ferrix/issues/113).
+- For now it runs on one card. The rest is [issue #109](https://github.com/hsice-ki/ferrix/issues/109).
 
 ## Which GPUs work
 
