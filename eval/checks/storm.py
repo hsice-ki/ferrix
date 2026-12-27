@@ -5,8 +5,9 @@ import http.client, json, os, random, re, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
 SLOTS, CLIENTS, ROUNDS = 8, 32, 3
-EXPERTS = "35b" in M.lower()  # experts that run on the CPU: the shortest prefill call takes most of a second
-LEAST_SPEED, LONGEST_PAUSE = 0.6, 2.0 if EXPERTS else 0.35  # beside a long prompt: the share of its speed that an answer keeps, and seconds without a token
+EXPERTS = "35b" in M.lower()  # experts that run on the CPU: the shortest prefill call takes about half a second, and a prompt moves the answers' experts
+# beside a long prompt: the share of its speed that an answer keeps, and seconds without a token; and how long a client waits for one, in seconds
+LEAST_SPEED, LONGEST_PAUSE, PATIENCE = (0.45, 2.0, 600) if EXPERTS else (0.6, 0.35, 120)
 log_path = os.path.join(OUT, "storm.log")
 server = None
 
@@ -28,7 +29,7 @@ def post(port, body, leave_after=None, times=None, sent=None, enough=None):
     """The reply of a chat or completion request as (text, finish), read as a stream; with leave_after the client closes after that many pieces (0: at
     once, before the answer starts) and gets None. The same once `enough` is set. `times` collects when each piece came."""
     path = "/v1/chat/completions" if "messages" in body else "/v1/completions"
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=PATIENCE)
     c.request("POST", path, json.dumps({**body, "stream": True}), {"Content-Type": "application/json"})
     if sent:
         sent.set()
