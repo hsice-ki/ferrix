@@ -3231,7 +3231,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const 
 #define MOE_MAGIC 0x4b400000u  // the bits of 1.5 * 2^23: an integer below 2^22 in size that is added to the bits is added to the value
 #define MOE_MAGICF 12582912.f
 // The sums q X over a half for rows lane / 4 and lane / 4 + 8 of 16 and tokens 2 (lane % 4) and the next of 8: S[2 row + token]. a: q of columns 8 (lane % 4) on for
-// both rows, first 4 columns of each, then the next 4. x: the integers of the half (moe_ints), those of token c at 4 c.
+// both rows, first 4 columns of each, then the next 4. x: the integers of the half (moe_ints), those of token c at 4 c. T: tokens that there are.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define MOE_MMA(name, at, bt) FD void name(float* d, const uint* a, uint b0, uint b1) { \
     uint r[4]; \
@@ -3242,7 +3242,7 @@ MOE_MMA(mma_u8u8, "u8", "u8")
 MOE_MMA(mma_u8s8, "u8", "s8")
 MOE_MMA(mma_s8u8, "s8", "u8")
 MOE_MMA(mma_s8s8, "s8", "s8")
-template <bool SIGNED> FD void moe_products(float* S, const uint* a, const uint4* x, int lane) {
+template <bool SIGNED, int T> FD void moe_products(float* S, const uint* a, const uint4* x, int lane) {
     const uint4 v = x[lane];
     float lo[4], up[4];
     if (SIGNED) { mma_s8u8(lo, a, v.x, v.y); mma_s8s8(up, a, v.z, v.w); } else { mma_u8u8(lo, a, v.x, v.y); mma_u8s8(up, a, v.z, v.w); }
@@ -3250,17 +3250,16 @@ template <bool SIGNED> FD void moe_products(float* S, const uint* a, const uint4
     for (int k = 0; k < 4; k++) S[k] = fmaf(256.f, up[k] - MOE_MAGICF, lo[k] - MOE_MAGICF);
 }
 #else
-template <bool SIGNED> FD void moe_products(float* S, const uint* a, const uint4* x, int lane) {
-    int s[2][8];
+template <bool SIGNED, int T> FD void moe_products(float* S, const uint* a, const uint4* x, int lane) {
+    int s[2][8] = {};
 #pragma unroll
-    for (int c = 0; c < 8; c++) {
+    for (int c = 0; c < T && c < 8; c++) {
         const uint4 v = x[c * 4 + (lane & 3)];
-        s[0][c] = s[1][c] = 0;
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            const int at = 8 * (i & 3), X = (int)((&v.x)[i / 4] >> at & 255) + 256 * (signed char)((&v.z)[i / 4] >> at);
+            const int X = (short)((&v.x)[i / 2] >> 16 * (i & 1));
 #pragma unroll
-            for (int r = 0; r < 2; r++) { const uint q = a[i / 4 * 2 + r] >> at; s[r][c] += (SIGNED ? (int)(signed char)q : (int)(q & 255)) * X; }
+            for (int r = 0; r < 2; r++) { const uint q = a[i / 4 * 2 + r] >> 8 * (i & 3); s[r][c] += (SIGNED ? (int)(signed char)q : (int)(q & 255)) * X; }
         }
     }
     // four lanes have the columns; each gets the sums of two tokens
@@ -3288,7 +3287,8 @@ FD void moe_six(uint4 h, uint* u) {
 template <int B> FD float moe_scaled(float d, float dn, uint u) { return fmaf(d, __uint_as_float(__byte_perm(u, 0x4b000000u, 0x7650 + B)), dn); }
 
 struct MoeTile { const char* m; uint from, n; };  // an expert and some of its tokens
-// 8 values of a half for this lane: their X as (low bytes 0-3, 4-7, high bytes 0-3, 4-7). p and z = p * sum of X are of the half, which 4 lanes hold.
+// 8 values of a half for this lane: their X as moe_products wants them, for tensor cores the low bytes and then the high ones. p and z = p * sum of X are of the
+// half, which 4 lanes hold.
 FD uint4 moe_ints(uint4 v, float& p, float& z) {
     uint e = 0;
 #pragma unroll
@@ -3308,16 +3308,20 @@ FD uint4 moe_ints(uint4 v, float& p, float& z) {
     s += __shfl_xor_sync(~0u, s, 1);
     s += __shfl_xor_sync(~0u, s, 2);
     z = (float)(int)(s - 32u * MOE_MAGIC) * p;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint a = __byte_perm(u[0], u[1], 0x5140), b = __byte_perm(u[2], u[3], 0x5140), c = __byte_perm(u[4], u[5], 0x5140), d = __byte_perm(u[6], u[7], 0x5140);
     return make_uint4(__byte_perm(a, b, 0x5410), __byte_perm(c, d, 0x5410), __byte_perm(a, b, 0x7632), __byte_perm(c, d, 0x7632));
+#else
+    return make_uint4(__byte_perm(u[0], u[1], 0x5410), __byte_perm(u[2], u[3], 0x5410), __byte_perm(u[4], u[5], 0x5410), __byte_perm(u[6], u[7], 0x5410));
+#endif
 }
 // The column where half h (0 to 7) of a block of 256 begins.
 template <int H> FD int moe_col(int h) { return H == 2 ? h / 4 * 128 + h / 2 % 2 * 32 + h % 2 * 64 : h * 32; }
 
-// One block of 256 columns of rows r0 to r0 + 15 of P matrices [N, K], the first at m, and G times 8 tokens. acc[i][4 n + 2 a + j] is for matrix i, row
+// One block of 256 columns of rows r0 to r0 + 15 of P matrices [N, K], the first at m, and T tokens. acc[i][4 n + 2 a + j] is for matrix i, row
 // r0 + lane / 4 + 8 a and token 8 n + lane % 4 * 2 + j. x: the integers of token lane / 4 by half; pz: p and z by half and token.
-template <int H, int K, int G, int P> FD void moe_panels(const char* m, int N, int r0, int b, int lane, const uint4* x, const float2* pz, float (*acc)[4 * G]) {
-    const int g = lane >> 2, t = lane & 3;
+template <int H, int K, int T, int P> FD void moe_panels(const char* m, int N, int r0, int b, int lane, const uint4* x, const float2* pz, float (*acc)[(T + 7) / 8 * 4]) {
+    const int G = (T + 7) / 8, g = lane >> 2, t = lane & 3;
     const size_t rest = (size_t)N * (K / 2), heads = rest + (size_t)N * (K / 8 * H), next = heads + (size_t)N * (K / 16);
     uint4 hd[P][2];
     float d[P][2], dm[P][2], dn[P][2], dmn[P][2];
@@ -3388,7 +3392,7 @@ template <int H, int K, int G, int P> FD void moe_panels(const char* m, int N, i
 #pragma unroll
                         for (int k = 0; k < 4; k++) f[k] = H < 2 || t / 2 == e ? q[j][k] : 0;
                         float S[4];
-                        moe_products<H == 2>(S, f, x + (n * 8 + h) * 32, lane);
+                        moe_products<H == 2, T>(S, f, x + (n * 8 + h) * 32, lane);
 #pragma unroll
                         for (int k = 0; k < 4; k++) {
                             float& to = acc[j][4 * n + k];
@@ -3400,10 +3404,10 @@ template <int H, int K, int G, int P> FD void moe_panels(const char* m, int N, i
         }
     }
 }
-// The rows of MATS matrices [N, K] times the tokens of each of `tiles` tiles, G groups of 8. A block takes B rows for a tile, a warp 16 of them at a time.
+// The rows of MATS matrices [N, K] times the tokens of each of `tiles` tiles, up to T of them (1, 8 or 16). A block takes B rows for a tile, a warp 16 of them at a time.
 // tile(i): the tile. row(i), out(i): the row of x and of the result for entry i. put(to, y): the result from the products with one row of each matrix.
-template <int H, int K, int MATS, int G, int B, class Tile, class Row, class Out, class Put> FD void moe_tiles(int tiles, int N, Tile tile, Row row, Out out, Put put) {
-    const int SL = K / 256;
+template <int H, int K, int MATS, int T, int B, class Tile, class Row, class Out, class Put> FD void moe_tiles(int tiles, int N, Tile tile, Row row, Out out, Put put) {
+    const int SL = K / 256, G = (T + 7) / 8;
     __shared__ uint4 sx[SL][G * 8 * 32];
     __shared__ float2 spz[SL][G * 8 * MOE_C];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
@@ -3434,7 +3438,7 @@ template <int H, int K, int MATS, int G, int B, class Tile, class Row, class Out
 #pragma unroll (SL == 2 ? 2 : 1)
             for (int b = 0; b < SL; b++) {
                 float acc[MATS][4 * G];
-                moe_panels<H, K, G, MATS>(q.m, N, r, b, lane, sx[b], spz[b], acc);
+                moe_panels<H, K, T, MATS>(q.m, N, r, b, lane, sx[b], spz[b], acc);
 #pragma unroll
                 for (int k = 0; k < MATS * 4 * G; k++) sum[k / (4 * G)][k % (4 * G)] += acc[k / (4 * G)][k % (4 * G)];
             }
@@ -3641,20 +3645,20 @@ FD MoeJob moe_job(const MoeJobs& J, int q) {  // the job with number q of the ti
     while (lo < hi) { const int c = (lo + hi + 1) / 2; if (J.job[c].first <= q) lo = c; else hi = c - 1; }
     return J.job[lo];
 }
-// Tile q of the experts in J, whose tiles have G times 8 tokens. `skip`: bytes in front of the matrix.
-template <int G> FD MoeTile moe_tile(const MoeJobs& J, int q, const char* pool, long each, const char* guests, long guest, long skip, const uint* off) {
+// Tile q of the experts in J, whose tiles have T tokens. `skip`: bytes in front of the matrix.
+template <int T> FD MoeTile moe_tile(const MoeJobs& J, int q, const char* pool, long each, const char* guests, long guest, long skip, const uint* off) {
     const MoeJob j = moe_job(J, q);
-    const uint from = off[j.id] + (q - j.first) * MOE_C * G;
-    return {(j.slot >> 15 ? guests + (size_t)(j.slot & 0x7fff) * guest : pool + (size_t)j.slot * each) + skip, from, min((uint)(MOE_C * G), off[j.id + 1] - from)};
+    const uint from = off[j.id] + (q - j.first) * T;
+    return {(j.slot >> 15 ? guests + (size_t)(j.slot & 0x7fff) * guest : pool + (size_t)j.slot * each) + skip, from, min((uint)T, off[j.id + 1] - from)};
 }
 // mid[i][512] for entry i of the list.
 template <int H> FD void moe_rows_gate_up(const half* x, const char* pool, long each, const char* guests, long guest, half* mid, const uint* list, const uint* off, const MoeJobs& J) {
-    moe_tiles<H, 2048, 2, 1, 128>(J.tiles, 512, [&](int q) { return moe_tile<1>(J, q, pool, each, guests, guest, 0, off); },
+    moe_tiles<H, 2048, 2, 8, 128>(J.tiles, 512, [&](int q) { return moe_tile<8>(J, q, pool, each, guests, guest, 0, off); },
         [=](uint i) { return x + (size_t)(list[i] >> 3) * 2048; }, [=](uint i) { return mid + (size_t)i * 512; }, moe_gated);
 }
 // The output row of every entry of the list, in the place of its token and rank. `down`: as in moe_down.
 template <int H> FD void moe_rows_down(const half* mid, const char* pool, long each, const char* guests, long guest, long down, const MoeRows& y, const uint* list, const uint* off, const MoeJobs& J) {
-    moe_tiles<H, 512, 1, 2, 512>(J.tiles, 2048, [&](int q) { return moe_tile<2>(J, q, pool, each, guests, guest, down, off); }, [=](uint i) { return mid + (size_t)i * 512; },
+    moe_tiles<H, 512, 1, 16, 512>(J.tiles, 2048, [&](int q) { return moe_tile<16>(J, q, pool, each, guests, guest, down, off); }, [=](uint i) { return mid + (size_t)i * 512; },
         [=](uint i) { const uint to = list[i]; return y.of[to >> 1 & 3] + ((size_t)(to >> 3) * 2 + (to & 1)) * 2048; }, moe_plain);
 }
 #define MOE_ROWS_GATE_UP(name, H) extern "C" __global__ void __launch_bounds__(256) name(const half* x, const char* pool, long each, const char* guests, long guest, half* mid, const uint* list, const uint* off, const MoeJobs J) { moe_rows_gate_up<H>(x, pool, each, guests, guest, mid, list, off, J); }

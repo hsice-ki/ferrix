@@ -1264,10 +1264,13 @@ fn expert_rows() {
                 math.rows(&p, &m, 0, &ints, &mut y);
                 y
             });
+            let largest: Vec<f64> = x.chunks_exact(32).map(|x| x.iter().map(|x| f16_value(*x).abs()).fold(0.0, f64::max)).collect();
             for r in 0..n {
                 let terms: Vec<f64> = (0..k).map(|c| ggml_weight(&file, r * k + c, ty) * f16_value(x[c])).collect();
                 let (exact, size, y) = (terms.iter().sum::<f64>(), terms.iter().map(|t| t.abs()).sum::<f64>(), sums[0][r]);
-                assert!((f64::from(y) - exact).abs() < size * 1e-5, "{ty:?} {n}x{k} row {r}: {y} instead of {exact}");
+                // x is rounded to 2^-15 of the largest of its 32 columns at most
+                let rounded: f64 = (0..k).map(|c| ggml_weight(&file, r * k + c, ty).abs() * largest[c / 32] / 32_768.0).sum();
+                assert!((f64::from(y) - exact).abs() < rounded + size * 1e-6, "{ty:?} {n}x{k} row {r}: {y} instead of {exact}");
                 assert_eq!(sums[1][r].to_bits(), y.to_bits(), "{ty:?} {n}x{k} row {r}: {:?} has other bits", Math::best());
             }
             // infinity and NaN stay visible in every row
