@@ -384,6 +384,20 @@ fn experts_come_early_if_a_token_will_pick_them() {
 }
 
 #[test]
+fn the_tuner_knows_its_kernels() {
+    use crate::gpu::{CUBINS, DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
+    // sm_80 and later have all of them
+    for (arch, cubin) in CUBINS.iter().filter(|c| c.0 >= 80) {
+        let code = crate::model::tuned_code(cubin);
+        let has = |name: &str| code.iter().any(|c| c.0 == name.as_bytes() && !c.1.is_empty());
+        let names = TC_VARIANTS.iter().map(|v| v.name).chain(DUAL_VARIANTS.iter().map(|v| v.name)).chain(SCAN_VARIANTS.iter().map(|v| v.0)).chain(GEMV_VARIANTS.iter().map(|v| v.0));
+        for name in names.chain(["q_gemv_w8_r1", "q8_gemv_k8", "tq_64x64x64_s2w4_q8", "attn_fa", "dn_chunk"]) { assert!(has(name), "{name} is not in the cubin for sm_{arch}"); }
+        assert!(!has("moe_post") && !has("hc_down"));
+    }
+    assert_eq!(crate::model::tuned_code(b"other"), [(&b""[..], &b"other"[..])]);
+}
+
+#[test]
 fn text_that_comes_again_is_a_guess() {
     use crate::model::draft::seen;
     assert_eq!(seen(&[7, 1, 2, 3, 9, 9, 1, 2], 3), (&[3, 9, 9][..], 2));

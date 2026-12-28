@@ -356,9 +356,34 @@ impl Cfg {
 /// The layer that a tensor of the text model belongs to; None: the embedding table or the final norm.
 fn layer_of(name: &str) -> Option<usize> { name.split_once(".layers.")?.1.split('.').next()?.parse().ok() }
 
+/// How the names of the kernels start whose times the tuner compares, one by one or as whole prompt calls (autotune_calls).
+const TUNED: [&str; 14] = ["tc_", "dual_", "tq_", "dq_", "iq_", "gemm", "gemv", "gv", "lm_head", "q_", "q8_", "qt_", "dn_", "attn"];
+
+/// Name and code of those kernels in a cubin, an ELF file with a section `.text.<name>` for each kernel (issue #124). All of the file if it is none.
+pub fn tuned_code(cubin: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let int = |at: usize, n: usize| cubin.get(at..at + n).map(|b| b.iter().rev().fold(0, |v, &x| v << 8 | x as usize));
+    let sections = || -> Option<Vec<(&[u8], &[u8])>> {
+        if !cubin.starts_with(b"\x7fELF\x02\x01") { return None; }
+        let (table, each, n, names) = (int(0x28, 8)?, int(0x3a, 2)?, int(0x3c, 2)?, int(0x3e, 2)?);
+        let names = int(table + names * each + 0x18, 8)?;
+        let mut all = Vec::new();
+        for at in (0..n).map(|i| table + i * each) {
+            let name = cubin.get(names + int(at, 4)?..)?;
+            let name = &name[..name.iter().position(|&b| b == 0)?];
+            let Some(name) = name.strip_prefix(b".text.") else { continue };
+            let start = int(at + 0x18, 8)?;
+            if TUNED.iter().any(|t| name.starts_with(t.as_bytes())) { all.push((name, cubin.get(start..start + int(at + 0x20, 8)?)?)); }
+        }
+        // in an order that does not depend on the other kernels
+        all.sort_unstable();
+        Some(all)
+    };
+    sections().filter(|s| !s.is_empty()).unwrap_or_else(|| vec![(b"", cubin)])
+}
+
 /// Tuning cache file for this GPU, this model and this kernel build (issues #36, #24). FERRIX_CACHE_DIR overrides the folder.
-/// The key is GPU name, SM count, compute capability, the model's shape and a hash of all embedded cubins, so a new card,
-/// a new model or a kernel change gets its own table and re-tunes automatically.
+/// The key is GPU name, SM count, compute capability, the model's shape and a hash of the kernels that the tuner times (`tuned_code`), so a new card,
+/// a new model or a change of one of those gets its own table and re-tunes automatically.
 fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, cap: usize) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
     let base = std::env::var_os("FERRIX_CACHE_DIR").map(std::path::PathBuf::from)
@@ -366,7 +391,7 @@ fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, cap: usize) -> Option<
         .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ferrix")))
         .or_else(|| std::env::var_os("HOME").map(|d| std::path::PathBuf::from(d).join(".cache").join("ferrix")))?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); bytes.hash(&mut h); }
+    for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); tuned_code(bytes).hash(&mut h); }
     // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
     TUNE_BUCKETS.hash(&mut h); SCAN_BUCKETS.hash(&mut h); TUNE_RULES.hash(&mut h); cap.hash(&mut h);
     cfg.hidden.hash(&mut h); cfg.inter.hash(&mut h); cfg.layers.hash(&mut h); cfg.heads.hash(&mut h); cfg.kv_heads.hash(&mut h);
