@@ -89,6 +89,8 @@ Chat requests take `tools` with `tool_choice` `auto` or `none`: a reply that is 
 `serve` and `batch` take `--slots N` (default 1) to run N requests at once: each decode step reads the weights once for all of them (more than 8 run in groups of 8), so the total tokens per second rise while each request gets somewhat fewer. Every request gets the bits it gets alone. A slot has its own state and context, `--ctx` is the context of one slot, and the free memory is split between them; a number that does not fit is refused.
 
 - **A long prompt does not hold up the others.** While `serve` reads one, the running answers keep about 70% of their speed and pause for less than 70 ms. The prompt pays for that: it takes 3.4 to 4.1 times as long as on an idle server. A prompt that needs less than about 150 ms is read at once. `batch` reads prompts as fast as it can, since nobody waits for its single answers.
+- **Short prompts that wait are read together**, up to 8 in one call.
+- **A chat that loses its slot waits in RAM.** Whoever goes on with it reads only the new text, also when more chats than slots take turns. These chats take at most half of the RAM that is free, and the one that waited longest goes first. This works on one card.
 - **A common start is read once.** When several requests begin with the same text (a system prompt), one slot reads it and the others copy it, also when they all arrive at the same moment.
 - **A GGUF file takes slots too.** A Q8_0 file is decoded by the same kernels with any number of slots. A Q4_K_M file is decoded by other kernels with more than one slot, made for several requests. A request that runs alone is then 4 to 5% slower than with `--slots 1`, and its text can differ from that of `--slots 1` where two tokens are almost equally likely. On a card without tensor cores, more slots do not raise the total speed of a quantized file.
 
@@ -122,7 +124,9 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
 - Any 64-bit PC gives the same output; AVX2 gives the speed.
 - Decode runs at 78.8 tokens per second on an RTX 3060, where 113 of the 256 experts of each layer fit and 88% of the picks are on the card, and at 52.3 on an RTX 3050 (58 of 256, 71%), with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement gives 43 and 32.
 - The output has the same bits wherever an expert runs and however a prompt is cut: the card and the CPU compute the same integers, and add the rest in the same order ([FINDINGS F57](docs/FINDINGS.md)). So moving experts changes only the speed.
-- The context is 32,768 tokens unless `--ctx` asks for another one, because every 1,024 tokens take the memory of 11 experts.
+- The context is as long as the memory allows, up to the model's 262,144 tokens, and costs nothing until a text fills it. The KV cache takes memory from the experts in steps of 4,096 tokens (80 MiB, the room of one expert per layer) and gives it back when the text is gone.
+- A bit that changes in RAM does not stay: every expert, the embedding table and the n-gram table have checksums, a background check goes through all of them every few minutes, and wrong bytes are read from the file again, with a line in the log.
+- Ferrix remembers which experts your texts use (in `~/.cache/ferrix/experts`, counts only) and puts those on the card at the next start.
 - The mean logit error against the exact result of the file is 0.030 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
 - Prompts, tokens per second. Ferrix: the first one after a load; later ones are faster, because their experts are on the card by then. llama.cpp: the best placement for each length.
 

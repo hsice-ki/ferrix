@@ -1798,9 +1798,11 @@ impl Engine {
         let mut saved = Some(saved);
         let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false, kv: None, backed: 0, idle: None, away: None }).collect();
         let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> { Ok(mtp::Mtp { layer, st: LState::Attn { k: s.null()?, v: s.null()? }, fc, norm, pre_emb, pre_hid }) }).transpose()?;
-        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses, use_path(st, &(cfg.from..cfg.from + cfg.layers)))).transpose()?;
+        // with experts the saved states of all slots go to RAM, once there are some
+        let aside = if cfg.moe.is_some() { nslots * SAVED_STATES * cfg.state_at(cfg.states()) } else { 0 };
+        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses, use_path(st, &(cfg.from..cfg.from + cfg.layers)), aside)).transpose()?;
         // the table of Qwen4 takes RAM that the experts left
-        let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, top, ngram, guesses)?), _ => None };
+        let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, (top, ngram), guesses, aside)?), _ => None };
         let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
         let cfg_moe = cfg.moe.is_some();
         let core = Core { gpu, k, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), stage, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,

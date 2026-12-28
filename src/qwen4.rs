@@ -81,15 +81,15 @@ pub(super) enum Table { Ram(Arc<InRam>), File(Mmap, usize) }
 const READERS: usize = 32;
 
 impl Table {
-    /// Into RAM, if it has room for all of it and more. The experts have theirs by now: a token reads far more of those.
-    fn load(st: &Weights, c: &Cfg) -> R<Self> {
+    /// Into RAM, if it has room for all of it and more, `aside` for one thing. The experts have theirs by now: a token reads far more of those.
+    fn load(st: &Weights, c: &Cfg, aside: usize) -> R<Self> {
         let name = "model.language_model.ngram_embedding.weight";
         let t = st.tensors.get(name).ok_or("GGUF: no per_layer_token_embd.weight; it is in the second file of the model")?;
         let rows = (0..HEADS).map(|i| c.sizes[i] + c.offsets[i]).max().unwrap_or(0) as usize;
         if t.dtype != Dtype::Iq4Nl || t.shape.len() != 2 || t.shape[1] != VALUES || t.shape[0] < rows { return Err(format!("{name}: expected IQ4_NL [{rows} or more, {}], got {:?} {:?}", VALUES, t.dtype, t.shape).into()); }
         let (t0, from) = (Instant::now(), st.bytes(name).unwrap());
         let tight = moe::ram_tight(from.len());
-        let ram = moe::ram_free().is_none_or(|free| free >= from.len() + moe::RAM_LEFT);
+        let ram = moe::ram_free().is_none_or(|free| free >= from.len() + aside + moe::RAM_LEFT);
         let (path, at) = st.place(name).unwrap();
         let table = if ram { Self::Ram(Arc::new(InRam::of(from, (path, at), |part| if tight { st.let_go(part) })?)) } else { Self::map(path, at as usize)? };
         eprintln!("ferrix: n-gram table of {} MiB {}", from.len() >> 20, if ram { format!("in RAM, read in {:.1} s", t0.elapsed().as_secs_f64()) } else { "read from the file when it is needed: RAM has no room for it".into() });
@@ -161,7 +161,7 @@ pub(super) struct Parts {
 }
 
 impl Parts {
-    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, top: Hc, ngram: Ngram, drafts: bool) -> R<Self> {
+    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, (top, ngram): (Hc, Ngram), drafts: bool, aside: usize) -> R<Self> {
         let f = |n: &str| gpu.func(n);
         let k = Kernels {
             norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, down: f("hc_down")?, up_mix: f("hc_up_mix")?,
@@ -170,7 +170,7 @@ impl Parts {
             attn: f("attn_fa_picks")?, dec_part: f("qsa_dec_part_s")?, dec_merge: f("qsa_dec_merge_s")?,
         };
         k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
-        Ok(Self { k, top, ngram, table: Table::load(st, c)?, drafts: if drafts { Some(draft::Kernels::new(gpu)?) } else { None } })
+        Ok(Self { k, top, ngram, table: Table::load(st, c, aside)?, drafts: if drafts { Some(draft::Kernels::new(gpu)?) } else { None } })
     }
 }
 

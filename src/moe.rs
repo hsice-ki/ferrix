@@ -444,7 +444,7 @@ struct Disk {
 struct Read { layer: usize, id: usize, frame: usize, part: usize, piece: usize }
 
 impl Experts {
-    fn load(gpu: &Gpu, st: &Weights, c: &Cfg, layers: std::ops::Range<usize>, cpus: &[usize]) -> R<Self> {
+    fn load(gpu: &Gpu, st: &Weights, c: &Cfg, layers: std::ops::Range<usize>, cpus: &[usize], aside: usize) -> R<Self> {
         let mut found = Vec::new();
         let mut names = Vec::new();
         for l in layers {
@@ -462,7 +462,7 @@ impl Experts {
             found.push(LayerAt { gate: gate.0, up: up.0, down: down.0, at: 0, each });
         }
         let one: usize = found.iter().map(|l| l.each).sum();
-        let frames = frames_for(one, c.experts, RAM.load(Relaxed) << 20, ram_free())?;
+        let frames = frames_for(one, c.experts, RAM.load(Relaxed) << 20, ram_free().map(|free| free.saturating_sub(aside)))?;
         let mut at = 0;
         for l in &mut found { l.at = at; at += l.each * frames; }
         let tight = ram_tight(at);
@@ -1463,8 +1463,8 @@ pub struct Moe {
 }
 
 impl Moe {
-    /// Read the experts of `layers` into RAM. `kept`: the file with the use of the experts in the runs before this one, and in this one.
-    pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>, drafts: bool, kept: Option<PathBuf>) -> R<Self> {
+    /// Read the experts of `layers` into RAM, which has to have `aside` bytes left for others. `kept`: the file with the use of the experts in the runs before this one, and in this one.
+    pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>, drafts: bool, kept: Option<PathBuf>, aside: usize) -> R<Self> {
         if hidden != WIDE || cfg.inter != NARROW || cfg.used == 0 || cfg.used > USED_MAX || cfg.experts > 256 { return Err(format!("unsupported experts for the current kernels: {cfg:?}").into()); }
         let (t0, s, cpus, math) = (Instant::now(), &gpu.stream, team_cpus(), Math::best());
         let mut table = s.alloc_zeros::<u32>(1 << 16)?; // as bits: some of them are NaN, which no read-back check finds equal
@@ -1472,7 +1472,7 @@ impl Moe {
         launch!(gpu, f, (256, 1), 256, 0; &mut table)?;
         let silu = gpu.read_verified("silu table", &table)?.into_iter().map(f32::from_bits).collect();
         let steps = layers.len();
-        let experts = Experts::load(gpu, st, &cfg, layers.start..layers.end + usize::from(drafts), &cpus)?;
+        let experts = Experts::load(gpu, st, &cfg, layers.start..layers.end + usize::from(drafts), &cpus, aside)?;
         let frames = experts.mem.len() / experts.layers.iter().map(|l| l.each).sum::<usize>();
         eprintln!("ferrix: {} of the {} experts of each of {} layers in {} MiB of RAM, {}; {} CPU threads run those that are not on the card ({math:?})", frames, cfg.experts, experts.layers.len(), experts.mem.len() >> 20,
             if frames < cfg.experts { "the others are read from the file when they are needed".into() } else { format!("read in {:.1} s", t0.elapsed().as_secs_f64()) }, cpus.len());
