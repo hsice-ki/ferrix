@@ -1511,13 +1511,13 @@ impl Engine {
         let (outs, mids) = cfg.moe.as_ref().map_or((0, 0), |m| (moe::USED_MAX / 4 * hd, moe::USED_MAX * m.inter / 2));
         // with experts memory matters most: what the attention needs for `tmax` tokens fits into buffers that it does not use otherwise
         let shared = experts && 2 * outs >= 2 * hv && 2 * mids >= hv;
-        let own = |n: usize| if shared { Ok(s.null::<u16>()?) } else { z(n) };
+        let apart = |n: usize| if shared { Ok(s.null::<u16>()?) } else { z(n) };
         let bufs = |tmax: usize| -> R<Bufs> { let tdn = tdn(tmax); let mut b = Bufs {
             tok: s.alloc_zeros::<i32>((tmax * if cfg.q4.is_some() { 1 + qwen4::WORDS } else { 1 }).max(if in_ram { BATCH_MAX * (4 + qwen4::WORDS + hd) } else { 0 }))?, h: s.alloc_zeros::<f32>(tmax * cfg.width())?, xn: z(tmax * hd)?, tmp: z(tmax * hd)?,
             qkv: z((tdn * cd).max(tmax * streams))?, conv: z((tdn * cd).max(tmax * streams))?, z: z(tdn * lh * LIN_DK)?, a: z(tdn * lh)?, bb: z(tdn * lh)?, ab: z(tdn * 2 * wh.lin_heads)?,
             dn: z(tdn * lh * LIN_DK)?, gn: z(tdn * lh * LIN_DK)?,
-            qg: own(tmax * hv * 2)?, q: own(tmax * hv)?, kp: z(tmax * cfg.kv_heads * D_HEAD)?, vp: z(tmax * cfg.kv_heads * D_HEAD)?,
-            att: own(tmax * hv)?, att2: own(tmax * hv)?,
+            qg: apart(tmax * hv * 2)?, q: apart(tmax * hv)?, kp: z(tmax * cfg.kv_heads * D_HEAD)?, vp: z(tmax * cfg.kv_heads * D_HEAD)?,
+            att: apart(tmax * hv)?, att2: apart(tmax * hv)?,
             mg: z(tmax * it)?, mu: z(tmax * it)?, ma: z(tmax * it)?,
             dq: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dk: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dv: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?,
             du: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dw: s.alloc_zeros::<f32>(lh * tdn * LIN_DK)?,
