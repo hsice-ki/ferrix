@@ -9,6 +9,14 @@ use super::*;
 
 /// Most guesses of a step (DN_GUESS in ferrix.cu).
 pub const GUESSES: usize = 3;
+/// Most guesses that the layer makes for a step. A guess is checked if it and those in front of it are right with SURE or more, by what the layer gives them,
+/// and there is another one if they are with MORE. Measured on Qwen4-35B-A3B: a row more takes a fifth of a step, a guess an eighth, and guesses that
+/// the layer gives 0.9 are right nine times out of ten.
+const MOST: usize = 2;
+const SURE: f32 = 0.35;
+const MORE: f32 = 0.8;
+/// If the last tokens, this many or more, stand in the text already, what came after them is the guess: right nine times out of ten, and free.
+const SAME: usize = 12;
 /// Most tokens of a step.
 pub(super) const ROWS: usize = GUESSES + 1;
 /// Floats per value head behind the live DeltaNet state where steps have guesses.
@@ -53,13 +61,12 @@ pub(super) struct Draft {
     /// guesses made, and those that were right
     pub made: u64, pub right: u64,
     pub on: bool,
-    pub most: usize, look: usize, sure: f32, pub log: Vec<String>, probs: Vec<f32>, t0: Option<std::time::Instant>,
 }
 
 impl Draft {
     pub(super) fn new(gpu: &Gpu, layer: Layer, parts: Parts, width: usize) -> R<Self> {
         let s = &gpu.stream;
-        Ok(Self { layer, parts, st: LState::Attn { k: s.null()?, v: s.null()? }, graphs: Default::default(), rows: Vec::new(), at: 0, used: 0, last: s.alloc_zeros(width)?, best: s.alloc_zeros(2)?, coming: None, made: 0, right: 0, on: true, most: 1, look: 1000, sure: 0.0, log: Vec::new(), probs: Vec::new(), t0: None })
+        Ok(Self { layer, parts, st: LState::Attn { k: s.null()?, v: s.null()? }, graphs: Default::default(), rows: Vec::new(), at: 0, used: 0, last: s.alloc_zeros(width)?, best: s.alloc_zeros(2)?, coming: None, made: 0, right: 0, on: true })
     }
 
     /// Guesses of the last step that no one asked for; the next step takes them back.
@@ -86,11 +93,6 @@ impl Engine {
     pub fn guesses(&mut self, on: bool) -> [u64; 2] {
         let Some(d) = &mut self.draft else { return [0; 2] };
         d.on = on;
-        if let Ok(m) = std::env::var("FERRIX_MOST") { d.most = m.parse().unwrap(); }
-        if let Ok(m) = std::env::var("FERRIX_LOOK") { d.look = m.parse().unwrap(); }
-        if let Ok(m) = std::env::var("FERRIX_SURE") { d.sure = m.parse().unwrap(); }
-        if let Ok(f) = std::env::var("FERRIX_DLOG") { use std::io::Write; let mut f = std::fs::OpenOptions::new().append(true).create(true).open(f).unwrap(); for l in d.log.drain(..) { writeln!(f, "{l}").unwrap(); } writeln!(f, "END {:?}", self.slots[0].log).unwrap(); }
-        d.t0 = None;
         [std::mem::take(&mut d.made), std::mem::take(&mut d.right)]
     }
 
@@ -105,42 +107,31 @@ impl Engine {
             let row = d.used - 1;
             return self.take_row(row);
         }
-        if let Some(t) = d.t0.take() { d.log.push(format!("STEP {} {:.3}", d.rows.len(), t.elapsed().as_secs_f64() * 1e3)); }
-        if d.used > 0 && d.at + d.used == pos {
-            for (i, p) in d.probs.drain(..).enumerate().take(d.used) { d.log.push(format!("GUESS {i} {p:.3} {}", u8::from(i + 1 < d.used))); }
-        }
-        d.probs.clear();
-        let t0 = std::time::Instant::now();
         let mut ids = vec![tok];
         if d.on && d.used > 0 && d.at + d.used == pos {
-            let most = d.most.min(self.core.max_ctx - pos - 1);
+            let room = self.core.max_ctx - pos - 1;
             // the cells whose token is known now
             let known: Vec<u32> = d.rows[1..d.used].iter().copied().chain([tok]).collect();
             let (n, log) = (known.len(), &mut self.slots[slot].log);
             log.truncate(pos);
             log.push(tok);
-            let (again, long) = seen(log, most);
-            let again = again.to_vec();
-            if long >= d.look {
-                self.draft_step(slot, &known, pos - n, None)?;
+            let (again, same) = seen(log, GUESSES.min(room));
+            if same >= SAME {
                 ids.extend(again);
-            } else if most > 0 {
+                self.draft_step(slot, &known, pos - n, None)?;
+            } else {
                 if n > 1 { self.draft_step(slot, &known[..n - 1], pos - n, None)?; }
                 // the hidden state of a guess is what the layer itself gives, in row 0
-                let (mut next, mut row) = (tok, n - 1);
-                while ids.len() <= most {
-                    let t1 = std::time::Instant::now();
+                let (mut next, mut row, mut sure) = (tok, n - 1, 1.0);
+                while ids.len() <= MOST.min(room) {
                     let Some((guess, p)) = self.guess(slot, next, pos + ids.len() - 2, row)? else { break };
-                    let d = self.draft.as_mut().unwrap();
-                    d.log.push(format!("DRAFT {n} {:.3}", t1.elapsed().as_secs_f64() * 1e3));
-                    d.probs.push(p);
-                    if p < d.sure { break; }
-                    ids.push(guess);
+                    sure *= p;
+                    if sure >= SURE { ids.push(guess); }
+                    if sure < MORE { break; }
                     (next, row) = (guess, 0);
                 }
             }
         }
-        self.draft.as_mut().unwrap().t0 = Some(t0);
         let n = ids.len();
         let all: Vec<i32> = ids.iter().map(|&t| t as i32).chain((pos..pos + n).map(|p| p as i32)).chain(std::iter::repeat_n(slot as i32, n)).collect();
         self.decode_rows(&all, n, true)?;

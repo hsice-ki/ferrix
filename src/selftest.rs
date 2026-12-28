@@ -1478,9 +1478,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     e.guesses(true);
     // a model that guesses gives the same logits with its guesses, from empty places and then from full ones
     let guessing = if e.can_guess() { &[(0, true), (37.min(all), true), (all, true), (all, true)][..] } else { &[] };
-    let quick = std::env::var("FERRIX_DLOG").is_ok(); // WIP
     for (run, &(places, guess)) in plain.iter().chain(guessing).enumerate() {
-        if quick && ![3, 5, 8, 9].contains(&run) { continue; }
         if run != 5 && run != 9 { e.core.experts().unwrap().seat(places)?; }
         e.reset(0)?;
         e.prefill(0, &prompt, None)?;
@@ -1516,7 +1514,6 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             work as f64 / 1e3 / misses.max(1) as f64, work as f64 / 1e6 / N as f64, reads as f64 / N as f64, file as f64 / 1e6 / reads.max(1) as f64, bytes as f64 / 1e6 / reads.max(1) as f64);
     }
     for places in [0, all] {
-        if quick { continue; }
         e.core.experts().unwrap().seat(places)?;
         for (l, differ) in e.core.check_rows()? {
             bad += differ;
@@ -1554,7 +1551,6 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         println!("a second card that stays away is an error: {}; {differ} of {N} tokens differ in the next answer", if error { "yes" } else { "no" });
     }
     for n in [64, 512, 4096] {
-        if quick { continue; }
         let mut read = |e: &mut Engine, i: usize| -> R<f64> {
             e.reset(0)?;
             e.core.gpu.stream.synchronize()?;
