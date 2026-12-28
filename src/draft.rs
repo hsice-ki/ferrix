@@ -53,12 +53,13 @@ pub(super) struct Draft {
     /// guesses made, and those that were right
     pub made: u64, pub right: u64,
     pub on: bool,
+    pub most: usize, pub log: Vec<String>, probs: Vec<f32>, t0: Option<std::time::Instant>,
 }
 
 impl Draft {
     pub(super) fn new(gpu: &Gpu, layer: Layer, parts: Parts, width: usize) -> R<Self> {
         let s = &gpu.stream;
-        Ok(Self { layer, parts, st: LState::Attn { k: s.null()?, v: s.null()? }, graphs: Default::default(), rows: Vec::new(), at: 0, used: 0, last: s.alloc_zeros(width)?, best: s.alloc_zeros(2)?, coming: None, made: 0, right: 0, on: true })
+        Ok(Self { layer, parts, st: LState::Attn { k: s.null()?, v: s.null()? }, graphs: Default::default(), rows: Vec::new(), at: 0, used: 0, last: s.alloc_zeros(width)?, best: s.alloc_zeros(2)?, coming: None, made: 0, right: 0, on: true, most: 1, log: Vec::new(), probs: Vec::new(), t0: None })
     }
 
     /// Guesses of the last step that no one asked for; the next step takes them back.
@@ -73,6 +74,9 @@ impl Engine {
     pub fn guesses(&mut self, on: bool) -> [u64; 2] {
         let Some(d) = &mut self.draft else { return [0; 2] };
         d.on = on;
+        if let Ok(m) = std::env::var("FERRIX_MOST") { d.most = m.parse().unwrap(); }
+        if let Ok(f) = std::env::var("FERRIX_DLOG") { use std::io::Write; let mut f = std::fs::OpenOptions::new().append(true).create(true).open(f).unwrap(); for l in d.log.drain(..) { writeln!(f, "{l}").unwrap(); } writeln!(f, "END").unwrap(); }
+        d.t0 = None;
         [std::mem::take(&mut d.made), std::mem::take(&mut d.right)]
     }
 
@@ -87,12 +91,34 @@ impl Engine {
             let row = d.used - 1;
             return self.take_row(row);
         }
-        let mut ids = vec![tok];
-        if d.on && d.used > 0 && d.at + d.used == pos && pos + 1 < self.core.max_ctx {
-            // the cells whose token is known now
-            let toks: Vec<u32> = d.rows[1..d.used].iter().copied().chain([tok]).collect();
-            if let Some(guess) = self.guess(slot, &toks, pos - toks.len())? { ids.push(guess); }
+        if let Some(t) = d.t0.take() { d.log.push(format!("STEP {} {:.3}", d.rows.len(), t.elapsed().as_secs_f64() * 1e3)); }
+        if d.used > 0 && d.at + d.used == pos {
+            for (i, p) in d.probs.drain(..).enumerate().take(d.used) { d.log.push(format!("GUESS {i} {p:.3} {}", u8::from(i + 1 < d.used))); }
         }
+        d.probs.clear();
+        let t0 = std::time::Instant::now();
+        let mut ids = vec![tok];
+        if d.on && d.used > 0 && d.at + d.used == pos {
+            // the cells whose token is known now, then the one of each guess, with the hidden state that the layer itself gives
+            let mut toks: Vec<u32> = d.rows[1..d.used].iter().copied().chain([tok]).collect();
+            let most = d.most;
+            while ids.len() <= most && pos + ids.len() < self.core.max_ctx {
+                let t1 = std::time::Instant::now();
+                let Some((guess, p)) = self.guess(slot, &toks, pos + ids.len() - 1 - toks.len())? else { break };
+                let d = self.draft.as_mut().unwrap();
+                d.log.push(format!("DRAFT {} {:.3}", toks.len(), t1.elapsed().as_secs_f64() * 1e3));
+                d.probs.push(p);
+                ids.push(guess);
+                let w = self.core.cfg.width();
+                if toks.len() > 1 {
+                    let last = self.b.h.slice((toks.len() - 1) * w..toks.len() * w);
+                    self.core.gpu.stream.memcpy_dtod(&last, &mut d.last)?;
+                    self.core.gpu.stream.memcpy_dtod(&d.last, &mut self.b.h.slice_mut(..w))?;
+                }
+                toks = vec![guess];
+            }
+        }
+        self.draft.as_mut().unwrap().t0 = Some(t0);
         let n = ids.len();
         let all: Vec<i32> = ids.iter().map(|&t| t as i32).chain((pos..pos + n).map(|p| p as i32)).chain(std::iter::repeat_n(slot as i32, n)).collect();
         self.decode_rows(&all, n, true)?;
@@ -113,7 +139,7 @@ impl Engine {
 
     /// Run the layer for the cells from `at` on, whose tokens are `toks` and whose hidden states are the first rows of Bufs::h, and give its guess for the token
     /// behind them. None: it has none.
-    fn guess(&mut self, slot: usize, toks: &[u32], at: usize) -> R<Option<u32>> {
+    fn guess(&mut self, slot: usize, toks: &[u32], at: usize) -> R<Option<(u32, f32)>> {
         let n = toks.len();
         let ids: Vec<i32> = toks.iter().map(|&t| t as i32).chain((at..at + n).map(|p| p as i32)).chain(std::iter::repeat_n(slot as i32, n)).collect();
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
@@ -136,7 +162,7 @@ impl Engine {
         // a bit that flips on the way costs a guess, nothing else
         let best = self.core.gpu.stream.clone_dtoh(&d.best)?;
         self.core.gpu.stream.synchronize()?;
-        Ok((best[0] >= 0 && (best[0] as usize) < self.core.cfg.vocab).then_some(best[0] as u32))
+        Ok((best[0] >= 0 && (best[0] as usize) < self.core.cfg.vocab).then_some((best[0] as u32, f32::from_bits(best[1] as u32))))
     }
 
     fn guess_launches(&mut self, n: usize) -> R {
