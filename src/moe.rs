@@ -442,6 +442,7 @@ impl Experts {
         let frames = frames_for(one, c.experts, RAM.load(Relaxed) << 20, ram_free())?;
         let mut at = 0;
         for l in &mut found { l.at = at; at += l.each * frames; }
+        let tight = ram_tight(at);
         // on the memory of the CPUs that read it
         let mem = HostMem::huge(gpu, at, |to| std::thread::scope(|s| for (i, &cpu) in cpus.iter().enumerate() {
             s.spawn(move || {
@@ -476,7 +477,13 @@ impl Experts {
                     if i >= all { return; }
                     let (l, x) = (i / c.experts, i % c.experts);
                     // SAFETY: each expert's bytes are written by the one thread that drew its number, and nobody reads them before all are done
-                    let sum = (0..3).fold(0u64, |s, part| { let n = e.layers[l].parts()[part].bytes(); s.wrapping_add(unsafe { e.write(l, x, part, 0, &st.bytes(&names[l][part]).unwrap()[x * n..][..n]) }) });
+                    let sum = (0..3).fold(0u64, |s, part| {
+                        let n = e.layers[l].parts()[part].bytes();
+                        let from = &st.bytes(&names[l][part]).unwrap()[x * n..][..n];
+                        let sum = unsafe { e.write(l, x, part, 0, from) };
+                        if tight { st.let_go(from); }
+                        s.wrapping_add(sum)
+                    });
                     e.sums[i].store(sum, Relaxed);
                 }
             });
@@ -609,6 +616,9 @@ pub(super) fn ram_free() -> Option<usize> {
     let kib: usize = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches(" kB").parse().ok()?;
     Some(kib * 1024)
 }
+
+/// RAM has room for a copy of `bytes` of a file, but not for the file's pages too (Weights::let_go).
+pub(super) fn ram_tight(bytes: usize) -> bool { ram_free().is_some_and(|free| free < 2 * bytes + RAM_LEFT) }
 
 #[cfg(target_os = "linux")]
 mod sched {

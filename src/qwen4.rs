@@ -84,17 +84,18 @@ impl Table {
         let rows = (0..HEADS).map(|i| c.sizes[i] + c.offsets[i]).max().unwrap_or(0) as usize;
         if t.dtype != Dtype::Iq4Nl || t.shape.len() != 2 || t.shape[1] != VALUES || t.shape[0] < rows { return Err(format!("{name}: expected IQ4_NL [{rows} or more, {}], got {:?} {:?}", VALUES, t.dtype, t.shape).into()); }
         let (t0, from) = (Instant::now(), st.bytes(name).unwrap());
+        let tight = moe::ram_tight(from.len());
         let ram = moe::ram_free().is_none_or(|free| free >= from.len() + moe::RAM_LEFT);
-        let table = if ram { Self::copy(from) } else { let (path, at) = st.place(name).unwrap(); Self::map(path, at as usize)? };
+        let table = if ram { Self::copy(from, |part| if tight { st.let_go(part) }) } else { let (path, at) = st.place(name).unwrap(); Self::map(path, at as usize)? };
         eprintln!("ferrix: n-gram table of {} MiB {}", from.len() >> 20, if ram { format!("in RAM, read in {:.1} s", t0.elapsed().as_secs_f64()) } else { "read from the file when it is needed: RAM has no room for it".into() });
         Ok(table)
     }
 
-    fn copy(from: &[u8]) -> Self {
+    fn copy(from: &[u8], done: impl Fn(&[u8]) + Sync) -> Self {
         let mut all = vec![0; from.len()];
         let parts = Mutex::new(all.chunks_mut(64 << 20).zip(from.chunks(64 << 20)));
         let next = || parts.lock().unwrap().next();
-        std::thread::scope(|s| for _ in 0..8 { s.spawn(|| while let Some((to, from)) = next() { to.copy_from_slice(from); }); });
+        std::thread::scope(|s| for _ in 0..8 { s.spawn(|| while let Some((to, from)) = next() { to.copy_from_slice(from); done(from); }); });
         Self::Ram(all)
     }
 
@@ -348,7 +349,7 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let log: Vec<u32> = (0..70).map(|i| i * i % 23).collect();
         let (mut a, mut b) = (vec![1, 2], vec![3]);
-        Table::copy(&data[skip..]).look_up(&c, &log, 3, &mut a);
+        Table::copy(&data[skip..], |_| {}).look_up(&c, &log, 3, &mut a);
         let file = Table::map(&path, skip).unwrap();
         file.look_up(&c, &log, 3, &mut b);
         assert_eq!((a.len(), &a[..2], &b[..1]), (2 + 67 * WORDS, &[1, 2][..], &[3][..]));

@@ -826,6 +826,8 @@ fn a_gguf_file_reads_as_hugging_face_tensors() {
     let name = "model.language_model.layers.3.self_attn.q_proj.weight";
     assert_eq!((w.tensors[name].dtype, &w.tensors[name].shape[..]), (Dtype::Q4K, &[2, 256][..]));
     assert_eq!(w.bytes(name).unwrap(), (0..288u32).map(|i| i as u8).collect::<Vec<_>>());
+    w.let_go(w.bytes(name).unwrap());
+    assert_eq!(w.bytes(name).unwrap()[287], 287u32 as u8);
     let m = w.meta.as_ref().unwrap();
     assert_eq!((&m["general.architecture"], &m["list"]), (&serde_json::json!("qwen35"), &serde_json::json!([7, -1])));
     drop(w);

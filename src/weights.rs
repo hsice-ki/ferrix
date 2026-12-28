@@ -125,6 +125,28 @@ impl Weights {
         Some(&mmap[data_start + t.start..data_start + t.end])
     }
 
+    /// `part`, a piece of `bytes`, is copied: the system need not keep its pages of the file. Where RAM does not hold both, Linux keeps those that were read last
+    /// and moves the copy to the swap space. Reading `part` again stays right, only slower.
+    pub fn let_go(&self, part: &[u8]) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn madvise(at: *mut u8, bytes: usize, advice: i32) -> i32;
+                fn posix_fadvise(file: i32, at: i64, bytes: i64, advice: i32) -> i32;
+            }
+            const PAGE: usize = 4096;
+            let start = part.as_ptr() as usize;
+            let Some((map, path)) = self.shards.iter().map(|s| &s.0).zip(&self.paths).find(|(m, _)| m.as_ptr_range().contains(&part.as_ptr())) else { return };
+            let at = start - map.as_ptr() as usize;
+            let (from, to) = (at.next_multiple_of(PAGE), (at + part.len()) / PAGE * PAGE);
+            let Ok(file) = File::open(path) else { return };
+            // SAFETY: whole pages of a mapping that is only read: a later read gets them from the file again
+            if from < to { unsafe { madvise(map.as_ptr().add(from) as *mut u8, to - from, 4); posix_fadvise(file.as_raw_fd(), from as i64, (to - from) as i64, 4); } }
+        }
+        let _ = part;
+    }
+
     /// The file that holds a tensor, and where in it the tensor begins.
     pub fn place(&self, name: &str) -> Option<(&Path, u64)> {
         let t = self.tensors.get(name)?;
