@@ -1292,6 +1292,8 @@ type Load = (usize, u16, u64);
 pub struct Moe {
     gpu: Gpu,
     pub cfg: Cfg,
+    /// layers of a decode step; one more may be there, which drafts
+    steps: usize,
     hidden: i32,
     route: CudaFunction,
     route_rows: CudaFunction,
@@ -1321,14 +1323,15 @@ pub struct Moe {
 
 impl Moe {
     /// Read the experts of `layers` into RAM.
-    pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>) -> R<Self> {
+    pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>, drafts: bool) -> R<Self> {
         if hidden != WIDE || cfg.inter != NARROW || cfg.used == 0 || cfg.used > USED_MAX || cfg.experts > 256 { return Err(format!("unsupported experts for the current kernels: {cfg:?}").into()); }
         let (t0, s, cpus, math) = (Instant::now(), &gpu.stream, team_cpus(), Math::best());
         let mut table = s.alloc_zeros::<u32>(1 << 16)?; // as bits: some of them are NaN, which no read-back check finds equal
         let f = gpu.func("moe_silu")?;
         launch!(gpu, f, (256, 1), 256, 0; &mut table)?;
         let silu = gpu.read_verified("silu table", &table)?.into_iter().map(f32::from_bits).collect();
-        let experts = Experts::load(gpu, st, &cfg, layers, &cpus)?;
+        let steps = layers.len();
+        let experts = Experts::load(gpu, st, &cfg, layers.start..layers.end + usize::from(drafts), &cpus)?;
         let frames = experts.mem.len() / experts.layers.iter().map(|l| l.each).sum::<usize>();
         eprintln!("ferrix: {} of the {} experts of each of {} layers in {} MiB of RAM, {}; {} CPU threads run those that are not on the card ({math:?})", frames, cfg.experts, experts.layers.len(), experts.mem.len() >> 20,
             if frames < cfg.experts { "the others are read from the file when they are needed".into() } else { format!("read in {:.1} s", t0.elapsed().as_secs_f64()) }, cpus.len());
@@ -1342,7 +1345,7 @@ impl Moe {
             rows: Mutex::new((0, Vec::new())), rows_put: AtomicU32::new(0), rows_done: AtomicU32::new(0), task_ns: AtomicU64::new(0),
         });
         let mail = HostMem::new(gpu, (OUTS + CHOICES * WIDE) * 4)?;
-        Ok(Self { gpu: gpu.clone(), cfg, hidden: hidden as i32, route: gpu.func("gemv_f32")?, route_rows: gpu.func("gemm_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
+        Ok(Self { gpu: gpu.clone(), cfg, steps, hidden: hidden as i32, route: gpu.func("gemv_f32")?, route_rows: gpu.func("gemm_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
             z: s.alloc_zeros(BATCH_MAX * (cfg.experts + 1))?, pick: s.alloc_zeros(PICK_WORDS)?, seq: s.alloc_zeros(1)?, shared, leader: None, mover: None, readers: Vec::new(), pool: None, second: None, far: None, absent: Cell::new(false), rows: None, cpus, mail })
     }
 
@@ -1483,14 +1486,14 @@ impl Moe {
         let mut step = f.step.borrow_mut();
         if step.is_none() {
             let layers = &self.shared.experts.layers;
-            *step = Some(DecodeGraph::fixed(&f.gpu.stream, || f.launch(&self.cfg, layers, 0..layers.len(), self.mail.at()))?);
+            *step = Some(DecodeGraph::fixed(&f.gpu.stream, || f.launch(&self.cfg, layers, 0..self.steps, self.mail.at()))?);
         }
         step.as_mut().unwrap().replay()?;
         Ok(self.gpu.ctx.bind_to_thread()?)
     }
 
     /// `step` for one layer alone.
-    fn step_layer(&self, li: usize) -> R {
+    pub fn step_layer(&self, li: usize) -> R {
         self.wake();
         let Some(f) = &self.far else { return Ok(()) };
         f.gpu.ctx.bind_to_thread()?;

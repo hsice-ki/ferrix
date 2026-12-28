@@ -128,6 +128,8 @@ pub mod moe;
 pub mod multi;
 #[path = "qwen4.rs"]
 pub mod qwen4;
+#[path = "draft.rs"]
+pub mod draft;
 use multi::Part;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
@@ -722,6 +724,8 @@ pub struct Engine {
     batch: Option<Batch>,
     /// the checkpoint's MTP layer; loaded by `load_mtp` only
     mtp: Option<mtp::Mtp>,
+    /// Qwen4 with one slot: the layer that guesses the next token
+    draft: Option<draft::Draft>,
     /// count of 32-bit words in which a restored state differs from the saved one (count_diff)
     diff: CudaSlice<i32>,
     use_graph: bool,
@@ -1008,10 +1012,18 @@ impl Core {
                 }
                 let (conv, st) = (&bt.tabs[li].0, &bt.tabs[li].1);
                 let ci = cd as i32;
-                c.prof.timed(&c.gpu, "lin.conv", (n * cd * 12) as u64, (n * cd * 8) as u64, || launch!(c.gpu, bt.conv_step, (div_ceil(cd, 256), n), 256, 0; &b.qkv, conv, conv_w, &mut b.conv, &slot, &ci))?;
+                // with guesses, the rows are tokens in a row of one slot
+                let (guesses, drop, ni) = (c.q4.as_ref().and_then(|q| q.drafts.as_ref()), b.tok.slice(3 * n..3 * n + 1), n as i32);
+                c.prof.timed(&c.gpu, "lin.conv", (n * cd * 12) as u64, (n * cd * 8) as u64, || match guesses {
+                    Some(k) => launch!(c.gpu, k.conv, (div_ceil(cd, 256), 1), 256, 0; &b.qkv, conv, conv_w, &mut b.conv, &slot, &drop, &ni, &ci),
+                    None => launch!(c.gpu, bt.conv_step, (div_ceil(cd, 256), n), 256, 0; &b.qkv, conv, conv_w, &mut b.conv, &slot, &ci),
+                })?;
                 let (hi, hki) = (lh as i32, c.cfg.lin_k_heads as i32);
                 let (ab, ld) = (b.ab.slice(c.cfg.first_head()..), ab.n as i32);
-                c.prof.timed(&c.gpu, "lin.deltanet", dn_token_bytes(n * lh), (n * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, bt.deltanet, (lh, n), 128, 0; &b.conv, &ab, a_log, dt_bias, st, &mut b.dn, &slot, &hi, &hki, &ld))?;
+                c.prof.timed(&c.gpu, "lin.deltanet", dn_token_bytes(n * lh), (n * lh * LIN_DK * LIN_DK * 8) as u64, || match guesses {
+                    Some(k) => launch!(c.gpu, k.deltanet, (lh, 1), 128, 0; &b.conv, &ab, a_log, dt_bias, st, &mut b.dn, &slot, &drop, &ni, &hi, &hki, &ld),
+                    None => launch!(c.gpu, bt.deltanet, (lh, n), 128, 0; &b.conv, &ab, a_log, dt_bias, st, &mut b.dn, &slot, &hi, &hki, &ld),
+                })?;
                 let rows = (n * lh) as i64;
                 let eps = c.cfg.eps;
                 c.prof.timed(&c.gpu, "lin.gated_norm", (n * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(n * lh, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
@@ -1212,7 +1224,9 @@ impl Engine {
         // beside its experts such a model is Q8_0
         let q8 = use_tc && (cfg.precision == "Q8_0" || cfg.moe.is_some());
         if cfg.q4.is_some() && (!use_tc || std::env::var("FERRIX_ATTN").is_ok_and(|v| v == "simple")) { return Err("Qwen4 needs a card with tensor cores (RTX 30 or later), and the flash attention kernel".into()); }
-        let here = |n: &str| (n.starts_with(p) || n == HEAD) && layer_of(n).is_none_or(|i| (cfg.from..cfg.from + cfg.layers).contains(&i));
+        // shortcut: guesses for one slot only; with several, each step has rows of other requests, and the states of each slot would need the same care
+        let guesses = cfg.q4.is_some() && nslots == 1 && st.tensors.contains_key(&format!("{p}layers.{}.nextn.eh_proj.weight", cfg.layers)) && std::env::var("FERRIX_DRAFT").map_or(true, |v| v != "0"); // dev override for A-B-A
+        let here = |n: &str| (n.starts_with(p) || n == HEAD) && layer_of(n).is_none_or(|i| (cfg.from..cfg.from + cfg.layers + usize::from(guesses)).contains(&i));
         let lent = |name: &str, n: usize, rows: Option<&[std::ops::Range<usize>]>| -> Option<W> {
             let w = lender?.matrix(name)?;
             match rows { None => w.rows(0..n), Some([r]) => w.rows(r.clone()), _ => None }
@@ -1254,7 +1268,9 @@ impl Engine {
             if matches!(t.dtype, Dtype::F16 | Dtype::F32) || t.shape != [n, k] {
                 return Err(format!("{name}: expected bf16 or quantized [{n},{k}], got {:?} {:?}", t.dtype, t.shape).into());
             }
-            Ok((t.dtype, head_order(&wh, st, name)?))
+            let bytes = head_order(&wh, st, name)?;
+            if t.dtype == Dtype::Q5K && guesses && layer_of(name) == Some(cfg.layers) { return Ok((Dtype::Q8_0, crate::gguf::q5k_to_q8(&bytes).into())); }
+            Ok((t.dtype, bytes))
         };
         // the [n, k] matrix of the model, or the rows of it that this card holds
         let some = |name: &str, n: usize, k: usize, rows: Option<Vec<std::ops::Range<usize>>>| -> R<W> {
@@ -1295,8 +1311,8 @@ impl Engine {
         let mut more = 0; // bytes of those
         let mut layers = Vec::new();
         // the MTP layer is one more full-attention layer
-        for i in 0..cfg.layers + usize::from(draft) {
-            let l = if i < cfg.layers { format!("{p}layers.{}.", cfg.from + i) } else { "mtp.layers.0.".into() };
+        for i in 0..cfg.layers + usize::from(draft || guesses) {
+            let l = if i < cfg.layers || guesses { format!("{p}layers.{}.", cfg.from + i) } else { "mtp.layers.0.".into() };
             let mixer = if i < cfg.layers && cfg.linear[i] {
                 let cd = wh.conv_dim();
                 let vd = lh * LIN_DK;
@@ -1351,6 +1367,19 @@ impl Engine {
                 hc,
             });
         }
+        let guess = if guesses {
+            let (layer, l) = (layers.pop().ok_or("no layer that guesses")?, format!("{p}layers.{}.nextn.", cfg.layers));
+            let (dtype, both) = raw(&format!("{l}eh_proj.weight"), hd, 2 * hd)?;
+            // its columns are the embedding's, then the hidden state's
+            let half = |i: usize| -> R<W> {
+                let row = dtype.bytes(hd);
+                let bytes: Vec<u8> = both.chunks_exact(2 * row).flat_map(|r| &r[i * row..(i + 1) * row]).copied().collect();
+                mat("eh_proj", dtype, &bytes, hd, hd, keeps_planes("eh_proj", dtype, hd, hd, q8))
+            };
+            let (embed, hidden, top) = (half(0)?, half(1)?, hyper(&format!("{l}hc_head_down.weight"), 256, &format!("{l}hc_head_up.weight"))?);
+            let v = |part: &str| f(&format!("{l}{part}.weight"));
+            Some((layer, draft::Parts { embed, hidden, embed_norm: v("enorm")?, hidden_norm: v("hnorm")?, top, top_norm: v("hc_head_norm")? }))
+        } else { None };
         let final_norm = f(&format!("{p}{}.weight", if cfg.q4.is_some() { "hyper_connection_mixer.hc_norm" } else { "norm" }))?;
         let q4 = match &cfg.q4 {
             Some(c) => {
@@ -1421,7 +1450,7 @@ impl Engine {
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
         let use_fa = std::env::var("FERRIX_ATTN").map(|v| v != "simple").unwrap_or(true); // dev override for A-B-A
         s.synchronize()?;
-        let kv_bytes = kv_bytes(&cfg, cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft));
+        let kv_bytes = kv_bytes(&cfg, cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft || guesses));
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
         // With experts long calls matter most: each call copies the experts that are not on the card once, whatever its length.
@@ -1440,7 +1469,7 @@ impl Engine {
         let batch = if nslots > 1 || cfg.q4.is_some() {
             // the batched decode is the flash-attention path's: split-KV attention
             if !use_fa || wh.hidden % 256 != 0 || wh.inter % 256 != 0 { return Err(format!("--slots {nslots}: this model and these settings run with one slot only").into()); }
-            let rows = nslots.min(BATCH_MAX);
+            let rows = if guesses { draft::ROWS } else { nslots.min(BATCH_MAX) };
             Some(Batch {
                 tabs: Vec::new(),
                 gemv: (2..=rows).map(|b| -> R<_> { Ok([gpu.func(&format!("gvb{b}"))?, gpu.func(&format!("gvb{b}_f"))?, gpu.func(&format!("gvbs{b}"))?]) }).collect::<R<Vec<_>>>()?,
@@ -1455,16 +1484,17 @@ impl Engine {
         let mut saved = Some(saved);
         let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false }).collect();
         let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> { Ok(mtp::Mtp { layer, st: LState::Attn { k: s.null()?, v: s.null()? }, fc, norm, pre_emb, pre_hid }) }).transpose()?;
-        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers)).transpose()?;
+        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses)).transpose()?;
         // the table of Qwen4 takes RAM that the experts left
-        let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, top, ngram)?), _ => None };
+        let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, top, ngram, guesses)?), _ => None };
         let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
         let cfg_moe = cfg.moe.is_some();
         let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
             // the time of a call depends on the experts it finds on the card: nothing to tune, and a long call copies the fewest
             pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
-        Ok(Self { core, b, slots, batch, mtp, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None })
+        let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width())).transpose()?;
+        Ok(Self { core, b, slots, batch, mtp, draft, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -1490,7 +1520,7 @@ impl Engine {
     /// Bytes per token of the KV cache that this engine allocates.
     fn kv_token(&self) -> usize {
         let c = &self.core.cfg;
-        kv_bytes(c, (0..c.layers).filter(|i| !c.linear[*i] && !self.lent.contains(&(c.from + i))).count() + usize::from(self.mtp.is_some()))
+        kv_bytes(c, (0..c.layers).filter(|i| !c.linear[*i] && !self.lent.contains(&(c.from + i))).count() + usize::from(self.mtp.is_some() || self.draft.is_some()))
     }
 
     /// Bytes of the DeltaNet and conv states of a slot with `saved` saved ones.
@@ -1516,7 +1546,7 @@ impl Engine {
 
     /// The second step of loading: the slots, with `max_ctx` tokens of context each. `lender` as in `begin`: its slots have the KV cache of its layers.
     fn open(&mut self, max_ctx: usize, lender: Option<&Engine>) -> R {
-        let Engine { core: c, slots, batch, mtp, diff, .. } = self;
+        let Engine { core: c, slots, batch, mtp, draft, diff, .. } = self;
         let (gpu, cfg) = (&c.gpu, &c.cfg);
         let s = gpu.stream.clone();
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
@@ -1525,22 +1555,25 @@ impl Engine {
         if !(c.use_tc && c.use_fa) && 4 * max_ctx + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the simple kernel must opt in
             c.k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 4 * max_ctx as i32)?;
         }
+        // where steps have guesses, the states keep what lets them take a wrong one back
+        let (tail, lost) = if draft.is_some() { (draft::TAIL, draft::GUESSES) } else { (DN_TAIL, 0) };
         for (i, slot) in slots.iter_mut().enumerate() {
             for li in 0..cfg.layers {
                 let theirs = lender.and_then(|l| l.slots[i].st.get((cfg.from + li).checked_sub(l.core.cfg.from)?));
                 slot.st.push(match theirs {
-                    _ if cfg.linear[li] => LState::Lin { conv: z(cd * 3)?, s: s.alloc_zeros::<f32>(lh * (LIN_DK * LIN_DK + DN_TAIL))? },
+                    _ if cfg.linear[li] => LState::Lin { conv: z(cd * (3 + lost))?, s: s.alloc_zeros::<f32>(lh * (LIN_DK * LIN_DK + tail))? },
                     // SAFETY: the engine that decodes for another one is dropped with it (multi::Decoder), and does not free these (Drop for Engine)
                     Some(LState::Attn { k, v }) => { let r = cfg.first_kv() * keys..(cfg.first_kv() + cfg.kv_heads) * keys; unsafe { LState::Attn { k: lend(k, r.clone()), v: lend(v, r) } } }
                     _ => LState::Attn { k: z(cfg.kv_heads * keys + if cfg.q4.is_some() { qwen4::index_len(max_ctx) } else { 0 })?, v: z(cfg.kv_heads * keys)? },
                 });
             }
-            if cfg.q4.is_some() { slot.st.push(LState::Lin { conv: z(qwen4::PAST * cfg.width())?, s: s.alloc_zeros::<f32>(2)? }); }
+            if cfg.q4.is_some() { slot.st.push(LState::Lin { conv: z((qwen4::PAST + lost) * cfg.width())?, s: s.alloc_zeros::<f32>(2)? }); }
             if i > 0 && lender.is_none() { slot.saved = saves(gpu, cfg)?; }
         }
+        if let Some(d) = draft { d.st = LState::Attn { k: z(cfg.kv_heads * keys + qwen4::index_len(max_ctx))?, v: z(cfg.kv_heads * keys)? }; }
         if let Some(bt) = batch {
-            for li in 0..slots[0].st.len() {
-                let (a, b): (Vec<u64>, Vec<u64>) = slots.iter().map(|sl| match &sl.st[li] {
+            for li in 0..slots[0].st.len() + usize::from(draft.is_some()) {
+                let (a, b): (Vec<u64>, Vec<u64>) = slots.iter().map(|sl| match sl.st.get(li).unwrap_or_else(|| &draft.as_ref().unwrap().st) {
                     LState::Lin { conv, s: st } => (conv.device_ptr(&s).0, st.device_ptr(&s).0),
                     LState::Attn { k, v } => (k.device_ptr(&s).0, v.device_ptr(&s).0),
                 }).unzip();
@@ -1562,7 +1595,7 @@ impl Engine {
     /// The last step of loading.
     fn tune(&mut self, chunk: Option<usize>) -> R {
         self.tune_at_load(chunk)?;
-        if self.slots.len() > 1 && self.core.use_tc {
+        if (self.slots.len() > 1 || self.draft.is_some()) && self.core.use_tc {
             // after the tuning, whose table is the same for any number of slots; its decode graphs hold the other kernels
             self.core.qt = Some([self.core.gpu.func("qt_gemv")?, self.core.gpu.func("qt_gemv3")?, self.core.gpu.func("qt_swiglu")?]);
             self.slots[0].graphs = [None, None];
@@ -1639,6 +1672,7 @@ impl Engine {
     pub fn reset(&mut self, slot: usize) -> R {
         let s = self.core.gpu.stream.clone();
         (self.slots[slot].ahead, self.slots[slot].live) = (false, false);
+        if let Some(d) = &mut self.draft { d.forget(); }
         for l in self.slots[slot].st.iter_mut() {
             match l {
                 LState::Lin { conv, s: st } => { s.memset_zeros(conv)?; s.memset_zeros(st)?; }
@@ -2103,6 +2137,7 @@ impl Engine {
         if inside.len() > 2 { end = inside[1]; }
         if end < planned { r.ends.push_front(planned); }
         let t = std::time::Instant::now();
+        if let Some(d) = &mut self.draft { d.coming = toks.get(end).copied(); }
         self.forward_saving(slot, &toks[r.at..end], r.at, end == toks.len(), None, &r.snaps)?;
         if self.core.moe.is_some() { self.core.time_call(end - r.at, t.elapsed()); }
         let s = &mut self.slots[slot];
@@ -2122,9 +2157,10 @@ impl Engine {
             self.core.gpu.stream.clone().memset_zeros(&mut self.diff)?;
             let Slot { st, saved, ahead, live: given, .. } = &mut self.slots[slot];
             (*ahead, *given) = (false, false);
+            if let Some(d) = &mut self.draft { d.forget(); }
             let live = st.iter_mut().filter_map(|l| if let LState::Lin { conv, s } = l { Some((conv, s)) } else { None });
             for ((conv, s), (sc, ss)) in live.zip(&saved[i].st) {
-                self.core.copy_counted(&sc.as_view(), &mut conv.as_view_mut(), &mut self.diff)?;
+                self.core.copy_counted(&sc.as_view(), &mut conv.slice_mut(..sc.len()), &mut self.diff)?;
                 self.core.copy_counted(&ss.as_view(), &mut s.slice_mut(..ss.len()), &mut self.diff)?;
                 self.core.gpu.stream.memset_zeros(&mut s.slice_mut(ss.len()..))?;
             }
@@ -2464,7 +2500,10 @@ impl Engine {
         self.look_up(slot, toks, pos0, &mut ids);
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         if let Some(m) = &self.core.moe { if toks.len() == 1 { m.step()?; } else { m.wake(); } }
-        self.launch_all(slot, toks.len(), pos0, logits, cap, snaps)
+        let whole = cap.is_none();
+        self.launch_all(slot, toks.len(), pos0, logits, cap, snaps)?;
+        if whole { self.draft_prompt(toks, pos0)?; }
+        Ok(())
     }
 
     /// `forward_launches` here and, on two cards, for the layers behind them.
@@ -2479,6 +2518,7 @@ impl Engine {
         if self.by_rows() { return self.both(|e| e.forward_decode(slot, tok, pos), |e| e.forward_decode(slot, tok, pos)); }
         if !self.use_graph || !self.core.graph_ok() || pos + 1 > self.core.max_ctx { return self.forward(slot, &[tok], pos, true, None); }
         self.slots[slot].cut(pos);
+        if self.draft.is_some() { return self.decode_ahead(slot, tok, pos); }
         if self.core.q4.is_some() { return self.decode_rows(&[tok as i32, pos as i32, slot as i32], 1, true); }
         self.core.gpu.ids_upload_verified(&[tok as i32], &mut self.b.tok)?;
         self.replay(slot, pos)
@@ -2577,6 +2617,10 @@ impl Engine {
     fn decode_rows(&mut self, ids: &[i32], n: usize, graph: bool) -> R {
         if self.by_rows() { return self.both(|e| e.decode_rows(ids, n, graph), |e| e.decode_rows(ids, n, graph)); }
         let mut all = Cow::from(ids);
+        if let Some(d) = &mut self.draft {
+            all.to_mut().push(d.wrong());
+            d.forget();
+        }
         if self.core.q4.is_some() { for i in 0..n { self.look_up(ids[2 * n + i] as usize, &[ids[i] as u32], ids[n + i] as usize, all.to_mut()); } }
         self.core.gpu.ids_upload_verified(&all, &mut self.b.tok)?;
         for &s in &ids[2 * n..] { self.slots[s as usize].ahead = true; }
@@ -2886,6 +2930,12 @@ impl Core {
         if ws[0].as_q8() { return run(Some(vi), 0, n); }
         // shortcut: without tensor cores each request reads the weights for itself; add a batched q_gemv if such a card has to serve several from a GGUF file
         (0..n).try_for_each(|row| run(Some(vi), row, 1))
+    }
+
+    /// `gemv_q` of one Q8_0 matrix for the rows `row`..`row + n` of x and y.
+    fn gemv_rows(&self, name: &'static str, x: &CudaSlice<u16>, w: &W, y: &CudaSlice<u16>, row: usize, n: usize) -> R {
+        let vi = self.q_pick.get(&q_label(&[w], false)).copied().unwrap_or(q_variants(w)[0]);
+        self.prof.timed(&self.gpu, name, w.bytes() as u64, (2 * n * w.n * w.k) as u64, || self.launch_q(Some(vi), false, x, &[w], &[y], row, n))
     }
 
     /// The launch of `gemv_q` for rows `row`..`row + n`: entry `vi` of Q_VARIANTS, which takes one row unless it is for Q8_0, or None for the kernels on tensor

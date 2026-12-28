@@ -161,10 +161,12 @@ pub(super) struct Parts {
     top: Hc,
     ngram: Ngram,
     table: Table,
+    /// steps have guesses
+    pub(super) drafts: Option<draft::Kernels>,
 }
 
 impl Parts {
-    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, top: Hc, ngram: Ngram) -> R<Self> {
+    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, top: Hc, ngram: Ngram, drafts: bool) -> R<Self> {
         let f = |n: &str| gpu.func(n);
         let k = Kernels {
             norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, down: f("hc_down")?, up_mix: f("hc_up_mix")?,
@@ -173,14 +175,14 @@ impl Parts {
             attn: f("attn_fa_picks")?, dec_part: f("qsa_dec_part_s")?, dec_merge: f("qsa_dec_merge_s")?,
         };
         k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
-        Ok(Self { k, top, ngram, table: Table::load(st, c)? })
+        Ok(Self { k, top, ngram, table: Table::load(st, c)?, drafts: if drafts { Some(draft::Kernels::new(gpu)?) } else { None } })
     }
 }
 
 /// Where the key of the group of token `pos` is behind the K.
 pub(super) fn group_at(pos: usize) -> usize { pos / 4 * INDEX }
-/// Values behind the K of `ctx` tokens: the keys of their groups, and the raw keys of a group that is not whole yet.
-pub(super) fn index_len(ctx: usize) -> usize { (ctx / 4 + 4) * INDEX }
+/// Values behind the K of `ctx` tokens: the keys of their groups, and the raw keys of the last two groups.
+pub(super) fn index_len(ctx: usize) -> usize { (ctx / 4 + 8) * INDEX }
 
 /// Where the rows in front of a call are that the convolution of the n-gram layer needs.
 pub(super) enum Past<'a, 'b> {
@@ -211,7 +213,7 @@ impl Core {
     /// Add the output of a block (`tmp`, if `add`) to the streams and make the input of the next one from them: `xn`, or `last_n` for the lm_head. `to` is the
     /// hyper-connection for that and the weight of its norm. For `n` tokens, those of a prompt call from row `at` on, or with `step` one of each request.
     #[allow(clippy::too_many_arguments)]
-    fn hyper(&self, b: &mut Bufs, add: bool, to: Option<(&CudaSlice<f32>, &Hc)>, at: usize, n: usize, step: bool, last: bool) -> R {
+    pub(super) fn hyper(&self, b: &mut Bufs, add: bool, to: Option<(&CudaSlice<f32>, &Hc)>, at: usize, n: usize, step: bool, last: bool) -> R {
         if !add && to.is_none() { return Ok(()); }
         let (k, s, prof, none) = (&self.q4()?.k, &self.gpu.stream, &self.prof, 0u64);
         let Bufs { h, tmp, lo, conv: xw, qkv: gate, mg, xn, last_n, .. } = b;
@@ -233,6 +235,12 @@ impl Core {
         prof.timed(&self.gpu, "hc.mix", (n * STREAMS * WIDE * 4) as u64, 0, || launch!(self.gpu, k.mix, (n, 1), 256, 0; &*xw, &*gate, &mut *xn))
     }
 
+    /// `conv` = the RMSNorm of every stream of the first `n` rows of `h`, with the weights `w`.
+    pub(super) fn hyper_norm(&self, b: &mut Bufs, w: &CudaSlice<f32>, n: usize) -> R {
+        let (k, none, ld, eps) = (&self.q4()?.k, 0u64, LOW as i32, self.cfg.eps);
+        self.prof.timed(&self.gpu, "hc.add+norm", (n * STREAMS * WIDE * 6) as u64, 0, || launch!(self.gpu, k.norm, (n, STREAMS), 256, 0; &mut b.h, &none, &b.lo, &mut b.conv, w, &ld, &eps))
+    }
+
     /// Between the mixer and the experts of a layer.
     pub(super) fn hyper_mid(&self, b: &mut Bufs, l: &Layer, n: usize, step: bool) -> R {
         let hc = l.hc.as_ref().ok_or("a layer without hyper-connections")?;
@@ -249,7 +257,7 @@ impl Core {
 
     /// From layer `li` - 1, whose output is still to be added with `add`, to the input of layer `li`.
     pub(super) fn enter(&self, b: &mut Bufs, li: usize, add: bool, n: usize, past: Past) -> R {
-        let (l, step) = (&self.layers[li], matches!(past, Past::Step(_)));
+        let (l, step) = (&self.layers[li], !matches!(past, Past::Call(..)));
         let first = Some((&l.in_norm, &l.hc.as_ref().ok_or("a layer without hyper-connections")?[0]));
         if self.cfg.q4.as_ref().is_none_or(|c| c.layer != li) { return self.hyper(b, add, first, 0, n, step, false); }
         self.hyper(b, add, None, 0, n, step, false)?;
@@ -260,8 +268,8 @@ impl Core {
     /// The n-gram layer. The table's rows are behind the ids in `tok`.
     fn ngram(&self, b: &mut Bufs, n: usize, past: Past) -> R {
         let (q, s, prof, eps, ti) = (self.q4()?, &self.gpu.stream, &self.prof, self.cfg.eps, n as i32);
-        let (k, g, step, wide) = (&q.k, &q.ngram, matches!(past, Past::Step(_)), STREAMS * WIDE);
-        let rows = b.tok.device_ptr(s).0 + (if step { 3 * n } else { n } * 4) as u64;
+        let (k, g, step, wide) = (&q.k, &q.ngram, !matches!(past, Past::Call(..)), STREAMS * WIDE);
+        let rows = b.tok.device_ptr(s).0 + (if step { 3 * n + usize::from(q.drafts.is_some()) } else { n } * 4) as u64;
         prof.timed(&self.gpu, "ngram.rows", (n * WORDS * 4) as u64, 0, || launch!(self.gpu, k.rows, (n, 1), 256, 0; &rows, &mut b.tmp))?;
         if step { self.gemv_q("ngram.key+value", false, &b.tmp, &[&g.key, &g.value], &[&b.qkv, &b.xn], n)?; }
         else { self.gemm("ngram.key", &b.tmp, &g.key, &mut b.qkv, n)?; self.gemm("ngram.value", &b.tmp, &g.value, &mut b.xn, n)?; }
@@ -275,8 +283,11 @@ impl Core {
                 Ok(())
             }
             Past::Step(past) => {
-                let slot = b.tok.slice(2 * n..3 * n);
-                prof.timed(&self.gpu, "ngram.conv", (n * wide * PAST * 4) as u64, 0, || launch!(self.gpu, k.conv_step, (wide / 256, n), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot))
+                let (slot, drop) = (b.tok.slice(2 * n..3 * n), b.tok.slice(3 * n..3 * n + 1));
+                prof.timed(&self.gpu, "ngram.conv", (n * wide * PAST * 4) as u64, 0, || match &q.drafts {
+                    Some(d) => launch!(self.gpu, d.ngram, (wide / 256, 1), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot, &drop, &ti),
+                    None => launch!(self.gpu, k.conv_step, (wide / 256, n), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot),
+                })
             }
         }
     }
@@ -319,7 +330,11 @@ impl Core {
         let (pos, slot) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n));
         let (kc, vc) = (&bt.tabs[li].0, &bt.tabs[li].1);
         self.gemv_q("index.qk_proj", false, &b.xn, &[&ix.q, &ix.k], &[&b.z, &b.dn], n)?;
-        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || launch!(self.gpu, k.pool_s, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps))?;
+        let ni = n as i32;
+        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || match &self.q4()?.drafts {
+            Some(d) => launch!(self.gpu, d.pool, (1, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps, &ni),
+            None => launch!(self.gpu, k.pool_s, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps),
+        })?;
         prof.timed(&self.gpu, "index.query", (n * INDEX_HEADS * INDEX * 4) as u64, 0, || launch!(self.gpu, k.query, (n * INDEX_HEADS, 1), INDEX, 0; &b.z, &ix.q_norm, &pos, &zero, &self.inv_freq, &rot, &eps))?;
         prof.timed(&self.gpu, "index.score", 0, 0, || launch!(self.gpu, k.score_s, (div_ceil(groups, PART), n), 256, 0; &b.z, kc, &b.dq, &mc, &kvh, &pos, &slot, &ld))?;
         prof.timed(&self.gpu, "index.pick", 0, 0, || launch!(self.gpu, k.list, (n, 1), 256, 0; &b.dq, &b.dk, &pos, &ld))?;
