@@ -225,8 +225,8 @@ impl Core {
     fn draft_input(&self, b: &mut Bufs, l: &Layer, p: &Parts, at: usize, n: usize, step: bool) -> R {
         let (k, prof, eps) = (self.q4.as_ref().and_then(|q| q.drafts.as_ref()).ok_or("no kernels for guesses")?, &self.prof, self.cfg.eps);
         self.hyper_norm(b, &p.hidden_norm, at, n)?;
-        let rows = self.sent_rows(b, step.then_some(3 * n));
-        prof.timed(&self.gpu, "draft.embed", 0, 0, || launch!(self.gpu, k.embed, (n, 1), 256, 0; &rows, &mut b.xn, &p.embed_norm, &eps))?;
+        let (rows, ty) = (self.sent_rows(b, step.then_some(3 * n)), self.rows_type());
+        prof.timed(&self.gpu, "draft.embed", 0, 0, || launch!(self.gpu, k.embed, (n, 1), 256, 0; &rows, &mut b.xn, &p.embed_norm, &eps, &ty))?;
         let rows = n * qwen4::STREAMS;
         if step {
             self.gemv_q("draft.in", false, &b.xn, &[&p.embed], &[&b.tmp], n)?;

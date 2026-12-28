@@ -1035,7 +1035,7 @@ impl Core {
     fn embed_rows(&self, b: &mut Bufs, t: usize, at: Option<usize>) -> R {
         let d = self.cfg.hidden as i32;
         self.prof.timed(&self.gpu, "embed", (t * self.cfg.hidden * 4) as u64, 0, || {
-            if self.words.is_some() { let rows = self.sent_rows(b, at); return launch!(self.gpu, self.k.embed_rows, (t, self.cfg.width() / self.cfg.hidden), 256, 0; &rows, &mut b.h, &d); }
+            if self.words.is_some() { let (rows, ty) = (self.sent_rows(b, at), self.rows_type()); return launch!(self.gpu, self.k.embed_rows, (t, self.cfg.width() / self.cfg.hidden), 256, 0; &rows, &mut b.h, &d, &ty); }
             if !self.embed.quantized() { return launch!(self.gpu, self.k.embed, (t, 1), 256, 0; &self.embed.buf, &b.tok, &mut b.h, &d); }
             let (n, ty) = (self.embed.n as i32, self.embed.dtype.ggml());
             launch!(self.gpu, self.k.embed_q, (t, 1), 32, 0; &self.embed.buf, &b.tok, &mut b.h, &n, &d, &ty)

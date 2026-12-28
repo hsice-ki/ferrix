@@ -400,21 +400,13 @@ fn the_tuner_knows_its_kernels() {
 #[test]
 fn embedding_rows_from_ram() {
     use crate::{model::embed::Embed, weights::Dtype};
-    // two rows of 32 values: scales 0.5 and -2
-    let (mut q8, mut nl) = (Vec::new(), Vec::new());
-    for d in [0x3800u16, 0xc000] {
-        q8.extend(d.to_le_bytes()); q8.extend((0..32).map(|i| (i as i8 - 16) as u8));
-        nl.extend(d.to_le_bytes()); nl.extend((0..16u8).map(|i| i | (15 - i) << 4));
+    // rows of 64 values: two blocks of 34 or 18 bytes
+    for (dtype, len) in [(Dtype::Q8_0, 68), (Dtype::Iq4Nl, 36)] {
+        let e = Embed::new((0..3 * len).map(|i| i as u8).collect(), dtype, 64);
+        let row = |t: usize| (t * len..(t + 1) * len).map(|i| i as u8);
+        assert_eq!(e.rows(&[2, 0, 2]).unwrap(), row(2).chain(row(0)).chain(row(2)).collect::<Vec<_>>());
+        assert!(e.rows(&[3]).is_err() && e.rows(&[-1]).is_err());
     }
-    let mut out = Vec::new();
-    Embed::new(q8, Dtype::Q8_0, 32).rows(&[1, 0], &mut out).unwrap();
-    assert_eq!((out.len(), out[0], out[31], out[32], out[63]), (64, 32.0, -30.0, -8.0, 7.5));
-    let e = Embed::new(nl, Dtype::Iq4Nl, 32);
-    out.clear();
-    e.rows(&[0], &mut out).unwrap();
-    // the low halves are values 0 to 15 of the list, the high ones 16 to 31
-    assert_eq!((out.len(), out[0], out[15], out[16], out[31]), (32, -63.5, 56.5, 56.5, -63.5));
-    assert!(e.rows(&[2], &mut out).is_err() && e.rows(&[-1], &mut out).is_err());
 }
 
 #[test]

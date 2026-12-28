@@ -3783,9 +3783,15 @@ FD float nl_value(const uint8_t* row, int j) {
     const uint8_t* b = row + j / 32 * 18;
     return h2f(*(const half*)b) * NL_VALUES[(b[2 + j % 16] >> (j % 32 / 16 * 4)) & 15];
 }
-// h [T][streams][D] = the embeddings that the CPU looked up (src/embed.rs), in each stream. grid (T, streams)
-extern "C" __global__ void embed_rows(const float* rows, float* h, int D) {
-    for (int j = threadIdx.x; j < D; j += blockDim.x) h[((size_t)blockIdx.x * gridDim.y + blockIdx.y) * D + j] = rows[(size_t)blockIdx.x * D + j];
+// Value j of row t of the rows that the CPU looked up in the embedding table (src/embed.rs): IQ4_NL (type 20) or Q8_0 (8), blocks of 32 values with an fp16 scale
+FD float embed_value(const uint8_t* rows, int type, size_t t, int D, int j) {
+    if (type == 20) return nl_value(rows + t * (D / 32 * 18), j);
+    const uint8_t* b = rows + (t * (D / 32) + j / 32) * 34;
+    return h2f(*(const half*)b) * (float)(int8_t)b[2 + j % 32];
+}
+// h [T][streams][D] = the embeddings, in each stream. grid (T, streams)
+extern "C" __global__ void embed_rows(const uint8_t* rows, float* h, int D, int type) {
+    for (int j = threadIdx.x; j < D; j += blockDim.x) h[((size_t)blockIdx.x * gridDim.y + blockIdx.y) * D + j] = embed_value(rows, type, blockIdx.x, D, j);
 }
 // The 16 rows of 128 values that the n-gram table has for each token, side by side. grid (T)
 extern "C" __global__ void ngram_rows(const uint8_t* rows, half* out) {
@@ -4149,12 +4155,11 @@ extern "C" __global__ void __launch_bounds__(256) qsa_dec_merge_s(const float* p
 
 // ---- The layer of Qwen4 that guesses the next token (src/draft.rs) ----
 // y = the RMSNorm of the tokens' embeddings. grid (T)
-extern "C" __global__ void __launch_bounds__(256) draft_embed(const float* rows, half* y, const float* w, float eps) {
+extern "C" __global__ void __launch_bounds__(256) draft_embed(const uint8_t* rows, half* y, const float* w, float eps, int type) {
     __shared__ float sh[32];
-    const float* row = rows + (size_t)blockIdx.x * HC_D;
     float v[HC_D / 256], s = 0.f;
 #pragma unroll
-    for (int j = 0; j < HC_D / 256; j++) { v[j] = row[threadIdx.x + j * 256]; s += v[j] * v[j]; }
+    for (int j = 0; j < HC_D / 256; j++) { v[j] = embed_value(rows, type, blockIdx.x, HC_D, threadIdx.x + j * 256); s += v[j] * v[j]; }
     s = 1.f / sqrtf(block_sum(s, sh) / (float)HC_D + eps);
 #pragma unroll
     for (int j = 0; j < HC_D / 256; j++) y[(size_t)blockIdx.x * HC_D + threadIdx.x + j * 256] = f2h(v[j] * s * (1.f + w[threadIdx.x + j * 256]));
