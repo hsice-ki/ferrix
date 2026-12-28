@@ -1541,7 +1541,8 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         for i in 0..20 { step(&mut e, i)?; }
         let t = std::time::Instant::now();
         e.core.experts().unwrap().absent.set(true);
-        let error = step(&mut e, 20).is_err() && t.elapsed().as_secs() < 15;
+        // the first tokens may be guesses that the last step has checked
+        let error = (20..21 + crate::model::draft::GUESSES).any(|i| step(&mut e, i).is_err()) && t.elapsed().as_secs() < 15;
         e.core.experts().unwrap().absent.set(false);
         e.reset(0)?;
         e.prefill(0, &prompt, None)?;
