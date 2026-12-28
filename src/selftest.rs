@@ -1374,6 +1374,16 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
         println!("FEATURE batch-test {slots} slots: {} prompts with the same first {SHARED} tokens, {reused} tokens copied and not read, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", same.len(), if ok { "" } else { " FAIL" });
     }
 
+    // more chats than slots, two turns each: the second turn finds the first one in RAM
+    const TURN: usize = 1500;
+    let chats: Vec<Ask> = (0..2).flat_map(|turn| (0..5).map(move |i| (i, turn))).map(|(i, turn)| ((0..TURN + 200 * turn).map(|j| text[(i * 101 + j * 3) % text.len()]).collect(), 6, None)).collect();
+    let alone = alone_run(&mut e, &chats)?;
+    let (got, _, _, reused) = batch_run(&mut e, 2, 1, &chats)?;
+    let (steps, words, toks) = differ(&alone, &got);
+    let ok = words == 0 && toks == 0 && reused >= 5 * (TURN - 2 * crate::model::CHUNK_STEP);
+    failed += usize::from(!ok);
+    println!("FEATURE batch-test 2 slots: 5 chats of two turns, {} of them wait in RAM, {reused} tokens not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", e.parked(), if ok { "" } else { " FAIL" });
+
     let speed = batch_speeds(&mut e, most_slots, &reqs[8].0);
     if failed > 0 { return Err(format!("batch-test: {failed} runs failed").into()); }
     speed
@@ -1578,9 +1588,10 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             e.read_token()?;
             Ok(n as f64 / t.elapsed().as_secs_f64())
         };
-        e.core.experts().unwrap().seat(all)?;
+        // no limit: with one, a place more or less for the KV cache would empty all of them
+        e.core.experts().unwrap().seat(usize::MAX)?;
         let mut speeds = vec![read(&mut e, 0)?];
-        e.core.experts().unwrap().seat(all)?;
+        e.core.experts().unwrap().seat(usize::MAX)?;
         e.warm()?;
         for i in 0..4 { speeds.push(read(&mut e, i)?); }
         println!("prompt of {n} tokens: {:.0} tok/s with no expert on the card, {:.0} tok/s as the first one after a load, then {:.0}, {:.0} and {:.0} tok/s for the next parts of the text", speeds[0], speeds[1], speeds[2], speeds[3], speeds[4]);

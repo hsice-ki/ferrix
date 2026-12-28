@@ -8,7 +8,7 @@ use super::*;
 use crate::gguf::Meta;
 use memmap2::Mmap;
 use crate::watch::InRam;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// What the kernels cover: streams of the residual, and values of each; rows of `down` that go into the mix (HC_RANK in ferrix.cu).
 pub(super) const STREAMS: usize = 4;

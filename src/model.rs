@@ -134,6 +134,8 @@ pub mod qwen4;
 pub mod draft;
 #[path = "embed.rs"]
 pub mod embed;
+#[path = "park.rs"]
+pub mod park;
 use multi::Part;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
@@ -924,6 +926,8 @@ pub struct Engine {
     lent: std::ops::Range<usize>,
     /// what decodes instead of this engine, which then only reads prompts
     decoder: Option<Box<multi::Decoder>>,
+    /// chats that lost their slot
+    park: park::Park,
     /// looks after the weights in RAM
     _watch: Option<Watch>,
 }
@@ -1801,7 +1805,7 @@ impl Engine {
             pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width())).transpose()?;
-        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, mtp, draft, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, _watch: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, mtp, draft, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), _watch: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -2437,6 +2441,8 @@ impl Engine {
         let mut ends = shared.to_vec();
         ends.push(toks.len());
         if self.reuse() {
+            self.park(slot, toks)?;
+            self.unpark(slot, toks)?;
             ends.extend((0..self.slots.len()).map(|s| self.held(s, toks).0).max());
             self.copy_start(slot, toks)?;
         }
@@ -2480,12 +2486,15 @@ impl Engine {
     }
 
     /// Tokens of the prompt `toks` that no slot need read again.
-    pub fn known(&self, toks: &[u32]) -> usize { (0..self.slots.len()).map(|s| self.resume(s, toks)).max().unwrap_or(0) }
+    pub fn known(&self, toks: &[u32]) -> usize { self.in_slots(toks).max(if self.reuse() { self.park.find(toks).map_or(0, |x| x.0) } else { 0 }) }
+
+    /// Those of them that a slot has.
+    fn in_slots(&self, toks: &[u32]) -> usize { (0..self.slots.len()).map(|s| self.resume(s, toks)).max().unwrap_or(0) }
 
     /// Give slot `slot` the longest start of `toks` that any slot can resume from: the KV entries and the saved state, checked on the card. The other slot may
     /// be answering or still reading: what it holds of its prompt does not change.
     fn copy_start(&mut self, slot: usize, toks: &[u32]) -> R {
-        let pos = self.known(toks);
+        let pos = self.in_slots(toks);
         if pos == self.resume(slot, toks) { return Ok(()); }
         let from = (0..self.slots.len()).find(|&s| self.resume(s, toks) == pos).ok_or("no slot to copy from")?;
         let own = self.held(slot, toks).0;
