@@ -1431,7 +1431,23 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     let (steps, words, toks) = differ(&alone, &got);
     let ok = words == 0 && toks == 0 && reused >= 5 * (TURN - 2 * crate::model::CHUNK_STEP);
     failed += usize::from(!ok);
-    println!("FEATURE batch-test 2 slots: 5 chats of two turns, {} of them wait in RAM, {reused} tokens not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", e.parked(), if ok { "" } else { " FAIL" });
+    println!("FEATURE batch-test 2 slots: 5 chats of two turns, {} of them wait in RAM, {reused} tokens not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", e.parked()[0], if ok { "" } else { " FAIL" });
+
+    if e.core.experts().is_some() {
+        // a chat rests while another request runs: its KV cache makes room for experts, and is back for the second turn
+        let three = [chats[0].clone(), (reqs[0].0.clone(), 40, None), chats[5].clone()];
+        let alone = alone_run(&mut e, &three)?;
+        let mut got = batch_run(&mut e, 2, 1, &three[..1])?.0;
+        e.age();
+        got.extend(batch_run(&mut e, 2, 1, &three[1..2])?.0);
+        let away = e.parked()[1];
+        let (last, _, _, reused) = batch_run(&mut e, 2, 1, &three[2..])?;
+        got.extend(last);
+        let (steps, words, toks) = differ(&alone, &got);
+        let ok = words == 0 && toks == 0 && away == 1 && reused >= TURN - 2 * crate::model::CHUNK_STEP;
+        failed += usize::from(!ok);
+        println!("FEATURE batch-test the KV cache of {away} chat that rests is in RAM, {reused} tokens of its next turn not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", if ok { "" } else { " FAIL" });
+    }
 
     let speed = batch_speeds(&mut e, most_slots, &reqs[8].0);
     if failed > 0 { return Err(format!("batch-test: {failed} runs failed").into()); }

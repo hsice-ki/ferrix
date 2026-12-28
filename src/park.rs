@@ -190,8 +190,11 @@ impl Engine {
         Ok(())
     }
 
-    /// For batch-test: how many chats wait.
-    pub fn parked(&self) -> usize { self.park.chats.len() }
+    /// For batch-test: how many chats wait, and how many slots have their KV cache in RAM.
+    pub fn parked(&self) -> [usize; 2] { [self.park.chats.len(), self.slots.iter().filter(|s| s.away.is_some()).count()] }
+
+    /// For batch-test: every chat that rests does so for long enough.
+    pub fn age(&mut self) { for s in &mut self.slots { s.idle = s.idle.and_then(|t| t.checked_sub(2 * REST)); } }
 }
 
 #[cfg(test)]
