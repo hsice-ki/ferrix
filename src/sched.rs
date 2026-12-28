@@ -17,7 +17,7 @@ const CALL_MS: f64 = 50.0;
 /// A prompt with no more than this left to read, in milliseconds, is read at once: its answer starts without delay, and the others hardly notice.
 const SHORT_MS: f64 = 150.0;
 /// The same with experts, where the answers take a step after every CALL_MS of it.
-const SHORT_CUT_MS: f64 = 250.0;
+const SHORT_CUT_MS: f64 = 500.0;
 /// Most tokens of a call for several prompts without experts. Above, a prompt more takes as long as a call of its own, and the first ones would only wait.
 const TOGETHER: usize = 512;
 /// The share of the time that the answers keep while a longer prompt is read. The rest is the prompt's: it takes 1 / (1 - share) as long as alone.

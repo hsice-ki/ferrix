@@ -5,9 +5,10 @@ import http.client, json, os, random, re, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
 SLOTS, CLIENTS, ROUNDS = 8, 32, 3
-EXPERTS = "35b" in M.lower()  # experts that run on the CPU: the shortest prefill call takes a fraction of a second
-# beside a long prompt: the share of its speed that an answer keeps, and seconds without a token; and how long a client waits for one, in seconds
-LEAST_SPEED, LONGEST_PAUSE, PATIENCE = (0.5, 1.0, 600) if EXPERTS else (0.6, 0.35, 120)
+EXPERTS = "35b" in M.lower()  # experts that run on the CPU: a layer of a long prefill call takes tens of milliseconds
+# beside a long prompt: the share of its speed that an answer keeps, and seconds without a token; how many times as long as alone the prompt takes; and
+# how long a client waits for a token, in seconds
+LEAST_SPEED, LONGEST_PAUSE, MOST_TIMES, PATIENCE = (0.55, 0.5, 5, 600) if EXPERTS else (0.6, 0.35, 8, 120)
 log_path = os.path.join(OUT, "storm.log")
 server = None
 
@@ -111,7 +112,7 @@ def together(calls):
 
 def main():
     global server
-    # the bf16 2B on 8 GB has no room for 8 slots of 32,768 tokens; slots take the room of experts
+    # the bf16 2B on 8 GB has no room for 8 slots of 32,768 tokens
     for ctx, long in ((8192, 7000),) if EXPERTS else ((32768, 30000), (16384, 14000)):
         with open(log_path, "w") as f:
             server = subprocess.Popen([F, "serve", M, "--port", "0", "--slots", str(SLOTS), "--ctx", str(ctx)], stderr=f)
@@ -192,7 +193,7 @@ def main():
     said = (f"a prompt of about {long} tokens is read in {first['long'] - start:.2f} s beside three answers ({lone:.2f} s alone), which keep"
             f" {min(kept):.0%} of their speed or more ({speed(beside[0]):.0f} tokens per second each), longest pause {pause * 1e3:.0f} ms;"
             f" a short request beside it has its first token after {first['short']:.0f} ms")
-    if min(kept) < LEAST_SPEED or pause > LONGEST_PAUSE or end - start < 0.5 * lone or first["short at"] > first["long"]:
+    if min(kept) < LEAST_SPEED or pause > LONGEST_PAUSE or end - start < 0.5 * lone or end - start > MOST_TIMES * lone or first["short at"] > first["long"]:
         fail("a long prompt holds up the others", said, f"kept {kept}, tokens beside it {list(map(len, beside))}")
     print(f"FEATURE storm: {said}")
 
