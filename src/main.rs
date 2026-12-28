@@ -22,7 +22,7 @@ use gpu::R;
 use model::{mtp::{Guess, Hits}, Engine};
 use sample::Sampling;
 use serde_json::{json, Value};
-use std::{io::{IsTerminal, Write}, path::PathBuf, time::Instant};
+use std::{io::{IsTerminal, Write}, path::{Path, PathBuf}, time::Instant};
 
 fn opt<'a>(a: &'a [String], k: &str) -> Option<&'a str> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).map(String::as_str)
@@ -216,10 +216,11 @@ fn verify(a: &[String]) -> R {
     let hd = e.core.cfg.width();
     e.reset(SLOT)?;
     let mut cap = Vec::new();
-    if t <= e.core.tmax {
+    // references of long prompts have no hidden states
+    if t <= e.core.tmax && Path::new(&format!("{refd}/fp32/hidden_1.bin")).exists() {
         e.forward(SLOT, &ids, 0, true, Some(&mut cap))?;
     } else {
-        // longer than one chunk: exercises chunk boundaries; no per-layer capture
+        // as a prompt is read: chunk boundaries where it is longer than one chunk; no per-layer capture
         e.prefill(SLOT, &ids, None)?;
     }
     let mut layers = Vec::new();
