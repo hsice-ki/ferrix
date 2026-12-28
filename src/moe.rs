@@ -750,12 +750,13 @@ impl Seats {
         Some((p, loser))
     }
 
-    /// Experts that `t` tokens will probably pick, from the most used one, without those that one of `places` would be given to.
+    /// Experts that `t` tokens will probably pick, from the most used one, without those that have one of `places` or would get one.
     pub fn likely(&self, t: usize, places: std::ops::Range<usize>) -> Vec<usize> {
-        let least = places.map(|p| self.held[p].map_or(-1.0, |h| self.used[h])).fold(f64::MAX, f64::min);
+        let held = &self.held[places];
+        let least = held.iter().map(|h| h.map_or(-1.0, |h| self.used[h])).fold(f64::MAX, f64::min);
         // `used` is the share of the tokens that pick an expert times the sum of what they add
         let one = self.unit / (1.0 - 2f64.powf(-1.0 / HALF)) / t as f64;
-        let mut ids: Vec<usize> = (0..self.used.len()).filter(|&id| self.used[id] >= one && (least >= 0.0 && self.used[id] <= least * MARGIN + MORE * self.unit)).collect();
+        let mut ids: Vec<usize> = (0..self.used.len()).filter(|&id| self.used[id] >= one && least >= 0.0 && self.used[id] <= least * MARGIN + MORE * self.unit && !held.contains(&Some(id))).collect();
         ids.sort_by(|&a, &b| self.used[b].total_cmp(&self.used[a]));
         ids
     }
