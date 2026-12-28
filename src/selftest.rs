@@ -1589,7 +1589,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         for ask in ["Write a Python class for a binary search tree with insert, delete and in-order iteration.", "Give me a JSON list of the eight planets with name, diameter_km and moons.", "Tell me a short story about a lighthouse keeper who finds a letter.", "Explain what caused the French Revolution.",
             "Print this file again, with `load` renamed to `read_config` and nothing else changed:\n```python\nimport json\nimport os\n\nDEFAULTS = {\"host\": \"localhost\", \"port\": 8080, \"debug\": False}\n\ndef load(path):\n    if not os.path.exists(path):\n        return dict(DEFAULTS)\n    with open(path) as f:\n        data = json.load(f)\n    unknown = set(data) - set(DEFAULTS)\n    if unknown:\n        raise ValueError(f\"unknown keys: {sorted(unknown)}\")\n    return {**DEFAULTS, **data}\n\ndef main():\n    config = load(\"config.json\")\n    print(f\"starting on {config['host']}:{config['port']}\")\n\nif __name__ == \"__main__\":\n    main()\n```"] {
             let ask = tk.encode(&format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))?;
-            let mut all: Vec<(Vec<u32>, f64)> = Vec::new();
+            let (mut all, mut made, mut right): (Vec<(Vec<u32>, f64)>, u64, u64) = (Vec::new(), 0, 0);
             for guess in [false, true, false] {
                 e.reset(0)?;
                 e.prefill(0, &ask, None)?;
@@ -1598,8 +1598,8 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
                 let t = std::time::Instant::now();
                 for i in 0..200 { e.forward_decode(0, out[i], ask.len() + i)?; out.push(e.read_token()?); }
                 all.push((out, 200.0 / t.elapsed().as_secs_f64()));
+                if guess { [made, right] = e.guesses(true); }
             }
-            let [made, right] = e.guesses(true);
             // the run with guesses stands between the two others
             let (plain, differ) = ((all[0].1 + all[2].1) / 2.0, all.iter().filter(|a| a.0 != all[0].0).count());
             bad += differ;
