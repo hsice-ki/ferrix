@@ -376,9 +376,9 @@ fn fp16_conversion_rounds_to_nearest_even() {
 fn experts_come_early_if_a_token_will_pick_them() {
     let mut s = crate::model::moe::Seats::new(8, 2);
     for id in 0..2 { let (p, _) = s.place_for(id, ..).unwrap(); s.settle(p, true); }
-    s.count_rows(&[4096, 4000, 900, 2000, 100, 1, 0, 0], 4096);
+    s.count_rows(&[4096, 4000, 900, 2000, 100, 3, 0, 0], 4096);
     assert_eq!(s.likely(4096, 0..2), [3, 2, 4]);
-    assert_eq!(s.likely(40, 0..2), [3, 2]); // of 40 tokens one in 41 picks expert 4
+    assert_eq!(s.likely(40, 0..2), [3, 2]); // one of 40 tokens will pick expert 4
     s.count_rows(&[0, 0, 0, 4096, 0, 0, 0, 0], 4096);
     assert!(!s.likely(4096, 0..2).contains(&3)); // it will get a place
 }

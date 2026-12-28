@@ -750,13 +750,13 @@ impl Seats {
         Some((p, loser))
     }
 
-    /// Experts that `t` tokens will probably pick, from the most used one, without those that have one of `places` or would get one.
+    /// Experts that EARLY of `t` tokens or more will probably pick, from the most used one, without those that have one of `places` or would get one.
     pub fn likely(&self, t: usize, places: std::ops::Range<usize>) -> Vec<usize> {
         let held = &self.held[places];
         let least = held.iter().map(|h| h.map_or(-1.0, |h| self.used[h])).fold(f64::MAX, f64::min);
         // `used` is the share of the tokens that pick an expert times the sum of what they add
-        let one = self.unit / (1.0 - 2f64.powf(-1.0 / HALF)) / t as f64;
-        let mut ids: Vec<usize> = (0..self.used.len()).filter(|&id| self.used[id] >= one && least >= 0.0 && self.used[id] <= least * MARGIN + MORE * self.unit && !held.contains(&Some(id))).collect();
+        let few = EARLY * self.unit / (1.0 - 2f64.powf(-1.0 / HALF)) / t as f64;
+        let mut ids: Vec<usize> = (0..self.used.len()).filter(|&id| self.used[id] >= few && least >= 0.0 && self.used[id] <= least * MARGIN + MORE * self.unit && !held.contains(&Some(id))).collect();
         ids.sort_by(|&a, &b| self.used[b].total_cmp(&self.used[a]));
         ids
     }
@@ -780,6 +780,8 @@ const TILE: usize = 8;
 /// next layer while it runs the kernels between the experts of the two (`early`).
 const GUESTS: usize = 16;
 const LOADS: usize = 6;
+/// Tokens that make a copy worth its time before it is known who picks the expert: the CPU team runs about two while a copy takes.
+const EARLY: f64 = 4.0;
 /// Most rows of a prompt call and layer that the CPU team takes.
 const CPU_ROWS: usize = 256;
 /// The slot of a guest (MoeJob in ferrix.cu).
@@ -1275,8 +1277,9 @@ struct Rows {
     guests: u64,
     each: usize,
     loads: usize,
-    /// a stream for the copies, and their sums on the card
+    /// a stream for the copies, and their sums on the card; and one for the rows that the CPU team waits for
     copy: Gpu,
+    aside: Gpu,
     _sums: CudaSlice<u64>,
     sums: u64,
     /// the last launch that read each load of the guests
@@ -1384,7 +1387,7 @@ impl Moe {
             let (guests, sums_at) = (mem.device_ptr(s).0, sums.device_ptr(s).0);
             self.rows = Some(Rows {
                 z: s.alloc_zeros(tmax * (self.cfg.experts + 1))?, id: s.alloc_zeros(picks)?, p: s.alloc_zeros(tmax * (USED_MAX + 1))?, cnt: s.alloc_zeros(256)?, off: s.alloc_zeros(257)?, next: s.alloc_zeros(256)?,
-                list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
+                list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
                 sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
                 sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, gate_up: [gpu.func("moe_rows_gate_up_q4")?, gpu.func("moe_rows_gate_up_q5")?],
                 down: [gpu.func("moe_rows_down_q4")?, gpu.func("moe_rows_down_q5")?, gpu.func("moe_rows_down_q6")?],
@@ -1640,8 +1643,8 @@ impl Moe {
         for (i, g) in guests.iter_mut().enumerate() { (g.1, g.2) = w.guest(came * GUESTS + i); }
         let (get, put) = (w.cpu.at(), w.cpu.at() + (CPU_ROWS * WIDE * 2) as u64);
         let rows = if cpu.n == 0 { None } else {
-            launch!(w.copy, w.get, (cpu.tiles, 1), 256, 0; xn, &w.list, &w.off, &get, &cpu)?;
-            Some(w.copy.stream.record_event(None)?)
+            launch!(w.aside, w.get, (cpu.tiles, 1), 256, 0; xn, &w.list, &w.off, &get, &cpu)?;
+            Some(w.aside.stream.record_event(None)?)
         };
         let run = |jobs: &[(usize, u16)]| -> R {
             if jobs.is_empty() { return Ok(()); }
@@ -1706,16 +1709,17 @@ impl Moe {
         }
         let (hd, used) = (self.hidden, c.used as i32);
         prof.timed(g, "moe.merge_rows", (self.hidden * used * 4) as u64 * t as u64, 0, || launch!(g, w.merge, (t, 1), 256, 0; y, &hd, &used, &w.p, &out))?;
-        self.early(w, layer + 1, t)
+        self.early(w, layer + 1, t, early.len() + guests.len())
     }
 
-    /// Begin the copies of experts that the call's `t` tokens will probably pick in `layer`, while the card runs the kernels in front of them.
-    fn early(&self, w: &Rows, layer: usize, t: usize) -> R {
+    /// Begin the copies of experts that the call's `t` tokens will probably pick in `layer`, while the card runs the kernels in front of them. `most`: as many as
+    /// the layer before had to copy.
+    fn early(&self, w: &Rows, layer: usize, t: usize, most: usize) -> R {
         if w.loads == 2 || layer >= self.steps { return Ok(()); }
         let mut ids = self.shared.held.lock().unwrap()[layer].likely(t, 0..self.shared.near.load(Relaxed).min(self.shared.seats.load(Relaxed)));
         // one that a prompt has still to bring to the second card comes as before
         ids.retain(|&id| { let p = self.shared.place(layer, id, &self.cfg).load(SeqCst); p >= FAR || p < 0 && self.far.is_none() });
-        ids.truncate((w.loads - 1) * GUESTS);
+        ids.truncate(most.min((w.loads - 1) * GUESTS));
         let loads: Vec<Load> = ids.into_iter().enumerate().map(|(i, id)| { let (slot, at) = w.guest(i); (id, slot, at) }).collect();
         for (i, l) in loads.chunks(GUESTS).enumerate() { self.send(w, layer, (l, true), w.load(i))?; }
         *w.early.borrow_mut() = Some((layer, loads));
