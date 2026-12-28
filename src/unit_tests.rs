@@ -801,6 +801,8 @@ fn a_quantized_matrix_counts_as_its_own_bytes() {
     assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q8_0, &[n, k], true, false), n * k * 2);
     assert_eq!(card_bytes("linear_attn.in_proj_a.weight", Dtype::Q8_0, &[16, k], true, true), 16 * k * 2);
     assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q4K, &[n, k], true, true), n * k * 2);
+    // the lm_head runs alone, so beside Q8_0 matrices it stays what it is
+    assert_eq!(card_bytes("lm_head.weight", Dtype::Q6K, &[n, k], true, true), Dtype::Q6K.bytes(n * k));
 }
 
 /// A GGUF file with one string, one array and a 2 x 256 Q4_K tensor, written to a temporary file.

@@ -15,6 +15,9 @@ const WIDE: usize = 2048;
 const RANK: usize = 256;
 /// Rows of a `down` matrix on the card: those, one per stream for the injection, and zeros up to a number that the quantized kernels take.
 pub(super) const LOW: usize = 272;
+/// Parts of a product with `down` in a decode step, and values of a row that a block of hc_up_mix makes (both in ferrix.cu).
+const HC_PARTS: usize = 4;
+const HC_V: usize = 32;
 /// Rows that the n-gram table has for a token, values and IQ4_NL bytes of a row, and the 32-bit words of all rows.
 const HEADS: usize = 16;
 const VALUES: usize = 128;
@@ -132,7 +135,7 @@ pub(super) struct Hc { down: W, up: W }
 
 impl Hc {
     pub(super) fn new(down: W, up: W) -> R<Self> {
-        if up.dtype != Dtype::Q8_0 { return Err("the kernels for the hyper-connections of Qwen4 take Q8_0 only, on a card with tensor cores".into()); }
+        if [up.dtype, down.dtype] != [Dtype::Q8_0; 2] { return Err("the kernels for the hyper-connections of Qwen4 take Q8_0 only, on a card with tensor cores".into()); }
         Ok(Self { down, up })
     }
     pub(super) fn bytes(&self) -> usize { self.down.bytes() + self.up.bytes() }
@@ -145,7 +148,7 @@ pub(super) struct Index { pub q: W, pub k: W, pub q_norm: CudaSlice<f32>, pub k_
 pub(super) struct Ngram { pub key: W, pub value: W, pub norm_key: CudaSlice<f32>, pub norm_query: CudaSlice<f32>, pub norm_out: CudaSlice<f32>, pub conv: CudaSlice<f32> }
 
 struct Kernels {
-    norm: CudaFunction, low: CudaFunction, mix: CudaFunction, up_mix: CudaFunction,
+    norm: CudaFunction, low: CudaFunction, mix: CudaFunction, down: CudaFunction, up_mix: CudaFunction,
     rows: CudaFunction, gate: CudaFunction, conv: CudaFunction, past: CudaFunction, conv_step: CudaFunction,
     query: CudaFunction, pool: CudaFunction, pool_s: CudaFunction, score: CudaFunction, score_s: CudaFunction, mask: CudaFunction, list: CudaFunction,
     attn: CudaFunction, dec_part: CudaFunction, dec_merge: CudaFunction,
@@ -164,7 +167,7 @@ impl Parts {
     pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, top: Hc, ngram: Ngram) -> R<Self> {
         let f = |n: &str| gpu.func(n);
         let k = Kernels {
-            norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, up_mix: f("hc_up_mix")?,
+            norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, down: f("hc_down")?, up_mix: f("hc_up_mix")?,
             rows: f("ngram_rows")?, gate: f("ngram_gate")?, conv: f("ngram_conv")?, past: f("ngram_past")?, conv_step: f("ngram_step")?,
             query: f("qsa_query")?, pool: f("qsa_pool")?, pool_s: f("qsa_pool_s")?, score: f("qsa_score")?, score_s: f("qsa_score_s")?, mask: f("qsa_mask")?, list: f("qsa_list")?,
             attn: f("attn_fa_picks")?, dec_part: f("qsa_dec_part_s")?, dec_merge: f("qsa_dec_merge_s")?,
@@ -197,6 +200,11 @@ impl Engine {
     }
 }
 
+impl Parts {
+    /// The two fp16 matrices that a decode step runs in one launch.
+    pub(super) fn pair(&self) -> Vec<&W> { vec![&self.ngram.key, &self.ngram.value] }
+}
+
 impl Core {
     fn q4(&self) -> R<&Parts> { Ok(self.q4.as_ref().ok_or("not a Qwen4 model")?) }
 
@@ -215,8 +223,9 @@ impl Core {
         let Some((_, hc)) = to else { return Ok(()) };
         let xn = if last { last_n } else { xn };
         if step {
-            self.gemv_q("hc.down", false, xw, &[&hc.down], &[&*lo], n)?;
-            return prof.timed(&self.gpu, "hc.up+mix", hc.up.bytes() as u64, (2 * n * hc.up.n * hc.up.k) as u64, || launch!(self.gpu, k.up_mix, (WIDE / 64, 1), 128, 0; &*lo, &hc.up.buf, &*xw, &mut *xn, &ld, &rows));
+            // `gate` holds the parts of the sums of `down`
+            prof.timed(&self.gpu, "hc.down", hc.down.bytes() as u64, (2 * n * hc.down.n * hc.down.k) as u64, || launch!(self.gpu, k.down, (HC_PARTS, LOW / 16), 128, 0; &*xw, &hc.down.buf, &mut *gate, &ld, &rows))?;
+            return prof.timed(&self.gpu, "hc.up+mix", hc.up.bytes() as u64, (2 * n * hc.up.n * hc.up.k) as u64, || launch!(self.gpu, k.up_mix, (WIDE / HC_V, 1), 128, 0; &*gate, &mut *lo, &hc.up.buf, &*xw, &mut *xn, &ld, &rows));
         }
         self.gemm("hc.down", xw, &hc.down, lo, n)?;
         prof.timed(&self.gpu, "hc.low", (n * RANK * 4) as u64, 0, || launch!(self.gpu, k.low, (n, 1), 256, 0; &*lo, &mut *mg, &ld))?;

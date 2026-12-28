@@ -441,7 +441,7 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
         let part = |c: &Cfg| {
             let (mut rows, mut copied, mut head) = (vec![0usize; cfg.layers], vec![0usize; cfg.layers], (0, 0));
             for &(n, t, b) in &named {
-                let kept = t.shape.len() == 2 && keeps_planes(t.dtype, t.shape[0], t.shape[1], q8);
+                let kept = t.shape.len() == 2 && keeps_planes(n, t.dtype, t.shape[0], t.shape[1], q8);
                 match (layer_of(&format!(".{n}")), c.rows_of(n)) {
                     (Some(i), Some(r)) => { let b = b / t.shape[0] * r.iter().map(|r| r.len()).sum::<usize>(); rows[i] += b; if kept || r.len() > 1 || t.shape.len() != 2 { copied[i] += b; } }
                     (Some(i), None) => { rows[i] += b; copied[i] += b; }

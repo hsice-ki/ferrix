@@ -2748,11 +2748,12 @@ FD void q8_load(Q8Part& p, const Q8Mat& m, size_t at, int lane) {
 }
 // Rows [lo, hi) of MATS matrices (2: gate and up with SwiGLU) of N rows and W x KB x 256 columns; lo and hi are multiples of 16. The block takes 16 rows at a
 // time, each warp KB x 256 columns of them, 128 at a time, with the next 128 on their way. Its part of x stays in registers. y[b * N + row] for b < B.
+// PARTS: the matrix is that many times as wide, and the block takes columns part x W x KB x 256 on; y then has the sums of a part.
 constexpr __host__ __device__ int Q8_SMEM(int W, int KB, int MATS) { return W * (MATS * 1024 + KB * 256); }
-template <int W, int KB, int MATS> FD void q8_rows(const half* x, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi, int B, unsigned char* smraw) {
+template <int W, int KB, int MATS, int PARTS = 1> FD void q8_rows(const half* x, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi, int B, unsigned char* smraw, int part_at = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int K = W * KB * 256, STEPS = KB * 2 * MATS;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 3, n = lane >> 2, first = warp * KB * 256;
+    constexpr int K = PARTS * W * KB * 256, STEPS = KB * 2 * MATS;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 3, n = lane >> 2, first = (part_at * W + warp) * KB * 256;
     float* part = (float*)smraw;  // [2][matrix][warp][lane][4]
     float* xs = part + W * MATS * 256 + warp * KB * 64;  // [32 columns][request]: 128 times the sum of x
     const Q8Mat mat[2] = {q8_mat(w0, (size_t)N * K), q8_mat(w1, (size_t)N * K)};
@@ -3795,18 +3796,35 @@ extern "C" __global__ void hc_mix(const half* xw, const half* gate, half* xn) {
         xn[(size_t)blockIdx.x * HC_D + d] = f2h(.25f * v);
     }
 }
-// hc_low, the product with `up` (Q8_0, [4 * HC_D][HC_RANK], see q8_at) and hc_mix in one launch, for the tokens of B requests. A block makes 64 values of each
-// row of xn, a warp for each stream, 16 at a time. grid (HC_D / 64)
-extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const half* lo, const char* up, const half* xw, half* xn, int ld, int B) {
-    __shared__ float x[8][HC_RANK], part[8][4][64];
+// The product with `down` (Q8_0, N rows, 4 * HC_D columns) for the tokens of B requests, in HC_PARTS sums that hc_up_mix adds up: the few rows alone would
+// keep only some of the SMs busy. parts [B][HC_PARTS][N]. grid (HC_PARTS, N / 16)
+#define HC_PARTS 4
+extern "C" __global__ void __launch_bounds__(128) hc_down(const half* x, const char* down, float* parts, int N, int B) {
+    __shared__ __align__(16) unsigned char sm[Q8_SMEM(4, 2, 1)];
+    // q8_rows puts row r of request b at b * (HC_PARTS * N) + r
+    q8_rows<4, 2, 1, HC_PARTS>(x, down, down, parts + blockIdx.x * N, HC_PARTS, N, blockIdx.y * 16, blockIdx.y * 16 + 16, B, sm, blockIdx.x);
+}
+// hc_low, the product with `up` (Q8_0, [4 * HC_D][HC_RANK], see q8_at) and hc_mix in one launch, for the tokens of B requests. A block makes HC_V values of each
+// row of xn, a warp for each stream, 16 at a time. The first one also leaves the values for the streams (hc_norm) in `lo`. grid (HC_D / HC_V)
+#define HC_V 32
+extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const float* parts, half* lo, const char* up, const half* xw, half* xn, int ld, int B) {
+    __shared__ float x[8][HC_RANK], part[8][4][HC_V];
     const int tid = threadIdx.x, st = tid >> 5, lane = tid & 31, c = lane & 3;
     const Q8Mat m = q8_mat(up, (size_t)4 * HC_D * HC_RANK);
+    auto low = [&](int b, int i) {
+        const float* p = parts + (size_t)b * HC_PARTS * ld + i;
+        float s = p[0];
+#pragma unroll
+        for (int j = 1; j < HC_PARTS; j++) s += p[j * ld];
+        return s;
+    };
     for (int b = 0; b < B; b++)
-        for (int i = tid; i < HC_RANK; i += 128) x[b][i] = silu(.25f * h2f(lo[(size_t)b * ld + i]));
+        for (int i = tid; i < HC_RANK; i += 128) x[b][i] = silu(.25f * low(b, i));
+    if (blockIdx.x == 0 && tid < 4 * B) lo[(size_t)(tid >> 2) * ld + HC_RANK + (tid & 3)] = f2h(low(tid >> 2, HC_RANK + (tid & 3)));
     __syncthreads();
 #pragma unroll 1
-    for (int g = 0; g < 4; g++) {
-        const int d0 = blockIdx.x * 64 + g * 16;
+    for (int g = 0; g < HC_V / 16; g++) {
+        const int d0 = blockIdx.x * HC_V + g * 16;
         Q8Part p[2];
 #pragma unroll
         for (int j = 0; j < 2; j++) q8_load(p[j], m, (st * HC_D + d0) / 16 * 2 + j, lane);
@@ -3834,10 +3852,10 @@ extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const half* lo, cons
         }
     }
     __syncthreads();
-    for (int i = tid; i < 64 * B; i += 128) {
-        const float (&v)[4][64] = part[i / 64];
-        const int j = i % 64;
-        xn[(size_t)(i / 64) * HC_D + blockIdx.x * 64 + j] = f2h(.25f * (((v[0][j] + v[1][j]) + v[2][j]) + v[3][j]));
+    for (int i = tid; i < HC_V * B; i += 128) {
+        const float (&v)[4][HC_V] = part[i / HC_V];
+        const int j = i % HC_V;
+        xn[(size_t)(i / HC_V) * HC_D + blockIdx.x * HC_V + j] = f2h(.25f * (((v[0][j] + v[1][j]) + v[2][j]) + v[3][j]));
     }
 }
 

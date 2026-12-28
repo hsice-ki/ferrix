@@ -153,12 +153,13 @@ pub fn check_weights(weights: usize, free: usize) -> Result<(), String> {
     Err(format!("this model does not fit on this card: its weights need {} MiB, plus {} MiB for working buffers, and {} MiB are free", weights.div_ceil(1 << 20), VRAM_RESERVE >> 20, free >> 20))
 }
 /// Quantized matrices that the kernels read as they are; every other matrix is held as fp16. `q8`: the file is a Q8_0 file and the card has tensor cores. Then
-/// those are its Q8_0 matrices (in_a | in_b is so small that fp16 costs nothing), else the Q4_K, Q5_K and Q6_K ones: no launch has both kinds.
-fn keeps_planes(dtype: Dtype, n: usize, k: usize, q8: bool) -> bool {
+/// those are its Q8_0 matrices (in_a | in_b is so small that fp16 costs nothing), else the Q4_K, Q5_K and Q6_K ones: no launch has both kinds. The lm_head
+/// has a launch of its own.
+fn keeps_planes(name: &str, dtype: Dtype, n: usize, k: usize, q8: bool) -> bool {
     let has_kernel = match dtype {
         // K = 256: the `up` matrices of Qwen4, which have a kernel of their own (hc_up_mix)
         Dtype::Q8_0 => q8 && n >= 256 && (k == 256 || Q8_KERNELS.iter().any(|v| v.0 * 256 == k)),
-        Dtype::Q4K | Dtype::Q5K | Dtype::Q6K => !q8 && (k == 2048 || k == 6144),
+        Dtype::Q4K | Dtype::Q5K | Dtype::Q6K => (!q8 || name == HEAD) && (k == 2048 || k == 6144),
         _ => false,
     };
     has_kernel && n % 16 == 0
@@ -171,7 +172,7 @@ fn needs_half(name: &str, use_tc: bool) -> bool { !use_tc && !name.ends_with("em
 pub fn card_bytes(name: &str, dtype: Dtype, shape: &[usize], use_tc: bool, q8: bool) -> usize {
     let n = shape.iter().product::<usize>();
     match *shape {
-        [rows, k] if keeps_planes(dtype, rows, k, q8) => dtype.bytes(n) + if needs_half(name, use_tc) { n * 2 } else { 0 },
+        [rows, k] if keeps_planes(name, dtype, rows, k, q8) => dtype.bytes(n) + if needs_half(name, use_tc) { n * 2 } else { 0 },
         _ if name.contains(".mlp.experts.") || name.ends_with(".ngram_embedding.weight") => 0, // those stay in RAM (moe.rs, qwen4.rs)
         [_, _] if dtype == Dtype::Iq4Nl => dtype.bytes(n),
         [_, _] if dtype == Dtype::F32 => n * 4,
@@ -1259,7 +1260,7 @@ impl Engine {
         let some = |name: &str, n: usize, k: usize, rows: Option<Vec<std::ops::Range<usize>>>| -> R<W> {
             if let Some(w) = lent(name, n, rows.as_deref()) { return Ok(w); }
             let (dtype, bytes) = raw(name, n, k)?;
-            let planes = keeps_planes(dtype, n, k, q8);
+            let planes = keeps_planes(name, dtype, n, k, q8);
             let Some(rows) = rows else { return mat(name, dtype, &bytes, n, k, planes) };
             mat(name, dtype, &multi::pick(&bytes, dtype.bytes(k), &rows), rows.iter().map(|r| r.len()).sum(), k, planes)
         };
@@ -1277,7 +1278,7 @@ impl Engine {
         let cat = |a: &str, b: &str, n: usize, k: usize| -> R<W> {
             let ((da, va), (db, vb)) = (raw(a, n, k)?, raw(b, n, k)?);
             if da != db { return Err(format!("{a} is {da:?} and {b} is {db:?}: expected one type").into()); }
-            mat(a, da, &[&*va, &*vb].concat(), 2 * n, k, keeps_planes(da, 2 * n, k, q8))
+            mat(a, da, &[&*va, &*vb].concat(), 2 * n, k, keeps_planes(a, da, 2 * n, k, q8))
         };
         // the sizes of the model
         let (hd, it, lh) = (wh.hidden, wh.inter, wh.lin_heads);
@@ -1289,7 +1290,7 @@ impl Engine {
             let ((n, k), (dtype, bytes)) = ((qwen4::LOW, wh.width()), raw(down, rows, wh.width())?);
             let mut bytes = bytes.into_owned();
             bytes.resize(dtype.bytes(n * k), 0);
-            qwen4::Hc::new(mat(down, dtype, &bytes, n, k, keeps_planes(dtype, n, k, q8))?, some(up, k, 256, None)?)
+            qwen4::Hc::new(mat(down, dtype, &bytes, n, k, keeps_planes(down, dtype, n, k, q8))?, some(up, k, 256, None)?)
         };
         let mut more = 0; // bytes of those
         let mut layers = Vec::new();
@@ -1424,9 +1425,9 @@ impl Engine {
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
         let mut cap = if lender.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
-        // The full context of Qwen4 fits no card, so there it is the one that it gets without --ctx.
+        // The full context of a model with experts does not fit beside them, so there it is the one that it gets without --ctx.
         // shortcut: not with slots, where the calls stay at TMAX: eight of them leave an 8 GB card no room for larger buffers (#113)
-        let full = if cfg.q4.is_some() && nslots == 1 { MOE_CTX.min(cfg.max_pos) } else { cfg.max_pos };
+        let full = if cfg.moe.is_some() && nslots == 1 { MOE_CTX.min(cfg.max_pos) } else { cfg.max_pos };
         let (b, tmax) = loop {
             let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
             let b = bufs(tmax);
@@ -2925,19 +2926,20 @@ impl Core {
     fn q_launches<'a>(&'a self) -> Vec<(String, bool, Vec<Vec<&'a W>>)> {
         let mut out: Vec<(String, bool, Vec<Vec<&'a W>>)> = Vec::new();
         let mut add = |swiglu: bool, ws: Vec<&'a W>| {
-            if !ws[0].quantized() { return; }
+            if !ws[0].quantized() && ws.len() != 2 { return; } // the pairs of fp16 matrices are Qwen4's
             let label = q_label(&ws, swiglu);
             match out.iter_mut().find(|l| l.0 == label) { Some(l) => l.2.push(ws), None => out.push((label, swiglu, vec![ws])) }
         };
         add(false, vec![self.head_rows()]);
+        if let Some(q) = &self.q4 { add(false, q.pair()); }
         for l in &self.layers {
+            if let Mixer::Attn { index: Some(ix), .. } = &l.mixer { add(false, vec![&ix.q, &ix.k]); }
             match &l.mixer {
                 Mixer::Linear { qkv, z, ab, out, .. } => { add(false, vec![qkv, z, ab]); add(false, vec![out]); }
                 Mixer::Attn { q, k, v, o, .. } => { add(false, vec![q, k, v]); add(false, vec![o]); }
             }
             if l.gate.swiglu_q(&l.up) { add(true, vec![&l.gate, &l.up]); } else { add(false, vec![&l.gate]); add(false, vec![&l.up]); }
             add(false, vec![&l.down]);
-            for h in l.hc.iter().flatten() { add(false, vec![h.both()[0]]); } // `up` has a kernel of its own
         }
         out
     }
