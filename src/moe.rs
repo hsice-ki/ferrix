@@ -1288,6 +1288,8 @@ struct Rows {
     sent: RefCell<Vec<Option<CudaEvent>>>,
     /// whose turn it is among the loads, and the guests of the next layer that take theirs from there on
     turn: Cell<usize>,
+    /// how many loads the kernels between two layers' experts left time for (`early`)
+    fit: Cell<usize>,
     early: RefCell<Option<(usize, Vec<Load>)>>,
     /// for the CPU team: CPU_ROWS hidden rows in fp16, then as many output rows in fp32
     cpu: HostMem,
@@ -1388,7 +1390,7 @@ impl Moe {
             self.rows = Some(Rows {
                 z: s.alloc_zeros(tmax * (self.cfg.experts + 1))?, id: s.alloc_zeros(picks)?, p: s.alloc_zeros(tmax * (USED_MAX + 1))?, cnt: s.alloc_zeros(256)?, off: s.alloc_zeros(257)?, next: s.alloc_zeros(256)?,
                 list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
-                sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
+                sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), fit: Cell::new(1), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
                 sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, gate_up: [gpu.func("moe_rows_gate_up_q4")?, gpu.func("moe_rows_gate_up_q5")?],
                 down: [gpu.func("moe_rows_down_q4")?, gpu.func("moe_rows_down_q5")?, gpu.func("moe_rows_down_q6")?],
             });
@@ -1593,6 +1595,10 @@ impl Moe {
         }
         n.truncate(c.experts);
         let early = w.early.take().filter(|e| e.0 == layer).map_or(Vec::new(), |e| e.1);
+        let came = early.len().div_ceil(GUESTS);
+        let there = (0..came).take_while(|&i| w.sent.borrow()[w.load(i)].as_ref().is_none_or(|e| e.is_complete())).count();
+        // one more next time if all of them are there
+        if came > 0 { w.fit.set((there + usize::from(there == came)).clamp(1, w.loads - 1)); }
         let (mut here, mut guests, mut stay): (Vec<(usize, u16)>, Vec<Load>, Vec<Load>) = Default::default();
         {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
@@ -1629,7 +1635,7 @@ impl Moe {
         // from the back: the guests are sorted by use, but the CPU wants those with the fewest tokens
         guests.sort_by_key(|g| std::cmp::Reverse(n[g.0]));
         let spare = ex.spare();
-        let (mut left, mut busy, mut cpu) = ((guests.len() + late.len() + stay.len()) as u64 * w.copy_ns, 0, Jobs { n: 0, tiles: 0, job: [OneJob::default(); 256] });
+        let (mut left, mut busy, mut cpu) = (((came - there) * GUESTS + guests.len() + late.len() + stay.len()) as u64 * w.copy_ns, 0, Jobs { n: 0, tiles: 0, job: [OneJob::default(); 256] });
         while let Some(&(id, ..)) = guests.last() {
             busy += n[id] as u64 * self.shared.task_ns.load(Relaxed).max(1);
             left -= w.copy_ns;
@@ -1639,7 +1645,6 @@ impl Moe {
             guests.pop();
         }
         guests.extend(late);
-        let came = early.len().div_ceil(GUESTS);
         for (i, g) in guests.iter_mut().enumerate() { (g.1, g.2) = w.guest(came * GUESTS + i); }
         let (get, put) = (w.cpu.at(), w.cpu.at() + (CPU_ROWS * WIDE * 2) as u64);
         let rows = if cpu.n == 0 { None } else {
@@ -1719,7 +1724,7 @@ impl Moe {
         let mut ids = self.shared.held.lock().unwrap()[layer].likely(t, 0..self.shared.near.load(Relaxed).min(self.shared.seats.load(Relaxed)));
         // one that a prompt has still to bring to the second card comes as before
         ids.retain(|&id| { let p = self.shared.place(layer, id, &self.cfg).load(SeqCst); p >= FAR || p < 0 && self.far.is_none() });
-        ids.truncate(most.min((w.loads - 1) * GUESTS));
+        ids.truncate(most.min(w.fit.get() * GUESTS));
         let loads: Vec<Load> = ids.into_iter().enumerate().map(|(i, id)| { let (slot, at) = w.guest(i); (id, slot, at) }).collect();
         for (i, l) in loads.chunks(GUESTS).enumerate() { self.send(w, layer, (l, true), w.load(i))?; }
         *w.early.borrow_mut() = Some((layer, loads));
