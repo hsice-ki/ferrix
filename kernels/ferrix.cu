@@ -3776,20 +3776,16 @@ extern "C" __global__ void moe_silu(float* t) {
 // The residual is four streams of HC_D values side by side, h [rows][4][HC_D] in fp32, and a hyper-connection makes the one input of a block from them.
 #define HC_D 2048
 #define HC_RANK 256
-// Row j of the embedding or of the n-gram table: IQ4_NL blocks of 32 values, an fp16 scale and 4-bit places in this list, values 0 to 15 in the low halves
+// Value j of a row of the n-gram table: IQ4_NL blocks of 32 values, an fp16 scale and 4-bit places in this list, values 0 to 15 in the low halves
 __constant__ float NL_VALUES[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 #define NL_ROW (HC_D / 32 * 18)
 FD float nl_value(const uint8_t* row, int j) {
     const uint8_t* b = row + j / 32 * 18;
     return h2f(*(const half*)b) * NL_VALUES[(b[2 + j % 16] >> (j % 32 / 16 * 4)) & 15];
 }
-// h = the embedding of the tokens in each of the four streams. grid (T)
-extern "C" __global__ void embed_nl(const uint8_t* table, const int* tok, float* h) {
-    const uint8_t* row = table + (size_t)tok[blockIdx.x] * NL_ROW;
-    for (int j = threadIdx.x; j < HC_D; j += blockDim.x) {
-        const float v = nl_value(row, j);
-        for (int s = 0; s < 4; s++) h[((size_t)blockIdx.x * 4 + s) * HC_D + j] = v;
-    }
+// h [T][streams][D] = the embeddings that the CPU looked up (src/embed.rs), in each stream. grid (T, streams)
+extern "C" __global__ void embed_rows(const float* rows, float* h, int D) {
+    for (int j = threadIdx.x; j < D; j += blockDim.x) h[((size_t)blockIdx.x * gridDim.y + blockIdx.y) * D + j] = rows[(size_t)blockIdx.x * D + j];
 }
 // The 16 rows of 128 values that the n-gram table has for each token, side by side. grid (T)
 extern "C" __global__ void ngram_rows(const uint8_t* rows, half* out) {
@@ -4153,12 +4149,12 @@ extern "C" __global__ void __launch_bounds__(256) qsa_dec_merge_s(const float* p
 
 // ---- The layer of Qwen4 that guesses the next token (src/draft.rs) ----
 // y = the RMSNorm of the tokens' embeddings. grid (T)
-extern "C" __global__ void __launch_bounds__(256) draft_embed(const uint8_t* table, const int* tok, half* y, const float* w, float eps) {
+extern "C" __global__ void __launch_bounds__(256) draft_embed(const float* rows, half* y, const float* w, float eps) {
     __shared__ float sh[32];
-    const uint8_t* row = table + (size_t)tok[blockIdx.x] * NL_ROW;
+    const float* row = rows + (size_t)blockIdx.x * HC_D;
     float v[HC_D / 256], s = 0.f;
 #pragma unroll
-    for (int j = 0; j < HC_D / 256; j++) { v[j] = nl_value(row, threadIdx.x + j * 256); s += v[j] * v[j]; }
+    for (int j = 0; j < HC_D / 256; j++) { v[j] = row[threadIdx.x + j * 256]; s += v[j] * v[j]; }
     s = 1.f / sqrtf(block_sum(s, sh) / (float)HC_D + eps);
 #pragma unroll
     for (int j = 0; j < HC_D / 256; j++) y[(size_t)blockIdx.x * HC_D + threadIdx.x + j * 256] = f2h(v[j] * s * (1.f + w[threadIdx.x + j * 256]));

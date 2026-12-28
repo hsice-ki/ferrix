@@ -488,15 +488,18 @@ impl Gpu {
 
     /// Copy token ids, and what goes with them, to the device and check the copy by reading it back. A host-to-device copy can flip one bit (issue #64),
     /// so a mismatch is copied again, up to UPLOAD_TRIES times.
-    pub fn ids_upload_verified(&self, host: &[i32], dev: &mut cudarc::driver::CudaSlice<i32>) -> R {
+    pub fn ids_upload_verified(&self, host: &[i32], dev: &mut cudarc::driver::CudaSlice<i32>) -> R { self.put_verified("token ids", host, dev) }
+
+    /// Write `host` to the start of `dev` and compare what arrived.
+    pub fn put_verified<T: cudarc::driver::DeviceRepr + Clone + Default + PartialEq>(&self, what: &str, host: &[T], dev: &mut cudarc::driver::CudaSlice<T>) -> R {
         for attempt in 1..=UPLOAD_TRIES {
             self.stream.memcpy_htod(host, &mut dev.slice_mut(..host.len()))?;
             self.stream.synchronize()?;
             let back = self.stream.clone_dtoh(&dev.slice(..host.len()))?;
             if back == *host { return Ok(()); }
-            eprintln!("ferrix: token ids read back wrong (try {attempt} of {UPLOAD_TRIES})");
+            eprintln!("ferrix: {what} read back wrong (try {attempt} of {UPLOAD_TRIES})");
         }
-        Err(format!("token ids: upload read back wrong {UPLOAD_TRIES} times").into())
+        Err(format!("{what}: upload read back wrong {UPLOAD_TRIES} times").into())
     }
 
     pub fn vram_used(&self) -> R<usize> {

@@ -130,6 +130,8 @@ pub mod multi;
 pub mod qwen4;
 #[path = "draft.rs"]
 pub mod draft;
+#[path = "embed.rs"]
+pub mod embed;
 use multi::Part;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
@@ -176,7 +178,6 @@ pub fn card_bytes(name: &str, dtype: Dtype, shape: &[usize], use_tc: bool, q8: b
     match *shape {
         [rows, k] if keeps_planes(name, dtype, rows, k, q8) => dtype.bytes(n) + if needs_half(name, use_tc) { n * 2 } else { 0 },
         _ if name.contains(".mlp.experts.") || name.ends_with(".ngram_embedding.weight") => 0, // those stay in RAM (moe.rs, qwen4.rs)
-        [_, _] if dtype == Dtype::Iq4Nl => dtype.bytes(n),
         [_, _] if dtype == Dtype::F32 => n * 4,
         [_, _] => n * 2,
         _ => n * 4,
@@ -540,7 +541,7 @@ struct Kern {
     /// the same for Q8_0, index = position in Q8_KERNELS: one to three matrices, and gate and up with SwiGLU
     q8: Vec<(CudaFunction, Option<CudaFunction>)>,
     embed_q: CudaFunction,
-    embed_nl: CudaFunction,
+    embed_rows: CudaFunction,
     dn_prep: CudaFunction, dn_conv_prep: CudaFunction, dn_chunk: CudaFunction, scan: Vec<CudaFunction>, gated_rmsnorm: CudaFunction, argmax: CudaFunction, gemv_f: Vec<CudaFunction>, rmsnorm_f: CudaFunction, split_cols: CudaFunction,
     word_sum: CudaFunction,
 }
@@ -561,6 +562,12 @@ struct Bufs {
     all: CudaSlice<u16>,
     /// Qwen4: a row of qwen4::LOW values per token, how much each stream takes of the output of the block that runs
     lo: CudaSlice<u16>,
+    /// `qg`, `q`, `att` and `att2` of full attention are parts of `dv`, `du` and `daq`, which only the DeltaNet and the experts write
+    shared: bool,
+}
+
+impl Drop for Bufs {
+    fn drop(&mut self) { if self.shared { for b in [&mut self.qg, &mut self.q, &mut self.att, &mut self.att2] { give_back(b); } } }
 }
 
 pub struct Core {
@@ -568,7 +575,10 @@ pub struct Core {
     k: Kern,
     pub prof: Prof,
     pub cfg: Cfg,
+    /// without values if `words` has them
     embed: W,
+    /// the embedding table in RAM
+    words: Option<embed::Embed>,
     /// the lm_head where it is not the embedding, or the rows of it on a card with a share of them; None: `embed`
     table: Option<W>,
     /// the experts of a mixture of experts and the CPU threads that run them
@@ -1021,10 +1031,11 @@ impl Core {
     }
 
     /// h = the embedding rows of the `t` tokens in `tok`, as fp32.
-    fn embed_rows(&self, b: &mut Bufs, t: usize) -> R {
+    /// `at`: of a step, where its rows are if the table is in RAM (Core::sent_rows).
+    fn embed_rows(&self, b: &mut Bufs, t: usize, at: Option<usize>) -> R {
         let d = self.cfg.hidden as i32;
         self.prof.timed(&self.gpu, "embed", (t * self.cfg.hidden * 4) as u64, 0, || {
-            if self.embed.dtype == Dtype::Iq4Nl { return launch!(self.gpu, self.k.embed_nl, (t, 1), 256, 0; &self.embed.buf, &b.tok, &mut b.h); }
+            if self.words.is_some() { let rows = self.sent_rows(b, at); return launch!(self.gpu, self.k.embed_rows, (t, self.cfg.width() / self.cfg.hidden), 256, 0; &rows, &mut b.h, &d); }
             if !self.embed.quantized() { return launch!(self.gpu, self.k.embed, (t, 1), 256, 0; &self.embed.buf, &b.tok, &mut b.h, &d); }
             let (n, ty) = (self.embed.n as i32, self.embed.dtype.ggml());
             launch!(self.gpu, self.k.embed_q, (t, 1), 32, 0; &self.embed.buf, &b.tok, &mut b.h, &n, &d, &ty)
@@ -1295,7 +1306,10 @@ impl Engine {
             let w = lender?.matrix(name)?;
             match rows { None => w.rows(0..n), Some([r]) => w.rows(r.clone()), _ => None }
         };
-        let upload = st.tensors.iter().filter(|(n, _)| here(n))
+        let table = format!("{p}embed_tokens.weight");
+        // only the rows of the tokens at hand are read, so with experts the table does not take their memory; a tied one is the output matrix too
+        let in_ram = cfg.moe.is_some() && st.tensors.contains_key(HEAD) && st.tensors.get(&table).is_some_and(|t| embed::Embed::takes(t.dtype));
+        let upload = st.tensors.iter().filter(|(n, _)| here(n) && !(in_ram && **n == table))
             .filter(|(n, t)| lent(n, t.shape[0], cfg.rows_of(n).as_deref()).is_none())
             .map(|(n, t)| { let all = card_bytes(n, t.dtype, &t.shape, use_tc, q8); cfg.rows_of(n).map_or(all, |r| all / t.shape[0] * r.iter().map(|r| r.len()).sum::<usize>()) }).sum();
         check_weights(upload, gpu.vram_free()?)?;
@@ -1309,10 +1323,6 @@ impl Engine {
             if dtype == Dtype::Bf16 {
                 launch!(gpu, to_half, (blocks, 1), 256, 0; &mut raw, &len)?;
                 return Ok(W { buf: raw, n, k, dtype: Dtype::F16, half: None, lent: false });
-            }
-            if dtype == Dtype::Iq4Nl {
-                if cfg.q4.is_none() || !name.ends_with(".embed_tokens.weight") { return Err(format!("{name}: IQ4_NL is supported for the embedding of Qwen4 only").into()); }
-                return Ok(W { buf: raw, n, k, dtype, half: None, lent: false });
             }
             let ty = dtype.ggml();
             // shortcut: the kernels for Q4_K, Q5_K and Q6_K cover K = 2048 and 6144 (the 2B), everything else becomes fp16; extend q_gemv for models of another
@@ -1362,9 +1372,9 @@ impl Engine {
         };
         // the sizes of the model
         let (hd, it, lh) = (wh.hidden, wh.inter, wh.lin_heads);
-        let table = format!("{p}embed_tokens.weight");
-        let embed = w(&table, wh.vocab, hd)?;
-        if cfg.q4.is_some() && embed.dtype != Dtype::Iq4Nl { return Err(format!("{table}: the kernels for Qwen4 take IQ4_NL only").into()); }
+        if cfg.q4.is_some() && !in_ram { return Err(format!("{table}: Qwen4 takes IQ4_NL or Q8_0 only").into()); }
+        let words = if in_ram { let (dtype, bytes) = raw(&table, wh.vocab, hd)?; Some(embed::Embed::new(bytes.into_owned(), dtype, hd)) } else { None };
+        let embed = if in_ram { W { buf: s.null()?, n: wh.vocab, k: hd, dtype: Dtype::F32, half: None, lent: false } } else { w(&table, wh.vocab, hd)? };
         // a hyper-connection of Qwen4; `down` has `rows` rows in the file and gets rows of zeros up to a number that the quantized kernels take
         let hyper = |down: &str, rows: usize, up: &str| -> R<qwen4::Hc> {
             let ((n, k), (dtype, bytes)) = ((qwen4::LOW, wh.width()), raw(down, rows, wh.width())?);
@@ -1476,7 +1486,7 @@ impl Engine {
 
         let g = &gpu;
         let k = Kern {
-            embed: g.func("embed_f32")?, embed_q: g.func("embed_q")?, embed_nl: g.func("embed_nl")?,
+            embed: g.func("embed_f32")?, embed_q: g.func("embed_q")?, embed_rows: g.func("embed_rows")?,
             qt: g.load_q_tiles()?,
             q: Q_KERNELS.iter().map(|v| Ok([g.func(&format!("q_gemv_{}", v.0))?, g.func(&format!("q_gemv3_{}", v.0))?, g.func(&format!("q_swiglu_{}", v.0))?])).collect::<R<Vec<_>>>()?,
             q8: Q8_KERNELS.iter().map(|v| Ok((g.func(&format!("q8_gemv_k{}", v.0))?, if v.2 { Some(g.func(&format!("q8_swiglu_k{}", v.0))?) } else { None }))).collect::<R<Vec<_>>>()?,
@@ -1499,12 +1509,15 @@ impl Engine {
         // what others use of the DeltaNet's buffers for all tokens of a call: Qwen4's streams, and the experts' rows (moe::RowsOut)
         let streams = if cfg.q4.is_some() { cfg.width() } else { 0 };
         let (outs, mids) = cfg.moe.as_ref().map_or((0, 0), |m| (moe::USED_MAX / 4 * hd, moe::USED_MAX * m.inter / 2));
-        let bufs = |tmax: usize| -> R<Bufs> { let tdn = tdn(tmax); Ok(Bufs {
-            tok: s.alloc_zeros::<i32>(tmax * if cfg.q4.is_some() { 1 + qwen4::WORDS } else { 1 })?, h: s.alloc_zeros::<f32>(tmax * cfg.width())?, xn: z(tmax * hd)?, tmp: z(tmax * hd)?,
+        // with experts memory matters most: what the attention needs for `tmax` tokens fits into buffers that it does not use otherwise
+        let shared = experts && 2 * outs >= 2 * hv && 2 * mids >= hv;
+        let own = |n: usize| if shared { Ok(s.null::<u16>()?) } else { z(n) };
+        let bufs = |tmax: usize| -> R<Bufs> { let tdn = tdn(tmax); let mut b = Bufs {
+            tok: s.alloc_zeros::<i32>((tmax * if cfg.q4.is_some() { 1 + qwen4::WORDS } else { 1 }).max(if in_ram { BATCH_MAX * (4 + qwen4::WORDS + hd) } else { 0 }))?, h: s.alloc_zeros::<f32>(tmax * cfg.width())?, xn: z(tmax * hd)?, tmp: z(tmax * hd)?,
             qkv: z((tdn * cd).max(tmax * streams))?, conv: z((tdn * cd).max(tmax * streams))?, z: z(tdn * lh * LIN_DK)?, a: z(tdn * lh)?, bb: z(tdn * lh)?, ab: z(tdn * 2 * wh.lin_heads)?,
             dn: z(tdn * lh * LIN_DK)?, gn: z(tdn * lh * LIN_DK)?,
-            qg: z(tmax * hv * 2)?, q: z(tmax * hv)?, kp: z(tmax * cfg.kv_heads * D_HEAD)?, vp: z(tmax * cfg.kv_heads * D_HEAD)?,
-            att: z(tmax * hv)?, att2: z(tmax * hv)?,
+            qg: own(tmax * hv * 2)?, q: own(tmax * hv)?, kp: z(tmax * cfg.kv_heads * D_HEAD)?, vp: z(tmax * cfg.kv_heads * D_HEAD)?,
+            att: own(tmax * hv)?, att2: own(tmax * hv)?,
             mg: z(tmax * it)?, mu: z(tmax * it)?, ma: z(tmax * it)?,
             dq: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dk: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dv: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?,
             du: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dw: s.alloc_zeros::<f32>(lh * tdn * LIN_DK)?,
@@ -1513,7 +1526,17 @@ impl Engine {
             last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
             all: z((tmax * all).max(1))?,
             lo: z(if cfg.q4.is_some() { tmax * qwen4::LOW } else { 1 })?,
-        }) };
+            shared: false,
+        };
+            if shared {
+                let n = tmax * hv;
+                // SAFETY: inside the buffer (above), which lives as long as `b`; Drop for Bufs lets go of the parts first
+                let part = |of: &CudaSlice<f32>, at: usize, n: usize| { assert!((at + n) * 2 <= of.len() * 4); unsafe { s.upgrade_device_ptr::<u16>(of.device_ptr(&s).0 + at as u64 * 2, n) } };
+                (b.qg, b.q, b.att, b.att2) = (part(&b.dv, 0, 2 * n), part(&b.du, 0, n), part(&b.du, n, n), part(&b.daq, 0, n));
+                b.shared = true;
+            }
+            Ok(b)
+        };
         // before anything is sized: the saved states come out of the context
         let saved = if lender.is_none() { saves(&gpu, &cfg)? } else { Vec::new() };
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
@@ -1558,7 +1581,7 @@ impl Engine {
         let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, top, ngram, guesses)?), _ => None };
         let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
         let cfg_moe = cfg.moe.is_some();
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
             // the time of a call depends on the experts it finds on the card: nothing to tune, and a long call copies the fewest
             pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
@@ -2567,6 +2590,8 @@ impl Engine {
             return self.decode_rows(&ids, 1, false);
         }
         self.look_up(slot, toks, pos0, &mut ids);
+        let own = ids[..toks.len()].to_vec();
+        if toks.len() == 1 { self.core.add_rows(&own, &mut ids)?; } else { self.core.send_rows(&mut self.b, &own)?; }
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         if let Some(m) = &self.core.moe { if toks.len() == 1 { m.step()?; } else { m.wake(); } }
         let whole = cap.is_none();
@@ -2589,7 +2614,9 @@ impl Engine {
         self.slots[slot].cut(pos);
         if self.draft.is_some() { return self.decode_ahead(slot, tok, pos); }
         if self.core.q4.is_some() { return self.decode_rows(&[tok as i32, pos as i32, slot as i32], 1, true); }
-        self.core.gpu.ids_upload_verified(&[tok as i32], &mut self.b.tok)?;
+        let mut ids = vec![tok as i32];
+        self.core.add_rows(&[tok as i32], &mut ids)?;
+        self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         self.replay(slot, pos)
     }
 
@@ -2691,6 +2718,7 @@ impl Engine {
             d.forget();
         }
         if self.core.q4.is_some() { for i in 0..n { self.look_up(ids[2 * n + i] as usize, &[ids[i] as u32], ids[n + i] as usize, all.to_mut()); } }
+        if self.core.words.is_some() { self.core.add_rows(&ids[..n], all.to_mut())?; }
         self.core.gpu.ids_upload_verified(&all, &mut self.b.tok)?;
         for &s in &ids[2 * n..] { self.slots[s as usize].ahead = true; }
         self.decode_batch(n, graph)?;
@@ -2723,7 +2751,7 @@ impl Engine {
         let Engine { core: c, b, batch, fed, next, .. } = self;
         let bt = batch.as_mut().ok_or("step: one slot")?;
         let hd = c.cfg.hidden;
-        if !*fed { c.embed_rows(b, n)?; }
+        if !*fed { c.embed_rows(b, n, Some(c.rows_at(n)))?; }
         if c.q4.is_some() {
             for (li, l) in c.layers.iter().enumerate() {
                 c.enter(b, li, li > 0, n, qwen4::Past::Step(&bt.tabs[c.cfg.layers].0))?;
@@ -2758,7 +2786,7 @@ impl Engine {
         *ahead = t == 1;
         let mut keep = Keep { at: snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + t).map(|&(p, i)| (p - pos0, i)).collect(), saved, lin: 0 };
         let hd = c.cfg.hidden;
-        if !*fed { c.embed_rows(b, t)?; }
+        if !*fed { c.embed_rows(b, t, (t == 1).then_some(1))?; }
         if c.q4.is_some() {
             let (st, past) = st.split_at_mut(c.cfg.layers);
             let Some(LState::Lin { conv: past, .. }) = past.first_mut() else { return Err("no state for the n-gram layer".into()) };

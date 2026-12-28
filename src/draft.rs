@@ -165,7 +165,9 @@ impl Engine {
     /// are made.
     fn draft_step(&mut self, slot: usize, toks: &[u32], at: usize, row: Option<usize>) -> R {
         let n = toks.len();
-        let ids: Vec<i32> = toks.iter().map(|&t| t as i32).chain((at..at + n).map(|p| p as i32)).chain(std::iter::repeat_n(slot as i32, n)).collect();
+        let mut ids: Vec<i32> = toks.iter().map(|&t| t as i32).chain((at..at + n).map(|p| p as i32)).chain(std::iter::repeat_n(slot as i32, n)).collect();
+        let cells = ids[..n].to_vec();
+        self.core.add_rows(&cells, &mut ids)?;
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         if let (Some(m), Some(_)) = (&self.core.moe, row) { m.step_layer(self.core.cfg.layers)?; }
         if !self.use_graph || !self.core.graph_ok() { return self.draft_launches(n, row); }
@@ -207,7 +209,7 @@ impl Engine {
         ids.extend(next.map(|x| x as i32));
         if ids.len() > 1 {
             let n = ids.len();
-            c.gpu.ids_upload_verified(&ids, &mut b.tok)?;
+            c.send_rows(b, &ids)?;
             c.draft_input(b, &d.layer, &d.parts, 0, n, false)?;
             c.layer(&d.layer, &mut d.st, b, n, pos0, false, &mut Keep { at: Vec::new(), saved: &mut [], lin: 0 })?;
         }
@@ -218,12 +220,13 @@ impl Engine {
 }
 
 impl Core {
-    /// The input of the layer's attention, `xn`, for `n` cells: tokens in `tok`, hidden states in `h` from row `at` on. The first rows then have the layer's
+    /// The input of the layer's attention, `xn`, for `n` cells: rows of the embedding table (`sent_rows`), hidden states in `h` from row `at` on. The first rows then have the layer's
     /// streams.
     fn draft_input(&self, b: &mut Bufs, l: &Layer, p: &Parts, at: usize, n: usize, step: bool) -> R {
         let (k, prof, eps) = (self.q4.as_ref().and_then(|q| q.drafts.as_ref()).ok_or("no kernels for guesses")?, &self.prof, self.cfg.eps);
         self.hyper_norm(b, &p.hidden_norm, at, n)?;
-        prof.timed(&self.gpu, "draft.embed", 0, 0, || launch!(self.gpu, k.embed, (n, 1), 256, 0; &self.embed.buf, &b.tok, &mut b.xn, &p.embed_norm, &eps))?;
+        let rows = self.sent_rows(b, step.then_some(3 * n));
+        prof.timed(&self.gpu, "draft.embed", 0, 0, || launch!(self.gpu, k.embed, (n, 1), 256, 0; &rows, &mut b.xn, &p.embed_norm, &eps))?;
         let rows = n * qwen4::STREAMS;
         if step {
             self.gemv_q("draft.in", false, &b.xn, &[&p.embed], &[&b.tmp], n)?;
