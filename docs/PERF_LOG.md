@@ -1391,6 +1391,8 @@ A wrong guess is taken back: K and V are written over, and the DeltaNet and conv
 
 **Two cards**, the RTX 3050 beside the RTX 3060: Qwen4 decodes at 72.5 tokens per second instead of 63.6, and at 103 with guesses. The 35B stays at 84. Prompts of 4,096 tokens run at 2,084 and 2,737 tokens per second (1,636 and 1,971 before).
 
+**Accuracy.** Qwen3.5-35B-A3B keeps its bits. The last digits of Qwen4's logits change, because another kernel reads its output matrix now. Its mean error against the exact result of the file (Hugging Face fp32, nine suite prompts and one of 4,096 tokens) does not: 0.0716 after the prompt and 0.0722 with the last token by the decode kernels (0.0716 and 0.0723 before), and a mean KL of 0.0036 over 32 positions each (0.0038). The greedy answers are the same.
+
 **Tuning (#124).** The tune table is now kept if only kernels change that the tuner does not time. All models time their kernels once more after this update, because the name of the table changed.
 
 **Verdict.** Keep.
