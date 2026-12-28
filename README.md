@@ -111,7 +111,7 @@ Other commands: `info`, `tokenize`, `bench`, `verify`, `autotune`, and the kerne
 
 ## Models with experts
 
-Qwen3.5-35B-A3B has 256 small networks ("experts") in each of its 40 layers, and a token uses 8 of them per layer. They are 18.2 GiB of the 20.7 GiB file, so they do not fit a 12 GB card. Ferrix keeps them in the memory of the computer, and as many as fit also on the card. When a token picks an expert that is not on the card, the CPU runs it. While Ferrix answers, the experts that the text uses most move onto the card, in the place of those it uses least.
+Qwen3.5-35B-A3B has 256 small networks ("experts") in each of its 40 layers, and a token uses 8 of them per layer. They are 18.2 GiB of the 20.7 GiB file, so they do not fit a 12 GB card. Ferrix keeps them in the memory of the computer, and as many as fit also on the card. The embedding table (0.5 GiB) stays in the memory of the computer too. When a token picks an expert that is not on the card, the CPU runs it. While Ferrix answers, the experts that the text uses most move onto the card, in the place of those it uses least.
 
 ```
 cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --prompt "The capital of France is" -n 32
@@ -119,28 +119,28 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
 
 - It takes 19 GiB of RAM if that much is free. With less, the experts used most stay in RAM and the others are read from the file when a token wants them, so put the file on an SSD. `--expert-ram 8` limits the experts to 8 GiB; the least is 3.5 GiB. The output has the same bits.
 - Any 64-bit PC gives the same output; AVX2 gives the speed.
-- Decode runs at 78 tokens per second on an RTX 3060, where 109 of the 256 experts of each layer fit and 88% of the picks are on the card, and at 52 on an RTX 3050 (56 of 256, 70%), with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement gives 43 and 32.
+- Decode runs at 78.8 tokens per second on an RTX 3060, where 113 of the 256 experts of each layer fit and 88% of the picks are on the card, and at 52.3 on an RTX 3050 (58 of 256, 71%), with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement gives 43 and 32.
 - The output has the same bits wherever an expert runs and however a prompt is cut: the card and the CPU compute the same integers, and add the rest in the same order ([FINDINGS F57](docs/FINDINGS.md)). So moving experts changes only the speed.
 - The context is 32,768 tokens unless `--ctx` asks for another one, because every 1,024 tokens take the memory of 11 experts.
 - The mean logit error against the exact result of the file is 0.030 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
-- Prompts, tokens per second. Ferrix: the first one after a load; later ones are faster, because their experts are on the card by then. llama.cpp: the best placement for each length. On the RTX 3050 it is faster at 4,096 tokens ([issue #129](https://github.com/hsice-ki/ferrix/issues/129)).
+- Prompts, tokens per second. Ferrix: the first one after a load; later ones are faster, because their experts are on the card by then. llama.cpp: the best placement for each length.
 
   | | 64 tokens | 512 | 4,096 |
   |---|---|---|---|
-  | RTX 3060: Ferrix / llama.cpp | 283 / 139 | 906 / 550 | 1,989 / 1,256 |
-  | RTX 3050: Ferrix / llama.cpp | 198 / 65 | 408 / 257 | 579 / 622 |
+  | RTX 3060: Ferrix / llama.cpp | 311 / 139 | 954 / 550 | 2,729 / 1,256 |
+  | RTX 3050: Ferrix / llama.cpp | 202 / 65 | 413 / 257 | 1,376 / 622 |
 
 - `--slots N` works, and each request gets the bits it gets alone. Without `--ctx` the slots share 32,768 tokens of context, with at least 8,192 for each. But the total speed rises little: 8 requests together get 28% of eight times one request, where the other models get 70% and more. llama.cpp gets 25% (70 tokens per second in total, Ferrix 135). Eight different texts need about 53 different experts per layer, most of them are not on the card, and the CPU reads each from RAM. Each slot also takes memory from the experts on the card (about 160 MB for saved states and 160 MB per 8,192 tokens of context), so a request that runs alone is slower with many slots: use only as many as you need. While `serve` reads a prompt of 7,000 tokens beside three answers, they keep 61% of their speed or more on the RTX 3060 and pause for up to 0.3 s (RTX 3050: 62% and 0.5 s), but the prompt takes 60 s instead of 3 (133 instead of 11). Making this faster is [issue #113](https://github.com/hsice-ki/ferrix/issues/113).
-- A second card holds more experts and runs them in answers: with an RTX 3050 beside the RTX 3060, 210 of the 256 experts of each layer are on a card, and decode runs at 84 tokens per second. Several requests gain more: 8 together get 241 tokens per second instead of 135, with 9 slots of 8,192 tokens. Prompts still run on the first card alone. As with other models there is nothing to set.
+- A second card holds more experts and runs them in answers: with an RTX 3050 beside the RTX 3060, 214 of the 256 experts of each layer are on a card, and decode runs at 84 tokens per second. Several requests gain more: 8 together get 241 tokens per second instead of 135, with 9 slots of 8,192 tokens. Prompts still run on the first card alone. As with other models there is nothing to set.
 
 Decode on an RTX 3060 by the RAM for experts, with the file on a Samsung 970 EVO:
 
 | `--expert-ram` | all (18.2 GiB) | 12 | 8 | 4 |
 |---|---|---|---|---|
-| Tokens per second in a text that goes on | 83 | 81 | 75 | 55 |
-| The first 160 tokens with nothing on the card yet | 78 | 53 | 32 | 29 |
-| Experts read from the file per token | 0 | 0.2 | 1.0 | 6.2 |
-| Prompt of 4,096 tokens in a text that goes on, tokens per second | 2,095 | 1,974 | 1,566 | 793 |
+| Tokens per second in a text that goes on | 83 | 81 | 77 | 60 |
+| The first 160 tokens with nothing on the card yet | 79 | 54 | 33 | 29 |
+| Experts read from the file per token | 0 | 0.2 | 0.7 | 4.5 |
+| Prompt of 4,096 tokens in a text that goes on, tokens per second | 2,857 | 2,648 | 2,538 | 1,413 |
 
 ### Qwen4-35B-A3B
 
@@ -152,16 +152,22 @@ Give the first of the two files; the second one must be next to it. All of the a
 
 - **The n-gram table.** The model looks up every pair and every triple of tokens in a table of 160 million rows. Ferrix keeps the whole table in RAM (10.7 GiB) if that fits beside the experts (20 GiB). If not, the experts get the RAM, and the rows are read from the file: 16 short reads per token, done before the card needs them. The output has the same bits, and answers are about 4% slower. There is nothing to set.
 - **Sparse attention.** Above 2,048 tokens the model itself picks which 2,048 earlier tokens a new one looks at.
-- Decode runs at 60 tokens per second on an RTX 3060, where 90 of the 256 experts of each layer fit and 89% of the picks are on the card, and at 40 on an RTX 3050 (40 of 256, 71%). llama.cpp's best placement gives 36 and 27.
+- **Guesses.** The file has a layer that guesses its next token. Ferrix checks one or two guesses in the same step as the token in front of them, and takes the wrong ones back. If the last 12 tokens stand in the text already, what followed them there is the guess. The output has the same bits as without guesses, also with a temperature. This works with one slot (the default).
+- Decode, tokens per second. The question decides how many guesses are right. llama.cpp is its best placement, without guesses.
+
+  | | no guesses | story | explanation | code | JSON | a given file with one change | llama.cpp |
+  |---|---|---|---|---|---|---|---|
+  | RTX 3060 (94 of 256 experts per layer on the card) | 69.1 | 90.7 | 97.5 | 98.3 | 107.8 | 119.5 | 36 |
+  | RTX 3050 (44 of 256) | 46.5 | 60.0 | 60.4 | 61.4 | 65.3 | 70.5 | 27 |
 - Prompts, tokens per second. Ferrix: the first one after a load; later ones are faster. llama.cpp: the best placement for each length.
 
   | | 64 tokens | 512 | 4,096 |
   |---|---|---|---|
-  | RTX 3060: Ferrix / llama.cpp | 204 / 91 | 783 / 404 | 1,669 / 938 |
-  | RTX 3050: Ferrix / llama.cpp | 145 / 52 | 352 / 250 | 765 / 591 |
+  | RTX 3060: Ferrix / llama.cpp | 221 / 91 | 811 / 404 | 2,096 / 938 |
+  | RTX 3050: Ferrix / llama.cpp | 148 / 52 | 360 / 250 | 1,148 / 591 |
 
 - The mean logit error against the exact result of the file is 0.074 on the nine suite prompts, 0.119 for llama.cpp and 0.119 for Hugging Face in bf16. Close calls between experts make almost all of it: if Hugging Face's fp32 model takes the experts that Ferrix picked, the two are 0.001 apart.
-- With an RTX 3050 beside the RTX 3060, 182 of the 256 experts of each layer are on a card, and decode runs at 64 tokens per second. Eight requests at once get 154 tokens per second together on the RTX 3060 alone (34% of eight times one request) and 49 on the RTX 3050 (23%).
+- With an RTX 3050 beside the RTX 3060, 184 of the 256 experts of each layer are on a card, and decode runs at 73 tokens per second (103 with guesses). Eight requests at once get 154 tokens per second together on the RTX 3060 alone (34% of eight times one request) and 49 on the RTX 3050 (23%).
 - On an 8 GB card, 8 slots leave no room for experts there ([issue 137](https://github.com/hsice-ki/ferrix/issues/137)). They work, but slowly.
 
 ## Which GPUs work

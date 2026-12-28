@@ -1349,3 +1349,48 @@ In brackets the share of as many times one request. On the RTX 3050 the memory o
 **The table from the file**, when RAM has no room for it: on the RTX 3060, answers run at 58.2 tokens per second instead of 60.5 (4% less), and the first prompts of 64, 512 and 4,096 tokens after a load at 202, 779 and 1,649 (204, 783 and 1,669 from RAM). The file's pages left the page cache before the run. All bits are the same.
 
 **Verdict.** Keep.
+
+## 2026-12-28 Models with experts: long calls, copies ahead of time, guesses (#120, second batch; #124, #129)
+
+Qwen3.5-35B-A3B and Qwen4-35B-A3B, UD-Q4_K_XL, 12 cores of a Xeon E5-2650 v4, tokens per second (`expert-test`). Prompts are the first ones after a load, decode is 160 tokens from empty places without guesses:
+
+| | places per layer | 64 tokens | 512 | 4,096 | decode |
+|---|---|---|---|---|---|
+| 35B, RTX 3060: before | 109 | 282 | 904 | 1,985 | 78.4 |
+| 35B, RTX 3060: now | 113 | 311 | 954 | 2,729 | 78.8 |
+| 35B, RTX 3050: before | 56 | 198 | 409 | 579 | 52.1 |
+| 35B, RTX 3050: now | 58 | 202 | 413 | 1,376 | 52.3 |
+| Qwen4, RTX 3060: before | 90 | 204 | 783 | 1,669 | 60.5 |
+| Qwen4, RTX 3060: now | 94 | 221 | 811 | 2,096 | 69.1 |
+| Qwen4, RTX 3050: before | 40 | 145 | 352 | 765 | 40.4 |
+| Qwen4, RTX 3050: now | 44 | 148 | 360 | 1,148 | 46.5 |
+
+On the RTX 3050 the 35B now reads 4,096 tokens at twice the speed of llama.cpp (622), which was ahead before (#129).
+
+**Guesses (Qwen4).** The file has one more layer that guesses the next token from the hidden state of the last one. A step then has the known token and one or two guesses, and reads the weights once for all of them. If the last 12 tokens or more stand in the text already, the up to three tokens that followed them there are the guesses, and the layer does not run. A second guess is made if the first is 80% sure, and a guess is checked if it and those in front of it are 35% sure together. The two numbers come from the measured time of a row (a fifth of a step) and of a guess (an eighth), and the best ones are the same on both cards. Answers of 200 tokens, each run between two without guesses:
+
+| | story | explanation | code | JSON | a given file with one change |
+|---|---|---|---|---|---|
+| RTX 3060, without | 69.9 | 69.7 | 67.4 | 68.6 | 67.0 |
+| RTX 3060, with guesses | 90.7 | 97.5 | 98.3 | 107.8 | 119.5 |
+| RTX 3050, without | 46.9 | 45.6 | 44.0 | 44.5 | 43.5 |
+| RTX 3050, with guesses | 60.0 | 60.4 | 61.4 | 65.3 | 70.5 |
+| guesses that were right | 91 of 129 | 111 of 144 | 112 of 133 | 123 of 144 | 132 of 145 |
+
+A wrong guess is taken back: K and V are written over, and the DeltaNet and conv states keep the last updates apart. The logits have the bits of a run without guesses, for greedy answers and for 100 tokens drawn with a temperature of 0.8. It works with one slot.
+
+**What made the rest faster**
+
+- **Calls of 4,096 tokens** for models with experts (2,048 before). A call copies each expert that is not on the card once, whatever its length. The DeltaNet still takes 1,024 tokens at a time, so its buffers did not grow.
+- **Copies ahead of time.** While the card runs the kernels between the experts of two layers, the experts that the next layer will probably need (at least 4 tokens, by their use so far) are on their way. How many adapts to how many arrived in time. The rows for the CPU team have a stream of their own (FINDINGS F62).
+- **The embedding table in RAM.** Only the rows of the tokens at hand go to the card. With attention buffers that share memory with those of the DeltaNet this makes room for 5 to 9 more experts per layer. The buffers of the longer calls take some of it back: 2 to 4 more are left.
+- **Experts with few tokens stay on the CPU** also if they could take a place (FINDINGS F63): 9 to 11% faster at 64 tokens on the RTX 3060.
+- **The output matrix of Qwen4** is read in Q6_K, as the file has it, instead of fp16: 1.3 instead of 3.0 ms per token on the RTX 3060. Its hyper-connections run on more SMs: 23.5 instead of 26.5 us each. The rest of #135 is open.
+
+**With less RAM** (35B, RTX 3060, `--expert-ram`), a prompt of 4,096 tokens in a text that goes on: 2,648 tokens per second with 12 GiB (1,974 before), 2,538 with 8 (1,566) and 1,413 with 4 (793).
+
+**Two cards**, the RTX 3050 beside the RTX 3060: Qwen4 decodes at 72.5 tokens per second instead of 63.6, and at 103 with guesses. The 35B stays at 84. Prompts of 4,096 tokens run at 2,084 and 2,737 tokens per second (1,636 and 1,971 before).
+
+**Tuning (#124).** The tune table is now kept if only kernels change that the tuner does not time. All models time their kernels once more after this update, because the name of the table changed.
+
+**Verdict.** Keep.
