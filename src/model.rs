@@ -385,8 +385,8 @@ impl Cfg {
     }
     /// Where it is in Saved::ram: each has its sum behind it.
     fn state_at(&self, i: usize) -> usize { (0..i).map(|i| self.state_len(i)).map(|[a, b]| a * 2 + b * 4 + 8).sum() }
-    /// Bytes of the largest.
-    fn state_most(&self) -> usize { [0, self.states() - 1].map(|i| self.state_at(i + 1) - self.state_at(i)).into_iter().max().unwrap_or(0) }
+    /// Bytes of the largest, up to where another one can begin: the kernels read 16 bytes at a time.
+    fn state_most(&self) -> usize { [0, self.states() - 1].map(|i| self.state_at(i + 1) - self.state_at(i)).into_iter().max().unwrap_or(0).next_multiple_of(256) }
     /// Groups of 4 query heads, which the attention kernels take per block, and how many of them share a KV head.
     fn head_groups(&self) -> (i32, i32) { ((self.heads / 4) as i32, (self.heads / (4 * self.kv_heads)) as i32) }
     /// The model with only these of its layers.
