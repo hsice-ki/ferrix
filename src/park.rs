@@ -1,10 +1,13 @@
 //! Chats that lost their slot to another one wait in RAM: whoever goes on with one reads only what is new, instead of all of it once more. What waits is the KV
 //! cache up to the furthest saved state, and that state. The card makes a sum of every part before it leaves and after it came back; a chat that changed on the way
 //! is read again. All of them take at most half of the RAM that would be free without them, and the one that waited longest goes first.
+//! With experts the KV cache of a chat that rests in its slot goes to RAM too: its memory on the card is worth more to the experts of those that run.
 use super::*;
 
-/// Fewest tokens that are worth the copies.
-const LEAST: usize = 512;
+/// Fewest tokens that are worth the copies: without experts, and with them, where prompts are read more slowly and the state is in RAM anyway.
+const LEAST: [usize; 2] = [512, 256];
+/// How long a chat rests before its KV cache leaves the card. To come back takes it about 7 ms for 1,000 tokens.
+const REST: std::time::Duration = std::time::Duration::from_secs(10);
 /// Page-locked memory comes in blocks of this size, which chats of any length take in turn.
 const BLOCK: usize = 16 << 20;
 /// Bytes for all chats where the system does not tell how much RAM is free.
@@ -23,12 +26,12 @@ impl Park {
         self.chats.iter().enumerate().filter(|(_, c)| c.toks.len() + CHUNK_STEP <= toks.len() && toks.starts_with(&c.toks)).map(|(i, c)| (c.toks.len(), i)).max()
     }
 
-    /// Memory for `bytes`, which other chats may have to leave. None: there is not enough.
-    fn room(&mut self, gpu: &Gpu, bytes: usize) -> Option<Vec<HostMem>> {
+    /// Memory for `bytes`, which other chats may have to leave. `away`: what the slots have of it. None: there is not enough.
+    fn room(&mut self, gpu: &Gpu, bytes: usize, away: usize) -> Option<Vec<HostMem>> {
         let need = bytes.div_ceil(BLOCK);
         while self.free.len() < need {
             let new = (need - self.free.len()) * BLOCK;
-            let taken = self.free.iter().chain(&self.states).chain(self.chats.iter().flat_map(|c| c.mem.iter().chain(&c.state))).map(HostMem::len).sum();
+            let taken = self.free.iter().chain(&self.states).chain(self.chats.iter().flat_map(|c| c.mem.iter().chain(&c.state))).map(HostMem::len).sum::<usize>() + away;
             let block = if fits(taken, new, moe::ram_free()) { HostMem::raw(gpu, BLOCK).ok() } else { None };
             match block {
                 Some(b) => self.free.push(b),
@@ -86,26 +89,60 @@ impl Engine {
         c.gpu.read_verified("sums of a chat", &sums)
     }
 
-    /// Slot `slot` is about to read the prompt `toks`: keep the chat that it has, if that is another one and nobody else has it.
-    pub(super) fn park(&mut self, slot: usize, toks: &[u32]) -> R {
-        // shortcut: chats on two cards are read again; when that matters, let each card keep its layers or rows here
-        if self.next.is_some() || self.decoder.is_some() || !self.lent.is_empty() { return Ok(()); }
-        let Some((n, i)) = self.slots[slot].saved.iter().enumerate().map(|(i, s)| (s.pos, i)).max().filter(|x| x.0 >= LEAST) else { return Ok(()) };
-        let chat = self.slots[slot].held[..n].to_vec();
-        let has = |s: &Slot| s.held.starts_with(&chat) && s.saved.iter().any(|s| s.pos == n);
-        if toks.starts_with(&chat) || self.slots.iter().enumerate().any(|(o, s)| o != slot && has(s)) || self.park.chats.iter().any(|c| c.toks == chat) { return Ok(()); }
-        // the same chat some turns ago
-        for j in (0..self.park.chats.len()).rev() { if chat.starts_with(&self.park.chats[j].toks) { let c = self.park.chats.remove(j); self.park.leave(c); } }
+    /// Copy what `parts_of` names to RAM, and its sums. None: there is no room.
+    fn copy_out(&mut self, (slot, i, n): (usize, usize, usize)) -> R<Option<(Vec<HostMem>, Vec<u64>)>> {
         let parts = self.parts_of(slot, i, n);
-        let Some(mem) = self.park.room(&self.core.gpu, parts.iter().map(|p| p.1).sum()) else { return Ok(()) };
+        let away = self.slots.iter().filter_map(|s| s.away.as_ref()).flat_map(|a| &a.0).map(HostMem::len).sum();
+        let Some(mem) = self.park.room(&self.core.gpu, parts.iter().map(|p| p.1).sum(), away) else { return Ok(None) };
         let (sums, s) = (self.sums_of(&parts)?, &self.core.gpu.stream);
         for (b, at, from, bytes) in pieces(&parts) {
             // SAFETY: inside the block, which nobody else has and which lives until the copies are over (below)
             unsafe { result::memcpy_dtoh_async(std::slice::from_raw_parts_mut((mem[b].at() as *mut u8).add(at), bytes), from, s.cu_stream())?; }
         }
         s.synchronize()?;
+        Ok(Some((mem, sums)))
+    }
+
+    /// The way back. False: RAM or the way changed it.
+    fn copy_in(&mut self, (slot, i, n): (usize, usize, usize), mem: &[HostMem], sums: &[u64]) -> R<bool> {
+        self.back_kv(slot, n)?;
+        let parts = self.parts_of(slot, i, n);
+        for attempt in 1..=UPLOAD_TRIES {
+            for (b, at, to, bytes) in pieces(&parts) {
+                // SAFETY: as in `copy_out`: `sums_of` waits for the copies
+                unsafe { result::memcpy_htod_async(to, std::slice::from_raw_parts((mem[b].at() as *const u8).add(at), bytes), self.core.gpu.stream.cu_stream())?; }
+            }
+            if self.sums_of(&parts)? == sums { return Ok(true); }
+            eprintln!("ferrix: a chat of {n} tokens came back from RAM with other bytes (try {attempt} of {UPLOAD_TRIES})");
+        }
+        Ok(false)
+    }
+
+    /// The furthest saved state of a slot: its tokens, and which it is.
+    fn furthest(&self, slot: usize) -> (usize, usize) { self.slots[slot].saved.iter().enumerate().map(|(i, s)| (s.pos, i)).max().unwrap_or((0, 0)) }
+
+    /// Slot `slot` is about to read the prompt `toks`: keep the chat that it has, if that is another one and nobody else has it.
+    pub(super) fn park(&mut self, slot: usize, toks: &[u32]) -> R {
+        // shortcut: chats on two cards are read again; when that matters, let each card keep its layers or rows here
+        if self.next.is_some() || self.decoder.is_some() || !self.lent.is_empty() { return Ok(()); }
+        // its KV cache is needed here for what the two have in common
+        if self.resume(slot, toks) > 0 { self.come_back(slot)?; }
+        let away = self.slots[slot].away.take();
+        let (n, i) = self.furthest(slot);
+        let chat = self.slots[slot].held[..n].to_vec();
+        let has = |s: &Slot| s.held.starts_with(&chat) && s.saved.iter().any(|s| s.pos == n);
+        let lost = n >= LEAST[usize::from(self.core.stage.is_some())] && !toks.starts_with(&chat) && !self.slots.iter().enumerate().any(|(o, s)| o != slot && has(s)) && !self.park.chats.iter().any(|c| c.toks == chat);
+        if !lost {
+            if let Some((mem, _)) = away { self.park.free.extend(mem); self.slots[slot].cut(0); }
+            return Ok(());
+        }
+        // the same chat some turns ago
+        for j in (0..self.park.chats.len()).rev() { if chat.starts_with(&self.park.chats[j].toks) { let c = self.park.chats.remove(j); self.park.leave(c); } }
+        let gone = away.is_some();
+        let Some((mem, sums)) = (match away { Some(a) => Some(a), None => self.copy_out((slot, i, n))? }) else { return Ok(()) };
         let state = if self.core.stage.is_some() { std::mem::replace(&mut self.slots[slot].saved[i].ram, self.park.states.pop()) } else { None };
         self.slots[slot].saved[i].pos = 0;
+        if gone { self.slots[slot].cut(0); }
         self.park.chats.push(Chat { toks: chat, mem, sums, state });
         Ok(())
     }
@@ -114,24 +151,42 @@ impl Engine {
     pub(super) fn unpark(&mut self, slot: usize, toks: &[u32]) -> R {
         let Some((n, j)) = self.park.find(toks).filter(|x| x.0 > self.in_slots(toks)) else { return Ok(()) };
         self.slots[slot].cut(0);
-        self.back_kv(slot, n)?;
         let mut chat = self.park.chats.remove(j);
         if chat.state.is_some() { std::mem::swap(&mut self.slots[slot].saved[0].ram, &mut chat.state); }
-        let parts = self.parts_of(slot, 0, n);
-        for attempt in 1..=UPLOAD_TRIES {
-            for (b, at, to, bytes) in pieces(&parts) {
-                // SAFETY: as in `park`: `sums_of` waits for the copies
-                unsafe { result::memcpy_htod_async(to, std::slice::from_raw_parts((chat.mem[b].at() as *const u8).add(at), bytes), self.core.gpu.stream.cu_stream())?; }
-            }
-            if self.sums_of(&parts)? == chat.sums {
-                let s = &mut self.slots[slot];
-                s.held.extend_from_slice(&toks[..n]);
-                s.saved[0].pos = n;
-                break;
-            }
-            eprintln!("ferrix: a chat of {n} tokens came back from RAM with other bytes (try {attempt} of {UPLOAD_TRIES})");
+        if self.copy_in((slot, 0, n), &chat.mem, &chat.sums)? {
+            let s = &mut self.slots[slot];
+            s.held.extend_from_slice(&toks[..n]);
+            s.saved[0].pos = n;
         }
         self.park.leave(chat);
+        Ok(())
+    }
+
+    /// The request of slot `slot` is over. What the slot holds stays, for one that goes on with it.
+    pub fn rest(&mut self, slot: usize) { self.slots[slot].idle = Some(Instant::now()); }
+
+    /// A slot whose chat rests long enough, or that has none, with memory that the experts could have.
+    pub(super) fn resting(&self) -> Option<usize> {
+        self.slots.iter().position(|s| s.kv.is_some() && s.backed > 0 && s.idle.is_some_and(|t| s.held.is_empty() || t.elapsed() > REST))
+    }
+
+    /// Give the experts the memory of the KV cache of slot `slot`, whose chat rests (`resting`). RAM keeps it.
+    pub(super) fn send_away(&mut self, slot: usize) -> R {
+        let (n, i) = self.furthest(slot);
+        self.slots[slot].cut(n);
+        if n > 0 {
+            let Some(away) = self.copy_out((slot, i, n))? else { self.slots[slot].idle = None; return Ok(()) };
+            self.slots[slot].away = Some(away);
+        }
+        self.trim(slot, 0)
+    }
+
+    /// The other way: the slot is as if it had never been away.
+    pub(super) fn come_back(&mut self, slot: usize) -> R {
+        let Some((mem, sums)) = self.slots[slot].away.take() else { return Ok(()) };
+        let (n, i) = self.furthest(slot);
+        if !self.copy_in((slot, i, n), &mem, &sums)? { self.slots[slot].cut(0); }
+        self.park.free.extend(mem);
         Ok(())
     }
 

@@ -158,7 +158,7 @@ impl<J> Sched<J> {
         let shared: Vec<usize> = e.stopped().filter(|s| s.len() > 1).flatten().collect();
         let (left, stay): (VecDeque<_>, _) = std::mem::take(&mut self.reading).into_iter().partition(|(slot, r, _)| gone(&r.job) && !shared.contains(slot));
         self.reading = stay;
-        left.into_iter().map(|(slot, r, _)| { e.give_up(slot); r.job }).collect()
+        left.into_iter().map(|(slot, r, _)| { e.give_up(slot); e.rest(slot); r.job }).collect()
     }
 
     /// One prefill call, or a part of one, for the requests whose turn it is, or none if it is the turn of the answers. When a prompt is read, the first token
@@ -239,7 +239,7 @@ impl<J> Sched<J> {
             let Request { mut job, prompt, n, stops, sampling } = r;
             let wanted = on_tok(&mut job, tok);
             let (pos, reused) = (prompt.len(), reading.reused);
-            if !crate::more(wanted, tok, &stops, 1, n, pos, e.core.max_ctx) { ended.push((job, Ok(reused))); continue; }
+            if !crate::more(wanted, tok, &stops, 1, n, pos, e.core.max_ctx) { e.rest(slot); ended.push((job, Ok(reused))); continue; }
             self.running.push(Running { job, lane: Lane { slot, tok, pos, sampling: sampling.map(|s| (s, 1)) }, made: 1, n, stops, reused });
         }
         ended
@@ -278,7 +278,7 @@ impl<J> Sched<J> {
             r.made += 1;
             if let Some((_, at)) = &mut r.lane.sampling { *at = r.made as u64; }
             let wanted = on_tok(&mut r.job, tok);
-            if crate::more(wanted, tok, &r.stops, r.made, r.n, r.lane.pos, e.core.max_ctx) { kept.push(r); } else { ended.push((r.job, Ok(r.reused))); }
+            if crate::more(wanted, tok, &r.stops, r.made, r.n, r.lane.pos, e.core.max_ctx) { kept.push(r); } else { e.rest(r.lane.slot); ended.push((r.job, Ok(r.reused))); }
         }
         self.running = kept;
         self.owed -= started.elapsed().as_secs_f64() * 1e3;

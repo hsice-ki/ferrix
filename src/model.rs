@@ -770,6 +770,9 @@ struct Slot {
     /// with experts: where the KV cache is, and for how many tokens of it there is memory
     kv: Option<Space>,
     backed: usize,
+    /// since when nobody uses the slot; and what it holds of the KV cache, with its sums, if that is in RAM (park.rs)
+    idle: Option<Instant>,
+    away: Option<(Vec<HostMem>, Vec<u64>)>,
 }
 
 /// The DeltaNet and conv states after the first `pos` held tokens (0: empty). Only prefill makes them: the decode kernels give other bits.
@@ -1793,7 +1796,7 @@ impl Engine {
             None
         };
         let mut saved = Some(saved);
-        let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false, kv: None, backed: 0 }).collect();
+        let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false, kv: None, backed: 0, idle: None, away: None }).collect();
         let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> { Ok(mtp::Mtp { layer, st: LState::Attn { k: s.null()?, v: s.null()? }, fc, norm, pre_emb, pre_hid }) }).transpose()?;
         let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses, use_path(st, &(cfg.from..cfg.from + cfg.layers)))).transpose()?;
         // the table of Qwen4 takes RAM that the experts left
@@ -1932,6 +1935,9 @@ impl Engine {
     fn back_kv(&mut self, slot: usize, n: usize) -> R {
         let full = self.fulls();
         let (c, sl) = (&self.core, &mut self.slots[slot]);
+        sl.idle = None;
+        // read_begin has brought it back if it is wanted
+        if sl.away.take().is_some() { sl.cut(0); }
         let (Some(m), Some(kv)) = (&c.moe, &mut sl.kv) else { return Ok(()) };
         if (n + KV_SPARE).min(c.max_ctx) <= sl.backed { return Ok(()); }
         let n = c.cfg.kv_step(n, c.max_ctx);
@@ -1954,9 +1960,11 @@ impl Engine {
 
     /// The experts get what texts and prompt calls left: `now`, or once CALM steps went by without either.
     fn tidy(&mut self, now: bool) -> R {
-        let Some(m) = self.core.moe.as_ref().filter(|_| self.loose) else { return Ok(()) };
+        if self.core.moe.is_none() || !self.loose && self.resting().is_none() { return Ok(()); }
         self.calm += 1;
         if !now && self.calm < CALM || self.open.iter().any(|c| c.set >= BIG) { return Ok(()); }
+        while let Some(slot) = self.resting() { self.send_away(slot)?; }
+        let Some(m) = &self.core.moe else { return Ok(()) };
         if let Some(big) = &mut self.big { m.keep(big, &[])?; }
         self.loose = false;
         m.fill()
@@ -2443,6 +2451,7 @@ impl Engine {
         if self.reuse() {
             self.park(slot, toks)?;
             self.unpark(slot, toks)?;
+            self.slots[slot].idle = None;
             ends.extend((0..self.slots.len()).map(|s| self.held(s, toks).0).max());
             self.copy_start(slot, toks)?;
         }
@@ -2502,6 +2511,10 @@ impl Engine {
         let saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();
         let (own, to) = (own.min(pos), save_over(&saved, pos).unwrap_or(0));
         self.slots[slot].saved[to].pos = 0;
+        if self.slots[from].away.is_some() {
+            self.come_back(from)?;
+            self.rest(from);
+        }
         self.back_kv(slot, pos)?;
         let i = self.slots[from].saved.iter().position(|s| s.pos == pos).ok_or("the state to copy is gone")?;
         self.copy_slot([from, slot], own..pos, [i, to])?;
@@ -2633,7 +2646,10 @@ impl Engine {
     }
 
     /// Drop everything the slot holds: after a request that failed, its states may be what made it fail.
-    pub fn forget(&mut self, slot: usize) { self.slots[slot].cut(0); }
+    pub fn forget(&mut self, slot: usize) {
+        self.slots[slot].cut(0);
+        self.rest(slot);
+    }
 
     /// Copy saved state `i` into the slot's live DeltaNet and conv states, and check the copy on the card. False: RAM no longer has what the card gave it.
     fn restore(&mut self, slot: usize, i: usize) -> R<bool> {
