@@ -1387,6 +1387,18 @@ A wrong guess is taken back: K and V are written over, and the DeltaNet and conv
 - **Experts with few tokens stay on the CPU** also if they could take a place (FINDINGS F63): 9 to 11% faster at 64 tokens on the RTX 3060.
 - **The output matrix of Qwen4** is read in Q6_K, as the file has it, instead of fp16: 1.3 instead of 3.0 ms per token on the RTX 3060. Its hyper-connections run on more SMs: 23.5 instead of 26.5 us each. The rest of #135 is open.
 
+**Several requests**, decode tokens per second of all together at 128 tokens of context, 9 slots (`batch-test`; before in brackets, Qwen4 on the RTX 3050 with 8 slots, because 9 did not fit). Guesses are off here:
+
+| requests at once | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| Qwen4, RTX 3060, 48 places (45) | 64.5 (55.9) | 101.4 (88.6) | 137.3 (121.5) | 171.4 (153.8) |
+| Qwen4, RTX 3050, 3 places (0) | 32.6 (26.2) | 43.3 (34.7) | 52.3 (42.3) | 60.0 (49.0) |
+| 35B, RTX 3060, 60 places | 60.8 | 92.8 | 118.2 | 142.0 (135) |
+| 35B, RTX 3050, 9 places | 37.5 (34.6) | 50.0 (44.5) | 58.8 (51.9) | 66.6 (58.3) |
+| 35B, both cards | 79.5 (80.5) | 131.4 (132.7) | 187.0 (187.8) | 239.7 (240.9) |
+
+On both cards together the speed is level: 0.4 to 1.2% lower here, and 0.6% lower to 1.5% higher at 1,024 tokens of context, one run each. `serve --slots 8` with 4,096 tokens of context per slot has 17 places on the RTX 3050 (8 before).
+
 **With less RAM** (35B, RTX 3060, `--expert-ram`), a prompt of 4,096 tokens in a text that goes on: 2,648 tokens per second with 12 GiB (1,974 before), 2,538 with 8 (1,566) and 1,413 with 4 (793).
 
 **Two cards**, the RTX 3050 beside the RTX 3060: Qwen4 decodes at 72.5 tokens per second instead of 63.6, and at 103 with guesses. The 35B stays at 84. Prompts of 4,096 tokens run at 2,084 and 2,737 tokens per second (1,636 and 1,971 before).
