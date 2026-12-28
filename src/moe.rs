@@ -444,13 +444,16 @@ impl Experts {
         for l in &mut found { l.at = at; at += l.each * frames; }
         let tight = ram_tight(at);
         // on the memory of the CPUs that read it
-        let mem = HostMem::huge(gpu, at, |to| std::thread::scope(|s| for (i, &cpu) in cpus.iter().enumerate() {
-            s.spawn(move || {
-                pin(&[cpu]);
-                // SAFETY: in the new allocation, and every page is one thread's
-                for page in (i * HUGE..at).step_by(cpus.len() * HUGE) { unsafe { (to as *mut u8).add(page).write_volatile(0); } }
+        let mem = HostMem::huge(gpu, at, |to| {
+            keep_near(to, at, cpus[0]);
+            std::thread::scope(|s| for (i, &cpu) in cpus.iter().enumerate() {
+                s.spawn(move || {
+                    pin(&[cpu]);
+                    // SAFETY: in the new allocation, and every page is one thread's
+                    for page in (i * HUGE..at).step_by(cpus.len() * HUGE) { unsafe { (to as *mut u8).add(page).write_volatile(0); } }
+                });
             });
-        }))?;
+        })?;
         let all = found.len() * c.experts;
         let mut e = Self { mem, layers: found, sums: (0..all).map(|_| AtomicU64::new(0)).collect(), home: (0..all).map(|i| AtomicUsize::new(i % c.experts)).collect(), disk: None };
         if frames < c.experts {
@@ -626,6 +629,34 @@ mod sched {
         pub fn sched_setaffinity(pid: i32, bytes: usize, mask: *const u64) -> i32;
         pub fn sched_getaffinity(pid: i32, bytes: usize, mask: *mut u64) -> i32;
     }
+}
+
+/// With two sockets: `bytes` of new memory at `to` come from the RAM of the socket of `cpu`, if that can hold them. Without this they come from the other one as
+/// soon as the pages of files fill the near RAM, and a CPU reads that at less than half the speed.
+fn keep_near(to: u64, bytes: usize, cpu: usize) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        unsafe extern "C" { fn syscall(number: i64, ...) -> i64; }
+        const MBIND: i64 = 237;
+        const ONLY_THERE: i32 = 2;
+        let nodes = "/sys/devices/system/node/node";
+        if !std::path::Path::new(&format!("{nodes}1")).exists() { return; }
+        let Some(node) = (0..64).find(|n| std::path::Path::new(&format!("{nodes}{n}/cpu{cpu}")).exists()) else { return };
+        let Some(room) = std::fs::read_to_string(format!("{nodes}{node}/meminfo")).ok().and_then(|t| node_room(&t)) else { return };
+        let mask = 1u64 << node;
+        // SAFETY: a range of our own that nobody has touched yet; where the call fails the system places it as before
+        if room >= bytes + RAM_LEFT { unsafe { syscall(MBIND, to, bytes, ONLY_THERE, &mask, 65usize, 0u32); } }
+    }
+    let _ = (to, bytes, cpu);
+}
+
+/// Bytes that a node can give, by its `meminfo`: free ones, and pages of files.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub fn node_room(meminfo: &str) -> Option<usize> {
+    ["MemFree:", "Active(file):", "Inactive(file):"].iter().map(|k| {
+        let line = meminfo.lines().find(|l| l.split_whitespace().nth(2) == Some(k))?;
+        line.split_whitespace().nth(3)?.parse::<usize>().ok()
+    }).sum::<Option<usize>>().map(|kib| kib * 1024)
 }
 
 /// Keep this thread on `cpus`. Where that fails the system places it: slower, not wrong.

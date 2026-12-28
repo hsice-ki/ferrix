@@ -1336,3 +1336,10 @@ fn expert_cpus() {
     let cores: std::collections::HashSet<String> = team.iter().map(|&c| id(c, "core_id")).collect();
     assert_eq!(cores.len(), team.len(), "team {team:?} has two threads on a core");
 }
+
+#[test]
+fn room_on_a_node_is_free_memory_and_file_pages() {
+    let text = "\nNode 1 MemTotal:       32968184 kB\nNode 1 MemFree:          100 kB\nNode 1 Active:   9 kB\nNode 1 Active(file):    20 kB\nNode 1 Inactive(file):  3 kB\n";
+    assert_eq!(crate::model::moe::node_room(text), Some(123 * 1024));
+    assert_eq!(crate::model::moe::node_room("Node 1 MemFree: 5 kB"), None);
+}
