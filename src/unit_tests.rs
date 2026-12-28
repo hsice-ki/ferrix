@@ -405,12 +405,12 @@ fn msgs(json: &str) -> Vec<J> {
 
 #[test]
 fn template_writes_qwen35_turns() {
-    let off = Template { thinks_by_default: false, skips_other_arguments: false };
+    let off = Template { thinks_by_default: false, skips_other_arguments: false, qwen4: false };
     let one = [message("user", "  hi\n\n")];
     let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
     assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
     assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
-    assert_eq!(Template { thinks_by_default: true, skips_other_arguments: false }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
+    assert_eq!(Template { thinks_by_default: true, skips_other_arguments: false, qwen4: false }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
     // an old answer loses its thinking, whether it came as a field or inside the text; an empty system turn is kept
     for answer in [r#""content":"four","reasoning_content":"2+2""#, r#""content":"<think>\n2+2\n</think>\n\nfour""#] {
         let h = msgs(&format!(r#"[{{"role":"system","content":""}},{{"role":"user","content":"a"}},{{"role":"assistant",{answer}}},{{"role":"user","content":"b"}}]"#));
@@ -425,7 +425,7 @@ fn template_writes_qwen35_turns() {
 
 #[test]
 fn template_writes_tools_calls_and_results() {
-    let t = Template { thinks_by_default: false, skips_other_arguments: false };
+    let t = Template { thinks_by_default: false, skips_other_arguments: false, qwen4: false };
     let tools = msgs(r#"[{"type":"function","function":{"name":"f","parameters":{"z":1,"a":"é"}}}]"#);
     let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","reasoning_content":"r","tool_calls":[{"function":{"name":"f","arguments":{"z":1.0,"a":true,"l":[1,"x"]}}},{"name":"g","arguments":{}}]},{"role":"tool","content":"one"},{"role":"tool","content":"two"}]"#);
     let out = t.render(&h, &tools, None).unwrap();
@@ -437,11 +437,35 @@ fn template_writes_tools_calls_and_results() {
 #[test]
 fn the_gguf_template_leaves_out_arguments_that_are_not_an_object() {
     let h = msgs(r#"[{"role":"user","content":"go"},{"role":"assistant","content":"","tool_calls":[{"name":"s","arguments":"{}"},{"name":"n","arguments":null},{"name":"o","arguments":{"a":1}}]}]"#);
-    let gguf = Template { thinks_by_default: false, skips_other_arguments: true };
+    let gguf = Template { thinks_by_default: false, skips_other_arguments: true, qwen4: false };
     let out = gguf.render(&h, &[], None).unwrap();
     assert!(out.contains("<tool_call>\n<function=s>\n</function>\n</tool_call>\n<tool_call>\n<function=n>\n</function>\n</tool_call>\n<tool_call>\n<function=o>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>"), "{out}");
-    let folder = Template { thinks_by_default: false, skips_other_arguments: false };
+    let folder = Template { thinks_by_default: false, skips_other_arguments: false, qwen4: false };
     assert!(folder.render(&h, &[], None).unwrap_err().contains("must be a JSON object"));
+}
+
+/// The prompts that Hugging Face writes with the template of Qwen4 35B-A3B (render_jinja_template of transformers).
+#[test]
+fn template_writes_qwen4_turns() {
+    let t = Template { thinks_by_default: true, skips_other_arguments: false, qwen4: true };
+    let one = msgs(r#"[{"role":"user","content":" Hi \n"}]"#);
+    assert_eq!(t.render(&one, &[], None).unwrap(), "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n Hi \n<|im_end|>\n<|im_start|>assistant\n<think>");
+    assert_eq!(t.render(&one, &[], Some(false)).unwrap(), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n Hi \n<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    // texts in parts, results that arrive out of order, a tool without its wrapper, a system message later on
+    let h = msgs(r#"[{"role":"system","content":"Be brief. "},{"role":"user","content":[{"type":"text","text":"Add "},{"type":"text","text":"1 and 2, then 3 and 4"}]},
+        {"role":"assistant","content":" \nSure. ","reasoning_content":"\nTwo calls.\n","tool_calls":[{"id":"a","type":"function","function":{"name":"add","arguments":{"x":1,"y":true,"note":"é \"q\"","l":[1,{"k":null}]}}},{"id":"b","type":"function","function":{"name":"add","arguments":{}}}]},
+        {"role":"tool","tool_call_id":"b","content":"7"},{"role":"tool","tool_call_id":"a","content":"3\n"},{"role":"assistant","content":"3 and 7"},{"role":"developer","content":"Now in French."},{"role":"user","content":"Again"}]"#);
+    let tools = msgs(r#"[{"type":"function","function":{"name":"add","description":"Adds <two> numbers","parameters":{"type":"object","properties":{"x":{"type":"number"}}}}},{"name":"bare","parameters":{}}]"#);
+    let want = concat!("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        "{\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Adds <two> numbers\", \"parameters\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"number\"}}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"bare\", \"parameters\": {}}}\n</tools>\n\n",
+        "If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+        "<|im_start|>system\nBe brief. <|im_end|>\n<|im_start|>user\nAdd 1 and 2, then 3 and 4<|im_end|>\n<|im_start|>assistant\n<think>Two calls.</think>Sure.<tool_call>\n<function=add>\n<parameter=x>\n1\n</parameter>\n<parameter=y>\ntrue\n</parameter>\n",
+        "<parameter=note>\né \"q\"\n</parameter>\n<parameter=l>\n[1, {\"k\": null}]\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=add>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n3\n\n<|im_end|>\n<|im_start|>tool\n7\n<|im_end|>\n",
+        "<|im_start|>assistant\n<think></think>3 and 7<|im_end|>\n<|im_start|>system\nNow in French.<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\n<think>");
+    assert_eq!(t.render(&h, &tools, None).unwrap(), want);
+    // a result that names no call: all stay where they are
+    let h = msgs(r#"[{"role":"user","content":"Q"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","function":{"name":"f","arguments":{}}},{"id":"b","function":{"name":"g","arguments":null}}]},{"role":"tool","tool_call_id":"b","content":"B"},{"role":"tool","tool_call_id":"zz","content":"?"}]"#);
+    assert!(t.render(&h, &[], None).unwrap().ends_with("<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nB\n<|im_end|>\n<|im_start|>tool\n?\n<|im_end|>\n<|im_start|>assistant\n<think>"));
 }
 
 /// The template of a GGUF file comes from its metadata: an unknown one there is refused like an unknown file.
@@ -502,7 +526,7 @@ fn bytes(ids: &[u32]) -> String {
 /// (thinking, answer) of a reply made of these pieces; `<` and `>` stand for the think tags and `.` for the end of the turn.
 /// Also checks that the pieces handed out add up to the two texts.
 fn split(thinking: bool, reply: &str) -> (String, String) {
-    let model = Model::new(Template { thinks_by_default: false, skips_other_arguments: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), &[499]).unwrap();
+    let model = Model::new(Template { thinks_by_default: false, skips_other_arguments: false, qwen4: false }, |t| Some(match t { "<|im_end|>" => 500, "<think>" => 501, _ => 502 }), &[499]).unwrap();
     let mut c = Conversation::new(&model, Some(thinking));
     c.begin();
     let mut out = [String::new(), String::new()];
@@ -529,7 +553,7 @@ fn a_reply_splits_into_thinking_and_answer() {
     assert_eq!(split(true, "t>."), pair("t", ""));
     assert_eq!(split(true, "t>a>b"), pair("t", "ab"), "a second end tag belongs to the answer (the fake decoder writes nothing for it)");
     assert_eq!(split(true, "né€>né€"), pair("né€", "né€"), "characters split over tokens");
-    let half = Conversation::new(&Model::new(Template { thinks_by_default: true, skips_other_arguments: false }, |_| Some(0), &[1]).unwrap(), None);
+    let half = Conversation::new(&Model::new(Template { thinks_by_default: true, skips_other_arguments: false, qwen4: false }, |_| Some(0), &[1]).unwrap(), None);
     assert!(half.thinking, "no --think: the template decides");
 }
 
@@ -1083,7 +1107,7 @@ fn written(content: &str, calls: &[(&str, &str)]) -> String {
     let body = format!(r#"{{"messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":{},"tool_calls":{}}},{{"role":"tool","tool_call_id":"call_1","content":"ok"}}],"tools":{TOOL_SET}}}"#,
         serde_json::json!(content), serde_json::Value::Array(calls));
     let crate::serve::Input::Chat { messages, tools, .. } = crate::serve::params(true, body.as_bytes(), "m").unwrap().input else { panic!("not a chat") };
-    let out = Template { thinks_by_default: false, skips_other_arguments: false }.render(&messages, &tools, None).unwrap();
+    let out = Template { thinks_by_default: false, skips_other_arguments: false, qwen4: false }.render(&messages, &tools, None).unwrap();
     let turn = out.split_once("<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n").unwrap().1;
     turn.split_once("<|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response>").unwrap().0.to_string()
 }
