@@ -869,6 +869,7 @@ __global__ void deltanet(const half* qkv, const half* a, const half* bt, const f
 // DRAFTS: rows r, a and bt are B tokens in a row of the request, and all but the first are guesses. A guess leaves its update in the tail, which has room for
 // DN_GUESS more here, and never writes the states. So `drop` guesses that were wrong are taken back by leaving out the last updates of the tail.
 #define DN_GUESS 3
+}  // extern "C"
 template <bool DRAFTS> FD void delta_token(const half* r, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S, half* out, int H, int Hk, int h,
                                            int B = 1, int drop = 0, int ld = 0) {
     constexpr int ROOM = DN_HOLD + (DRAFTS ? DN_GUESS : 0), TAIL = DN_TAIL + (ROOM - DN_HOLD) * 2 * DK;
@@ -935,8 +936,9 @@ template <bool DRAFTS> FD void delta_token(const half* r, const half* a, const h
     }
     if (d == 0) tail[0] = __int_as_float(held);
 }
+extern "C" {
 // grid (H, 1)
-extern "C" __global__ void __launch_bounds__(128) deltanet_1(const half* qkv, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S,
+__global__ void __launch_bounds__(128) deltanet_1(const half* qkv, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S,
                                                              half* out, int H, int Hk) {
     delta_token<false>(qkv, a, bt, A_log, dt_bias, S, out, H, Hk, blockIdx.x);
 }
