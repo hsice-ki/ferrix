@@ -1382,7 +1382,7 @@ impl Moe {
         {
             let (each, picks) = (layers.iter().map(|l| l.each).max().unwrap_or(0), tmax * USED_MAX);
             // shortcut: experts that are read from the file do not come early; when such prompts matter, let `early` hold their frames
-            let loads = if self.shared.experts.disk.is_some() { 2 } else { LOADS };
+            let loads = if self.shared.experts.disk.is_some() { 2 } else { std::env::var("FERRIX_LOADS").ok().and_then(|v| v.parse().ok()).unwrap_or(LOADS) }; // WIP
             let (mem, sums) = (s.alloc_zeros::<u8>(loads * GUESTS * each)?, s.alloc_zeros::<u64>(loads * GUESTS)?);
             let (guests, sums_at) = (mem.device_ptr(s).0, sums.device_ptr(s).0);
             self.rows = Some(Rows {
