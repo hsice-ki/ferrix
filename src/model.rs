@@ -1907,7 +1907,7 @@ impl Engine {
                 log.push((format!("{n}x{k}@M{bucket}"), format!("{} ({:.1} TFLOP/s)", TC_VARIANTS[vi].name, 2.0 * (bucket * n * k) as f64 / (t / 1e3) / 1e12)));
             }
         }
-        let q_tune = c.autotune_q_tiles(&mut log, &mut detail)?;
+        let q_tune = c.autotune_q_tiles([&mut self.b.qkv, &mut self.b.z, &mut self.b.dn], &mut log, &mut detail)?;
         self.core.tune = tune;
         self.core.q_tune = q_tune;
         self.core.tune_log = log;
@@ -2864,8 +2864,8 @@ impl Core {
     }
 
     /// `autotune` for the quantized matrices: every Q_TILES entry on each distinct prefill launch and M bucket. A tile that does not give the bits of
-    /// the reference tile is never picked.
-    fn autotune_q_tiles(&self, log: &mut Vec<(String, String)>, detail: &mut Vec<TuneRec>) -> R<HashMap<(String, usize), usize>> {
+    /// the reference tile is never picked. `spare`: prompt buffers for the outputs, as experts leave little of the card free.
+    fn autotune_q_tiles(&self, spare: [&mut CudaSlice<u16>; 3], log: &mut Vec<(String, String)>, detail: &mut Vec<TuneRec>) -> R<HashMap<(String, usize), usize>> {
         let mut launches: Vec<(String, Vec<&W>)> = Vec::new();
         for l in &self.layers {
             let mut ws: Vec<Vec<&W>> = if l.gate.swiglu_q(&l.up) { vec![vec![&l.gate, &l.up]] } else { vec![vec![&l.gate], vec![&l.up]] };
@@ -2887,9 +2887,12 @@ impl Core {
         let mut seed = 0x2545F4914F6CDD1Du64;
         let x = s.clone_htod(&noise_f16(&mut seed, self.cap * maxk))?;
         // one output per matrix, except that gate and up share the first
-        let bufs = || (0..3).map(|i| Ok(s.alloc_zeros::<u16>(self.cap * launches.iter().filter_map(|l| l.1.get(i)).map(|w| w.n).max().unwrap_or(1))?)).collect::<R<Vec<CudaSlice<u16>>>>();
-        let (mut y, mut yref) = (bufs()?, bufs()?);
-        let run = |vi: usize, ws: &[&W], y: &mut [CudaSlice<u16>], t: usize| { let mut y: Vec<_> = y[..if ws.len() == 2 { 1 } else { ws.len() }].iter_mut().collect(); self.launch_q_tile(vi, &x, ws, &mut y, t) };
+        let len = |i: usize| self.cap * launches.iter().filter_map(|l| l.1.get(i)).map(|w| w.n).max().unwrap_or(1);
+        let mut own = (0..3).map(|i| Ok(s.alloc_zeros::<u16>(len(i))?)).collect::<R<Vec<_>>>()?;
+        let mut more = (0..3).map(|i| Ok(if spare[i].len() < len(i) { Some(s.alloc_zeros::<u16>(len(i))?) } else { None })).collect::<R<Vec<_>>>()?;
+        let mut y: Vec<_> = spare.into_iter().zip(&mut more).map(|(b, m)| m.as_mut().unwrap_or(b)).collect();
+        let mut yref: Vec<_> = own.iter_mut().collect();
+        let run = |vi: usize, ws: &[&W], y: &mut [&mut CudaSlice<u16>], t: usize| self.launch_q_tile(vi, &x, ws, &mut y[..if ws.len() == 2 { 1 } else { ws.len() }], t);
         for (label, ws) in &launches {
             let (live, n, k) = (self.q_tiles(ws), ws.iter().map(|w| w.n).sum::<usize>(), ws[0].k);
             let reference = *live.first().ok_or("no quantized tile fits this GPU")?;
@@ -2903,7 +2906,7 @@ impl Core {
                     run(vi, ws, &mut y, bucket)?;
                     let mut same = true;
                     for (i, w) in ws.iter().enumerate().take(if ws.len() == 2 { 1 } else { ws.len() }) {
-                        let (a, r) = (s.clone_dtoh(&y[i])?, s.clone_dtoh(&yref[i])?);
+                        let (a, r) = (s.clone_dtoh(&*y[i])?, s.clone_dtoh(&*yref[i])?);
                         same &= a[..bucket * w.n] == r[..bucket * w.n];
                     }
                     if !same {
