@@ -235,10 +235,11 @@ impl Core {
         prof.timed(&self.gpu, "hc.mix", (n * STREAMS * WIDE * 4) as u64, 0, || launch!(self.gpu, k.mix, (n, 1), 256, 0; &*xw, &*gate, &mut *xn))
     }
 
-    /// `conv` = the RMSNorm of every stream of the first `n` rows of `h`, with the weights `w`.
-    pub(super) fn hyper_norm(&self, b: &mut Bufs, w: &CudaSlice<f32>, n: usize) -> R {
+    /// `conv` = the RMSNorm of every stream of `n` rows of `h` from row `at` on, with the weights `w`.
+    pub(super) fn hyper_norm(&self, b: &mut Bufs, w: &CudaSlice<f32>, at: usize, n: usize) -> R {
         let (k, none, ld, eps) = (&self.q4()?.k, 0u64, LOW as i32, self.cfg.eps);
-        self.prof.timed(&self.gpu, "hc.add+norm", (n * STREAMS * WIDE * 6) as u64, 0, || launch!(self.gpu, k.norm, (n, STREAMS), 256, 0; &mut b.h, &none, &b.lo, &mut b.conv, w, &ld, &eps))
+        let h = b.h.device_ptr(&self.gpu.stream).0 + (at * STREAMS * WIDE * 4) as u64;
+        self.prof.timed(&self.gpu, "hc.add+norm", (n * STREAMS * WIDE * 6) as u64, 0, || launch!(self.gpu, k.norm, (n, STREAMS), 256, 0; &h, &none, &b.lo, &mut b.conv, w, &ld, &eps))
     }
 
     /// Between the mixer and the experts of a layer.
@@ -322,19 +323,26 @@ impl Core {
         launch!(self.gpu, self.q4()?.k.attn, (div_ceil(t, FA_ROWS), groups as usize), 256, FA_SMEM; &b.q, kc, vc, &mut b.att, &p0, &mc, &ti, &nhi, &ATTN_SCALE, &per, &b.dk, &st)
     }
 
-    /// The attention of a token of each request (the buffers that this writes are nobody else's; a launch takes their address): whoever has more than ALL_KEYS tokens attends to the groups that the index picks. False: this context has none.
+    /// For a token of each request: the query of the index (`z`), and its key into the group of the slot's cache that it belongs to.
+    pub(super) fn index_keys(&self, ix: &Index, bt: &Batch, b: &Bufs, li: usize, n: usize) -> R {
+        if self.max_ctx <= ALL_KEYS { return Ok(()); }
+        let (k, prof, eps) = (&self.q4()?.k, &self.prof, self.cfg.eps);
+        let (mc, kvh, rot, ni) = (self.max_ctx as i32, self.cfg.kv_heads as i32, self.cfg.rot_dim as i32, n as i32);
+        let (pos, slot, kc) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n), &bt.tabs[li].0);
+        self.gemv_q("index.qk_proj", false, &b.xn, &[&ix.q, &ix.k], &[&b.z, &b.dn], n)?;
+        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || match &self.q4()?.drafts {
+            Some(d) => launch!(self.gpu, d.pool, (1, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps, &ni),
+            None => launch!(self.gpu, k.pool_s, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps),
+        })
+    }
+
+    /// The attention of a token of each request after `index_keys` (the buffers that this writes are nobody else's; a launch takes their address): whoever has more than ALL_KEYS tokens attends to the groups that the index picks. False: this context has none.
     pub(super) fn index_step(&self, ix: &Index, bt: &mut Batch, b: &Bufs, li: usize, n: usize) -> R<bool> {
         if self.max_ctx <= ALL_KEYS { return Ok(false); }
         let (k, prof, eps, groups) = (&self.q4()?.k, &self.prof, self.cfg.eps, self.max_ctx / 4);
         let (mc, kvh, rot, ld, zero) = (self.max_ctx as i32, self.cfg.kv_heads as i32, self.cfg.rot_dim as i32, groups as i32, 0i32);
         let (pos, slot) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n));
         let (kc, vc) = (&bt.tabs[li].0, &bt.tabs[li].1);
-        self.gemv_q("index.qk_proj", false, &b.xn, &[&ix.q, &ix.k], &[&b.z, &b.dn], n)?;
-        let ni = n as i32;
-        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || match &self.q4()?.drafts {
-            Some(d) => launch!(self.gpu, d.pool, (1, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps, &ni),
-            None => launch!(self.gpu, k.pool_s, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps),
-        })?;
         prof.timed(&self.gpu, "index.query", (n * INDEX_HEADS * INDEX * 4) as u64, 0, || launch!(self.gpu, k.query, (n * INDEX_HEADS, 1), INDEX, 0; &b.z, &ix.q_norm, &pos, &zero, &self.inv_freq, &rot, &eps))?;
         prof.timed(&self.gpu, "index.score", 0, 0, || launch!(self.gpu, k.score_s, (div_ceil(groups, PART), n), 256, 0; &b.z, kc, &b.dq, &mc, &kvh, &pos, &slot, &ld))?;
         prof.timed(&self.gpu, "index.pick", 0, 0, || launch!(self.gpu, k.list, (n, 1), 256, 0; &b.dq, &b.dk, &pos, &ld))?;

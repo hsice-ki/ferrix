@@ -384,6 +384,15 @@ fn experts_come_early_if_a_token_will_pick_them() {
 }
 
 #[test]
+fn text_that_comes_again_is_a_guess() {
+    use crate::model::draft::seen;
+    assert_eq!(seen(&[7, 1, 2, 3, 9, 9, 1, 2], 3), (&[3, 9, 9][..], 2));
+    assert_eq!(seen(&[5, 1, 2, 3, 4, 8, 1, 2, 6, 5, 1, 2], 2), (&[3, 4][..], 3)); // the longest place, not the last one
+    assert_eq!(seen(&[4, 4, 4], 3), (&[4][..], 2)); // what follows ends with the text
+    assert_eq!(seen(&[1, 2, 3], 3), (&[][..], 0));
+}
+
+#[test]
 fn the_state_tail_is_the_kernels_one() {
     assert!(CU.contains(&format!("\n#define DN_GUESS {}", crate::model::draft::GUESSES)));
     assert!(CU.contains(&format!("\n#define DN_HOLD {}", (DN_TAIL - 32) / 256)) && CU.contains("\n#define DN_TAIL (32 + DN_HOLD * 2 * DK)"));

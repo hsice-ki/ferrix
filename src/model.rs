@@ -1029,22 +1029,14 @@ impl Core {
                 c.prof.timed(&c.gpu, "lin.gated_norm", (n * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(n * lh, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
                 c.gemv_batch("lin.out_proj", bt, n, false, c.whole(Part::Heads, &b.gn, &mut b.all, n)?, out, &b.tmp)?;
             }
-            Mixer::Attn { q, k, v, o, q_norm, k_norm, index } => {
+            Mixer::Attn { o, q_norm, index, .. } => {
                 let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
-                if q.quantized() {
-                    c.gemv_q("attn.qkv_proj", false, &b.xn, &[q, k, v], &[&b.qg, &b.kp, &b.vp], n)?;
-                } else {
-                    c.gemv_batch("attn.q_proj", bt, n, false, &b.xn, q, &b.qg)?;
-                    c.gemv_batch("attn.k_proj", bt, n, false, &b.xn, k, &b.kp)?;
-                    c.gemv_batch("attn.v_proj", bt, n, false, &b.xn, v, &b.vp)?;
-                }
+                c.keys_batch(l, li, bt, b, n)?;
+                let (pos, slot) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n));
                 c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, n * nh, D_HEAD)?;
-                c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, n * kvh, D_HEAD)?;
                 let (rot, mc, nhi, kvhi) = (c.cfg.rot_dim as i32, c.max_ctx as i32, nh as i32, kvh as i32);
                 c.prof.timed(&c.gpu, "attn.rope_q", (n * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, bt.rope, (n * nh, 1), 32, 0; &mut b.q, &nhi, &pos, &c.inv_freq, &rot))?;
-                c.prof.timed(&c.gpu, "attn.rope_k", (n * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, bt.rope, (n * kvh, 1), 32, 0; &mut b.att2, &kvhi, &pos, &c.inv_freq, &rot))?;
                 let (kc, vc) = (&bt.tabs[li].0, &bt.tabs[li].1);
-                c.prof.timed(&c.gpu, "attn.kv_store", (n * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, bt.kv_store, (n, kvh), 256, 0; &b.att2, &b.vp, kc, vc, &pos, &slot, &mc, &kvhi))?;
                 // each row takes the path it takes alone: the plain kernel up to DEC_SPLIT_KEYS keys, the split-KV pair above; the other returns at once
                 c.prof.timed(&c.gpu, "attn.core", 0, 0, || launch!(c.gpu, bt.attn, (n, nh), 256, DEC_SPLIT_KEYS * 4; &b.q, kc, vc, &mut b.att, &pos, &slot, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
                 let picks = match index { Some(ix) => c.index_step(ix, bt, b, li, n)?, None => false };
@@ -1076,6 +1068,27 @@ impl Core {
         }
         c.gemv_batch("mlp.down", bt, n, false, c.whole(Part::Inter, &b.ma, &mut b.all, n)?, &l.down, &b.tmp)?;
         if let Some((m, _)) = moe { m.merge(&c.prof, &mut b.tmp, n)?; }
+        Ok(())
+    }
+
+    /// The start of `layer_batch` in a full-attention layer: the products with `xn`, and K and V into the slots' caches.
+    fn keys_batch(&self, l: &Layer, li: usize, bt: &Batch, b: &mut Bufs, n: usize) -> R {
+        let Mixer::Attn { q, k, v, k_norm, index, .. } = &l.mixer else { return Err("a layer without K and V".into()) };
+        let (c, kvh) = (self, self.cfg.kv_heads);
+        let (pos, slot) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n));
+        if q.quantized() {
+            c.gemv_q("attn.qkv_proj", false, &b.xn, &[q, k, v], &[&b.qg, &b.kp, &b.vp], n)?;
+        } else {
+            c.gemv_batch("attn.q_proj", bt, n, false, &b.xn, q, &b.qg)?;
+            c.gemv_batch("attn.k_proj", bt, n, false, &b.xn, k, &b.kp)?;
+            c.gemv_batch("attn.v_proj", bt, n, false, &b.xn, v, &b.vp)?;
+        }
+        c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, n * kvh, D_HEAD)?;
+        let (rot, mc, kvhi) = (c.cfg.rot_dim as i32, c.max_ctx as i32, kvh as i32);
+        c.prof.timed(&c.gpu, "attn.rope_k", (n * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, bt.rope, (n * kvh, 1), 32, 0; &mut b.att2, &kvhi, &pos, &c.inv_freq, &rot))?;
+        let (kc, vc) = (&bt.tabs[li].0, &bt.tabs[li].1);
+        c.prof.timed(&c.gpu, "attn.kv_store", (n * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, bt.kv_store, (n, kvh), 256, 0; &b.att2, &b.vp, kc, vc, &pos, &slot, &mc, &kvhi))?;
+        if let Some(ix) = index { c.index_keys(ix, bt, b, li, n)?; }
         Ok(())
     }
 

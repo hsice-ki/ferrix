@@ -1590,7 +1590,8 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     println!("{}", tk.decode(&answer)?);
     if e.can_guess() {
         // other kinds of text: greedy answers of 200 tokens, from what the places have
-        for ask in ["Write a Python class for a binary search tree with insert, delete and in-order iteration.", "Give me a JSON list of the eight planets with name, diameter_km and moons.", "Tell me a short story about a lighthouse keeper who finds a letter.", "Explain what caused the French Revolution."] {
+        for ask in ["Write a Python class for a binary search tree with insert, delete and in-order iteration.", "Give me a JSON list of the eight planets with name, diameter_km and moons.", "Tell me a short story about a lighthouse keeper who finds a letter.", "Explain what caused the French Revolution.",
+            "Print this file again, with `load` renamed to `read_config` and nothing else changed:\n```python\nimport json\nimport os\n\nDEFAULTS = {\"host\": \"localhost\", \"port\": 8080, \"debug\": False}\n\ndef load(path):\n    if not os.path.exists(path):\n        return dict(DEFAULTS)\n    with open(path) as f:\n        data = json.load(f)\n    unknown = set(data) - set(DEFAULTS)\n    if unknown:\n        raise ValueError(f\"unknown keys: {sorted(unknown)}\")\n    return {**DEFAULTS, **data}\n\ndef main():\n    config = load(\"config.json\")\n    print(f\"starting on {config['host']}:{config['port']}\")\n\nif __name__ == \"__main__\":\n    main()\n```"] {
             let ask = tk.encode(&format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))?;
             let mut all: Vec<(Vec<u32>, f64)> = Vec::new();
             for guess in [false, true, false, true] {
