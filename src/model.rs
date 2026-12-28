@@ -1424,7 +1424,8 @@ impl Engine {
         let kv_bytes = kv_bytes(&cfg, cfg.linear.iter().filter(|x| !**x).count() + usize::from(draft));
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
-        let mut cap = if lender.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
+        // With experts long calls matter most: each call copies the experts that are not on the card once, whatever its length.
+        let mut cap = if lender.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc && cfg.moe.is_some() { TMAX_CAP } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
         // The full context of a model with experts does not fit beside them, so there it is the one that it gets without --ctx.
         // shortcut: not with slots, where the calls stay at TMAX: eight of them leave an 8 GB card no room for larger buffers (#113)
         let full = if cfg.moe.is_some() && nslots == 1 { MOE_CTX.min(cfg.max_pos) } else { cfg.max_pos };
