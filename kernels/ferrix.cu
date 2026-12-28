@@ -2788,7 +2788,7 @@ FD void q8_load(Q8Part& p, const Q8Mat& m, size_t at, int lane) {
 }
 // Rows [lo, hi) of MATS matrices (2: gate and up with SwiGLU) of N rows and W x KB x 256 columns; lo and hi are multiples of 16. The block takes 16 rows at a
 // time, each warp KB x 256 columns of them, 128 at a time, with the next 128 on their way. Its part of x stays in registers. y[b * N + row] for b < B.
-// PARTS: the matrix is that many times as wide, and the block takes columns part x W x KB x 256 on; y then has the sums of a part.
+// PARTS: the matrix is that many times as wide, and the block takes columns part x W x KB x 256 on; y[b * PARTS * N + row] is then the sum of a part.
 constexpr __host__ __device__ int Q8_SMEM(int W, int KB, int MATS) { return W * (MATS * 1024 + KB * 256); }
 template <int W, int KB, int MATS, int PARTS = 1> FD void q8_rows(const half* x, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi, int B, unsigned char* smraw, int part_at = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -2853,7 +2853,7 @@ template <int W, int KB, int MATS, int PARTS = 1> FD void q8_rows(const half* x,
                 for (int u = 1; u < W; u++) v[m] += now[((m * W + u) * 32 + lane) * 4 + e];
             }
             if constexpr (MATS == 2) ((half*)y)[(size_t)b * N + at] = f2h(silu(rh(v[0])) * rh(v[1]));
-            else q_put(y, f32, b * N + at, v[0]);
+            else q_put(y, f32, b * PARTS * N + at, v[0]);
         }
     }
 #endif
@@ -3841,8 +3841,7 @@ extern "C" __global__ void hc_mix(const half* xw, const half* gate, half* xn) {
 #define HC_PARTS 4
 extern "C" __global__ void __launch_bounds__(128) hc_down(const half* x, const char* down, float* parts, int N, int B) {
     __shared__ __align__(16) unsigned char sm[Q8_SMEM(4, 2, 1)];
-    // q8_rows puts row r of request b at b * (HC_PARTS * N) + r
-    q8_rows<4, 2, 1, HC_PARTS>(x, down, down, parts + blockIdx.x * N, HC_PARTS, N, blockIdx.y * 16, blockIdx.y * 16 + 16, B, sm, blockIdx.x);
+    q8_rows<4, 2, 1, HC_PARTS>(x, down, down, parts + blockIdx.x * N, 1, N, blockIdx.y * 16, blockIdx.y * 16 + 16, B, sm, blockIdx.x);
 }
 // hc_low, the product with `up` (Q8_0, [4 * HC_D][HC_RANK], see q8_at) and hc_mix in one launch, for the tokens of B requests. A block makes HC_V values of each
 // row of xn, a warp for each stream, 16 at a time. The first one also leaves the values for the streams (hc_norm) in `lo`. grid (HC_D / HC_V)
