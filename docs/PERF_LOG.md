@@ -1381,7 +1381,7 @@ A wrong guess is taken back: K and V are written over, and the DeltaNet and conv
 
 **What made the rest faster**
 
-- **Calls of 4,096 tokens** for models with experts (2,048 before). A call copies each expert that is not on the card once, whatever its length. The DeltaNet still takes 1,024 tokens at a time, so its buffers did not grow.
+- **Calls of 4,096 tokens** for models with experts (2,048 before, and 1,024 for the 35B on the RTX 3050). A call copies each expert that is not on the card once, whatever its length. The DeltaNet still takes 1,024 tokens at a time, so its buffers did not grow.
 - **Copies ahead of time.** While the card runs the kernels between the experts of two layers, the experts that the next layer will probably need (at least 4 tokens, by their use so far) are on their way. How many adapts to how many arrived in time. The rows for the CPU team have a stream of their own (FINDINGS F62).
 - **The embedding table in RAM.** Only the rows of the tokens at hand go to the card. With attention buffers that share memory with those of the DeltaNet this makes room for 5 to 9 more experts per layer. The buffers of the longer calls take some of it back: 2 to 4 more are left.
 - **Experts with few tokens stay on the CPU** also if they could take a place (FINDINGS F63): 9 to 11% faster at 64 tokens on the RTX 3060.
