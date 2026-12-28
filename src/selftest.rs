@@ -1533,6 +1533,20 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             println!("{places:3} places, prompt cut at {ends:?}: {differ} logits differ");
         }
     }
+    // a bit that changed in RAM: a copy to the card notices, and the bytes are read again; so does the check that runs beside the answers
+    for seen in ["a copy to the card", "the check"] {
+        let mut read = |e: &mut Engine| -> R<Vec<u32>> { e.reset(0)?; e.prefill(0, &text[..600], None)?; Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect()) };
+        let want = read(&mut e)?;
+        let m = e.core.experts().unwrap();
+        let id = m.flip(0);
+        let fixed = seen == "the check" && m.kept().check(id)?;
+        m.seat(0)?;
+        let differ = read(&mut e)?.iter().zip(&want).filter(|(a, b)| a != b).count();
+        let left = e.core.experts().unwrap().kept().check(id)?;
+        let good = differ == 0 && !left && fixed == (seen == "the check");
+        bad += usize::from(!good);
+        println!("a bit of expert {id} of layer 0 changed in RAM, and {seen} finds it: {differ} logits differ, {}", if good { "repaired" } else { "NOT repaired" });
+    }
     if e.core.experts().unwrap().two() {
         // the second card does not take part in a step: an error within seconds, and the next request is right again
         let step = |e: &mut Engine, i: usize| -> R<u32> { e.forward_decode(0, answer[i], prompt.len() + i)?; e.read_token() };
@@ -1551,6 +1565,10 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         bad += differ + usize::from(!error);
         println!("a second card that stays away is an error: {}; {differ} of {N} tokens differ in the next answer", if error { "yes" } else { "no" });
     }
+    // other texts than those below, as the runs before this one
+    e.core.experts().unwrap().forget_use();
+    for (prompt, ..) in asks()?.iter().take(8) { e.reset(0)?; e.prefill(0, prompt, None)?; }
+    e.core.experts().unwrap().note();
     for n in [64, 512, 4096] {
         let mut read = |e: &mut Engine, i: usize| -> R<f64> {
             e.reset(0)?;

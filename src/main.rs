@@ -17,6 +17,7 @@ mod tok;
 mod tools;
 #[cfg(test)]
 mod unit_tests;
+mod watch;
 mod weights;
 
 use gpu::R;

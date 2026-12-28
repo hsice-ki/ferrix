@@ -15,6 +15,7 @@ use crate::weights::{f16_bits, f16_value, Dtype, Weights};
 use cudarc::driver::{result, CudaEvent, CudaFunction, CudaSlice, DevicePtr, PushKernelArg};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ops::RangeBounds;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -376,7 +377,26 @@ impl Math {
 
 /// Where the matrices of one layer's experts are: bytes in the experts' memory. An expert takes `each` bytes there, from its frame on.
 struct LayerAt { gate: Planes, up: Planes, down: Planes, at: usize, each: usize }
-impl LayerAt { fn parts(&self) -> [&Planes; 3] { [&self.gate, &self.up, &self.down] } }
+impl LayerAt {
+    fn parts(&self) -> [&Planes; 3] { [&self.gate, &self.up, &self.down] }
+
+    /// Experts::write for the expert at `to`.
+    ///
+    /// # Safety
+    /// `to` has `each` bytes, and nobody else uses these blocks of them.
+    unsafe fn write(&self, to: *mut u8, part: usize, first: usize, from: &[u8]) -> u64 {
+        let (p, skip) = (self.parts()[part], self.parts()[..part].iter().map(|p| p.bytes()).sum::<usize>());
+        let n = from.len() / p.ty.block().1;
+        assert!((first + n) * p.ty.block().1 <= p.bytes());
+        // SAFETY: in range; the caller's for the rest
+        let slice = |(at, bytes): (usize, usize)| unsafe { std::slice::from_raw_parts_mut(to.add(skip + at), bytes) };
+        let spots = p.spots(first, n);
+        p.pack_blocks(from, spots.map(slice));
+        // the bytes behind the last matrix, which the sums cover
+        if part == 2 && first == 0 { slice((p.bytes(), self.each - skip - p.bytes())).fill(0); }
+        spots.into_iter().fold(0, |s, at| s.wrapping_add(word_sum(slice(at), (skip + at.0) / 4)))
+    }
+}
 
 /// MiB of RAM for the experts (`--expert-ram`); 0: what is free.
 pub static RAM: AtomicUsize = AtomicUsize::new(0);
@@ -395,17 +415,19 @@ struct Experts {
     sums: Vec<AtomicU64>,
     /// [layers][experts] the frame of each. One that is not in RAM has none, and nobody asks for it.
     home: Vec<AtomicUsize>,
-    /// None: all of them are there
-    disk: Option<Disk>,
-}
-// SAFETY: all experts are written before `load` returns, or each by the readers before Frames::has tells of it, and not again while someone holds it
-unsafe impl Sync for Experts {}
-
-/// The file with the experts that RAM has no room for.
-struct Disk {
+    /// where they are in the files of the model
     files: Vec<Direct>,
     /// by layer: file and offset of gate, up and down
     at: Vec<[(usize, u64); 3]>,
+    /// None: all of them are in RAM
+    disk: Option<Disk>,
+}
+// SAFETY: all experts are written before `load` returns, or each by the readers before Frames::has tells of it, and not again while someone holds it, but for words
+// that RAM changed (`repair`)
+unsafe impl Sync for Experts {}
+
+/// The experts that RAM has no room for are read when somebody wants them.
+struct Disk {
     /// by layer
     frames: Mutex<Vec<Frames>>,
     /// an expert came, or a frame got free
@@ -456,16 +478,15 @@ impl Experts {
             });
         })?;
         let all = found.len() * c.experts;
-        let mut e = Self { mem, layers: found, sums: (0..all).map(|_| AtomicU64::new(0)).collect(), home: (0..all).map(|i| AtomicUsize::new(i % c.experts)).collect(), disk: None };
+        let (mut paths, mut places) = (Vec::new(), Vec::new());
+        for name in names.iter().flatten() {
+            let (path, at) = st.place(name).unwrap();
+            let file = paths.iter().position(|p| *p == path).unwrap_or_else(|| { paths.push(path); paths.len() - 1 });
+            places.push((file, at));
+        }
+        let mut e = Self { files: paths.iter().map(|p| Direct::open(p)).collect::<Result<_, _>>()?, at: places.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect(), mem, layers: found, sums: (0..all).map(|_| AtomicU64::new(0)).collect(), home: (0..all).map(|i| AtomicUsize::new(i % c.experts)).collect(), disk: None };
         if frames < c.experts {
-            let (mut paths, mut places) = (Vec::new(), Vec::new());
-            for name in names.iter().flatten() {
-                let (path, at) = st.place(name).unwrap();
-                let file = paths.iter().position(|p| *p == path).unwrap_or_else(|| { paths.push(path); paths.len() - 1 });
-                places.push((file, at));
-            }
             e.disk = Some(Disk {
-                files: paths.iter().map(|p| Direct::open(p)).collect::<Result<_, _>>()?, at: places.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect(),
                 frames: Mutex::new((0..names.len()).map(|_| Frames::new(c.experts, frames)).collect()), there: Condvar::new(), todo: Default::default(), more: Condvar::new(),
                 stop: AtomicBool::new(false), reads: AtomicU64::new(0), ns: Default::default(),
             });
@@ -501,16 +522,31 @@ impl Experts {
     /// Nobody else uses these blocks of the frame.
     unsafe fn write(&self, layer: usize, frame: usize, part: usize, first: usize, from: &[u8]) -> u64 {
         let l = &self.layers[layer];
-        let (p, skip) = (l.parts()[part], l.parts()[..part].iter().map(|p| p.bytes()).sum::<usize>());
-        let n = from.len() / p.ty.block().1;
-        assert!(l.at + (frame + 1) * l.each <= self.mem.len() && (first + n) * p.ty.block().1 <= p.bytes());
+        assert!(l.at + (frame + 1) * l.each <= self.mem.len());
         // SAFETY: in range; the caller's for the rest
-        let slice = |(at, bytes): (usize, usize)| unsafe { std::slice::from_raw_parts_mut((self.mem.at() as *mut u8).add(l.at + frame * l.each + skip + at), bytes) };
-        let spots = p.spots(first, n);
-        p.pack_blocks(from, spots.map(slice));
-        // the bytes behind the last matrix, which the sums cover
-        if part == 2 && first == 0 { slice((p.bytes(), l.each - skip - p.bytes())).fill(0); }
-        spots.into_iter().fold(0, |s, at| s.wrapping_add(word_sum(slice(at), (skip + at.0) / 4)))
+        unsafe { l.write((self.mem.at() as *mut u8).add(l.at + frame * l.each), part, first, from) }
+    }
+
+    /// If RAM has changed bytes of an expert since it was read, read it again and put the right ones there. Somebody holds it. True: it had.
+    fn repair(&self, layer: usize, id: usize) -> R<bool> {
+        let (l, want) = (&self.layers[layer], self.sums[layer * (self.sums.len() / self.layers.len()) + id].load(Relaxed));
+        if word_sum(self.bytes(layer, id), 0) == want { return Ok(false); }
+        let (mut right, mut sum) = (vec![0u32; l.each / 4], 0u64);
+        for (part, (&(file, at), p)) in self.at[layer].iter().zip(l.parts()).enumerate() {
+            let mut buf = Pages::new(p.bytes());
+            let from = self.files[file].read(at + (id * p.bytes()) as u64, p.bytes(), &mut buf)?;
+            // SAFETY: `right` has the bytes of an expert, and nobody else knows it
+            sum = sum.wrapping_add(unsafe { l.write(right.as_mut_ptr() as *mut u8, part, 0, from) });
+        }
+        if sum != want { return Err(format!("RAM changed bytes of expert {id} of layer {layer}, and the file has others than at its first read").into()); }
+        let to = self.bytes(layer, id).as_ptr() as *mut u32;
+        for (i, &x) in right.iter().enumerate() {
+            // SAFETY: a word of the expert. Who reads it now gets the wrong or the right one
+            let w = unsafe { AtomicU32::from_ptr(to.add(i)) };
+            if w.load(Relaxed) != x { w.store(x, Relaxed); }
+        }
+        eprintln!("ferrix: RAM had changed bytes of expert {id} of layer {layer}; they are read from the file again");
+        Ok(true)
     }
 
     /// An expert that is in RAM: all are, or someone holds it.
@@ -567,10 +603,10 @@ impl Experts {
                     todo = d.more.wait(todo).unwrap();
                 }
             };
-            let ((file, at), p) = (d.at[r.layer][r.part], self.layers[r.layer].parts()[r.part]);
+            let ((file, at), p) = (self.at[r.layer][r.part], self.layers[r.layer].parts()[r.part]);
             let (bytes, blocks) = (p.bytes() / PIECES, p.n * p.k / 256 / PIECES);
             let t0 = Instant::now();
-            let from = d.files[file].read(at + ((r.id * PIECES + r.piece) * bytes) as u64, bytes, &mut buf)?;
+            let from = self.files[file].read(at + ((r.id * PIECES + r.piece) * bytes) as u64, bytes, &mut buf)?;
             let t1 = Instant::now();
             // SAFETY: the frame belongs to this read and the expert's others until all are done, and each has its own blocks of it
             let sum = unsafe { self.write(r.layer, r.frame, r.part, r.piece * blocks, from) };
@@ -608,7 +644,7 @@ pub fn frames_for(one: usize, experts: usize, asked: usize, free: Option<usize>)
 }
 
 /// The sum of the kernel of this name in ferrix.cu, for bytes that begin with word `first`.
-fn word_sum(b: &[u8], first: usize) -> u64 {
+pub(super) fn word_sum(b: &[u8], first: usize) -> u64 {
     b.chunks_exact(4).enumerate().fold(0u64, |s, (i, w)| s.wrapping_add(u64::from(u32::from_le_bytes([w[0], w[1], w[2], w[3]])).wrapping_mul(2 * (first + i) as u64 + 1)))
 }
 
@@ -714,6 +750,10 @@ const ROWS_SUMS: usize = 258;
 const HALF: f64 = 128.0;
 const MARGIN: f64 = 1.5;
 const MORE: f64 = 0.25;
+/// The use of the experts over many texts halves every LONG tokens, is kept in a file every NOTE, and counts like RECALL tokens of the first text after a start.
+const LONG: f64 = 65536.0;
+const NOTE: Duration = Duration::from_secs(60);
+const RECALL: usize = 64;
 /// The places of the second card in the map that the kernels read (MOE_FAR in ferrix.cu).
 const FAR: i32 = 0x8000;
 /// Swaps under way at a time. A copy takes 0.2 ms.
@@ -728,15 +768,17 @@ pub(crate) struct Seats {
     held: Vec<Option<usize>>,
     /// a copy into this place is under way
     busy: Vec<bool>,
+    /// picks of each expert since the last Shared::note
+    new: Vec<u64>,
 }
 
 impl Seats {
-    pub fn new(experts: usize, places: usize) -> Self { Self { used: vec![0.0; experts], unit: 1.0, held: vec![None; places], busy: vec![false; places] } }
+    pub fn new(experts: usize, places: usize) -> Self { Self { used: vec![0.0; experts], unit: 1.0, held: vec![None; places], busy: vec![false; places], new: vec![0; experts] } }
 
     /// A token picked these.
     fn count(&mut self, ids: impl Iterator<Item = usize>) {
         self.unit *= 2f64.powf(1.0 / HALF);
-        for id in ids { self.used[id] += self.unit; }
+        for id in ids { self.used[id] += self.unit; self.new[id] += 1; }
         if self.unit > 1e100 { for u in &mut self.used { *u /= self.unit; } self.unit = 1.0; }
     }
 
@@ -762,6 +804,12 @@ impl Seats {
         ids
     }
 
+    /// Take `long`, the use over many texts, for that of the last RECALL tokens, `per` picks each.
+    fn recall(&mut self, long: &[f64], per: usize) {
+        let all = self.unit * (RECALL * per) as f64 / long.iter().sum::<f64>().max(1.0);
+        for (u, l) in self.used.iter_mut().zip(long) { *u = l * all; }
+    }
+
     /// The copy into place `p` is over.
     pub fn settle(&mut self, p: usize, good: bool) { self.busy[p] = false; if !good { self.held[p] = None; } }
 
@@ -769,7 +817,7 @@ impl Seats {
     pub fn count_rows(&mut self, n: &[i32], t: usize) {
         let grow = 2f64.powf(1.0 / HALF);
         let all = self.unit * grow * (grow.powi(t as i32) - 1.0) / (grow - 1.0) / t as f64;
-        for (u, &n) in self.used.iter_mut().zip(n) { *u += all * f64::from(n); }
+        for (id, &n) in n.iter().enumerate() { self.used[id] += all * f64::from(n); self.new[id] += n as u64; }
         self.unit *= grow.powi(t as i32);
         if self.unit > 1e100 { for u in &mut self.used { *u /= self.unit; } self.unit = 1.0; }
     }
@@ -850,6 +898,9 @@ struct Shared {
     held: Mutex<Vec<Seats>>,
     /// how many of the places of a layer are on the first card. Only the engine's thread changes it, while no copy is under way (Moe::quiet)
     near: AtomicUsize,
+    /// the use of each expert over many texts, [layers][experts], and the file for it
+    long: Mutex<Vec<f64>>,
+    kept: Mutex<Option<PathBuf>>,
     /// copies to the second card that a prompt asks for
     wishes: Mutex<Vec<Move>>,
     /// the engine waits until no copy is under way (Moe::quiet)
@@ -1131,7 +1182,14 @@ impl Shared {
 
     /// Do the copies to the card that the leader asks for, on a stream of their own. Each is checked there: this path can flip a bit (issue #64).
     fn carry(&self, c: &Cfg, ends: &mut [End], moves: mpsc::Receiver<Move>, back: mpsc::Sender<(Move, bool)>) -> R {
-        for m in moves {
+        let mut noted = Instant::now();
+        loop {
+            if noted.elapsed() > NOTE { self.keep_use(c); noted = Instant::now(); }
+            let m = match moves.recv_timeout(NOTE / 10) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let near = self.near.load(Relaxed);
             let (card, place) = if m.place < near { (0, m.place) } else { (1, m.place - near) };
             let End { gpu, sum, pool, each, got } = &mut ends[card];
@@ -1149,12 +1207,55 @@ impl Shared {
                 good = gpu.stream.clone_dtoh(got)?[0] == want;
                 if good { break; }
                 eprintln!("ferrix: expert {} of layer {} arrived wrong on the card (try {attempt} of {})", m.id, m.layer, crate::gpu::UPLOAD_TRIES);
+                self.experts.repair(m.layer, m.id)?;
             }
             self.experts.release(m.layer, std::iter::once(m.id));
             if back.send((m, good)).is_err() { break; }
         }
+        self.keep_use(c);
         Ok(())
     }
+
+    /// Add what was picked since the last time to the use over many texts. False: nothing was.
+    fn note(&self, c: &Cfg) -> bool {
+        let (mut held, mut long, mut any) = (self.held.lock().unwrap(), self.long.lock().unwrap(), false);
+        for (s, long) in held.iter_mut().zip(long.chunks_mut(c.experts)) {
+            let n: u64 = s.new.iter().sum();
+            any |= n > 0;
+            let old = 0.5f64.powf(n as f64 / (LONG * c.used as f64));
+            for (l, n) in long.iter_mut().zip(&mut s.new) { *l = *l * old + std::mem::take(n) as f64; }
+        }
+        any
+    }
+
+    /// `note`, and write it to the file, which only makes the next start faster.
+    fn keep_use(&self, c: &Cfg) {
+        let kept = self.kept.lock().unwrap();
+        let Some(path) = kept.as_ref().filter(|_| self.note(c)) else { return };
+        let text = serde_json::to_string(&self.long.lock().unwrap().chunks(c.experts).map(|l| l.iter().map(|x| x.round()).collect()).collect::<Vec<Vec<f64>>>()).unwrap_or_default();
+        // another name first: nobody reads half a file
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let done = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, text)).and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = done { eprintln!("ferrix: the use of the experts is not kept for the next start: {e}"); let _ = std::fs::remove_file(&tmp); }
+    }
+}
+
+impl crate::watch::Kept for Shared {
+    fn parts(&self) -> usize { self.experts.sums.len() }
+
+    fn check(&self, i: usize) -> R<bool> {
+        let (layer, id) = (i / (self.experts.sums.len() / self.experts.layers.len()), i % (self.experts.sums.len() / self.experts.layers.len()));
+        if self.experts.sums[i].load(Relaxed) == 0 || !self.experts.hold_long(layer, id) { return Ok(false); }
+        let wrong = self.experts.repair(layer, id);
+        self.experts.release(layer, std::iter::once(id));
+        wrong
+    }
+}
+
+/// What `Shared::keep_use` wrote, for `layers` layers of `experts` experts.
+pub fn read_use(path: &Path, layers: usize, experts: usize) -> Option<Vec<f64>> {
+    let all: Vec<Vec<f64>> = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    (all.len() == layers && all.iter().all(|l| l.len() == experts && l.iter().all(|x| x.is_finite() && *x >= 0.0))).then(|| all.concat())
 }
 
 impl Shared {
@@ -1360,8 +1461,8 @@ pub struct Moe {
 }
 
 impl Moe {
-    /// Read the experts of `layers` into RAM.
-    pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>, drafts: bool) -> R<Self> {
+    /// Read the experts of `layers` into RAM. `kept`: the file with the use of the experts in the runs before this one, and in this one.
+    pub fn load(gpu: &Gpu, st: &Weights, cfg: Cfg, hidden: usize, layers: std::ops::Range<usize>, drafts: bool, kept: Option<PathBuf>) -> R<Self> {
         if hidden != WIDE || cfg.inter != NARROW || cfg.used == 0 || cfg.used > USED_MAX || cfg.experts > 256 { return Err(format!("unsupported experts for the current kernels: {cfg:?}").into()); }
         let (t0, s, cpus, math) = (Instant::now(), &gpu.stream, team_cpus(), Math::best());
         let mut table = s.alloc_zeros::<u32>(1 << 16)?; // as bits: some of them are NaN, which no read-back check finds equal
@@ -1375,8 +1476,10 @@ impl Moe {
             if frames < cfg.experts { "the others are read from the file when they are needed".into() } else { format!("read in {:.1} s", t0.elapsed().as_secs_f64()) }, cpus.len());
         let mut places = HostMem::raw(gpu, experts.layers.len() * cfg.experts * 4)?;
         places.words(experts.layers.len() * cfg.experts).fill(f32::from_bits(u32::MAX)); // -1: none is on the card
+        let n = experts.layers.len();
+        let long = kept.as_ref().and_then(|p| read_use(p, n, cfg.experts)).unwrap_or_else(|| vec![0.0; n * cfg.experts]);
         let shared = Arc::new(Shared {
-            experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(CHOICES) }), mid: UnsafeCell::new(vec![0; CHOICES * cfg.inter]),
+            long: Mutex::new(long), kept: Mutex::new(kept), experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(CHOICES) }), mid: UnsafeCell::new(vec![0; CHOICES * cfg.inter]),
             epoch: Line::default(), gate_next: Line::default(), down_next: Line::default(), down_done: Line::default(), ready: std::array::from_fn(|_| Line::default()), idle: Line::default(), asleep: Line::default(),
             awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, held: Mutex::new(Vec::new()), near: AtomicUsize::new(0), wishes: Mutex::new(Vec::new()), hush: AtomicBool::new(false),
             picks: AtomicU64::new(0), misses: AtomicU64::new(0), copies: AtomicU64::new(0), work: AtomicU64::new(0),
@@ -1489,6 +1592,67 @@ impl Moe {
         for l in 0..self.shared.experts.layers.len() { for id in 0..c.experts { self.shared.place(l, id, c).store(-1, SeqCst); } }
         for s in self.shared.held.lock().unwrap().iter_mut() { *s = Seats::new(c.experts, self.all_places().min(self.limit.get())); }
     }
+
+    /// Put the experts on the cards, and into RAM if not all are there, that the texts before this run used most. False: nobody knows them.
+    pub fn recall(&self) -> R<bool> {
+        let (c, sh, p, w) = (&self.cfg, &self.shared, self.pool()?, self.rows.as_ref().ok_or("the experts are not open for prompts")?);
+        for s in sh.held.lock().unwrap().iter_mut() { s.new.fill(0); } // what loading ran was no text
+        let long = sh.long.lock().unwrap().clone();
+        if long.iter().all(|x| *x == 0.0) { return Ok(false); }
+        self.quiet()?;
+        self.empty();
+        for (li, long) in long.chunks(c.experts).enumerate() {
+            let mut order: Vec<usize> = (0..c.experts).collect();
+            order.sort_by(|&a, &b| long[b].total_cmp(&long[a]));
+            let (near, all) = {
+                let s = &mut sh.held.lock().unwrap()[li];
+                s.recall(long, c.used);
+                for (i, &id) in order.iter().take(s.held.len()).enumerate() { (s.held[i], s.busy[i]) = (Some(id), true); }
+                (sh.near.load(Relaxed).min(s.held.len()), s.held.len())
+            };
+            for (i, ids) in order[..near].chunks(GUESTS).enumerate() {
+                sh.fetch(li, c, &order[i * GUESTS..], ids.len(), true);
+                let loads: Vec<Load> = ids.iter().enumerate().map(|(j, &id)| (id, (i * GUESTS + j) as u16, p.at[li] + ((i * GUESTS + j) * p.each) as u64)).collect();
+                self.send(w, li, (&loads, false), 0)?;
+                self.arrive(w, li, (&loads, false), 0)?;
+                sh.experts.release(li, ids.iter().copied());
+            }
+            for (place, &id) in order.iter().enumerate().take(all).skip(near) {
+                sh.fetch(li, c, &order[place..], 1, true);
+                sh.wishes.lock().unwrap().push(Move { layer: li, id, place, after: self.mail.word(0), loser: None });
+                self.wake();
+            }
+            // the next ones in RAM
+            if let Some(d) = &sh.experts.disk {
+                let n = d.frames.lock().unwrap()[li].len().min(c.experts - all) / 2;
+                sh.fetch(li, c, &order[all..], n, true);
+                sh.experts.release(li, order[all..all + n].iter().copied());
+            }
+        }
+        while sh.held.lock().unwrap().iter().any(|s| s.busy.contains(&true)) { self.wake(); std::thread::sleep(Duration::from_millis(1)); }
+        Ok(true)
+    }
+
+    /// For expert-test: the texts from here on are all that `recall` knows of, and the file stays as it is.
+    pub fn forget_use(&self) {
+        *self.shared.kept.lock().unwrap() = None;
+        self.shared.note(&self.cfg);
+        self.shared.long.lock().unwrap().fill(0.0);
+    }
+
+    /// What a watch looks after (watch.rs).
+    pub fn kept(&self) -> Arc<dyn crate::watch::Kept> { self.shared.clone() }
+
+    /// For expert-test: change a bit in RAM of the expert that layer `layer` uses most. Its number.
+    pub fn flip(&self, layer: usize) -> usize {
+        let id = { let s = &self.shared.held.lock().unwrap()[layer]; (0..self.cfg.experts).max_by(|&a, &b| s.used[a].total_cmp(&s.used[b])).unwrap_or(0) };
+        // SAFETY: a word of the expert, which is in RAM: nothing else runs in the test
+        if self.shared.experts.hold(layer, id) { unsafe { AtomicU32::from_ptr((self.shared.experts.bytes(layer, id).as_ptr() as *mut u32).add(id)) }.fetch_xor(1 << 17, Relaxed); self.shared.experts.release(layer, std::iter::once(id)); }
+        id
+    }
+
+    /// For expert-test: count the texts up to here among those that `recall` knows of.
+    pub fn note(&self) { self.shared.note(&self.cfg); }
 
     fn pool(&self) -> R<&Places> { Ok(self.pool.as_ref().ok_or("the experts are not open")?) }
 
@@ -1885,6 +2049,7 @@ impl Moe {
             if bad.is_empty() { break; }
             eprintln!("ferrix: experts {bad:?} of layer {layer} arrived wrong on the card (try {attempt} of {})", crate::gpu::UPLOAD_TRIES);
             if attempt == crate::gpu::UPLOAD_TRIES { return Err(format!("experts of layer {layer} arrive wrong on the card").into()); }
+            for &id in &bad { self.shared.experts.repair(layer, id)?; }
             self.send(w, layer, (loads, guests), turn)?;
         }
         if !guests {

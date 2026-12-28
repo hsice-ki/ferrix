@@ -7,7 +7,8 @@
 use super::*;
 use crate::gguf::Meta;
 use memmap2::Mmap;
-use std::sync::Mutex;
+use crate::watch::InRam;
+use std::sync::{Arc, Mutex};
 
 /// What the kernels cover: streams of the residual, and values of each; rows of `down` that go into the mix (HC_RANK in ferrix.cu).
 pub(super) const STREAMS: usize = 4;
@@ -74,7 +75,7 @@ impl Cfg {
 }
 
 /// The n-gram table, as it is in the file.
-pub(super) enum Table { Ram(Vec<u8>), File(Mmap, usize) }
+pub(super) enum Table { Ram(Arc<InRam>), File(Mmap, usize) }
 
 /// Threads that read rows of a table that is not in RAM.
 const READERS: usize = 32;
@@ -89,17 +90,10 @@ impl Table {
         let (t0, from) = (Instant::now(), st.bytes(name).unwrap());
         let tight = moe::ram_tight(from.len());
         let ram = moe::ram_free().is_none_or(|free| free >= from.len() + moe::RAM_LEFT);
-        let table = if ram { Self::copy(from, |part| if tight { st.let_go(part) }) } else { let (path, at) = st.place(name).unwrap(); Self::map(path, at as usize)? };
+        let (path, at) = st.place(name).unwrap();
+        let table = if ram { Self::Ram(Arc::new(InRam::of(from, (path, at), |part| if tight { st.let_go(part) })?)) } else { Self::map(path, at as usize)? };
         eprintln!("ferrix: n-gram table of {} MiB {}", from.len() >> 20, if ram { format!("in RAM, read in {:.1} s", t0.elapsed().as_secs_f64()) } else { "read from the file when it is needed: RAM has no room for it".into() });
         Ok(table)
-    }
-
-    fn copy(from: &[u8], done: impl Fn(&[u8]) + Sync) -> Self {
-        let mut all = vec![0; from.len()];
-        let parts = Mutex::new(all.chunks_mut(64 << 20).zip(from.chunks(64 << 20)));
-        let next = || parts.lock().unwrap().next();
-        std::thread::scope(|s| for _ in 0..8 { s.spawn(|| while let Some((to, from)) = next() { to.copy_from_slice(from); done(from); }); });
-        Self::Ram(all)
     }
 
     fn map(path: &Path, at: usize) -> R<Self> {
@@ -115,12 +109,13 @@ impl Table {
         let start = to.len();
         to.resize(start + (log.len() - from) * WORDS, 0);
         let (to, per) = (&mut to[start..], ROW / 4);
+        let row = |i: usize| c.row(log, from + i / HEADS, i % HEADS) * ROW;
         let fill = |table: &[u8], first: usize, to: &mut [i32]| for (i, to) in to.chunks_exact_mut(per).enumerate() {
-            let at = c.row(log, from + (first + i) / HEADS, (first + i) % HEADS) * ROW;
+            let at = row(first + i);
             for (to, b) in to.iter_mut().zip(table[at..at + ROW].chunks_exact(4)) { *to = i32::from_le_bytes([b[0], b[1], b[2], b[3]]); }
         };
         match self {
-            Self::Ram(all) => fill(all, 0, to),
+            Self::Ram(all) => for (i, to) in to.chunks_exact_mut(per).enumerate() { for (to, x) in to.iter_mut().zip(all.from(row(i), per)) { *to = x as i32; } },
             // each row is a read of its own, so as many as the disk takes at a time
             Self::File(map, at) => {
                 let some = (to.len() / per).div_ceil(READERS);
@@ -203,6 +198,9 @@ impl Engine {
 }
 
 impl Parts {
+    /// The n-gram table, if it is in RAM.
+    pub(super) fn in_ram(&self) -> Option<Arc<InRam>> { if let Table::Ram(all) = &self.table { Some(all.clone()) } else { None } }
+
     /// The two fp16 matrices that a decode step runs in one launch.
     pub(super) fn pair(&self) -> Vec<&W> { vec![&self.ngram.key, &self.ngram.value] }
 }
@@ -402,7 +400,7 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let log: Vec<u32> = (0..70).map(|i| i * i % 23).collect();
         let (mut a, mut b) = (vec![1, 2], vec![3]);
-        Table::copy(&data[skip..], |_| {}).look_up(&c, &log, 3, &mut a);
+        Table::Ram(Arc::new(InRam::of(&data[skip..], (&path, skip as u64), |_| {}).unwrap())).look_up(&c, &log, 3, &mut a);
         let file = Table::map(&path, skip).unwrap();
         file.look_up(&c, &log, 3, &mut b);
         assert_eq!((a.len(), &a[..2], &b[..1]), (2 + 67 * WORDS, &[1, 2][..], &[3][..]));

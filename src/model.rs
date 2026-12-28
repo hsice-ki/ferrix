@@ -3,6 +3,7 @@ use crate::gpu::{Agg, Gpu, HostMem, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q
 use crate::graph::{DecodeGraph, Kernels};
 use crate::pages::{Space, PIECE};
 use crate::sample::{Sampler, Sampling};
+use crate::watch::{InRam, Watch};
 use crate::weights::{f16_bits, Dtype, Weights};
 use cudarc::driver::{result, CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, PushKernelArg};
 use serde_json::Value;
@@ -421,15 +422,30 @@ pub fn tuned_code(cubin: &[u8]) -> Vec<(&[u8], &[u8])> {
     sections().filter(|s| !s.is_empty()).unwrap_or_else(|| vec![(b"", cubin)])
 }
 
+/// Where Ferrix keeps what it learned about a card or a model.
+fn cache_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("FERRIX_CACHE_DIR").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ferrix")))
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ferrix")))
+        .or_else(|| std::env::var_os("HOME").map(|d| std::path::PathBuf::from(d).join(".cache").join("ferrix")))
+}
+
+/// The file with the use of the experts of these layers (moe::Shared::keep_use), whatever the card. By the path of the model: one with other weights and the
+/// same shape uses other experts.
+fn use_path(st: &Weights, layers: &std::ops::Range<usize>) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let (path, _) = st.place(&format!("model.language_model.layers.{}.mlp.experts.gate_proj.weight", layers.start))?;
+    std::path::absolute(path).ok()?.hash(&mut h);
+    Some(cache_dir()?.join("experts").join(format!("{}-{}-{:016x}.json", layers.start, layers.end, h.finish())))
+}
+
 /// Tuning cache file for this GPU, this model and this kernel build (issues #36, #24). FERRIX_CACHE_DIR overrides the folder.
 /// The key is GPU name, SM count, compute capability, the model's shape and a hash of the kernels that the tuner times (`tuned_code`), so a new card,
 /// a new model or a change of one of those gets its own table and re-tunes automatically.
 fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, cap: usize) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
-    let base = std::env::var_os("FERRIX_CACHE_DIR").map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ferrix")))
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ferrix")))
-        .or_else(|| std::env::var_os("HOME").map(|d| std::path::PathBuf::from(d).join(".cache").join("ferrix")))?;
+    let base = cache_dir()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); tuned_code(bytes).hash(&mut h); }
     // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
@@ -908,6 +924,8 @@ pub struct Engine {
     lent: std::ops::Range<usize>,
     /// what decodes instead of this engine, which then only reads prompts
     decoder: Option<Box<multi::Decoder>>,
+    /// looks after the weights in RAM
+    _watch: Option<Watch>,
 }
 
 impl Drop for Engine {
@@ -1549,7 +1567,7 @@ impl Engine {
         // the sizes of the model
         let (hd, it, lh) = (wh.hidden, wh.inter, wh.lin_heads);
         if cfg.q4.is_some() && !in_ram { return Err(format!("{table}: Qwen4 takes IQ4_NL or Q8_0 only").into()); }
-        let words = if in_ram { let (dtype, bytes) = raw(&table, wh.vocab, hd)?; Some(embed::Embed::new(bytes.into_owned(), dtype, hd)) } else { None };
+        let words = if in_ram { let (dtype, bytes) = raw(&table, wh.vocab, hd)?; let at = st.place(&table).ok_or("no place for the embedding table")?; Some(embed::Embed::new(InRam::of(&bytes, at, |_| {})?, dtype, hd)) } else { None };
         let embed = if in_ram { W { buf: s.null()?, n: wh.vocab, k: hd, dtype: Dtype::F32, half: None, lent: false } } else { w(&table, wh.vocab, hd)? };
         // a hyper-connection of Qwen4; `down` has `rows` rows in the file and gets rows of zeros up to a number that the quantized kernels take
         let hyper = |down: &str, rows: usize, up: &str| -> R<qwen4::Hc> {
@@ -1773,7 +1791,7 @@ impl Engine {
         let mut saved = Some(saved);
         let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false, kv: None, backed: 0 }).collect();
         let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> { Ok(mtp::Mtp { layer, st: LState::Attn { k: s.null()?, v: s.null()? }, fc, norm, pre_emb, pre_hid }) }).transpose()?;
-        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses)).transpose()?;
+        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses, use_path(st, &(cfg.from..cfg.from + cfg.layers)))).transpose()?;
         // the table of Qwen4 takes RAM that the experts left
         let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, top, ngram, guesses)?), _ => None };
         let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
@@ -1783,7 +1801,7 @@ impl Engine {
             pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width())).transpose()?;
-        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, mtp, draft, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, mtp, draft, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, _watch: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -1980,6 +1998,12 @@ impl Engine {
             self.slots[0].graphs = [None, None];
             if let Some(bt) = &mut self.batch { bt.graphs = Default::default(); }
         }
+        if let Some(m) = &self.core.moe {
+            let mut all = vec![m.kept()];
+            if let Some(w) = &self.core.words { all.push(w.ram.clone()); }
+            if let Some(t) = self.core.q4.as_ref().and_then(qwen4::Parts::in_ram) { all.push(t); }
+            self._watch = Some(Watch::over(all)?);
+        }
         self.warm()
     }
 
@@ -1995,7 +2019,12 @@ impl Engine {
         self.reset(0)?;
         self.trim(0, 0)?;
         self.loose = true;
-        self.tidy(true)
+        self.tidy(true)?;
+        if let Some(m) = &self.core.moe {
+            let t = std::time::Instant::now();
+            if m.recall()? { eprintln!("ferrix: the experts that earlier texts used most are on the card, in {:.1} s", t.elapsed().as_secs_f64()); }
+        }
+        Ok(())
     }
 
     /// Tuning at load: replay a table (FERRIX_TUNE_FILE, or the per-GPU cache when its fingerprint matches), or time everything and
