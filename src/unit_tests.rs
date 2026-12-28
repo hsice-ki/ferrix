@@ -196,7 +196,7 @@ fn two_cards_overlap_the_calls_of_a_prompt() {
 fn two_models() -> [crate::model::Cfg; 2] {
     [(2560, 9216, 4, 16, 32, 32), (1024, 3584, 2, 16, 16, 24)].map(|(hidden, inter, kv_heads, lin_k_heads, lin_heads, layers)| crate::model::Cfg {
         hidden, inter, layers, heads: 4 * kv_heads, kv_heads, vocab: 248_320, eps: 1e-6, rope_theta: 1e7, rot_dim: 64, lin_heads, lin_k_heads, conv_k: 4, eos: vec![],
-        max_pos: 262_144, linear: (0..layers).map(|i| i % 4 != 3).collect(), precision: "bf16".into(), from: 0, of: layers, moe: None, share: None,
+        max_pos: 262_144, linear: (0..layers).map(|i| i % 4 != 3).collect(), precision: "bf16".into(), from: 0, of: layers, moe: None, q4: None, share: None,
     })
 }
 

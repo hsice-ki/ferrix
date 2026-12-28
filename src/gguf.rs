@@ -1,8 +1,8 @@
-//! Minimal GGUF v3 reader for Qwen3.5: header, metadata and tensor table; the data stays in the map. Tensors get their Hugging Face names and shapes.
+//! Minimal GGUF v3 reader for Qwen3.5 and Qwen4: header, metadata and tensor table; the data stays in the map. Tensors get their Hugging Face names and shapes.
 use crate::weights::{Dtype, TensorInfo};
 use memmap2::Mmap;
 use serde_json::Value;
-use std::{collections::HashMap, fs::File, path::Path};
+use std::{collections::HashMap, fs::File, path::{Path, PathBuf}};
 
 type Err = Box<dyn std::error::Error>;
 pub type Meta = HashMap<String, Value>;
@@ -38,6 +38,28 @@ const LAYER_NAMES: &[(&str, &str)] = &[
     ("self_attn.o_proj.weight", "attn_output.weight"),
     ("self_attn.q_norm.weight", "attn_q_norm.weight"),
     ("self_attn.k_norm.weight", "attn_k_norm.weight"),
+    // Qwen4 (qwen4.rs). `down_inject` is Hugging Face's input_mix_weight_down with the rows of block_inject_weight behind it
+    ("attn_hyper_connection.hc_norm.weight", "hc_attn_norm.weight"),
+    ("attn_hyper_connection.down_inject.weight", "hc_attn_down_inject.weight"),
+    ("attn_hyper_connection.input_mix_weight_up.weight", "hc_attn_up.weight"),
+    ("mlp_hyper_connection.hc_norm.weight", "hc_ffn_norm.weight"),
+    ("mlp_hyper_connection.down_inject.weight", "hc_ffn_down_inject.weight"),
+    ("mlp_hyper_connection.input_mix_weight_up.weight", "hc_ffn_up.weight"),
+    ("self_attn.indexer.q_proj.weight", "indexer.q_proj.weight"),
+    ("self_attn.indexer.k_proj.weight", "indexer.k_proj.weight"),
+    ("self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight"),
+    ("self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight"),
+    ("ple.key_proj.weight", "ple_key.weight"),
+    ("ple.value_proj.weight", "ple_value.weight"),
+    ("ple.norm_key.weight", "ple_norm_key.weight"),
+    ("ple.norm_query.weight", "ple_norm_query.weight"),
+    ("ple.norm_conv.weight", "ple_norm_conv.weight"),
+    ("ple.conv1d.weight", "ple_conv1d.weight"),
+];
+/// Tensors of the file that are two of Hugging Face's, one behind the other: GGUF name, first and second.
+const PAIRS: &[(&str, &str, &str)] = &[
+    ("attn_qkv_gate.weight", "linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight"),
+    ("ssm_beta_alpha.weight", "linear_attn.in_proj_b.weight", "linear_attn.in_proj_a.weight"),
 ];
 
 fn hf_name(gguf: &str) -> Option<String> {
@@ -45,6 +67,10 @@ fn hf_name(gguf: &str) -> Option<String> {
         "output.weight" => return Some("lm_head.weight".into()),
         "token_embd.weight" => "embed_tokens.weight".into(),
         "output_norm.weight" => "norm.weight".into(),
+        "output_hc_norm.weight" => "hyper_connection_mixer.hc_norm.weight".into(),
+        "output_hc_down.weight" => "hyper_connection_mixer.input_mix_weight_down.weight".into(),
+        "output_hc_up.weight" => "hyper_connection_mixer.input_mix_weight_up.weight".into(),
+        "per_layer_token_embd.weight" => "ngram_embedding.weight".into(),
         _ => {
             let (layer, name) = gguf.strip_prefix("blk.")?.split_once('.')?;
             format!("layers.{layer}.{}", LAYER_NAMES.iter().find(|(_, g)| *g == name)?.0)
@@ -56,7 +82,7 @@ fn hf_name(gguf: &str) -> Option<String> {
 /// The value the Hugging Face model has where the GGUF converter stored `x`: norm weights + 1 (not the DeltaNet norm), and -exp(A_log).
 pub fn hf_value(name: &str, x: f32) -> f32 {
     if name.ends_with(".A_log") { (-x).ln() }
-    else if name.ends_with("norm.weight") && !name.ends_with("linear_attn.norm.weight") { x - 1.0 }
+    else if (name.ends_with("norm.weight") && !name.ends_with("linear_attn.norm.weight")) || name.contains(".ple.norm_") { x - 1.0 }
     else { x }
 }
 
@@ -99,8 +125,24 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// The map of the file, the start of its data, its tensors, and its metadata.
-pub fn parse(path: &Path) -> Result<(Mmap, usize, Vec<(String, TensorInfo)>, Meta), Err> {
+/// The files with the other parts of a model whose first part is `first` (`split.count` in its metadata).
+pub fn other_parts(first: &Path, meta: &Meta) -> Result<Vec<PathBuf>, Err> {
+    let count = meta.get("split.count").and_then(Value::as_u64).unwrap_or(1);
+    if count <= 1 { return Ok(Vec::new()); }
+    let name = first.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let stem = name.strip_suffix(&format!("-00001-of-{count:05}.gguf")).ok_or_else(|| format!("{name}: a model in {count} files is opened by its first one, *-00001-of-{count:05}.gguf"))?;
+    Ok((2..=count).map(|i| first.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"))).collect())
+}
+
+/// Layers of the model without the ones that only draft (`nextn_predict_layers`, behind the others).
+pub fn layers(m: &Meta) -> Option<u64> {
+    let arch = m.get("general.architecture")?.as_str()?;
+    let of = |k: &str| m.get(&format!("{arch}.{k}")).and_then(Value::as_u64);
+    of("block_count")?.checked_sub(of("nextn_predict_layers").unwrap_or(0))
+}
+
+/// The map of the file, the start of its data, its tensors, and its metadata. `first`: the metadata of the model's first file, when this is another part.
+pub fn parse(path: &Path, first: Option<&Meta>) -> Result<(Mmap, usize, Vec<(String, TensorInfo)>, Meta), Err> {
     let map = unsafe { Mmap::map(&File::open(path)?)? };
     let mut c = Cursor { b: &map, at: 0 };
     if c.take(4)? != b"GGUF" { return Err(format!("{}: not a GGUF file", path.display()).into()); }
@@ -113,11 +155,15 @@ pub fn parse(path: &Path) -> Result<(Mmap, usize, Vec<(String, TensorInfo)>, Met
         meta.insert(key, c.value(ty)?);
     }
     let mut table = Vec::new();
+    let layers = layers(first.unwrap_or(&meta)).unwrap_or(u64::MAX);
     for _ in 0..tensors {
         let name = c.string()?;
         let dims = (0..c.u32()?).map(|_| Ok(c.u64()? as usize)).collect::<Result<Vec<_>, Err>>()?;
         let (ty, offset) = (c.u32()?, c.u64()? as usize);
-        let hf = hf_name(&name).ok_or_else(|| format!("GGUF: tensor {name} is not part of the supported Qwen3.5 layout"))?;
+        let layer = name.strip_prefix("blk.").and_then(|r| r.split_once('.')).and_then(|(l, rest)| Some((l.parse::<u64>().ok()?, rest)));
+        if layer.is_some_and(|l| l.0 >= layers) { continue; } // it drafts
+        let pair = layer.and_then(|(l, rest)| PAIRS.iter().find(|p| p.0 == rest).map(|p| [p.1, p.2].map(|n| format!("model.language_model.layers.{l}.{n}"))));
+        let hf = match pair { Some(p) => p.to_vec(), None => vec![hf_name(&name).ok_or_else(|| format!("GGUF: tensor {name} is not part of the supported Qwen3.5 and Qwen4 layouts"))?] };
         let dtype = Dtype::from_ggml(ty).ok_or_else(|| format!("GGUF: {name} has the unsupported ggml type {ty}"))?;
         table.push((name, hf, dims, dtype, offset));
     }
@@ -131,7 +177,17 @@ pub fn parse(path: &Path) -> Result<(Mmap, usize, Vec<(String, TensorInfo)>, Met
         let end = numel.filter(|_| whole).and_then(|n| offset.checked_add(dtype.bytes(n))).filter(|e| start.checked_add(*e).is_some_and(|e| e <= map.len()));
         let end = end.ok_or_else(|| format!("GGUF: {name}: shape {dims:?} and offset {offset} do not fit the file"))?;
         dims.reverse(); // GGUF lists the row length first
-        found.push((hf, TensorInfo { dtype, shape: dims, start: offset, end, shard: 0 }));
+        if let [a, b] = &hf[..] {
+            // z has a row per inner value; a and b have the same size
+            let &[rows, k] = &dims[..] else { return Err(format!("GGUF: {name}: not a matrix").into()) };
+            let inner = meta.iter().find(|(k, _)| k.ends_with(".ssm.inner_size")).and_then(|(_, v)| v.as_u64()).ok_or("GGUF: missing ssm.inner_size")? as usize;
+            let cut = if name.ends_with("ssm_beta_alpha.weight") { rows / 2 } else { rows.checked_sub(inner).ok_or_else(|| format!("GGUF: {name} has {rows} rows"))? };
+            let mid = offset + dtype.bytes(cut * k);
+            found.push((a.clone(), TensorInfo { dtype, shape: vec![cut, k], start: offset, end: mid, shard: 0 }));
+            found.push((b.clone(), TensorInfo { dtype, shape: vec![rows - cut, k], start: mid, end, shard: 0 }));
+            continue;
+        }
+        found.push((hf[0].clone(), TensorInfo { dtype, shape: dims, start: offset, end, shard: 0 }));
     }
     Ok((map, start, found, meta))
 }

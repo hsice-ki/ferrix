@@ -202,7 +202,7 @@ pub const Q_VARIANTS: &[(&str, usize, usize)] = &[("q_w8_r1_x1", 0, 1), ("q_w8_r
 pub const Q8: usize = Q_KERNELS.len();
 /// Decode kernels for Q8_0 matrices (`q8_gemv_k*` and `q8_swiglu_k*` in ferrix.cu, for sm_80+): K / 256, warps per block, and whether there is one for gate
 /// and up with SwiGLU. A matrix of another K is held as fp16.
-pub const Q8_KERNELS: [(usize, usize, bool); 7] = [(4, 4, true), (8, 4, true), (10, 10, true), (14, 7, false), (16, 8, false), (24, 8, false), (36, 12, false)];
+pub const Q8_KERNELS: [(usize, usize, bool); 8] = [(4, 4, true), (8, 4, true), (10, 10, true), (14, 7, false), (16, 8, false), (24, 8, false), (36, 12, false), (32, 16, false)];
 /// The matrices of one `q_gemv_*` or `qt_gemv*` launch (QDims in ferrix.cu): ggml type (1 = fp16), rows, and the end of each one's range of blocks.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -486,14 +486,14 @@ impl Gpu {
         Err(format!("{name}: three reads of one device buffer all differ").into())
     }
 
-    /// Copy token ids to the device and check the copy by reading it back. A host-to-device copy can flip one bit (issue #64),
+    /// Copy token ids, and what goes with them, to the device and check the copy by reading it back. A host-to-device copy can flip one bit (issue #64),
     /// so a mismatch is copied again, up to UPLOAD_TRIES times.
     pub fn ids_upload_verified(&self, host: &[i32], dev: &mut cudarc::driver::CudaSlice<i32>) -> R {
         for attempt in 1..=UPLOAD_TRIES {
             self.stream.memcpy_htod(host, &mut dev.slice_mut(..host.len()))?;
             self.stream.synchronize()?;
-            let back = self.stream.clone_dtoh(&*dev)?;
-            if back[..host.len()] == *host { return Ok(()); }
+            let back = self.stream.clone_dtoh(&dev.slice(..host.len()))?;
+            if back == *host { return Ok(()); }
             eprintln!("ferrix: token ids read back wrong (try {attempt} of {UPLOAD_TRIES})");
         }
         Err(format!("token ids: upload read back wrong {UPLOAD_TRIES} times").into())

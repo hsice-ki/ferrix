@@ -1,4 +1,4 @@
-//! Mixture of experts (Qwen3.5 MoE from a GGUF file). The experts lie in RAM, or as many as fit, and the others are read from the file when a token wants them
+//! Mixture of experts (Qwen3.5 MoE and Qwen4 from a GGUF file). The experts lie in RAM, or as many as fit, and the others are read from the file when a token wants them
 //! (disk.rs); those that the running texts use most have a copy on the card. The router and the
 //! shared expert run on the card. It posts a token's choice to page-locked memory, with the hidden row where chosen experts are not on the card: a team of CPU
 //! threads runs those while the card runs its own, and a kernel that waits for the answer adds everything up. Nothing on the host launches between layers, so
@@ -602,9 +602,9 @@ fn word_sum(b: &[u8], first: usize) -> u64 {
 }
 
 /// RAM that experts leave free when not all of them fit.
-const RAM_LEFT: usize = 2 << 30;
+pub(super) const RAM_LEFT: usize = 2 << 30;
 /// Bytes of RAM that can be taken; None: this system does not tell.
-fn ram_free() -> Option<usize> {
+pub(super) fn ram_free() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kib: usize = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches(" kB").parse().ok()?;
     Some(kib * 1024)

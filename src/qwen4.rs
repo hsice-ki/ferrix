@@ -1,0 +1,361 @@
+//! Qwen4 (GGUF architecture `qwen4exp`): the DeltaNet, the attention and the experts of the Qwen3.5 MoE, and three parts of its own.
+//!
+//! The residual is four streams. In front of every block a hyper-connection makes one input from them and decides how much of the block's output each takes.
+//! In front of one layer every stream takes in what a table has for the last two and three tokens (n-grams). With 160 million rows it stays in RAM, or in the
+//! file where RAM has no room for it: the CPU looks the rows of a call up before it launches anything, so the card never waits for them.
+//! From ALL_KEYS tokens on, a token attends to the groups of four tokens that an index with a small key per group picks for it.
+use super::*;
+use crate::gguf::Meta;
+use memmap2::Mmap;
+use std::sync::Mutex;
+
+/// What the kernels cover: streams of the residual, and values of each; rows of `down` that go into the mix (HC_RANK in ferrix.cu).
+pub(super) const STREAMS: usize = 4;
+const WIDE: usize = 2048;
+const RANK: usize = 256;
+/// Rows of a `down` matrix on the card: those, one per stream for the injection, and zeros up to a number that the quantized kernels take.
+pub(super) const LOW: usize = 272;
+/// Rows that the n-gram table has for a token, values and IQ4_NL bytes of a row, and the 32-bit words of all rows.
+const HEADS: usize = 16;
+const VALUES: usize = 128;
+const ROW: usize = VALUES / 32 * 18;
+pub(super) const WORDS: usize = HEADS * ROW / 4;
+/// Rows in front of a token that the convolution of the n-gram layer reads (NG_PAST in ferrix.cu).
+pub(super) const PAST: usize = 9;
+/// Most tokens in front of and with one that it attends to without the index: 512 groups and up to three behind them (QSA_KEEP in ferrix.cu).
+const ALL_KEYS: usize = 2051;
+/// Values of a group's key, and small query heads of a token.
+const INDEX: usize = 128;
+const INDEX_HEADS: usize = 4;
+/// Groups that a block of qsa_score takes.
+const PART: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub struct Cfg {
+    /// the layer that the n-grams come in front of
+    pub(super) layer: usize,
+    /// of the hash: a factor per token, and for each of the 16 rows a size and an offset in the table
+    factors: [u64; 3],
+    sizes: Vec<u64>,
+    offsets: Vec<u64>,
+    /// ends a text: n-grams do not reach over it
+    end: u32,
+}
+
+impl Cfg {
+    pub(super) fn read(m: &Meta) -> R<Self> {
+        let get = |k: &str| m.get(&format!("qwen4exp.{k}")).ok_or_else(|| format!("GGUF: missing qwen4exp.{k}"));
+        let list = |k: &str| -> R<Vec<u64>> { Ok(get(k)?.as_array().and_then(|a| a.iter().map(Value::as_u64).collect()).ok_or_else(|| format!("GGUF: {k} is not a list of counts"))?) };
+        let fixed = [("embedding_length", WIDE), ("hyper_connection.count", STREAMS), ("hyper_connection.low_rank", RANK), ("attention.indexer.head_count", INDEX_HEADS), ("attention.indexer.key_length", INDEX),
+            ("attention.indexer.top_k", 2048), ("ple.ngram_size", 3), ("ple.heads_per_ngram", HEADS / 2), ("ple.conv_kernel", 4), ("embedding_length_per_layer_input", VALUES)];
+        for (k, want) in fixed {
+            if get(k)?.as_u64() != Some(want as u64) { return Err(format!("GGUF: {k} is {}, the kernels for Qwen4 take {want} only", get(k)?).into()); }
+        }
+        if list("attention.compress_ratios")?.iter().any(|r| ![0, 4].contains(r)) { return Err("GGUF: the kernels for Qwen4 compress four tokens into a key, no other number".into()); }
+        let (layers, factors) = (list("ple.layers")?, list("ple.layer_multipliers")?);
+        let (&[layer], Ok(factors)) = (&layers[..], factors.try_into()) else { return Err(format!("GGUF: n-grams in front of layers {layers:?}: supported is one layer, with three factors").into()) };
+        let (sizes, offsets) = (list("ple.head_vocab_sizes")?, list("ple.head_offsets")?);
+        if sizes.len() != HEADS || offsets.len() != HEADS || sizes.contains(&0) { return Err("GGUF: the n-gram table needs 16 sizes and offsets".into()); }
+        Ok(Self { layer: layer as usize, factors, sizes, offsets, end: get("ple.eos_token_id")?.as_u64().ok_or("GGUF: ple.eos_token_id")? as u32 })
+    }
+
+    /// Row `i` of the 16 that the table has for token `p` of `log`: the first 8 are for it and the token before, the others for one more. In front of the
+    /// text, and in front of an end of text, all tokens count as ends of text.
+    fn row(&self, log: &[u32], p: usize, i: usize) -> usize {
+        let one = if p > 0 { log[p - 1] } else { self.end };
+        let two = if p > 1 && one != self.end { log[p - 2] } else { self.end };
+        let part = |t: u32, i: usize| u64::from(t).wrapping_mul(self.factors[i]);
+        let x = part(log[p], 0) ^ part(one, 1) ^ if i < HEADS / 2 { 0 } else { part(two, 2) };
+        (x % self.sizes[i] + self.offsets[i]) as usize
+    }
+}
+
+/// The n-gram table, as it is in the file.
+pub(super) enum Table { Ram(Vec<u8>), File(Mmap, usize) }
+
+/// Threads that read rows of a table that is not in RAM.
+const READERS: usize = 32;
+
+impl Table {
+    /// Into RAM, if it has room for all of it and more. The experts have theirs by now: a token reads far more of those.
+    fn load(st: &Weights, c: &Cfg) -> R<Self> {
+        let name = "model.language_model.ngram_embedding.weight";
+        let t = st.tensors.get(name).ok_or("GGUF: no per_layer_token_embd.weight; it is in the second file of the model")?;
+        let rows = (0..HEADS).map(|i| c.sizes[i] + c.offsets[i]).max().unwrap_or(0) as usize;
+        if t.dtype != Dtype::Iq4Nl || t.shape.len() != 2 || t.shape[1] != VALUES || t.shape[0] < rows { return Err(format!("{name}: expected IQ4_NL [{rows} or more, {}], got {:?} {:?}", VALUES, t.dtype, t.shape).into()); }
+        let (t0, from) = (Instant::now(), st.bytes(name).unwrap());
+        let ram = moe::ram_free().is_none_or(|free| free >= from.len() + moe::RAM_LEFT);
+        let table = if ram { Self::copy(from) } else { let (path, at) = st.place(name).unwrap(); Self::map(path, at as usize)? };
+        eprintln!("ferrix: n-gram table of {} MiB {}", from.len() >> 20, if ram { format!("in RAM, read in {:.1} s", t0.elapsed().as_secs_f64()) } else { "read from the file when it is needed: RAM has no room for it".into() });
+        Ok(table)
+    }
+
+    fn copy(from: &[u8]) -> Self {
+        let mut all = vec![0; from.len()];
+        let parts = Mutex::new(all.chunks_mut(64 << 20).zip(from.chunks(64 << 20)));
+        let next = || parts.lock().unwrap().next();
+        std::thread::scope(|s| for _ in 0..8 { s.spawn(|| while let Some((to, from)) = next() { to.copy_from_slice(from); }); });
+        Self::Ram(all)
+    }
+
+    fn map(path: &Path, at: usize) -> R<Self> {
+        // SAFETY: as for the other weights, the file must not change while the model runs
+        let map = unsafe { Mmap::map(&std::fs::File::open(path)?)? };
+        #[cfg(unix)]
+        map.advise(memmap2::Advice::Random)?;
+        Ok(Self::File(map, at))
+    }
+
+    /// Put WORDS for each token of `log` from `from` on behind `to`.
+    fn look_up(&self, c: &Cfg, log: &[u32], from: usize, to: &mut Vec<i32>) {
+        let start = to.len();
+        to.resize(start + (log.len() - from) * WORDS, 0);
+        let (to, per) = (&mut to[start..], ROW / 4);
+        let fill = |table: &[u8], first: usize, to: &mut [i32]| for (i, to) in to.chunks_exact_mut(per).enumerate() {
+            let at = c.row(log, from + (first + i) / HEADS, (first + i) % HEADS) * ROW;
+            for (to, b) in to.iter_mut().zip(table[at..at + ROW].chunks_exact(4)) { *to = i32::from_le_bytes([b[0], b[1], b[2], b[3]]); }
+        };
+        match self {
+            Self::Ram(all) => fill(all, 0, to),
+            // each row is a read of its own, so as many as the disk takes at a time
+            Self::File(map, at) => {
+                let some = (to.len() / per).div_ceil(READERS);
+                std::thread::scope(|s| for (i, to) in to.chunks_mut(some * per).enumerate() { let fill = &fill; s.spawn(move || fill(&map[*at..], i * some, to)); });
+            }
+        }
+    }
+}
+
+/// The matrices of a hyper-connection. The weight of its norm is where other models have that of the block's norm.
+pub(super) struct Hc { down: W, up: W }
+
+impl Hc {
+    pub(super) fn new(down: W, up: W) -> R<Self> {
+        if up.dtype != Dtype::Q8_0 { return Err("the kernels for the hyper-connections of Qwen4 take Q8_0 only, on a card with tensor cores".into()); }
+        Ok(Self { down, up })
+    }
+    pub(super) fn bytes(&self) -> usize { self.down.bytes() + self.up.bytes() }
+    pub(super) fn both(&self) -> [&W; 2] { [&self.down, &self.up] }
+}
+
+/// The index of a full-attention layer.
+pub(super) struct Index { pub q: W, pub k: W, pub q_norm: CudaSlice<f32>, pub k_norm: CudaSlice<f32> }
+
+pub(super) struct Ngram { pub key: W, pub value: W, pub norm_key: CudaSlice<f32>, pub norm_query: CudaSlice<f32>, pub norm_out: CudaSlice<f32>, pub conv: CudaSlice<f32> }
+
+struct Kernels {
+    norm: CudaFunction, low: CudaFunction, mix: CudaFunction, up_mix: CudaFunction,
+    rows: CudaFunction, gate: CudaFunction, conv: CudaFunction, past: CudaFunction, conv_step: CudaFunction,
+    query: CudaFunction, pool: CudaFunction, pool_s: CudaFunction, score: CudaFunction, score_s: CudaFunction, mask: CudaFunction, list: CudaFunction,
+    attn: CudaFunction, dec_part: CudaFunction, dec_merge: CudaFunction,
+}
+
+/// What a Qwen4 model has beside its layers.
+pub(super) struct Parts {
+    k: Kernels,
+    /// the hyper-connection in front of the lm_head
+    top: Hc,
+    ngram: Ngram,
+    table: Table,
+}
+
+impl Parts {
+    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, top: Hc, ngram: Ngram) -> R<Self> {
+        let f = |n: &str| gpu.func(n);
+        let k = Kernels {
+            norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, up_mix: f("hc_up_mix")?,
+            rows: f("ngram_rows")?, gate: f("ngram_gate")?, conv: f("ngram_conv")?, past: f("ngram_past")?, conv_step: f("ngram_step")?,
+            query: f("qsa_query")?, pool: f("qsa_pool")?, pool_s: f("qsa_pool_s")?, score: f("qsa_score")?, score_s: f("qsa_score_s")?, mask: f("qsa_mask")?, list: f("qsa_list")?,
+            attn: f("attn_fa_picks")?, dec_part: f("qsa_dec_part_s")?, dec_merge: f("qsa_dec_merge_s")?,
+        };
+        k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
+        Ok(Self { k, top, ngram, table: Table::load(st, c)? })
+    }
+}
+
+/// Where the key of the group of token `pos` is behind the K.
+pub(super) fn group_at(pos: usize) -> usize { pos / 4 * INDEX }
+/// Values behind the K of `ctx` tokens: the keys of their groups, and the raw keys of a group that is not whole yet.
+pub(super) fn index_len(ctx: usize) -> usize { (ctx / 4 + 4) * INDEX }
+
+/// Where the rows in front of a call are that the convolution of the n-gram layer needs.
+pub(super) enum Past<'a, 'b> {
+    /// a prompt call: the slot's, and the states to save on the way
+    Call(&'a mut CudaSlice<u16>, &'a mut Keep<'b>),
+    /// a token of each request: the address of every slot's
+    Step(&'a CudaSlice<u64>),
+}
+
+impl Engine {
+    /// Qwen4: put the table's rows for the tokens `toks` from position `pos` of slot `slot` on behind `ids`, with which they go to the card.
+    pub(super) fn look_up(&mut self, slot: usize, toks: &[u32], pos: usize, ids: &mut Vec<i32>) {
+        let (Some(q), Some(c), log) = (&self.core.q4, &self.core.cfg.q4, &mut self.slots[slot].log) else { return };
+        log.resize(pos, c.end);
+        log.extend_from_slice(toks);
+        q.table.look_up(c, log, pos, ids);
+    }
+}
+
+impl Core {
+    fn q4(&self) -> R<&Parts> { Ok(self.q4.as_ref().ok_or("not a Qwen4 model")?) }
+
+    /// Add the output of a block (`tmp`, if `add`) to the streams and make the input of the next one from them: `xn`, or `last_n` for the lm_head. `to` is the
+    /// hyper-connection for that and the weight of its norm. For `n` tokens, those of a prompt call from row `at` on, or with `step` one of each request.
+    #[allow(clippy::too_many_arguments)]
+    fn hyper(&self, b: &mut Bufs, add: bool, to: Option<(&CudaSlice<f32>, &Hc)>, at: usize, n: usize, step: bool, last: bool) -> R {
+        if !add && to.is_none() { return Ok(()); }
+        let (k, s, prof, none) = (&self.q4()?.k, &self.gpu.stream, &self.prof, 0u64);
+        let Bufs { h, tmp, lo, conv: xw, qkv: gate, mg, xn, last_n, .. } = b;
+        let h = h.device_ptr(s).0 + (at * STREAMS * WIDE * 4) as u64;
+        let x = if add { tmp.device_ptr(s).0 } else { none };
+        let (y, w) = to.map_or((none, none), |t| (xw.device_ptr(s).0, t.0.device_ptr(s).0));
+        let (ld, eps, rows) = (LOW as i32, self.cfg.eps, n as i32);
+        prof.timed(&self.gpu, "hc.add+norm", (n * STREAMS * WIDE * 10) as u64, 0, || launch!(self.gpu, k.norm, (n, STREAMS), 256, 0; &h, &x, &*lo, &y, &w, &ld, &eps))?;
+        let Some((_, hc)) = to else { return Ok(()) };
+        let xn = if last { last_n } else { xn };
+        if step {
+            self.gemv_q("hc.down", false, xw, &[&hc.down], &[&*lo], n)?;
+            return prof.timed(&self.gpu, "hc.up+mix", hc.up.bytes() as u64, (2 * n * hc.up.n * hc.up.k) as u64, || launch!(self.gpu, k.up_mix, (WIDE / 64, 1), 128, 0; &*lo, &hc.up.buf, &*xw, &mut *xn, &ld, &rows));
+        }
+        self.gemm("hc.down", xw, &hc.down, lo, n)?;
+        prof.timed(&self.gpu, "hc.low", (n * RANK * 4) as u64, 0, || launch!(self.gpu, k.low, (n, 1), 256, 0; &*lo, &mut *mg, &ld))?;
+        self.gemm("hc.up", mg, &hc.up, gate, n)?;
+        prof.timed(&self.gpu, "hc.mix", (n * STREAMS * WIDE * 4) as u64, 0, || launch!(self.gpu, k.mix, (n, 1), 256, 0; &*xw, &*gate, &mut *xn))
+    }
+
+    /// Between the mixer and the experts of a layer.
+    pub(super) fn hyper_mid(&self, b: &mut Bufs, l: &Layer, n: usize, step: bool) -> R {
+        let hc = l.hc.as_ref().ok_or("a layer without hyper-connections")?;
+        self.hyper(b, true, Some((&l.post_norm, &hc[1])), 0, n, step, false)
+    }
+
+    /// The output of the last block goes into the streams.
+    pub(super) fn hyper_add(&self, b: &mut Bufs, n: usize) -> R { self.hyper(b, true, None, 0, n, false, false) }
+
+    /// The input of the lm_head: `last_n` from row `at` of a prompt call, or `xn` for a token of each request.
+    pub(super) fn hyper_top(&self, b: &mut Bufs, at: Option<usize>, n: usize) -> R {
+        self.hyper(b, false, Some((&self.final_norm, &self.q4()?.top)), at.unwrap_or(0), n, true, at.is_some())
+    }
+
+    /// From layer `li` - 1, whose output is still to be added with `add`, to the input of layer `li`.
+    pub(super) fn enter(&self, b: &mut Bufs, li: usize, add: bool, n: usize, past: Past) -> R {
+        let (l, step) = (&self.layers[li], matches!(past, Past::Step(_)));
+        let first = Some((&l.in_norm, &l.hc.as_ref().ok_or("a layer without hyper-connections")?[0]));
+        if self.cfg.q4.as_ref().is_none_or(|c| c.layer != li) { return self.hyper(b, add, first, 0, n, step, false); }
+        self.hyper(b, add, None, 0, n, step, false)?;
+        self.ngram(b, n, past)?;
+        self.hyper(b, false, first, 0, n, step, false)
+    }
+
+    /// The n-gram layer. The table's rows are behind the ids in `tok`.
+    fn ngram(&self, b: &mut Bufs, n: usize, past: Past) -> R {
+        let (q, s, prof, eps, ti) = (self.q4()?, &self.gpu.stream, &self.prof, self.cfg.eps, n as i32);
+        let (k, g, step, wide) = (&q.k, &q.ngram, matches!(past, Past::Step(_)), STREAMS * WIDE);
+        let rows = b.tok.device_ptr(s).0 + (if step { 3 * n } else { n } * 4) as u64;
+        prof.timed(&self.gpu, "ngram.rows", (n * WORDS * 4) as u64, 0, || launch!(self.gpu, k.rows, (n, 1), 256, 0; &rows, &mut b.tmp))?;
+        if step { self.gemv_q("ngram.key+value", false, &b.tmp, &[&g.key, &g.value], &[&b.qkv, &b.xn], n)?; }
+        else { self.gemm("ngram.key", &b.tmp, &g.key, &mut b.qkv, n)?; self.gemm("ngram.value", &b.tmp, &g.value, &mut b.xn, n)?; }
+        prof.timed(&self.gpu, "ngram.gate", (n * wide * 12) as u64, 0, || launch!(self.gpu, k.gate, (n, STREAMS), 256, 0; &mut b.h, &b.qkv, &b.xn, &mut b.conv, &g.norm_key, &g.norm_query, &g.norm_out, &eps))?;
+        match past {
+            Past::Call(past, keep) => {
+                prof.timed(&self.gpu, "ngram.conv", (n * wide * 10) as u64, 0, || launch!(self.gpu, k.conv, (div_ceil(n * wide, 256).min(4096), 1), 256, 0; &mut b.h, &b.conv, &*past, &g.conv, &ti))?;
+                let roll = |to: &mut CudaSlice<u16>, t: usize| { let t = t as i32; prof.timed(&self.gpu, "ngram.past", (PAST * wide * 4) as u64, 0, || launch!(self.gpu, k.past, (wide / 256, 1), 256, 0; &b.conv, to, &t)) };
+                roll(past, n)?;
+                for &(at, i) in &keep.at { roll(&mut keep.saved[i].st.last_mut().ok_or("no saved state")?.0, at)?; }
+                Ok(())
+            }
+            Past::Step(past) => {
+                let slot = b.tok.slice(2 * n..3 * n);
+                prof.timed(&self.gpu, "ngram.conv", (n * wide * PAST * 4) as u64, 0, || launch!(self.gpu, k.conv_step, (wide / 256, n), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot))
+            }
+        }
+    }
+
+    /// A prompt call: store the group keys of its tokens behind the K in `kc`. True: some of its tokens do not attend to all in front of them, and `dk` has a bit
+    /// for every group that they do attend to. Without `full` nothing attends to anything.
+    pub(super) fn index_rows(&self, ix: &Index, b: &mut Bufs, kc: &CudaSlice<u16>, t: usize, pos0: usize, full: bool) -> R<bool> {
+        if self.max_ctx <= ALL_KEYS { return Ok(false); }
+        if pos0 % 4 != 0 { return Err(format!("a prompt call from position {pos0} on: it must be a multiple of 4").into()); }
+        let (k, s, prof, eps, ctx) = (&self.q4()?.k, &self.gpu.stream, &self.prof, self.cfg.eps, pos0 + t);
+        let (mc, kvh, p0, ti, rot, none) = (self.max_ctx as i32, self.cfg.kv_heads as i32, pos0 as i32, t as i32, self.cfg.rot_dim as i32, 0u64);
+        self.gemm("index.k_proj", &b.xn, &ix.k, &mut b.dn, t)?;
+        prof.timed(&self.gpu, "index.pool", (t * INDEX * 3) as u64, 0, || launch!(self.gpu, k.pool, (t / 4 + 1, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &p0, &ti, &self.inv_freq, &rot, &eps))?;
+        if !full || ctx <= ALL_KEYS { return Ok(false); }
+        self.gemm("index.q_proj", &b.xn, &ix.q, &mut b.z, t)?;
+        prof.timed(&self.gpu, "index.query", (t * INDEX_HEADS * INDEX * 4) as u64, 0, || launch!(self.gpu, k.query, (t * INDEX_HEADS, 1), INDEX, 0; &mut b.z, &ix.q_norm, &none, &p0, &self.inv_freq, &rot, &eps))?;
+        // the DeltaNet's buffers are free here: scores in `dq`, for as many tokens at a time as it holds
+        let (groups, stride) = (ctx / 4, mask_bytes(ctx));
+        let (some, ld, st) = ((b.dq.len() / groups).min(t), groups as i32, stride as i32);
+        for at in (0..t).step_by(some) {
+            let (n, p) = (some.min(t - at), (pos0 + at) as i32);
+            let (q, mask) = (b.z.device_ptr(s).0 + (at * INDEX_HEADS * INDEX * 2) as u64, b.dk.device_ptr(s).0 + (at * stride) as u64);
+            prof.timed(&self.gpu, "index.score", (groups * INDEX * 2 + n * groups * 4) as u64, (2 * n * groups * INDEX_HEADS * INDEX) as u64, || launch!(self.gpu, k.score, (div_ceil(groups, PART), n), 256, 0; &q, kc, &mut b.dq, &mc, &kvh, &p, &ld))?;
+            prof.timed(&self.gpu, "index.pick", (n * groups * 20) as u64, 0, || launch!(self.gpu, k.mask, (n, 1), 256, 0; &b.dq, &mask, &p, &ld, &st))?;
+        }
+        Ok(true)
+    }
+
+    /// attn_flash for the groups that `index_rows` picked.
+    pub(super) fn attn_picks(&self, b: &mut Bufs, kc: &CudaSlice<u16>, vc: &CudaSlice<u16>, pos0: usize, t: usize) -> R {
+        let (p0, mc, ti, nhi, st, (groups, per)) = (pos0 as i32, self.max_ctx as i32, t as i32, self.cfg.heads as i32, mask_bytes(pos0 + t) as i32, self.cfg.head_groups());
+        launch!(self.gpu, self.q4()?.k.attn, (div_ceil(t, FA_ROWS), groups as usize), 256, FA_SMEM; &b.q, kc, vc, &mut b.att, &p0, &mc, &ti, &nhi, &ATTN_SCALE, &per, &b.dk, &st)
+    }
+
+    /// The attention of a token of each request (the buffers that this writes are nobody else's; a launch takes their address): whoever has more than ALL_KEYS tokens attends to the groups that the index picks. False: this context has none.
+    pub(super) fn index_step(&self, ix: &Index, bt: &mut Batch, b: &Bufs, li: usize, n: usize) -> R<bool> {
+        if self.max_ctx <= ALL_KEYS { return Ok(false); }
+        let (k, prof, eps, groups) = (&self.q4()?.k, &self.prof, self.cfg.eps, self.max_ctx / 4);
+        let (mc, kvh, rot, ld, zero) = (self.max_ctx as i32, self.cfg.kv_heads as i32, self.cfg.rot_dim as i32, groups as i32, 0i32);
+        let (pos, slot) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n));
+        let (kc, vc) = (&bt.tabs[li].0, &bt.tabs[li].1);
+        self.gemv_q("index.qk_proj", false, &b.xn, &[&ix.q, &ix.k], &[&b.z, &b.dn], n)?;
+        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || launch!(self.gpu, k.pool_s, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps))?;
+        prof.timed(&self.gpu, "index.query", (n * INDEX_HEADS * INDEX * 4) as u64, 0, || launch!(self.gpu, k.query, (n * INDEX_HEADS, 1), INDEX, 0; &b.z, &ix.q_norm, &pos, &zero, &self.inv_freq, &rot, &eps))?;
+        prof.timed(&self.gpu, "index.score", 0, 0, || launch!(self.gpu, k.score_s, (div_ceil(groups, PART), n), 256, 0; &b.z, kc, &b.dq, &mc, &kvh, &pos, &slot, &ld))?;
+        prof.timed(&self.gpu, "index.pick", 0, 0, || launch!(self.gpu, k.list, (n, 1), 256, 0; &b.dq, &b.dk, &pos, &ld))?;
+        let (nhi, len, (heads, per)) = (self.cfg.heads as i32, dec_part_len(self.cfg.heads) as i32, self.cfg.head_groups());
+        prof.timed(&self.gpu, "attn.dec_part", 0, 0, || launch!(self.gpu, k.dec_part, (div_ceil(ALL_KEYS, DEC_SPLIT_KEYS), n * heads as usize), 256, 0; &b.q, kc, vc, &mut bt.part, &pos, &slot, &mc, &heads, &len, &ATTN_SCALE, &per, &b.dk))?;
+        prof.timed(&self.gpu, "attn.dec_merge", 0, 0, || launch!(self.gpu, k.dec_merge, (self.cfg.heads, n), 256, 0; &bt.part, &b.att, &pos, &nhi, &len))?;
+        Ok(true)
+    }
+}
+
+/// Bytes of the picks of a token in a call that ends at `ctx`: one for the 8 groups of a key tile of the attention kernel.
+fn mask_bytes(ctx: usize) -> usize { ctx.div_ceil(32) }
+/// Longest context for which `dk` holds the picks of a prompt call, by the DeltaNet value heads.
+/// shortcut: half of what the model was trained for; no card that this engine runs on has the memory for the KV cache of more
+pub(super) fn most_ctx(lin_heads: usize) -> usize { lin_heads * LIN_DK * 4 * 32 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Cfg { Cfg { layer: 1, factors: [23703573157769, 20109073645365, 8052911324071], sizes: vec![101; HEADS], offsets: (0..HEADS as u64).map(|i| i * 101).collect(), end: 9 } }
+
+    #[test]
+    fn n_grams_stop_at_an_end_of_text() {
+        let (c, log) = (cfg(), [5, 9, 7, 8, 6]);
+        let x = |t: [u64; 3], i: usize| ((t[0] * c.factors[0]) ^ (t[1] * c.factors[1]) ^ if i < 8 { 0 } else { t[2] * c.factors[2] }) % 101 + i as u64 * 101;
+        // the third token has the end of text in front of it, which hides the first; the end itself sees that one
+        for (p, t) in [(0, [5, 9, 9]), (1, [9, 5, 9]), (2, [7, 9, 9]), (3, [8, 7, 9]), (4, [6, 8, 7])] { for i in 0..HEADS { assert_eq!(c.row(&log, p, i) as u64, x(t, i), "token {p} row {i}"); } }
+    }
+
+    #[test]
+    fn rows_from_ram_and_from_the_file() {
+        let (c, skip) = (cfg(), 100);
+        let data: Vec<u8> = (0..skip + HEADS * 101 * ROW).map(|i| (i * 31 + i / 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("ferrix-table-{}", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let log: Vec<u32> = (0..70).map(|i| i * i % 23).collect();
+        let (mut a, mut b) = (vec![1, 2], vec![3]);
+        Table::copy(&data[skip..]).look_up(&c, &log, 3, &mut a);
+        let file = Table::map(&path, skip).unwrap();
+        file.look_up(&c, &log, 3, &mut b);
+        assert_eq!((a.len(), &a[..2], &b[..1]), (2 + 67 * WORDS, &[1, 2][..], &[3][..]));
+        assert_eq!(a[2..], b[1..]);
+        let at = skip + c.row(&log, 3, 1) * ROW;
+        assert_eq!(a[2 + ROW / 4].to_le_bytes(), data[at..at + 4]);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+}

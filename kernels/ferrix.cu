@@ -138,6 +138,7 @@ __global__ void attn(const half* q, const half* kc, const half* vc, half* out, i
 // (lane = 8 dims). The block merges its 8 warps in fixed order; attn_dec_merge combines the splits in fixed order. Partials are fp32:
 // part[(group * splits + split) * 4 + head_in_group] = { m, l, acc[256] } with stride DEC_PART.
 #define DEC_PART 258
+#define QSA_KEEP 512  // groups of four tokens that a token of Qwen4 attends to, next to the last tokens that are no whole group yet
 FD void dec_key(uint4 ku, uint4 vu, const float (&qf)[4][8], float (&m)[4], float (&l)[4], float (&acc)[4][8], float scale) {
     const half* ke = (const half*)&ku;
     const half* ve = (const half*)&vu;
@@ -159,8 +160,10 @@ FD void dec_key(uint4 ku, uint4 vu, const float (&qf)[4][8], float (&m)[4], floa
         m[hh] = mn;
     }
 }
-// Split `s` of `splits` for query head group `g`: q and part are those of one query token.
-FD void dec_split(const half* q, const half* kc, const half* vc, float* part, int s, int g, int L, int maxlen, int splits, float scale, int per) {
+// Split `s` of `splits` for query head group `g`: q and part are those of one query token. PICK: the L keys are the groups of four in `list` and then the
+// tokens from `whole` on (Qwen4), or without a list the first L.
+extern "C++" template <bool PICK> FD void dec_split(const half* q, const half* kc, const half* vc, float* part, int s, int g, int L, int maxlen, int splits, float scale, int per,
+                                                    const int* list = nullptr, int whole = 0) {
     __shared__ float sm_m[8][4], sm_l[8][4];
     __shared__ __align__(16) float sm_acc[8][4][256];
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -168,6 +171,10 @@ FD void dec_split(const half* q, const half* kc, const half* vc, float* part, in
     int j0 = s * chunk, j1 = min(L, j0 + chunk);
     const half* K = kc + (size_t)(g / per) * maxlen * 256;
     const half* V = vc + (size_t)(g / per) * maxlen * 256;
+    auto at = [&](int j) -> size_t {
+        if constexpr (PICK) if (list) j = j < 4 * QSA_KEEP ? list[j >> 2] * 4 + (j & 3) : j - 4 * QSA_KEEP + whole;
+        return (size_t)j * 256;
+    };
     float qf[4][8], m[4], l[4], acc[4][8];
 #pragma unroll
     for (int hh = 0; hh < 4; hh++) {
@@ -184,13 +191,14 @@ FD void dec_split(const half* q, const half* kc, const half* vc, float* part, in
         uint4 ku[4], vu[4];
 #pragma unroll
         for (int u = 0; u < 4; u++) {
-            ku[u] = ((const uint4*)(K + (size_t)(j + 8 * u) * 256))[lane];
-            vu[u] = ((const uint4*)(V + (size_t)(j + 8 * u) * 256))[lane];
+            const size_t a = at(j + 8 * u);
+            ku[u] = ((const uint4*)(K + a))[lane];
+            vu[u] = ((const uint4*)(V + a))[lane];
         }
 #pragma unroll
         for (int u = 0; u < 4; u++) dec_key(ku[u], vu[u], qf, m, l, acc, scale);
     }
-    for (; j < j1; j += 8) dec_key(((const uint4*)(K + (size_t)j * 256))[lane], ((const uint4*)(V + (size_t)j * 256))[lane], qf, m, l, acc, scale);
+    for (; j < j1; j += 8) { const size_t a = at(j); dec_key(((const uint4*)(K + a))[lane], ((const uint4*)(V + a))[lane], qf, m, l, acc, scale); }
     if (lane == 0) {
 #pragma unroll
         for (int hh = 0; hh < 4; hh++) { sm_m[warp][hh] = m[hh]; sm_l[warp][hh] = l[hh]; }
@@ -225,7 +233,7 @@ FD void dec_split(const half* q, const half* kc, const half* vc, float* part, in
 }
 __global__ void __launch_bounds__(256) attn_dec_part(const half* q, const half* kc, const half* vc, float* part, int L, int maxlen,
                                                     int splits, float scale, int per) {
-    dec_split(q, kc, vc, part, blockIdx.x, blockIdx.y, L, maxlen, splits, scale, per);
+    dec_split<false>(q, kc, vc, part, blockIdx.x, blockIdx.y, L, maxlen, splits, scale, per);
 }
 // out[head][d] = KV_V * sum_s acc_s e^(m_s - M) / sum_s l_s e^(m_s - M). Grid (heads), block 256 (one thread per dim).
 FD void dec_merge_head(const float* part, half* out, int h, int splits) {
@@ -463,8 +471,9 @@ FD float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : 
 #define FA_BK 32
 #define FA_LD 264
 #define FA_TILE (FA_BK * FA_LD)
-__global__ void __launch_bounds__(256) attn_fa(const half* q, const half* kc, const half* vc, half* out, int pos0,
-                                               int maxlen, int T, int heads, float scale, int per) {
+// PICK: row t attends to the groups of four keys whose bits are set in `picks` [T][stride], a byte per key tile (qsa_mask).
+extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* kc, const half* vc, half* out, int pos0,
+                                                    int maxlen, int T, int heads, float scale, int per, const uint8_t* picks = nullptr, int stride = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char smraw[];
     half* sm = (half*)smraw;
@@ -545,6 +554,10 @@ __global__ void __launch_bounds__(256) attn_fa(const half* q, const half* kc, co
                 add_half4(s[np * 2 + 1], c1);
             }
         float mx[2] = {-INFINITY, -INFINITY};
+        uint pick[2];
+        if constexpr (PICK)
+#pragma unroll
+            for (int r = 0; r < 2; r++) { const int row = t0 + g + r * 8; pick[r] = row < T ? picks[(size_t)row * stride + jt] >> (tq >> 1) : 255u; }
         auto row_max = [&](bool mask) {
 #pragma unroll
             for (int nj = 0; nj < 4; nj++)
@@ -552,6 +565,7 @@ __global__ void __launch_bounds__(256) attn_fa(const half* q, const half* kc, co
                 for (int e = 0; e < 4; e++) {
                     int key = jt * FA_BK + nj * 8 + tq * 2 + (e & 1);
                     if (mask && key > prow[e >> 1]) s[nj][e] = -INFINITY;
+                    if constexpr (PICK) if (!(pick[e >> 1] >> (nj * 2) & 1)) s[nj][e] = -INFINITY;
                     mx[e >> 1] = fmaxf(mx[e >> 1], s[nj][e]);
                 }
         };
@@ -565,6 +579,7 @@ __global__ void __launch_bounds__(256) attn_fa(const half* q, const half* kc, co
             float m = fmaxf(mrow[r], mx[r]);  // key 0 is always visible, so m is finite from the first tile on
             alpha[r] = ex2((mrow[r] - m) * LOG2E);
             off[r] = fmaf(-m, LOG2E, 4.f);
+            if constexpr (PICK) if (m == -INFINITY) { alpha[r] = 1.f; off[r] = 4.f; }  // no key picked so far
             mrow[r] = m;
         }
 #pragma unroll
@@ -600,6 +615,13 @@ __global__ void __launch_bounds__(256) attn_fa(const half* q, const half* kc, co
         }
     }
 #endif
+}
+__global__ void __launch_bounds__(256) attn_fa(const half* q, const half* kc, const half* vc, half* out, int pos0, int maxlen, int T, int heads, float scale, int per) {
+    attn_fa_t<false>(q, kc, vc, out, pos0, maxlen, T, heads, scale, per);
+}
+__global__ void __launch_bounds__(256) attn_fa_picks(const half* q, const half* kc, const half* vc, half* out, int pos0, int maxlen, int T, int heads, float scale, int per,
+                                                     const uint8_t* picks, int stride) {
+    attn_fa_t<true>(q, kc, vc, out, pos0, maxlen, T, heads, scale, per, picks, stride);
 }
 
 // y[N] = W[N,K] * x[K] for a single token (decode). One warp per output row, 16-byte loads. K % 8 == 0.
@@ -1097,8 +1119,8 @@ __global__ void __launch_bounds__(128, 3) dn_chunk(const float* __restrict__ qn,
     }
 }
 
-// out = rmsnorm(x) * w * silu(z) in fp16, the input of out_proj; rows of 128, one warp per row.
-__global__ void gated_rmsnorm(const half* x, const half* z, const float* w, half* out, long rows, float eps) {
+// out = rmsnorm(x) * w * silu(z), or sigmoid(z) in Qwen4, in fp16, the input of out_proj; rows of 128, one warp per row.
+extern "C++" template <bool SIGMOID> FD void gated_rmsnorm_t(const half* x, const half* z, const float* w, half* out, long rows, float eps) {
     long r = blockIdx.x * (long)(blockDim.x >> 5) + (threadIdx.x >> 5);
     if (r >= rows) return;
     int lane = threadIdx.x & 31;
@@ -1110,9 +1132,12 @@ __global__ void gated_rmsnorm(const half* x, const half* z, const float* w, half
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         int d = lane + 32 * i;
-        out[r * 128 + d] = f2h(v[i] * inv * w[d] * silu(h2f(z[r * 128 + d])));
+        const float g = h2f(z[r * 128 + d]);
+        out[r * 128 + d] = f2h(v[i] * inv * w[d] * (SIGMOID ? 1.f / (1.f + expf(-g)) : silu(g)));
     }
 }
+__global__ void gated_rmsnorm(const half* x, const half* z, const float* w, half* out, long rows, float eps) { gated_rmsnorm_t<false>(x, z, w, out, rows, eps); }
+__global__ void gated_rmsnorm_sigmoid(const half* x, const half* z, const float* w, half* out, long rows, float eps) { gated_rmsnorm_t<true>(x, z, w, out, rows, eps); }
 
 // Final logits in fp32: y[N] = W[N,K] * x[K], same loop as `gemv` but the result is not rounded to fp16, so two close
 // logits are not forced into an exact tie. One warp per row. Dynamic smem: K floats. K % 8 == 0.
@@ -2171,7 +2196,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_dec_part_s(const half* q,
     int b = blockIdx.y / groups, g = blockIdx.y % groups, L = pos[b] + 1, sl = slot[b];
     int splits = min((L + 255) / 256, 64);  // dec_splits in src/model.rs
     if (L <= 256 || (int)blockIdx.x >= splits) return;
-    dec_split(q + (size_t)b * groups * 4 * 256, kc[sl], vc[sl], part + (size_t)b * len, blockIdx.x, g, L, maxlen, splits, scale, per);
+    dec_split<false>(q + (size_t)b * groups * 4 * 256, kc[sl], vc[sl], part + (size_t)b * len, blockIdx.x, g, L, maxlen, splits, scale, per);
 }
 // grid (heads, B)
 extern "C" __global__ void __launch_bounds__(256) attn_dec_merge_s(const float* part, half* out, const int* pos, int heads, int len) {
@@ -2818,6 +2843,7 @@ Q8_GEMV(14, 7, 2)
 Q8_GEMV(16, 8, 2)
 Q8_GEMV(24, 8, 3)
 Q8_GEMV(36, 12, 3)
+Q8_GEMV(32, 16, 2)
 Q8_SWIGLU(4, 4, 1)
 Q8_SWIGLU(8, 4, 2)
 Q8_SWIGLU(10, 10, 1)
@@ -3703,4 +3729,332 @@ extern "C" __global__ void __launch_bounds__(256) moe_merge_rows(half* y, int D,
 extern "C" __global__ void moe_silu(float* t) {
     const uint16_t i = (uint16_t)(blockIdx.x * blockDim.x + threadIdx.x);
     t[i] = silu(h2f(*(const half*)&i));
+}
+
+// ---- Qwen4 (src/qwen4.rs) ----
+// The residual is four streams of HC_D values side by side, h [rows][4][HC_D] in fp32, and a hyper-connection makes the one input of a block from them.
+#define HC_D 2048
+#define HC_RANK 256
+// Row j of the embedding or of the n-gram table: IQ4_NL blocks of 32 values, an fp16 scale and 4-bit places in this list, values 0 to 15 in the low halves
+__constant__ float NL_VALUES[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+#define NL_ROW (HC_D / 32 * 18)
+FD float nl_value(const uint8_t* row, int j) {
+    const uint8_t* b = row + j / 32 * 18;
+    return h2f(*(const half*)b) * NL_VALUES[(b[2 + j % 16] >> (j % 32 / 16 * 4)) & 15];
+}
+// h = the embedding of the tokens in each of the four streams. grid (T)
+extern "C" __global__ void embed_nl(const uint8_t* table, const int* tok, float* h) {
+    const uint8_t* row = table + (size_t)tok[blockIdx.x] * NL_ROW;
+    for (int j = threadIdx.x; j < HC_D; j += blockDim.x) {
+        const float v = nl_value(row, j);
+        for (int s = 0; s < 4; s++) h[((size_t)blockIdx.x * 4 + s) * HC_D + j] = v;
+    }
+}
+// The 16 rows of 128 values that the n-gram table has for each token, side by side. grid (T)
+extern "C" __global__ void ngram_rows(const uint8_t* rows, half* out) {
+    for (int j = threadIdx.x; j < HC_D; j += blockDim.x) out[(size_t)blockIdx.x * HC_D + j] = f2h(nl_value(rows + (size_t)blockIdx.x * NL_ROW, j));
+}
+
+// The end of a block and the start of the next one: h += x * 2 sigmoid(inject / 4), with a value of `inject` per stream behind the HC_RANK of a row of `lo`,
+// then y = the RMSNorm of every stream. Without x or without y only the other part. grid (rows, 4)
+extern "C" __global__ void __launch_bounds__(256) hc_norm(float* h, const half* x, const half* lo, half* y, const float* w, int ld, float eps) {
+    __shared__ float sh[32];
+    const int row = blockIdx.x, st = blockIdx.y, tid = threadIdx.x;
+    const size_t at = ((size_t)row * 4 + st) * HC_D + tid;
+    float v[HC_D / 256], g[HC_D / 256], s = 0.f;
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) v[j] = h[at + j * 256];
+    if (x) {
+        const float in = 2.f / (1.f + expf(-.25f * h2f(lo[(size_t)row * ld + HC_RANK + st])));
+#pragma unroll
+        for (int j = 0; j < HC_D / 256; j++) g[j] = h2f(x[(size_t)row * HC_D + tid + j * 256]);
+#pragma unroll
+        for (int j = 0; j < HC_D / 256; j++) { v[j] += g[j] * in; h[at + j * 256] = v[j]; }
+    }
+    if (!y) return;
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) { g[j] = w[st * HC_D + tid + j * 256]; s += v[j] * v[j]; }
+    s = block_sum(s, sh);
+    const float inv = 1.f / sqrtf(s / (float)HC_D + eps);
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) y[at + j * 256] = f2h(v[j] * inv * (1.f + g[j]));
+}
+// out = silu(lo / 4), the input of the `up` matrix. grid (T)
+extern "C" __global__ void hc_low(const half* lo, half* out, int ld) {
+    for (int i = threadIdx.x; i < HC_RANK; i += blockDim.x) out[(size_t)blockIdx.x * HC_RANK + i] = f2h(silu(.25f * h2f(lo[(size_t)blockIdx.x * ld + i])));
+}
+// xn = the mean over the streams of xw * sigmoid(gate). grid (T)
+extern "C" __global__ void hc_mix(const half* xw, const half* gate, half* xn) {
+    for (int d = threadIdx.x; d < HC_D; d += blockDim.x) {
+        float v = 0.f;
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            const size_t at = ((size_t)blockIdx.x * 4 + s) * HC_D + d;
+            v += h2f(xw[at]) / (1.f + expf(-h2f(gate[at])));
+        }
+        xn[(size_t)blockIdx.x * HC_D + d] = f2h(.25f * v);
+    }
+}
+// hc_low, the product with `up` (Q8_0, [4 * HC_D][HC_RANK], see q8_at) and hc_mix in one launch, for the tokens of B requests. A block makes 64 values of each
+// row of xn, a warp for each stream, 16 at a time. grid (HC_D / 64)
+extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const half* lo, const char* up, const half* xw, half* xn, int ld, int B) {
+    __shared__ float x[8][HC_RANK], part[8][4][64];
+    const int tid = threadIdx.x, st = tid >> 5, lane = tid & 31, c = lane & 3;
+    const Q8Mat m = q8_mat(up, (size_t)4 * HC_D * HC_RANK);
+    for (int b = 0; b < B; b++)
+        for (int i = tid; i < HC_RANK; i += 128) x[b][i] = silu(.25f * h2f(lo[(size_t)b * ld + i]));
+    __syncthreads();
+#pragma unroll 1
+    for (int g = 0; g < 4; g++) {
+        const int d0 = blockIdx.x * 64 + g * 16;
+        Q8Part p[2];
+#pragma unroll
+        for (int j = 0; j < 2; j++) q8_load(p[j], m, (st * HC_D + d0) / 16 * 2 + j, lane);
+        for (int b = 0; b < B; b++) {
+            float a[2] = {0.f, 0.f};  // rows lane / 4 and lane / 4 + 8
+#pragma unroll
+            for (int k = 0; k < 8; k++) {  // 32 columns
+                const Q8Part& q = p[k >> 2];
+                const float* xs = &x[b][k * 32 + c * 8];
+#pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    const uint4& t = q.w[k >> 1 & 1][r];
+                    float s = 0.f;
+#pragma unroll
+                    for (int e = 0; e < 8; e++) s += xs[e] * (float)((int)((&t.x)[(k & 1) * 2 + (e >> 2)] >> (8 * (e & 3)) & 255u) - 128);
+                    a[r] += q_half((&q.d.x)[r * 2 + (k >> 1 & 1)] >> ((k & 1) * 16)) * s;
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; r++) { a[r] += __shfl_xor_sync(0xffffffffu, a[r], 1); a[r] += __shfl_xor_sync(0xffffffffu, a[r], 2); }
+            if (c < 2) {
+                const int i = (lane >> 2) + 8 * c;
+                part[b][st][g * 16 + i] = h2f(xw[((size_t)b * 4 + st) * HC_D + d0 + i]) / (1.f + expf(-(c ? a[1] : a[0])));
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < 64 * B; i += 128) {
+        const float (&v)[4][64] = part[i / 64];
+        const int j = i % 64;
+        xn[(size_t)(i / 64) * HC_D + blockIdx.x * 64 + j] = f2h(.25f * (((v[0][j] + v[1][j]) + v[2][j]) + v[3][j]));
+    }
+}
+
+// The n-gram layer: every stream takes `value` as far as its normed state agrees with its part of `key`. h += that, and y = its RMSNorm for the convolution.
+// wk, wq, wy: the weights of the norms of key, h and y. grid (rows, 4)
+extern "C" __global__ void __launch_bounds__(256) ngram_gate(float* h, const half* key, const half* value, half* y, const float* wk, const float* wq, const float* wy, float eps) {
+    __shared__ float sh[32];
+    const int row = blockIdx.x, st = blockIdx.y, tid = threadIdx.x;
+    const size_t at = ((size_t)row * 4 + st) * HC_D + tid;
+    float a[HC_D / 256], v[HC_D / 256], sa = 0.f, sv = 0.f, dot = 0.f;
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) { a[j] = h2f(key[at + j * 256]); v[j] = h[at + j * 256]; sa += a[j] * a[j]; sv += v[j] * v[j]; }
+    sa = 1.f / sqrtf(block_sum(sa, sh) / (float)HC_D + eps);
+    sv = 1.f / sqrtf(block_sum(sv, sh) / (float)HC_D + eps);
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) {
+        const int d = st * HC_D + tid + j * 256;
+        dot += (a[j] * sa * (1.f + wk[d])) * (v[j] * sv * (1.f + wq[d]));
+    }
+    dot = block_sum(dot, sh) / sqrtf((float)HC_D);
+    const float gate = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot)));
+    float s = 0.f;
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) { a[j] = gate * h2f(value[(size_t)row * HC_D + tid + j * 256]); s += a[j] * a[j]; }
+    s = 1.f / sqrtf(block_sum(s, sh) / (float)HC_D + eps);
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) {
+        h[at + j * 256] = v[j] + a[j];
+        y[at + j * 256] = f2h(a[j] * s * (1.f + wy[st * HC_D + tid + j * 256]));
+    }
+}
+// h += silu of a convolution over y [T][C] by channel: four rows with two between each. The rows in front of the call are the NG_PAST of `past`.
+#define NG_C (4 * HC_D)
+#define NG_PAST 9
+FD float ngram_sum(const float* w, float a, float b, float c, float d) { return silu(w[0] * a + w[1] * b + w[2] * c + w[3] * d); }
+extern "C" __global__ void ngram_conv(float* h, const half* y, const half* past, const float* w, int T) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < (size_t)T * NG_C; i += (size_t)gridDim.x * blockDim.x) {
+        const int t = (int)(i / NG_C), c = (int)(i % NG_C);
+        auto row = [&](int r) { return h2f(r >= 0 ? y[(size_t)r * NG_C + c] : past[(size_t)(r + NG_PAST) * NG_C + c]); };
+        h[i] += ngram_sum(w + c * 4, row(t - 9), row(t - 6), row(t - 3), row(t));
+    }
+}
+// `past` = the last rows of it and y. grid (NG_C / blockDim)
+extern "C" __global__ void ngram_past(const half* y, half* past, int T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int r = 0; r < NG_PAST; r++) past[(size_t)r * NG_C + c] = r + T < NG_PAST ? past[(size_t)(r + T) * NG_C + c] : y[(size_t)(r + T - NG_PAST) * NG_C + c];
+}
+// Both for a token of each request, whose slot has past[slot[b]]. grid (NG_C / blockDim, B)
+extern "C" __global__ void ngram_step(float* h, const half* y, half* const* past, const float* w, const int* slot) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
+    half* p = past[slot[b]] + c;
+    half v[NG_PAST + 1];
+#pragma unroll
+    for (int r = 0; r < NG_PAST; r++) v[r] = p[(size_t)r * NG_C];
+    v[NG_PAST] = y[(size_t)b * NG_C + c];
+    h[(size_t)b * NG_C + c] += ngram_sum(w + c * 4, h2f(v[0]), h2f(v[3]), h2f(v[6]), h2f(v[9]));
+#pragma unroll
+    for (int r = 0; r < NG_PAST; r++) p[(size_t)r * NG_C] = v[r + 1];
+}
+
+// Sparse attention. Four small query heads per token score one key for every whole group of four tokens; the token attends to the QSA_KEEP groups with the
+// highest scores and to the tokens behind the last whole group. Behind the keys in kc [kvheads][maxlen][256] lie the group keys [maxlen / 4][QSA_D], and then
+// the raw keys of the group that is not whole yet, [4][QSA_D].
+#define QSA_D 128
+#define QSA_H 4
+#define QSA_PART 1024  // groups that a block scores
+FD half* qsa_keys(half* kc, int maxlen, int kvheads) { return kc + (size_t)kvheads * maxlen * 256; }
+// out = v (shared, a value per thread) after RMSNorm and rope
+FD void qsa_finish(float* v, half* out, const float* w, int pos, const float* inv_freq, int rot, float eps) {
+    __shared__ float sh[32];
+    const int i = threadIdx.x;
+    const float x = v[i], s = block_sum(x * x, sh);
+    v[i] = x * (1.f / sqrtf(s / (float)QSA_D + eps)) * (1.f + w[i]);
+    __syncthreads();
+    float y = v[i];
+    if (i < rot) {
+        const int j = i % (rot / 2);
+        const float ang = (float)pos * inv_freq[j], c = cosf(ang), sn = sinf(ang), a = v[j], b = v[j + rot / 2];
+        y = i < rot / 2 ? a * c - b * sn : b * c + a * sn;
+    }
+    out[i] = f2h(y);
+}
+// q [rows][QSA_H][QSA_D] in place; the token of row t is at at[t], or at pos0 + t without `at`. grid (rows * QSA_H)
+extern "C" __global__ void __launch_bounds__(QSA_D) qsa_query(half* q, const float* w, const int* at, int pos0, const float* inv_freq, int rot, float eps) {
+    __shared__ float v[QSA_D];
+    const int t = blockIdx.x / QSA_H;
+    q += (size_t)blockIdx.x * QSA_D;
+    v[threadIdx.x] = h2f(q[threadIdx.x]);
+    qsa_finish(v, q, w, at ? at[t] : pos0 + t, inv_freq, rot, eps);
+}
+// Keys of the whole groups among T tokens from pos0, a multiple of four, on, and the raw ones of the rest. grid (T / 4 + 1)
+extern "C" __global__ void __launch_bounds__(QSA_D) qsa_pool(const half* raw, half* kc, int maxlen, int kvheads, const float* w, int pos0, int T, const float* inv_freq, int rot, float eps) {
+    __shared__ float v[QSA_D];
+    const int g = blockIdx.x, i = threadIdx.x;
+    half* keys = qsa_keys(kc, maxlen, kvheads);
+    const half* r = raw + (size_t)g * 4 * QSA_D + i;
+    if (g == T / 4) {
+        for (int j = 0; j < T % 4; j++) keys[((size_t)(maxlen / 4) + j) * QSA_D + i] = r[j * QSA_D];
+        return;
+    }
+    v[i] = (((h2f(r[0]) + h2f(r[QSA_D])) + h2f(r[2 * QSA_D])) + h2f(r[3 * QSA_D])) * .25f;
+    qsa_finish(v, keys + (size_t)(pos0 / 4 + g) * QSA_D, w, pos0 + g * 4, inv_freq, rot, eps);
+}
+// The same for a token of each request. grid (B)
+extern "C" __global__ void __launch_bounds__(QSA_D) qsa_pool_s(const half* raw, half* const* kc, int maxlen, int kvheads, const float* w, const int* pos, const int* slot,
+                                                               const float* inv_freq, int rot, float eps) {
+    __shared__ float v[QSA_D];
+    const int b = blockIdx.x, i = threadIdx.x, p = pos[b];
+    half* keys = qsa_keys(kc[slot[b]], maxlen, kvheads);
+    half* r = keys + (size_t)(maxlen / 4) * QSA_D + i;
+    const half x = raw[(size_t)b * QSA_D + i];
+    if (p % 4 < 3) { r[p % 4 * QSA_D] = x; return; }
+    v[i] = (((h2f(r[0]) + h2f(r[QSA_D])) + h2f(r[2 * QSA_D])) + h2f(x)) * .25f;
+    qsa_finish(v, keys + (size_t)(p / 4) * QSA_D, w, p - 3, inv_freq, rot, eps);
+}
+// s[g] = the score of group g for the token with queries q, for the block's part of the first G groups. The reference divides by sqrt(QSA_D), which changes no order.
+FD void qsa_scores(const half* q, const half* keys, float* s, int G) {
+    __shared__ float qs[QSA_H * QSA_D];
+    const int tid = threadIdx.x, lane = tid & 31, lo = blockIdx.x * QSA_PART, hi = min(G, lo + QSA_PART);
+    if (G <= QSA_KEEP || lo >= hi) return;
+    qs[tid] = h2f(q[tid]); qs[tid + 256] = h2f(q[tid + 256]);
+    __syncthreads();
+    for (int g = lo + (tid >> 5); g < hi; g += 8) {
+        const uint2 u = ((const uint2*)(keys + (size_t)g * QSA_D))[lane];
+        float sum = 0.f;
+#pragma unroll
+        for (int h = 0; h < QSA_H; h++) {
+            float d = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) d += qs[h * QSA_D + lane * 4 + i] * h2f(((const half*)&u)[i]);
+            sum += fmaxf(warp_sum(d), 0.f);
+        }
+        if (lane == 0) s[g] = sum;
+    }
+}
+// Tokens from position pos0 on, scores in s [rows][ld]. grid (parts, rows)
+extern "C" __global__ void __launch_bounds__(256) qsa_score(const half* q, half* kc, float* s, int maxlen, int kvheads, int pos0, int ld) {
+    const int t = blockIdx.y;
+    qsa_scores(q + (size_t)t * QSA_H * QSA_D, qsa_keys(kc, maxlen, kvheads), s + (size_t)t * ld, (pos0 + t + 1) / 4);
+}
+// A token of each request. grid (parts, B)
+extern "C" __global__ void __launch_bounds__(256) qsa_score_s(const half* q, half* const* kc, float* s, int maxlen, int kvheads, const int* pos, const int* slot, int ld) {
+    const int b = blockIdx.y;
+    qsa_scores(q + (size_t)b * QSA_H * QSA_D, qsa_keys(kc[slot[b]], maxlen, kvheads), s + (size_t)b * ld, (pos[b] + 1) / 4);
+}
+// The QSA_KEEP of G > QSA_KEEP groups with the highest scores, of equal ones the earlier. LIST: their numbers, ascending. Else a bit for each, a byte for the
+// 8 groups of a key tile, in `tiles` bytes; what is behind the groups counts as picked.
+template <bool LIST> FD void qsa_pick(const float* s, int G, uint8_t* mask, int tiles, int* list) {
+    __shared__ int bin[256], scan[256], found[2];
+    const int tid = threadIdx.x;
+    const uint* v = (const uint*)s;  // no score is negative, so their bits have their order
+    auto from_here = [&](int n) {    // the sum of n over this thread and all behind it
+        for (int o = 1; o < 256; o *= 2) {
+            scan[tid] = n;
+            __syncthreads();
+            if (tid + o < 256) n += scan[tid + o];
+            __syncthreads();
+        }
+        return n;
+    };
+    // a digit of the lowest picked score at a time: `need` of the scores that begin with the digits in `top` are picked
+    uint top = 0;
+    int need = QSA_KEEP;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        bin[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < G; i += 256) if (sh == 24 || v[i] >> (sh + 8) == top) atomicAdd(&bin[v[i] >> sh & 255u], 1);
+        __syncthreads();
+        const int own = bin[tid], all = from_here(own);
+        if (all >= need && all - own < need) { found[0] = tid; found[1] = need - (all - own); }
+        __syncthreads();
+        top = top << 8 | found[0];
+        need = found[1];
+        __syncthreads();
+    }
+    // thread 255 has the first part of the groups, so that those behind a thread come before its own
+    const int n = LIST ? (G + 7) / 8 : tiles, per = (n + 255) / 256, t0 = min((255 - tid) * per, n), t1 = min(t0 + per, n), end = min(t1 * 8, G);
+    int same = 0;
+    for (int i = t0 * 8; i < end; i++) same += v[i] == top;
+    const int left = need - (from_here(same) - same);
+    int take = left;
+    if constexpr (LIST) {
+        int own = 0;
+        for (int i = t0 * 8; i < end; i++) if (v[i] > top || (v[i] == top && take-- > 0)) own++;
+        int at = from_here(own) - own;
+        take = left;
+        for (int i = t0 * 8; i < end; i++) if (v[i] > top || (v[i] == top && take-- > 0)) list[at++] = i;
+    } else {
+        for (int t = t0; t < t1; t++) {
+            uint bits = 0;
+            for (int i = t * 8; i < t * 8 + 8; i++) if (i >= G || v[i] > top || (v[i] == top && take-- > 0)) bits |= 1u << (i & 7);
+            mask[t] = (uint8_t)bits;
+        }
+    }
+}
+// grid (rows)
+extern "C" __global__ void __launch_bounds__(256) qsa_mask(const float* s, uint8_t* mask, int pos0, int ld, int stride) {
+    const int t = blockIdx.x, G = (pos0 + t + 1) / 4;
+    mask += (size_t)t * stride;
+    if (G > QSA_KEEP) return qsa_pick<false>(s + (size_t)t * ld, G, mask, stride, nullptr);
+    for (int i = threadIdx.x; i < stride; i += 256) mask[i] = 255;
+}
+// grid (B)
+extern "C" __global__ void __launch_bounds__(256) qsa_list(const float* s, int* list, const int* pos, int ld) {
+    const int b = blockIdx.x, G = (pos[b] + 1) / 4;
+    if (G > QSA_KEEP) qsa_pick<true>(s + (size_t)b * ld, G, nullptr, 0, list + (size_t)b * QSA_KEEP);
+}
+// attn_dec_part_s and attn_dec_merge_s over the picked keys. grids (9, B * groups of 4 query heads) and (heads, B)
+FD int qsa_len(int L) { return L / 4 > QSA_KEEP ? QSA_KEEP * 4 + L % 4 : L; }
+extern "C" __global__ void __launch_bounds__(256) qsa_dec_part_s(const half* q, half* const* kc, half* const* vc, float* part, const int* pos, const int* slot, int maxlen,
+                                                                 int groups, int len, float scale, int per, const int* list) {
+    const int b = blockIdx.y / groups, g = blockIdx.y % groups, L = pos[b] + 1, sl = slot[b], n = qsa_len(L), splits = (n + 255) / 256;
+    if (L <= 256 || (int)blockIdx.x >= splits) return;
+    dec_split<true>(q + (size_t)b * groups * 4 * 256, kc[sl], vc[sl], part + (size_t)b * len, blockIdx.x, g, n, maxlen, splits, scale, per,
+                    n < L ? list + (size_t)b * QSA_KEEP : nullptr, L / 4 * 4);
+}
+extern "C" __global__ void __launch_bounds__(256) qsa_dec_merge_s(const float* part, half* out, const int* pos, int heads, int len) {
+    const int h = blockIdx.x, b = blockIdx.y, L = pos[b] + 1;
+    if (L > 256) dec_merge_head(part + (size_t)b * len, out + (size_t)b * heads * 256, h, (qsa_len(L) + 255) / 256);
 }
