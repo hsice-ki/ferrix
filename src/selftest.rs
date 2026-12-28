@@ -1610,7 +1610,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     }
     // a bit that changed in RAM: a copy to the card notices, and the bytes are read again; so does the check that runs beside the answers
     for seen in ["a copy to the card", "the check"] {
-        let mut read = |e: &mut Engine| -> R<Vec<u32>> { e.reset(0)?; e.prefill(0, &text[..600], None)?; Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect()) };
+        let read = |e: &mut Engine| -> R<Vec<u32>> { e.reset(0)?; e.prefill(0, &text[..600], None)?; Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect()) };
         let want = read(&mut e)?;
         let m = e.core.experts().unwrap();
         let id = m.flip(0);
@@ -1645,7 +1645,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     for (prompt, ..) in asks()?.iter().take(8) { e.reset(0)?; e.prefill(0, prompt, None)?; }
     e.core.experts().unwrap().note();
     for n in [64, 512, 4096] {
-        let mut read = |e: &mut Engine, i: usize| -> R<f64> {
+        let read = |e: &mut Engine, i: usize| -> R<f64> {
             e.reset(0)?;
             e.core.gpu.stream.synchronize()?;
             let t = std::time::Instant::now();

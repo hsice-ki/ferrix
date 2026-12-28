@@ -80,7 +80,8 @@ impl InRam {
     /// The words from byte `at` on.
     pub fn from(&self, at: usize, n: usize) -> impl Iterator<Item = u32> + '_ { self.words[at / 4..at / 4 + n].iter().map(|w| w.load(Relaxed)) }
 
-    /// For tests: change a bit of word `i`.
+    /// Change a bit of word `i`.
+    #[cfg(test)]
     pub fn flip(&self, i: usize) { self.words[i].fetch_xor(1 << 9, Relaxed); }
 }
 
