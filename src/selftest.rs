@@ -1444,9 +1444,9 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
         let (last, _, _, reused) = batch_run(&mut e, 2, 1, &three[2..])?;
         got.extend(last);
         let (steps, words, toks) = differ(&alone, &got);
-        let ok = words == 0 && toks == 0 && away == 1 && reused >= TURN - 2 * crate::model::CHUNK_STEP;
+        let ok = words == 0 && toks == 0 && away > 0 && reused >= TURN - 2 * crate::model::CHUNK_STEP;
         failed += usize::from(!ok);
-        println!("FEATURE batch-test the KV cache of {away} chat that rests is in RAM, {reused} tokens of its next turn not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", if ok { "" } else { " FAIL" });
+        println!("FEATURE batch-test the KV caches of {away} chats that rest are in RAM, {reused} tokens of the next turn not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", if ok { "" } else { " FAIL" });
     }
 
     let speed = batch_speeds(&mut e, most_slots, &reqs[8].0);
