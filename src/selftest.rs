@@ -1478,9 +1478,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     e.guesses(true);
     // a model that guesses gives the same logits with its guesses, from empty places and then from full ones
     let guessing = if e.can_guess() { &[(0, true), (37.min(all), true), (all, true), (all, true)][..] } else { &[] };
-    let quick = std::env::var("FERRIX_LOADS").is_ok(); // WIP
     for (run, &(places, guess)) in plain.iter().chain(guessing).enumerate() {
-        if quick && ![3, 5, 8, 9].contains(&run) { continue; }
         if run != 5 && run != 9 { e.core.experts().unwrap().seat(places)?; }
         e.reset(0)?;
         e.prefill(0, &prompt, None)?;
@@ -1516,7 +1514,6 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             work as f64 / 1e3 / misses.max(1) as f64, work as f64 / 1e6 / N as f64, reads as f64 / N as f64, file as f64 / 1e6 / reads.max(1) as f64, bytes as f64 / 1e6 / reads.max(1) as f64);
     }
     for places in [0, all] {
-        if quick { continue; }
         e.core.experts().unwrap().seat(places)?;
         for (l, differ) in e.core.check_rows()? {
             bad += differ;
@@ -1593,7 +1590,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             "Print this file again, with `load` renamed to `read_config` and nothing else changed:\n```python\nimport json\nimport os\n\nDEFAULTS = {\"host\": \"localhost\", \"port\": 8080, \"debug\": False}\n\ndef load(path):\n    if not os.path.exists(path):\n        return dict(DEFAULTS)\n    with open(path) as f:\n        data = json.load(f)\n    unknown = set(data) - set(DEFAULTS)\n    if unknown:\n        raise ValueError(f\"unknown keys: {sorted(unknown)}\")\n    return {**DEFAULTS, **data}\n\ndef main():\n    config = load(\"config.json\")\n    print(f\"starting on {config['host']}:{config['port']}\")\n\nif __name__ == \"__main__\":\n    main()\n```"] {
             let ask = tk.encode(&format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))?;
             let mut all: Vec<(Vec<u32>, f64)> = Vec::new();
-            for guess in [false, true, false, true] {
+            for guess in [false, true, false] {
                 e.reset(0)?;
                 e.prefill(0, &ask, None)?;
                 e.guesses(guess);
@@ -1603,10 +1600,27 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
                 all.push((out, 200.0 / t.elapsed().as_secs_f64()));
             }
             let [made, right] = e.guesses(true);
-            let differ = all.iter().filter(|a| a.0 != all[0].0).count();
+            // the run with guesses stands between the two others
+            let (plain, differ) = ((all[0].1 + all[2].1) / 2.0, all.iter().filter(|a| a.0 != all[0].0).count());
             bad += differ;
-            println!("{:.1} tok/s, with guesses {:.1} ({:+.0}%), {right} of {made} right; {differ} of 4 answers differ: {:?}", all[2].1, all[3].1, (all[3].1 / all[2].1 - 1.0) * 100.0, tk.decode(&all[0].0[..12])?);
+            println!("{plain:.1} tok/s, with guesses {:.1} ({:+.0}%), {right} of {made} right; {differ} of 3 answers differ: {:?}", all[1].1, (all[1].1 / plain - 1.0) * 100.0, tk.decode(&all[0].0[..12])?);
         }
+        let mut drawn = Vec::new();
+        for guess in [false, true] {
+            e.reset(0)?;
+            e.prefill(0, &prompt, None)?;
+            e.guesses(guess);
+            let mut out = vec![answer[0]];
+            for i in 0..100 {
+                let lane = crate::model::Lane { slot: 0, tok: out[i], pos: prompt.len() + i, sampling: Some((Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 7 }, i as u64)) };
+                out.push(e.step(&[lane], None)?[0].ok_or("a broken row")?);
+            }
+            drawn.push(out);
+        }
+        let [made, right] = e.guesses(true);
+        let differ = drawn[0].iter().zip(&drawn[1]).filter(|(a, b)| a != b).count();
+        bad += differ;
+        println!("drawn with temperature 0.8, {right} of {made} guesses right: {differ} of 100 tokens differ");
     }
     println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
     if bad == 0 { Ok(()) } else { Err("expert-test failed".into()) }
