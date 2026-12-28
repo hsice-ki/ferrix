@@ -461,6 +461,13 @@ unsafe fn lend<T>(all: &CudaSlice<T>, r: std::ops::Range<usize>) -> CudaSlice<T>
     unsafe { s.upgrade_device_ptr::<T>(at, r.len()) }
 }
 
+/// Part of another slice for a while (`lend`).
+struct Lent<T>(CudaSlice<T>);
+
+impl<T> Drop for Lent<T> {
+    fn drop(&mut self) { give_back(&mut self.0); }
+}
+
 /// Let go of memory that belongs to another slice, without freeing it.
 fn give_back<T>(lent: &mut CudaSlice<T>) {
     if let Ok(none) = lent.stream().clone().null::<T>() { let _ = std::mem::replace(lent, none).leak(); }
@@ -578,6 +585,8 @@ pub struct Core {
     pub cap: usize,
     /// capacity of the prefill buffers: `cap`, or more when --chunk asks for longer calls. Those run the kernels picked for `cap`
     pub tmax: usize,
+    /// tokens that a DeltaNet layer takes at a time: with experts at most TMAX, because its buffers take the place of experts
+    tdn: usize,
     /// prefill GEMM variant: tensor-core mma (sm_80+ cubin only) or the fp32 CUDA-core fallback
     pub use_tc: bool,
     /// prefill DeltaNet: chunked parallel kernels (t > 1) or the sequential recurrent kernel for every t
@@ -867,58 +876,75 @@ fn f32s(cfg: &Cfg, st: &Weights, name: &str) -> R<Vec<f32>> {
 }
 
 impl Core {
+    /// The mixer of a DeltaNet layer for `t` tokens of a call, from its token `from` on: at most `tdn` of them, as its buffers hold no more.
+    #[allow(clippy::too_many_arguments)]
+    fn linear(&self, m: &Mixer, (conv, s): (&mut CudaSlice<u16>, &mut CudaSlice<f32>), b: &mut Bufs, (x, y): (&CudaSlice<u16>, &mut CudaSlice<u16>), from: usize, t: usize, keep: &mut Keep) -> R {
+        let Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out } = m else { return Err("not a DeltaNet layer".into()) };
+        let c = self;
+        let saves: Vec<(usize, usize)> = keep.at.iter().filter(|k| k.0 > from && k.0 <= from + t).map(|&(at, i)| (at - from, i)).collect();
+        let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
+        if qkv.quantized() && (t == 1 || c.use_tc) {
+            c.same_x_q("lin.in", x, [qkv, z, ab], [&mut b.qkv, &mut b.z, &mut b.ab], t)?;
+        } else {
+            c.gemm("lin.in_qkv", x, qkv, &mut b.qkv, t)?;
+            c.gemm("lin.in_z", x, z, &mut b.z, t)?;
+            // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts)
+            c.gemm("lin.in_ab", x, ab, &mut b.ab, t)?;
+        }
+        let (av, bv) = c.ab_views(&b.ab, &mut b.a, &mut b.bb, t)?;
+        let (hi, hki) = (lh as i32, c.cfg.lin_k_heads as i32);
+        let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
+        let chunked = t > 1 && c.use_chunked;
+        let (ti, ci) = (t as i32, cd as i32);
+        if chunked {
+            // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
+            c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
+            c.conv_state(&b.qkv.slice(0..t * cd), conv, t)?;
+            // a saved conv state: the last inputs in front of it
+            for &(at, i) in &saves { c.conv_state(&b.qkv.slice(0..at * cd), &mut keep.saved[i].st[keep.lin].0, at)?; }
+            let nch = div_ceil(t, 64);
+            let (tf, hf) = (t * lh * LIN_DK, lh);
+            c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
+            if let Some(&(at0, i0)) = saves.first() {
+                // every slicing gives the same bits, so the one kernel that keeps states stands in for the tuned one
+                let &(at1, i1) = saves.get(1).unwrap_or(&(0, i0));
+                let (k0, c0, k1, c1) = (&keep.saved[i0].st[keep.lin].1, (at0 / CHUNK_STEP) as i32 - 1, &keep.saved[i1].st[keep.lin].1, (at1 / CHUNK_STEP) as i32 - 1);
+                let (_, ns, thr) = SCAN_VARIANTS[0];
+                c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.dn_scan_keep, (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi, k0, &c0, k1, &c1))?;
+            } else {
+                let vi = c.scan_pick.get(&scan_bucket(t.min(c.cap))).copied().unwrap_or(0);
+                let (_, ns, thr) = SCAN_VARIANTS[vi];
+                c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
+            }
+        } else if t == 1 {
+            c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
+            c.prof.timed(&c.gpu, "lin.deltanet", dn_token_bytes(lh), (lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet_1, (lh, 1), 128, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &hi, &hki))?;
+        } else {
+            c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
+            c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
+        }
+        let rows = (t * lh) as i64;
+        let eps = c.cfg.eps;
+        c.prof.timed(&c.gpu, "lin.gated_norm", (t * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(rows as usize, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
+        c.gemm("lin.out_proj", c.whole(Part::Heads, &b.gn, &mut b.all, t)?, out, y, t)
+    }
+
     /// One decoder layer of `t` tokens at positions pos0..: `xn` holds the normed input. Adds the mixer to `h` and leaves the MLP output in `tmp`,
     /// which the caller adds (Core::whole). Without `full` a full-attention layer stops after storing its K and V.
     fn layer(&self, l: &Layer, ls: &mut LState, b: &mut Bufs, t: usize, pos0: usize, full: bool, keep: &mut Keep) -> R {
         let (c, hd) = (self, self.cfg.hidden);
         match (&l.mixer, ls) {
-            (Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out }, LState::Lin { conv, s }) => {
-                let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
-                if qkv.quantized() && (t == 1 || c.use_tc) {
-                    c.same_x_q("lin.in", &b.xn, [qkv, z, ab], [&mut b.qkv, &mut b.z, &mut b.ab], t)?;
-                } else {
-                    c.gemm("lin.in_qkv", &b.xn, qkv, &mut b.qkv, t)?;
-                    c.gemm("lin.in_z", &b.xn, z, &mut b.z, t)?;
-                    // one GEMM for in_a | in_b (the two N = lh GEMMs each run a single block over K at short prompts)
-                    c.gemm("lin.in_ab", &b.xn, ab, &mut b.ab, t)?;
-                }
-                let (av, bv) = c.ab_views(&b.ab, &mut b.a, &mut b.bb, t)?;
-                let (hi, hki) = (lh as i32, c.cfg.lin_k_heads as i32);
-                let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
-                let chunked = t > 1 && c.use_chunked;
-                let (ti, ci) = (t as i32, cd as i32);
-                if chunked {
-                    // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
-                    c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
-                    c.conv_state(&b.qkv.slice(0..t * cd), conv, t)?;
-                    // a saved conv state: the last inputs in front of it
-                    for &(at, i) in &keep.at { c.conv_state(&b.qkv.slice(0..at * cd), &mut keep.saved[i].st[keep.lin].0, at)?; }
-                    let nch = div_ceil(t, 64);
-                    let (tf, hf) = (t * lh * LIN_DK, lh);
-                    c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
-                    if let Some(&(at0, i0)) = keep.at.first() {
-                        // every slicing gives the same bits, so the one kernel that keeps states stands in for the tuned one
-                        let &(at1, i1) = keep.at.get(1).unwrap_or(&(0, i0));
-                        let (k0, c0, k1, c1) = (&keep.saved[i0].st[keep.lin].1, (at0 / CHUNK_STEP) as i32 - 1, &keep.saved[i1].st[keep.lin].1, (at1 / CHUNK_STEP) as i32 - 1);
-                        let (_, ns, thr) = SCAN_VARIANTS[0];
-                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.dn_scan_keep, (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi, k0, &c0, k1, &c1))?;
-                    } else {
-                        let vi = c.scan_pick.get(&scan_bucket(t.min(c.cap))).copied().unwrap_or(0);
-                        let (_, ns, thr) = SCAN_VARIANTS[vi];
-                        c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
-                    }
-                } else if t == 1 {
-                    c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
-                    c.prof.timed(&c.gpu, "lin.deltanet", dn_token_bytes(lh), (lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet_1, (lh, 1), 128, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &hi, &hki))?;
-                } else {
-                    c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
-                    c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
+            (Mixer::Linear { .. }, LState::Lin { conv, s }) => {
+                let mut from = 0;
+                while from < t {
+                    // a single token runs other kernels, so none may be left over
+                    let n = match t - from { left if left <= c.tdn => left, left if left - c.tdn < CHUNK_STEP => c.tdn - CHUNK_STEP, _ => c.tdn };
+                    // SAFETY: both are gone before `b`
+                    let (x, mut y) = unsafe { (Lent(lend(&b.xn, from * hd..(from + n) * hd)), Lent(lend(&b.tmp, from * hd..(from + n) * hd))) };
+                    c.linear(&l.mixer, (&mut *conv, &mut *s), b, (&x.0, &mut y.0), from, n, keep)?;
+                    from += n;
                 }
                 keep.lin += 1;
-                let rows = (t * lh) as i64;
-                let eps = c.cfg.eps;
-                c.prof.timed(&c.gpu, "lin.gated_norm", (t * lh * LIN_DK * 6) as u64, 0, || launch!(c.gpu, c.k.gated_rmsnorm, (div_ceil(rows as usize, 8), 1), 256, 0; &b.dn, &b.z, norm_w, &mut b.gn, &rows, &eps))?;
-                c.gemm("lin.out_proj", c.whole(Part::Heads, &b.gn, &mut b.all, t)?, out, &mut b.tmp, t)?;
             }
             (Mixer::Attn { q, k, v, o, q_norm, k_norm, index }, LState::Attn { k: kc, v: vc }) => {
                 let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
@@ -1468,17 +1494,22 @@ impl Engine {
         // the sizes of this card
         let (hv, cd, it, lh) = (cfg.heads * D_HEAD, cfg.conv_dim(), cfg.inter, cfg.lin_heads);
         let all = cfg.share.as_ref().map_or(0, |s| s.widest());
-        let bufs = |tmax: usize| -> R<Bufs> { Ok(Bufs {
+        let experts = cfg.moe.is_some();
+        let tdn = |tmax: usize| if experts { tmax.min(TMAX) } else { tmax };
+        // what others use of the DeltaNet's buffers for all tokens of a call: Qwen4's streams, and the experts' rows (moe::RowsOut)
+        let streams = if cfg.q4.is_some() { cfg.width() } else { 0 };
+        let (outs, mids) = cfg.moe.as_ref().map_or((0, 0), |m| (moe::USED_MAX / 4 * hd, moe::USED_MAX * m.inter / 2));
+        let bufs = |tmax: usize| -> R<Bufs> { let tdn = tdn(tmax); Ok(Bufs {
             tok: s.alloc_zeros::<i32>(tmax * if cfg.q4.is_some() { 1 + qwen4::WORDS } else { 1 })?, h: s.alloc_zeros::<f32>(tmax * cfg.width())?, xn: z(tmax * hd)?, tmp: z(tmax * hd)?,
-            qkv: z(tmax * cd)?, conv: z(tmax * cd)?, z: z(tmax * lh * LIN_DK)?, a: z(tmax * lh)?, bb: z(tmax * lh)?, ab: z(tmax * 2 * wh.lin_heads)?,
-            dn: z(tmax * lh * LIN_DK)?, gn: z(tmax * lh * LIN_DK)?,
+            qkv: z((tdn * cd).max(tmax * streams))?, conv: z((tdn * cd).max(tmax * streams))?, z: z(tdn * lh * LIN_DK)?, a: z(tdn * lh)?, bb: z(tdn * lh)?, ab: z(tdn * 2 * wh.lin_heads)?,
+            dn: z(tdn * lh * LIN_DK)?, gn: z(tdn * lh * LIN_DK)?,
             qg: z(tmax * hv * 2)?, q: z(tmax * hv)?, kp: z(tmax * cfg.kv_heads * D_HEAD)?, vp: z(tmax * cfg.kv_heads * D_HEAD)?,
             att: z(tmax * hv)?, att2: z(tmax * hv)?,
             mg: z(tmax * it)?, mu: z(tmax * it)?, ma: z(tmax * it)?,
-            dq: s.alloc_zeros::<f32>(lh * tmax * LIN_DK)?, dk: s.alloc_zeros::<f32>(lh * tmax * LIN_DK)?, dv: s.alloc_zeros::<f32>(lh * tmax * LIN_DK)?,
-            du: s.alloc_zeros::<f32>(lh * tmax * LIN_DK)?, dw: s.alloc_zeros::<f32>(lh * tmax * LIN_DK)?,
-            dg: s.alloc_zeros::<f32>(lh * tmax)?, dbeta: s.alloc_zeros::<f32>(lh * tmax)?, dcum: s.alloc_zeros::<f32>(lh * tmax)?,
-            daq: s.alloc_zeros::<f32>(lh * tmax * 64)?, dcl: s.alloc_zeros::<f32>(lh * (tmax / 64))?,
+            dq: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dk: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dv: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?,
+            du: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dw: s.alloc_zeros::<f32>(lh * tdn * LIN_DK)?,
+            dg: s.alloc_zeros::<f32>(lh * tdn)?, dbeta: s.alloc_zeros::<f32>(lh * tdn)?, dcum: s.alloc_zeros::<f32>(lh * tdn)?,
+            daq: s.alloc_zeros::<f32>((lh * tdn * 64).max(tmax * mids))?, dcl: s.alloc_zeros::<f32>(lh * (tdn / 64))?,
             last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
             all: z((tmax * all).max(1))?,
             lo: z(if cfg.q4.is_some() { tmax * qwen4::LOW } else { 1 })?,
@@ -1527,7 +1558,7 @@ impl Engine {
         let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, top, ngram, guesses)?), _ => None };
         let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
         let cfg_moe = cfg.moe.is_some();
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
             // the time of a call depends on the experts it finds on the card: nothing to tune, and a long call copies the fewest
             pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
@@ -1945,7 +1976,7 @@ impl Engine {
                 log.push((format!("{n}x{k}@M{bucket}"), format!("{} ({:.1} TFLOP/s)", TC_VARIANTS[vi].name, 2.0 * (bucket * n * k) as f64 / (t / 1e3) / 1e12)));
             }
         }
-        let q_tune = c.autotune_q_tiles([&mut self.b.qkv, &mut self.b.z, &mut self.b.dn], &mut log, &mut detail)?;
+        let q_tune = c.autotune_q_tiles([&mut self.b.qkv, &mut self.b.conv, &mut self.b.dn], &mut log, &mut detail)?;
         self.core.tune = tune;
         self.core.q_tune = q_tune;
         self.core.tune_log = log;
@@ -2320,20 +2351,20 @@ impl Engine {
         let (lh, hi) = (c.cfg.lin_heads, c.cfg.lin_heads as i32);
         let mut seed = 0x9E3779B97F4A7C15u64;
         let mut rnd = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (((seed >> 40) as f32 / 16777216.0) - 0.5) * 2.0 * scale }).collect() };
-        let nbig = lh * c.tmax * LIN_DK;
+        let nbig = lh * c.tdn * LIN_DK;
         s.memcpy_htod(&rnd(nbig, 0.1), &mut b.dq)?;
         s.memcpy_htod(&rnd(nbig, 0.1), &mut b.dk)?;
         s.memcpy_htod(&rnd(nbig, 1.0), &mut b.du)?;
         s.memcpy_htod(&rnd(nbig, 0.3), &mut b.dw)?;
-        s.memcpy_htod(&rnd(lh * c.tmax * 64, 0.05), &mut b.daq)?;
+        s.memcpy_htod(&rnd(lh * c.tdn * 64, 0.05), &mut b.daq)?;
         // cumulative log-decay inside a chunk: decreasing, small
-        let cum: Vec<f32> = (0..lh * c.tmax).map(|i| -0.01 * ((i % 64) + 1) as f32).collect();
+        let cum: Vec<f32> = (0..lh * c.tdn).map(|i| -0.01 * ((i % 64) + 1) as f32).collect();
         s.memcpy_htod(&cum, &mut b.dcum)?;
-        s.memcpy_htod(&vec![-0.64f32; lh * (c.tmax / 64)], &mut b.dcl)?;
+        s.memcpy_htod(&vec![-0.64f32; lh * (c.tdn / 64)], &mut b.dcl)?;
         let mut st = s.alloc_zeros::<f32>(lh * LIN_DK * LIN_DK)?;
         let mut pick = HashMap::new();
         let mut detail = Vec::new();
-        for &bucket in SCAN_BUCKETS.iter().filter(|&&b| b <= c.cap) {
+        for &bucket in SCAN_BUCKETS.iter().filter(|&&b| b <= c.cap.min(c.tdn)) {
             let ti = bucket as i32;
             let mut cands: Vec<(&'static str, f64)> = Vec::new();
             let mut outs: Vec<Vec<u16>> = Vec::new();
@@ -2904,18 +2935,20 @@ impl Core {
     /// `autotune` for the quantized matrices: every Q_TILES entry on each distinct prefill launch and M bucket. A tile that does not give the bits of
     /// the reference tile is never picked. `spare`: prompt buffers for the outputs, as experts leave little of the card free.
     fn autotune_q_tiles(&self, spare: [&mut CudaSlice<u16>; 3], log: &mut Vec<(String, String)>, detail: &mut Vec<TuneRec>) -> R<HashMap<(String, usize), usize>> {
-        let mut launches: Vec<(String, Vec<&W>)> = Vec::new();
+        // name, matrices, and most tokens of a launch
+        let mut launches: Vec<(String, Vec<&W>, usize)> = Vec::new();
         for l in &self.layers {
             let mut ws: Vec<Vec<&W>> = if l.gate.swiglu_q(&l.up) { vec![vec![&l.gate, &l.up]] } else { vec![vec![&l.gate], vec![&l.up]] };
             ws.push(vec![&l.down]);
-            match &l.mixer {
-                Mixer::Linear { qkv, z, ab, out, .. } => ws.extend([vec![qkv, z, ab], vec![out]]),
-                Mixer::Attn { q, k, v, o, .. } => ws.extend([vec![q, k, v], vec![o]]),
-            }
+            let (some, all) = match &l.mixer {
+                Mixer::Linear { qkv, z, ab, out, .. } => (vec![vec![qkv, z, ab], vec![out]], vec![]),
+                Mixer::Attn { q, k, v, o, .. } => (vec![], vec![vec![q, k, v], vec![o]]),
+            };
+            ws.extend(all);
             ws.extend(l.hc.iter().flatten().flat_map(|h| h.both()).map(|w| vec![w]));
-            for ws in ws.into_iter().filter(|ws| ws[0].quantized()) {
+            for (ws, most) in ws.into_iter().map(|ws| (ws, self.cap)).chain(some.into_iter().map(|ws| (ws, self.cap.min(self.tdn)))).filter(|ws| ws.0[0].quantized()) {
                 let label = q_label(&ws, ws.len() == 2);
-                if !launches.iter().any(|l| l.0 == label) { launches.push((label, ws)); }
+                match launches.iter_mut().find(|l| l.0 == label) { Some(l) => l.2 = l.2.max(most), None => launches.push((label, ws, most)) }
             }
         }
         let mut pick = HashMap::new();
@@ -2925,16 +2958,16 @@ impl Core {
         let mut seed = 0x2545F4914F6CDD1Du64;
         let x = s.clone_htod(&noise_f16(&mut seed, self.cap * maxk))?;
         // one output per matrix, except that gate and up share the first
-        let len = |i: usize| self.cap * launches.iter().filter_map(|l| l.1.get(i)).map(|w| w.n).max().unwrap_or(1);
+        let len = |i: usize| launches.iter().filter_map(|l| Some(l.2 * l.1.get(i)?.n)).max().unwrap_or(1);
         let mut own = (0..3).map(|i| Ok(s.alloc_zeros::<u16>(len(i))?)).collect::<R<Vec<_>>>()?;
         let mut more = (0..3).map(|i| Ok(if spare[i].len() < len(i) { Some(s.alloc_zeros::<u16>(len(i))?) } else { None })).collect::<R<Vec<_>>>()?;
         let mut y: Vec<_> = spare.into_iter().zip(&mut more).map(|(b, m)| m.as_mut().unwrap_or(b)).collect();
         let mut yref: Vec<_> = own.iter_mut().collect();
         let run = |vi: usize, ws: &[&W], y: &mut [&mut CudaSlice<u16>], t: usize| self.launch_q_tile(vi, &x, ws, &mut y[..if ws.len() == 2 { 1 } else { ws.len() }], t);
-        for (label, ws) in &launches {
+        for (label, ws, most) in &launches {
             let (live, n, k) = (self.q_tiles(ws), ws.iter().map(|w| w.n).sum::<usize>(), ws[0].k);
             let reference = *live.first().ok_or("no quantized tile fits this GPU")?;
-            for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b <= self.cap) {
+            for &bucket in TUNE_BUCKETS.iter().filter(|&&b| b <= *most) {
                 for &vi in &live { run(vi, ws, &mut y, bucket)?; } // warm-up
                 let meds = self.time_tiles(&live, reference, |vi| run(vi, ws, &mut y, bucket))?;
                 let bi = pick_stable(&meds, Some(0));

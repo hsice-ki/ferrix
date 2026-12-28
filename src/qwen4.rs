@@ -356,8 +356,8 @@ impl Core {
 /// Bytes of the picks of a token in a call that ends at `ctx`: one for the 8 groups of a key tile of the attention kernel.
 fn mask_bytes(ctx: usize) -> usize { ctx.div_ceil(32) }
 /// Longest context for which `dk` holds the picks of a prompt call, by the DeltaNet value heads.
-/// shortcut: half of what the model was trained for; no card that this engine runs on has the memory for the KV cache of more
-pub(super) fn most_ctx(lin_heads: usize) -> usize { lin_heads * LIN_DK * 4 * 32 }
+/// shortcut: a quarter of what the model was trained for; no card that this engine runs on has the memory for the KV cache of more
+pub(super) fn most_ctx(lin_heads: usize) -> usize { lin_heads * LIN_DK * 2 * 32 }
 
 #[cfg(test)]
 mod tests {
