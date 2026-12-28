@@ -1424,10 +1424,13 @@ impl Engine {
         // Longer calls are up to 3% faster, but not worth a shorter context: the buffers shrink until the model's full context fits next to them.
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
         let mut cap = if lender.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
+        // The full context of Qwen4 fits no card, so there it is the one that it gets without --ctx.
+        // shortcut: not with slots, where the calls stay at TMAX: eight of them leave an 8 GB card no room for larger buffers (#113)
+        let full = if cfg.q4.is_some() && nslots == 1 { MOE_CTX.min(cfg.max_pos) } else { cfg.max_pos };
         let (b, tmax) = loop {
             let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
             let b = bufs(tmax);
-            if cap <= TMAX || (b.is_ok() && pick_ctx(None, cfg.max_pos, kv_bytes, gpu.vram_free()?, usize::MAX)? == cfg.max_pos) { break (b?, tmax); }
+            if cap <= TMAX || (b.is_ok() && pick_ctx(None, full, kv_bytes, gpu.vram_free()?, usize::MAX)? == full) { break (b?, tmax); }
             drop(b);
             s.synchronize()?; // freed memory leaves the pool only here; else the smaller buffers would land in the big blocks and keep all of them
             cap /= 2;
