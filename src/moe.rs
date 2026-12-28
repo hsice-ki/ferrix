@@ -1600,6 +1600,7 @@ impl Moe {
         // one more next time if all of them are there
         if came > 0 { w.fit.set((there + usize::from(there == came)).clamp(1, w.loads - 1)); }
         let (mut here, mut guests, mut stay): (Vec<(usize, u16)>, Vec<Load>, Vec<Load>) = Default::default();
+        let mut cpu = Jobs { n: 0, tiles: 0, job: [OneJob::default(); 256] };
         {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
             seats.count_rows(&n, t);
@@ -1611,40 +1612,43 @@ impl Moe {
             // shortcut: a prompt runs the experts of the second card as guests of the first one; when prompts on two cards matter, let that card run them
             let near = self.shared.near.load(Relaxed).min(seats.held.len());
             // by use: none of them takes the place of one that got it here
-            away.sort_by(|&a, &b| seats.used[b].total_cmp(&seats.used[a]));
-            for id in away {
-                match seats.place_for(id, ..near) {
-                    Some((p, loser)) => {
+            let by_use = |ids: &mut Vec<usize>, used: &[f64]| ids.sort_by(|&a, &b| used[b].total_cmp(&used[a]));
+            by_use(&mut away, &seats.used);
+            // Free places are filled. Of the others the CPU takes those with the fewest tokens, as many as it can while the rest are copied: a copy takes as long
+            // as about two tokens there, whether the expert then keeps a place or not. Those that are not in RAM yet are read meanwhile.
+            let free = seats.held[..near].iter().filter(|h| h.is_none()).count();
+            let (mut rest, late): (Vec<usize>, Vec<usize>) = away.split_off(free.min(away.len())).into_iter().partition(|&id| ex.has(layer, id));
+            rest.sort_by_key(|&id| std::cmp::Reverse(n[id]));
+            let (spare, mut left, mut busy) = (ex.spare(), ((came - there) * GUESTS + away.len() + rest.len() + late.len()) as u64 * w.copy_ns, 0);
+            while let Some(&id) = rest.last() {
+                busy += n[id] as u64 * self.shared.task_ns.load(Relaxed).max(1);
+                left -= w.copy_ns;
+                if busy > left || cpu.tiles + n[id] > CPU_ROWS as i32 || cpu.n as usize >= spare || !ex.hold(layer, id) { break; }
+                cpu.job[cpu.n as usize] = OneJob { id: id as u16, slot: 0, first: cpu.tiles };
+                (cpu.n, cpu.tiles) = (cpu.n + 1, cpu.tiles + n[id]);
+                rest.pop();
+            }
+            away.extend(rest.into_iter().chain(late));
+            by_use(&mut away, &seats.used);
+            for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| (j.id as usize, true)).chain(away.into_iter().map(|id| (id, false))) {
+                if !runs {
+                    if let Some((p, loser)) = seats.place_for(id, ..near) {
                         if let Some(loser) = loser { self.shared.place(layer, loser, c).store(-1, SeqCst); }
                         stay.push((id, p as u16, at + (p * l.each) as u64));
+                        continue;
                     }
-                    None => {
-                        guests.push((id, 0, 0));
-                        if self.far.is_none() || !ex.hold_long(layer, id) { continue; }
-                        // no decode step is under way, so no launch reads the places of the second card
-                        let Some((place, loser)) = seats.place_for(id, near..) else { ex.release(layer, std::iter::once(id)); continue };
-                        if let Some(loser) = loser { self.shared.place(layer, loser, c).store(-1, SeqCst); }
-                        self.shared.wishes.lock().unwrap().push(Move { layer, id, place, after: self.mail.word(0), loser });
-                    }
+                    guests.push((id, 0, 0));
                 }
+                if self.far.is_none() || !ex.hold_long(layer, id) { continue; }
+                // no decode step is under way, so no launch reads the places of the second card
+                let Some((place, loser)) = seats.place_for(id, near..) else { ex.release(layer, std::iter::once(id)); continue };
+                if let Some(loser) = loser { self.shared.place(layer, loser, c).store(-1, SeqCst); }
+                self.shared.wishes.lock().unwrap().push(Move { layer, id, place, after: self.mail.word(0), loser });
             }
         }
-        // first those that are in RAM: the others are read meanwhile, and the CPU does not wait for them
-        let (mut guests, late): (Vec<Load>, Vec<Load>) = guests.into_iter().partition(|g| ex.has(layer, g.0));
-        stay.sort_by_key(|s| !ex.has(layer, s.0));
-        // from the back: the guests are sorted by use, but the CPU wants those with the fewest tokens
-        guests.sort_by_key(|g| std::cmp::Reverse(n[g.0]));
-        let spare = ex.spare();
-        let (mut left, mut busy, mut cpu) = (((came - there) * GUESTS + guests.len() + late.len() + stay.len()) as u64 * w.copy_ns, 0, Jobs { n: 0, tiles: 0, job: [OneJob::default(); 256] });
-        while let Some(&(id, ..)) = guests.last() {
-            busy += n[id] as u64 * self.shared.task_ns.load(Relaxed).max(1);
-            left -= w.copy_ns;
-            if busy > left || cpu.tiles + n[id] > CPU_ROWS as i32 || cpu.n as usize >= spare || !ex.hold(layer, id) { break; }
-            cpu.job[cpu.n as usize] = OneJob { id: id as u16, slot: 0, first: cpu.tiles };
-            (cpu.n, cpu.tiles) = (cpu.n + 1, cpu.tiles + n[id]);
-            guests.pop();
-        }
-        guests.extend(late);
+        // first those that are in RAM
+        guests.sort_by_cached_key(|g| (!ex.has(layer, g.0), std::cmp::Reverse(n[g.0])));
+        stay.sort_by_cached_key(|s| !ex.has(layer, s.0));
         for (i, g) in guests.iter_mut().enumerate() { (g.1, g.2) = w.guest(came * GUESTS + i); }
         let (get, put) = (w.cpu.at(), w.cpu.at() + (CPU_ROWS * WIDE * 2) as u64);
         let rows = if cpu.n == 0 { None } else {
