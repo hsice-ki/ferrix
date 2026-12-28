@@ -1282,3 +1282,70 @@ With 4 GiB the SSD sets the pace, and prompts stay level. On the RTX 3050 with 8
 **Cards without the instruction** (older than Ampere, or run from PTX) compute the same integers on the normal cores. Run that way on the RTX 3060, prompts take the time they took before, and the experts of a decode step 15 to 20% longer. No such card was tested.
 
 **Verdict.** Keep.
+
+## 2026-12-27 Qwen4-35B-A3B with its n-gram table (#120, first batch)
+
+The UD-Q4_K_XL GGUF, two files of 34 GiB together: the experts (20 GiB) and the n-gram table (10.7 GiB) stay in RAM, about 2.1 GiB run on the card. The DeltaNet, the attention, the experts, the slots and the second card are those of Qwen3.5-35B-A3B. New are:
+
+- **Four streams.** The residual is four rows per token. In front of every block a hyper-connection mixes them into the block's input and says how much of its output each stream takes.
+- **The n-gram layer.** 16 rows of a table with 160 million rows, picked by a hash of the last two and three tokens, go into the streams in front of layer 1. The CPU looks them up before it launches a call, and they go to the card behind the token ids, so the card never waits for them.
+- **Sparse attention.** From 2,052 tokens on, a small key per group of four tokens picks the 512 groups that a token attends to.
+- The IQ4_NL type for looked-up rows, the sigmoid gate of the DeltaNet, the tokenizer and the chat template.
+
+**Accuracy** against the exact result of the file (Hugging Face fp32, unpacked weights), nine suite prompts and one of 4,096 tokens:
+
+| | mean logit error, nine prompts | at 4,096 tokens | mean KL, 288 positions | same top token |
+|---|---|---|---|---|
+| Ferrix | 0.074 | 0.052 | 0.0037 | 285 of 288 |
+| Hugging Face bf16 | 0.119 | 0.090 | 0.0118 | 283 of 288 |
+| llama.cpp (experts on the CPU) | 0.119 | not measured | not measured | not measured |
+
+The reference is new, so there is no earlier number to compare with. The bits are the same on both cards.
+
+The error is higher than that of Qwen3.5-35B-A3B (0.030), and nearly all of it is picks of experts that tip over (FINDINGS F52). Hugging Face's fp32 model with the picks that Ferrix made is 0.0011 and 0.0014 away from Ferrix on two prompts (22 and 148 tokens), and 0.0005 to 0.0013 after every layer on the first. On these two prompts 26 and 19% of the picks differ from those of the free fp32 model: the 8th and the 9th expert are closer here (median gap 0.02 to 0.03), and four streams carry a difference on.
+
+**The sparse attention** needed the same method. On the prompt of 4,096 tokens the plain logit error is 0.052, and 0.073 if every token attends to every key, with the same 32 answer tokens: that check can hardly fail. With the picks held equal it can: Ferrix is 0.0023 away from the exact result, and 0.0183 with every key.
+
+**Speed**, 12 cores of a Xeon E5-2650 v4, tokens per second. llama.cpp keeps the table in RAM too, and its rows are the best number of layers with experts on the CPU:
+
+| | 64 tokens | 512 | 4,096 | decode |
+|---|---|---|---|---|
+| RTX 3060: Ferrix | 204 | 783 | 1,669 | 60.5 |
+| RTX 3060: llama.cpp | 91 | 404 | 938 | 36.4 |
+| RTX 3050: Ferrix | 145 | 352 | 765 | 40.4 |
+| RTX 3050: llama.cpp | 52 | 250 | 591 | 27.2 |
+
+Prompts are the first ones after a load, decode is 160 tokens from empty places (`expert-test`). llama.cpp has 25 layers of experts on the CPU on the RTX 3060 and 32 on the RTX 3050, and 28 and 36 for 4,096 tokens, where a ubatch of 2,048 is faster.
+
+Three things were wrong on the way to these numbers:
+
+| RTX 3060 | first version | experts near their CPUs | calls of 2,048 tokens |
+|---|---|---|---|
+| CPU team, us per expert | 164 | 66 | 66 |
+| Decode | 51.6 | 60.7 | 60.5 |
+| Prompt of 64 tokens | 118 | 202 | 204 |
+| 512 tokens | 413 | 791 | 783 |
+| 4,096 tokens | 838 | 1,305 | 1,669 |
+
+- Linux kept the pages of the model file and moved up to 6 GiB of the experts to the swap space.
+- 9 of 20 GiB of the experts came from the RAM of the other socket (FINDINGS F60).
+- Calls had 1,024 tokens, because longer ones were allowed only if the model's full context fits next to their buffers, which half a million tokens never do. Now the default context counts.
+
+**Two cards**, the RTX 3050 beside the RTX 3060: 182 of 256 experts per layer are on a card instead of 90, and 95% of the picks (89% alone). Decode runs at 63.6 tokens per second (60.5 alone). Prompts run on the first card alone, as with Qwen3.5-35B-A3B.
+
+**Several requests**, decode tokens per second of all together at 128 tokens of context (`batch-test`):
+
+| requests at once | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| RTX 3060, 9 slots, 45 places per layer | 55.9 | 88.6 (79%) | 121.5 (54%) | 153.8 (34%) |
+| RTX 3050, 8 slots, no places | 26.2 | 34.7 (66%) | 42.3 (40%) | 49.0 (23%) |
+
+In brackets the share of as many times one request. On the RTX 3050 the memory of 8 slots leaves no room for experts (#137), so the CPU runs all of them. `serve --slots 8` on that card: 77 replies of 32 clients are those of the same requests alone, and a prompt of 7,000 tokens beside three answers takes 142 s (9.5 s alone) while the answers keep 68% of their speed.
+
+**Where the time goes** on the card: in prompts of 64, 512 and 4,096 tokens the experts take about 61, 52 and 45%, and the hyper-connections 13 to 16%, and in answers 2.5 of 16.5 ms per token on the RTX 3060.
+
+**Same bits.** 160 tokens with 0 to all places for experts on the card, every cut of prompts of 600 and 2,600 tokens, 2, 4 and 8 requests at once and requests with a shared start of 3,000 tokens: 0 differing words of fp32 logits.
+
+**The table from the file**, when RAM has no room for it: on the RTX 3060, answers run at 58.2 tokens per second instead of 60.5 (4% less), and the first prompts of 64, 512 and 4,096 tokens after a load at 202, 779 and 1,649 (204, 783 and 1,669 from RAM). The file's pages left the page cache before the run. All bits are the same.
+
+**Verdict.** Keep.

@@ -16,11 +16,13 @@ impl Tok {
         if model_dir.is_file() { return Self::from_gguf(Weights::open(model_dir)?.meta.as_ref().ok_or("GGUF: no metadata")?); }
         Ok(Self(Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| e.to_string())?))
     }
-    /// The tokenizer.json of Qwen3.5, with the vocabulary, merges and added tokens of a GGUF file.
+    /// The tokenizer.json of Qwen3.5 or Qwen4, with the vocabulary, merges and added tokens of a GGUF file.
     pub fn from_gguf(m: &Meta) -> Result<Self, Box<dyn std::error::Error>> {
         let get = |k: &str| m.get(&format!("tokenizer.ggml.{k}")).ok_or_else(|| format!("GGUF: missing tokenizer.ggml.{k}"));
-        if (get("model")?, get("pre")?) != (&json!("gpt2"), &json!("qwen35")) {
-            return Err(format!("GGUF: tokenizer {} / {} is not supported, only gpt2 / qwen35", get("model")?, get("pre")?).into());
+        // Qwen4 takes a word that is in the vocabulary as it is, and the text without normalizing it (NFC); the split and the merges are those of Qwen3.5
+        let whole = get("pre")? == "qwen4";
+        if get("model")? != "gpt2" || !(whole || get("pre")? == "qwen35") {
+            return Err(format!("GGUF: tokenizer {} / {} is not supported, only gpt2 / qwen35 and gpt2 / qwen4", get("model")?, get("pre")?).into());
         }
         let list = |k: &str| -> Result<&Vec<Value>, Box<dyn std::error::Error>> { Ok(get(k)?.as_array().ok_or_else(|| format!("GGUF: tokenizer.ggml.{k} is not a list"))?) };
         let (mut vocab, mut added) = (Map::new(), Vec::new());
@@ -34,11 +36,11 @@ impl Tok {
             }
         }
         let bytes = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-        let j = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": {"type": "NFC"},
+        let j = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": if whole { Value::Null } else { json!({"type": "NFC"}) },
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex": QWEN35_SPLIT}, "behavior": "Isolated", "invert": false}, bytes]},
             "post_processor": bytes, "decoder": bytes,
             "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false,
-                "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": get("merges")?}});
+                "byte_fallback": false, "ignore_merges": whole, "vocab": vocab, "merges": get("merges")?}});
         let t = Tokenizer::from_bytes(serde_json::to_vec(&j)?).map_err(|e| e.to_string())?;
         for a in &added {
             let text = a["content"].as_str().unwrap_or("");

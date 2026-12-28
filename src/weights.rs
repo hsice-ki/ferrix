@@ -1,21 +1,21 @@
-//! Model weights, mapped with no copy: safetensors (8-byte LE header length, JSON header, raw data) or one GGUF file (gguf.rs).
+//! Model weights, mapped with no copy: safetensors (8-byte LE header length, JSON header, raw data) or a GGUF file in one or more parts (gguf.rs).
 use crate::gguf::{self, Meta};
 use memmap2::Mmap;
 use std::{collections::BTreeMap, fs::File, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dtype { Bf16, F16, F32, Q8_0, Q4K, Q5K, Q6K }
+pub enum Dtype { Bf16, F16, F32, Q8_0, Q4K, Q5K, Q6K, Iq4Nl }
 
 impl Dtype {
     /// (values, bytes) of one block
     pub fn block(self) -> (usize, usize) {
-        match self { Dtype::Bf16 | Dtype::F16 => (1, 2), Dtype::F32 => (1, 4), Dtype::Q8_0 => (32, 34), Dtype::Q4K => (256, 144), Dtype::Q5K => (256, 176), Dtype::Q6K => (256, 210) }
+        match self { Dtype::Bf16 | Dtype::F16 => (1, 2), Dtype::F32 => (1, 4), Dtype::Q8_0 => (32, 34), Dtype::Q4K => (256, 144), Dtype::Q5K => (256, 176), Dtype::Q6K => (256, 210), Dtype::Iq4Nl => (32, 18) }
     }
     pub fn bytes(self, values: usize) -> usize { values / self.block().0 * self.block().1 }
     /// ggml's number for the type, as GGUF files and the `unpack` kernel use it
-    pub fn ggml(self) -> i32 { match self { Dtype::F32 => 0, Dtype::F16 => 1, Dtype::Q8_0 => 8, Dtype::Q4K => 12, Dtype::Q5K => 13, Dtype::Q6K => 14, Dtype::Bf16 => 30 } }
+    pub fn ggml(self) -> i32 { match self { Dtype::F32 => 0, Dtype::F16 => 1, Dtype::Q8_0 => 8, Dtype::Q4K => 12, Dtype::Q5K => 13, Dtype::Q6K => 14, Dtype::Iq4Nl => 20, Dtype::Bf16 => 30 } }
     pub fn from_ggml(ty: u32) -> Option<Self> {
-        [Dtype::F32, Dtype::F16, Dtype::Q8_0, Dtype::Q4K, Dtype::Q5K, Dtype::Q6K, Dtype::Bf16].into_iter().find(|d| d.ggml() as u32 == ty)
+        [Dtype::F32, Dtype::F16, Dtype::Q8_0, Dtype::Q4K, Dtype::Q5K, Dtype::Q6K, Dtype::Iq4Nl, Dtype::Bf16].into_iter().find(|d| d.ggml() as u32 == ty)
     }
 }
 
@@ -54,8 +54,19 @@ impl Weights {
     /// The model's weights: a GGUF file, or in a folder `model.safetensors` when it is there, else every shard named in `model.safetensors.index.json`.
     pub fn open(dir: &Path) -> Result<Self, Err> {
         if dir.is_file() {
-            let (map, start, found, meta) = gguf::parse(dir)?;
-            return Ok(Self { shards: vec![(map, start)], paths: vec![dir.to_path_buf()], tensors: found.into_iter().collect(), meta: Some(meta) });
+            let (map, start, found, meta) = gguf::parse(dir, None)?;
+            let mut all = Self { shards: vec![(map, start)], paths: vec![dir.to_path_buf()], tensors: found.into_iter().collect(), meta: None };
+            for path in gguf::other_parts(dir, &meta)? {
+                let (map, start, found, own) = gguf::parse(&path, Some(&meta))?;
+                if own.get("split.no").and_then(serde_json::Value::as_u64) != Some(all.shards.len() as u64) { return Err(format!("{}: not part {} of the model", path.display(), all.shards.len() + 1).into()); }
+                for (name, info) in found {
+                    if all.tensors.insert(name.clone(), TensorInfo { shard: all.shards.len(), ..info }).is_some() { return Err(format!("{name} is in two parts of the model").into()); }
+                }
+                all.shards.push((map, start));
+                all.paths.push(path);
+            }
+            all.meta = Some(meta);
+            return Ok(all);
         }
         let single = dir.join("model.safetensors");
         if single.exists() { return Self::open_files(&[single]); }
@@ -112,6 +123,28 @@ impl Weights {
         let t = self.tensors.get(name)?;
         let (mmap, data_start) = &self.shards[t.shard];
         Some(&mmap[data_start + t.start..data_start + t.end])
+    }
+
+    /// `part`, a piece of `bytes`, is copied: the system need not keep its pages of the file. Where RAM does not hold both, Linux keeps those that were read last
+    /// and moves the copy to the swap space. Reading `part` again stays right, only slower.
+    pub fn let_go(&self, part: &[u8]) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" {
+                fn madvise(at: *mut u8, bytes: usize, advice: i32) -> i32;
+                fn posix_fadvise(file: i32, at: i64, bytes: i64, advice: i32) -> i32;
+            }
+            const PAGE: usize = 4096;
+            let start = part.as_ptr() as usize;
+            let Some((map, path)) = self.shards.iter().map(|s| &s.0).zip(&self.paths).find(|(m, _)| m.as_ptr_range().contains(&part.as_ptr())) else { return };
+            let at = start - map.as_ptr() as usize;
+            let (from, to) = (at.next_multiple_of(PAGE), (at + part.len()) / PAGE * PAGE);
+            let Ok(file) = File::open(path) else { return };
+            // SAFETY: whole pages of a mapping that is only read: a later read gets them from the file again
+            if from < to { unsafe { madvise(map.as_ptr().add(from) as *mut u8, to - from, 4); posix_fadvise(file.as_raw_fd(), from as i64, (to - from) as i64, 4); } }
+        }
+        let _ = part;
     }
 
     /// The file that holds a tensor, and where in it the tensor begins.

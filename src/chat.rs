@@ -1,4 +1,4 @@
-//! Chat: the Qwen3.5 chat template and what one conversation holds. Nothing here prints or reads a command line.
+//! Chat: the chat templates of Qwen3.5 and Qwen4, and what one conversation holds. Nothing here prints or reads a command line.
 //!
 //! The template is ported by hand from the model's `chat_template.jinja` (for a GGUF file, `tokenizer.chat_template` of its metadata). A model whose template text differs is refused, so an edit
 //! upstream cannot silently change the prompt. As with Hugging Face `apply_chat_template`, message text is tokenized as it is: a marker
@@ -10,6 +10,8 @@ use std::path::Path;
 /// that are not an object (the templates in the GGUF files of the 2B and the 35B-A3B ask `is mapping`; the others fail on them).
 const PORTED: [(u64, bool, bool); 4] =
     [(0x407bbcdeb62737b7, false, false), (0xf07c510f47fbaca0, true, false), (0xec78de75eacfb478, false, true), (0x6092d7fdd32bf5d5, true, true)];
+/// The same hash of the template of Qwen4 35B-A3B, which thinks when the request does not say. `render4` writes it.
+const PORTED4: u64 = 0xae90f9368635a80a;
 
 const TOOLS_HEAD: &str = "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
 const TOOLS_TAIL: &str = "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -52,6 +54,7 @@ pub struct Template {
     pub thinks_by_default: bool,
     /// tool call arguments that are not an object are left out, not refused
     pub skips_other_arguments: bool,
+    pub qwen4: bool,
 }
 
 impl Template {
@@ -76,14 +79,16 @@ impl Template {
 
     fn ported(text: &str) -> Result<Self, String> {
         let hash = fnv1a(text.as_bytes());
-        let ported = PORTED.iter().find(|p| p.0 == hash).ok_or_else(|| format!("this model's chat template (hash {hash:016x}) differs from the ones Ferrix has ported (Qwen3.5 0.8B, 2B, 4B, 35B-A3B), so chat is refused; `generate --prompt` still takes raw text"))?;
-        Ok(Self { thinks_by_default: ported.1, skips_other_arguments: ported.2 })
+        if hash == PORTED4 { return Ok(Self { thinks_by_default: true, skips_other_arguments: false, qwen4: true }); }
+        let ported = PORTED.iter().find(|p| p.0 == hash).ok_or_else(|| format!("this model's chat template (hash {hash:016x}) differs from the ones Ferrix has ported (Qwen3.5 0.8B, 2B, 4B, 35B-A3B and Qwen4 35B-A3B), so chat is refused; `generate --prompt` still takes raw text"))?;
+        Ok(Self { thinks_by_default: ported.1, skips_other_arguments: ported.2, qwen4: false })
     }
 
     /// The prompt for the assistant's next turn (`add_generation_prompt`). `think`: None takes the model's default.
     pub fn render(&self, messages: &[J], tools: &[J], think: Option<bool>) -> Result<String, String> {
         let role = |m: &J| m.get("role").and_then(J::str).unwrap_or("").to_string();
         let first = messages.first().ok_or("No messages provided.")?;
+        if self.qwen4 { return render4(messages, tools, think.unwrap_or(self.thinks_by_default)); }
         let mut s = String::new();
         if !tools.is_empty() {
             s += TOOLS_HEAD;
@@ -152,17 +157,11 @@ impl Template {
 }
 
 fn tool_calls(m: &J, after_text: bool, skips_other_arguments: bool, s: &mut String) -> Result<(), String> {
-    let calls = match m.get("tool_calls") {
-        None | Some(J::Null) => return Ok(()),
-        Some(J::Arr(a)) => a,
-        Some(_) => return Err("tool_calls must be a list".into()),
-    };
-    for (i, call) in calls.iter().enumerate() {
-        let call = call.get("function").unwrap_or(call);
-        let name = call.get("name").and_then(J::str).ok_or("a tool call needs a name")?;
+    for (i, call) in calls_of(m)?.iter().enumerate() {
+        let (name, args) = call_parts(call)?;
         if i > 0 { s.push('\n'); } else if after_text { s.push_str("\n\n"); }
         *s = std::mem::take(s) + "<tool_call>\n<function=" + name + ">\n";
-        match call.get("arguments") {
+        match args {
             None => {}
             Some(J::Obj(args)) => {
                 for (k, v) in args {
@@ -170,11 +169,118 @@ fn tool_calls(m: &J, after_text: bool, skips_other_arguments: bool, s: &mut Stri
                 }
             }
             Some(_) if skips_other_arguments => {}
-            Some(_) => return Err("tool call arguments must be a JSON object, not a string".into()),
+            Some(_) => return Err(NOT_AN_OBJECT.into()),
         }
         *s += "</function>\n</tool_call>";
     }
     Ok(())
+}
+
+const TOOLS4_HEAD: &str = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+const TOOLS4_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+
+fn json(v: &J) -> String {
+    let mut s = String::new();
+    v.dump(&mut s);
+    s
+}
+
+/// `render_content` and `render_reasoning` of the Qwen4 template: text, a list of texts, or any other value as JSON.
+fn text4(v: Option<&J>) -> Result<String, String> {
+    Ok(match v {
+        None | Some(J::Null) => String::new(),
+        Some(J::Str(s)) => s.clone(),
+        Some(J::Arr(parts)) => {
+            let mut s = String::new();
+            for p in parts {
+                match (p, p.get("type").and_then(J::str)) {
+                    (J::Str(t), _) => s += t,
+                    (_, Some("text")) => s += p.get("text").and_then(J::str).unwrap_or(""),
+                    (_, kind) => return Err(format!("a message part of type {} is not supported, only text", kind.unwrap_or("none"))),
+                }
+            }
+            s
+        }
+        Some(v) => json(v),
+    })
+}
+
+/// The messages with every run of tool results in the order of the calls, where all of them name a call of the last assistant turn.
+fn in_call_order(messages: &[J]) -> Vec<&J> {
+    let id = |v: Option<&J>| v.filter(|v| !matches!(v, J::Null)).map(|v| v.to_text());
+    let (mut out, mut ids, mut run): (Vec<&J>, Vec<String>, Vec<(Option<usize>, &J)>) = Default::default();
+    for m in messages.iter().map(Some).chain([None]) {
+        let role = m.and_then(|m| m.get("role")).and_then(J::str);
+        if let (Some(m), Some("tool")) = (m, role) {
+            let text = matches!(m.get("content"), None | Some(J::Null | J::Str(_) | J::Arr(_)));
+            let at = id(m.get("tool_call_id")).and_then(|id| ids.iter().position(|i| *i == id));
+            run.push((at.filter(|_| text), m));
+            continue;
+        }
+        if run.iter().all(|r| r.0.is_some()) { run.sort_by_key(|r| r.0); }
+        out.extend(run.drain(..).map(|r| r.1));
+        let Some(m) = m else { break };
+        if let (Some("assistant"), calls) = (role, m.get("tool_calls")) { ids = match calls { Some(J::Arr(c)) => c.iter().filter_map(|c| id(c.get("id"))).collect(), _ => Vec::new() }; }
+        out.push(m);
+    }
+    out
+}
+
+/// The Qwen4 template. It names a reasoning effort, high or off here, in a system message of its own in front.
+fn render4(messages: &[J], tools: &[J], think: bool) -> Result<String, String> {
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {}.", if think { "high" } else { "off" });
+    if !tools.is_empty() {
+        s += TOOLS4_HEAD;
+        for t in tools {
+            let whole = t.get("type").and_then(J::str) == Some("function") && t.get("function").is_some();
+            s += &if whole { json(t) } else { json(&J::Obj(vec![("type".into(), J::Str("function".into())), ("function".into(), t.get("function").unwrap_or(t).clone())])) };
+            s.push('\n');
+        }
+        s += TOOLS4_TAIL;
+    }
+    s += "<|im_end|>\n";
+    for m in in_call_order(messages) {
+        let content = text4(m.get("content"))?;
+        match m.get("role").and_then(J::str).unwrap_or("") {
+            "system" | "developer" => s = s + "<|im_start|>system\n" + &content + "<|im_end|>\n",
+            "user" => s = s + "<|im_start|>user\n" + &content + "<|im_end|>\n",
+            "tool" => s = s + "<|im_start|>tool\n" + &content + "\n<|im_end|>\n",
+            "assistant" => {
+                let reasoning = text4(m.get("reasoning_content").or_else(|| m.get("reasoning")))?;
+                s = s + "<|im_start|>assistant\n<think>" + strip(&reasoning) + "</think>" + strip(&content);
+                for call in calls_of(m)? {
+                    let (name, args) = call_parts(call)?;
+                    s = s + "<tool_call>\n<function=" + name + ">\n";
+                    match args {
+                        None | Some(J::Null) => {}
+                        Some(J::Str(a)) if strip(a).is_empty() => {}
+                        Some(J::Obj(args)) => for (k, v) in args { s = s + "<parameter=" + k + ">\n" + &if let J::Str(v) = v { v.clone() } else { json(v) } + "\n</parameter>\n"; },
+                        Some(_) => return Err(NOT_AN_OBJECT.into()),
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            _ => return Err("Unexpected message role.".into()),
+        }
+    }
+    Ok(s + "<|im_start|>assistant\n<think>" + if think { "" } else { "</think>" })
+}
+
+const NOT_AN_OBJECT: &str = "tool call arguments must be a JSON object, not a string";
+
+fn calls_of(m: &J) -> Result<&[J], String> {
+    match m.get("tool_calls") {
+        None | Some(J::Null) => Ok(&[]),
+        Some(J::Arr(a)) => Ok(a),
+        Some(_) => Err("tool_calls must be a list".into()),
+    }
+}
+
+/// Name and arguments of a call.
+fn call_parts(call: &J) -> Result<(&str, Option<&J>), String> {
+    let call = call.get("function").unwrap_or(call);
+    Ok((call.get("name").and_then(J::str).ok_or("a tool call needs a name")?, call.get("arguments")))
 }
 
 /// What one loaded model knows about chat: its template, the two thinking tags and the ids that end a turn.

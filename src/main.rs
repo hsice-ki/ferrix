@@ -213,7 +213,7 @@ fn verify(a: &[String]) -> R {
     let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(format!("{refd}/ids.json"))?)?;
     let t = ids.len();
     let mut e = Engine::load_slots(&dir, Some(t + 64), chunk_pin(a)?, slots_pin(a)?)?;
-    let hd = e.core.cfg.hidden;
+    let hd = e.core.cfg.width();
     e.reset(SLOT)?;
     let mut cap = Vec::new();
     if t <= e.core.tmax {

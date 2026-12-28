@@ -1509,11 +1509,13 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             bad += differ;
             println!("{places:3} places, layer {l}: {differ} values of 75 rows differ between a prompt call and decode steps");
         }
-        // every cut of a prompt, with whatever the ones before left on the card
+        // every cut of a prompt, with whatever the ones before left on the card; the long ones reach the sparse attention of Qwen4
         let mut want = None;
-        for ends in [&[600][..], &[64, 600], &[512, 600], &[64, 128, 320, 576, 600]] {
+        for ends in [&[600][..], &[64, 600], &[512, 600], &[64, 128, 320, 576, 600], &[1024, 2048, 2600], &[64, 960, 1984, 2112, 2600]] {
+            let n = ends[ends.len() - 1];
+            if ends[0] == 1024 { want = None; }
             e.reset(0)?;
-            e.prefill_calls(0, &text[..600], ends)?;
+            e.prefill_calls(0, &text[..n], ends)?;
             let got: Vec<u32> = e.read_logits()?.iter().map(|x| x.to_bits()).collect();
             let want = want.get_or_insert_with(|| got.clone());
             let differ = got.iter().zip(want.iter()).filter(|(a, b)| a != b).count();

@@ -352,7 +352,7 @@ for body, path, field in [
     ({"prompt": "a", "logit_bias": {}}, C, "logit_bias"), ({"prompt": "a", "temperature": -1}, C, "temperature"), ({"prompt": "a", "top_p": 2}, C, "top_p"),
     ({"prompt": "a", "best_of": 2}, C, "best_of"), ({"prompt": "a", "max_tokens": 100000}, C, "max_tokens"), ({"prompt": "word " * 5000}, C, "prompt"),
     ({"prompt": "a", "stream_options": {"include_usage": True}}, C, "stream_options"), ({"prompt": "a", "model": "gpt-9"}, C, "model"),
-    ({"messages": [{"role": "user", "content": "a"}], "tools": []}, CH, "tools"), ({"messages": [{"role": "system", "content": "a"}]}, CH, "messages"),
+    ({"messages": [{"role": "user", "content": "a"}], "tools": []}, CH, "tools"), *([] if "qwen4" in M.lower() else [({"messages": [{"role": "system", "content": "a"}]}, CH, "messages")]),  # the template of Qwen4 takes it
     ({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}, CH, "messages"),
 ]:
     bad.append((request(path, json.dumps(body).encode()), 400, field))

@@ -1,4 +1,4 @@
-//! Mixture of experts (Qwen3.5 MoE from a GGUF file). The experts lie in RAM, or as many as fit, and the others are read from the file when a token wants them
+//! Mixture of experts (Qwen3.5 MoE and Qwen4 from a GGUF file). The experts lie in RAM, or as many as fit, and the others are read from the file when a token wants them
 //! (disk.rs); those that the running texts use most have a copy on the card. The router and the
 //! shared expert run on the card. It posts a token's choice to page-locked memory, with the hidden row where chosen experts are not on the card: a team of CPU
 //! threads runs those while the card runs its own, and a kernel that waits for the answer adds everything up. Nothing on the host launches between layers, so
@@ -442,14 +442,18 @@ impl Experts {
         let frames = frames_for(one, c.experts, RAM.load(Relaxed) << 20, ram_free())?;
         let mut at = 0;
         for l in &mut found { l.at = at; at += l.each * frames; }
+        let tight = ram_tight(at);
         // on the memory of the CPUs that read it
-        let mem = HostMem::huge(gpu, at, |to| std::thread::scope(|s| for (i, &cpu) in cpus.iter().enumerate() {
-            s.spawn(move || {
-                pin(&[cpu]);
-                // SAFETY: in the new allocation, and every page is one thread's
-                for page in (i * HUGE..at).step_by(cpus.len() * HUGE) { unsafe { (to as *mut u8).add(page).write_volatile(0); } }
+        let mem = HostMem::huge(gpu, at, |to| {
+            keep_near(to, at, cpus[0]);
+            std::thread::scope(|s| for (i, &cpu) in cpus.iter().enumerate() {
+                s.spawn(move || {
+                    pin(&[cpu]);
+                    // SAFETY: in the new allocation, and every page is one thread's
+                    for page in (i * HUGE..at).step_by(cpus.len() * HUGE) { unsafe { (to as *mut u8).add(page).write_volatile(0); } }
+                });
             });
-        }))?;
+        })?;
         let all = found.len() * c.experts;
         let mut e = Self { mem, layers: found, sums: (0..all).map(|_| AtomicU64::new(0)).collect(), home: (0..all).map(|i| AtomicUsize::new(i % c.experts)).collect(), disk: None };
         if frames < c.experts {
@@ -476,7 +480,13 @@ impl Experts {
                     if i >= all { return; }
                     let (l, x) = (i / c.experts, i % c.experts);
                     // SAFETY: each expert's bytes are written by the one thread that drew its number, and nobody reads them before all are done
-                    let sum = (0..3).fold(0u64, |s, part| { let n = e.layers[l].parts()[part].bytes(); s.wrapping_add(unsafe { e.write(l, x, part, 0, &st.bytes(&names[l][part]).unwrap()[x * n..][..n]) }) });
+                    let sum = (0..3).fold(0u64, |s, part| {
+                        let n = e.layers[l].parts()[part].bytes();
+                        let from = &st.bytes(&names[l][part]).unwrap()[x * n..][..n];
+                        let sum = unsafe { e.write(l, x, part, 0, from) };
+                        if tight { st.let_go(from); }
+                        s.wrapping_add(sum)
+                    });
                     e.sums[i].store(sum, Relaxed);
                 }
             });
@@ -602,13 +612,16 @@ fn word_sum(b: &[u8], first: usize) -> u64 {
 }
 
 /// RAM that experts leave free when not all of them fit.
-const RAM_LEFT: usize = 2 << 30;
+pub(super) const RAM_LEFT: usize = 2 << 30;
 /// Bytes of RAM that can be taken; None: this system does not tell.
-fn ram_free() -> Option<usize> {
+pub(super) fn ram_free() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kib: usize = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().trim_end_matches(" kB").parse().ok()?;
     Some(kib * 1024)
 }
+
+/// RAM has room for a copy of `bytes` of a file, but not for the file's pages too (Weights::let_go).
+pub(super) fn ram_tight(bytes: usize) -> bool { ram_free().is_some_and(|free| free < 2 * bytes + RAM_LEFT) }
 
 #[cfg(target_os = "linux")]
 mod sched {
@@ -616,6 +629,34 @@ mod sched {
         pub fn sched_setaffinity(pid: i32, bytes: usize, mask: *const u64) -> i32;
         pub fn sched_getaffinity(pid: i32, bytes: usize, mask: *mut u64) -> i32;
     }
+}
+
+/// With two sockets: `bytes` of new memory at `to` come from the RAM of the socket of `cpu`, if that can hold them. Without this they come from the other one as
+/// soon as the pages of files fill the near RAM, and a CPU reads that at less than half the speed.
+fn keep_near(to: u64, bytes: usize, cpu: usize) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        unsafe extern "C" { fn syscall(number: i64, ...) -> i64; }
+        const MBIND: i64 = 237;
+        const ONLY_THERE: i32 = 2;
+        let nodes = "/sys/devices/system/node/node";
+        if !std::path::Path::new(&format!("{nodes}1")).exists() { return; }
+        let Some(node) = (0..64).find(|n| std::path::Path::new(&format!("{nodes}{n}/cpu{cpu}")).exists()) else { return };
+        let Some(room) = std::fs::read_to_string(format!("{nodes}{node}/meminfo")).ok().and_then(|t| node_room(&t)) else { return };
+        let mask = 1u64 << node;
+        // SAFETY: a range of our own that nobody has touched yet; where the call fails the system places it as before
+        if room >= bytes + RAM_LEFT { unsafe { syscall(MBIND, to, bytes, ONLY_THERE, &mask, 65usize, 0u32); } }
+    }
+    let _ = (to, bytes, cpu);
+}
+
+/// Bytes that a node can give, by its `meminfo`: free ones, and pages of files.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+pub fn node_room(meminfo: &str) -> Option<usize> {
+    ["MemFree:", "Active(file):", "Inactive(file):"].iter().map(|k| {
+        let line = meminfo.lines().find(|l| l.split_whitespace().nth(2) == Some(k))?;
+        line.split_whitespace().nth(3)?.parse::<usize>().ok()
+    }).sum::<Option<usize>>().map(|kib| kib * 1024)
 }
 
 /// Keep this thread on `cpus`. Where that fails the system places it: slower, not wrong.
