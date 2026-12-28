@@ -2,7 +2,7 @@
 //! gemm-test: fp32 CUDA-core GEMM and tensor-core GEMM vs an f64 host reference on sampled outputs,
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
-use crate::model::{Engine, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
+use crate::model::{Engine, Prompt, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
 use crate::sched::{Request, Sched};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
@@ -1266,11 +1266,43 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
     Ok(tps)
 }
 
+/// Milliseconds until all of several short prompts have their first token: one prompt after the other, and in one call.
+fn prompts_at_once(e: &mut Engine, text: &[u32]) -> R {
+    let n = e.slots().min(4);
+    let mut said = Vec::new();
+    for len in [32usize, 128, 512] {
+        if n * len > e.together() { continue; }
+        let mut ms = [Vec::new(), Vec::new()];
+        for round in 0..6 {
+            for (how, ms) in ms.iter_mut().enumerate() {
+                for s in 0..n { e.forget(s); }
+                // other texts every time, the same for both ways
+                let prompts: Vec<Vec<u32>> = (0..n).map(|s| (0..len).map(|j| text[(round * 977 + s * 131 + j) % text.len()]).collect()).collect();
+                e.sync()?;
+                let t = std::time::Instant::now();
+                let mut all = prompts.iter().enumerate().map(|(s, p)| Ok((s, e.read_begin(s, p, &[])?))).collect::<R<Vec<_>>>()?;
+                for group in all.chunks_mut(if how == 0 { 1 } else { n }) {
+                    let mut call: Vec<Prompt> = group.iter_mut().map(|(slot, r)| Prompt { slot: *slot, toks: &prompts[*slot], r }).collect();
+                    e.read_call(&mut call, None)?;
+                    for i in 0..call.len() { e.last_of(i)?; e.read_token()?; }
+                }
+                if round > 0 { ms.push(t.elapsed().as_secs_f64() * 1e3); }
+            }
+        }
+        let [one, all] = ms.map(mid);
+        said.push(format!("{len} tokens: {one:.1} and {all:.1}"));
+    }
+    println!("FEATURE batch-test ms until {n} prompts have their first tokens, one after the other and in one call: {}", said.join(", "));
+    for s in 0..n { e.forget(s); }
+    Ok(())
+}
+
 /// The share of `b` times the speed of one request that `b` requests together must reach: every model and quantization, every card.
 const LEAST_SHARE: f64 = 0.70;
 
 /// Total decode speed by the number of requests. An error if the most requests (up to 8) reach less than LEAST_SHARE.
 fn batch_speeds(e: &mut Engine, most_slots: usize, text: &[u32]) -> R {
+    if e.together() > 0 { prompts_at_once(e, text)?; }
     let counts: Vec<usize> = [1, 2, 4, 8].into_iter().filter(|&b| b <= most_slots).collect();
     let most = *counts.last().unwrap();
     let mut low = Vec::new();
@@ -1602,6 +1634,19 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         println!("kernels of a prompt of {n} tokens, {total:.1} ms:");
         metrics::print_prof(&table);
     }
+    // the first answer after a start, and the same one again
+    e.core.experts().unwrap().seat(usize::MAX)?;
+    e.warm()?;
+    let mut speeds = Vec::new();
+    for _ in 0..2 {
+        e.reset(0)?;
+        e.prefill(0, &prompt, None)?;
+        let mut tok = e.read_token()?;
+        let t = std::time::Instant::now();
+        for i in 0..N { e.forward_decode(0, tok, prompt.len() + i)?; tok = e.read_token()?; }
+        speeds.push(N as f64 / t.elapsed().as_secs_f64());
+    }
+    println!("first answer after a load: {:.1} tok/s, the same one again {:.1} tok/s", speeds[0], speeds[1]);
     e.reset(0)?;
     e.prefill(0, &prompt, None)?;
     for i in 0..N - 40 { e.forward_decode(0, answer[i], prompt.len() + i)?; }
