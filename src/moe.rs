@@ -1107,6 +1107,8 @@ impl Shared {
                     unsafe { std::slice::from_raw_parts_mut(out, WIDE) }.fill(f32::NAN);
                     None
                 }));
+                // requests that share an expert one behind the other: the next ones find it in the cache of the CPU
+                if n > 1 { tasks.sort_unstable_by_key(|t| t.id); }
                 loop {
                     let n = self.first(layer, &mut tasks, c);
                     let last = n == tasks.len();
