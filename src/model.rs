@@ -905,7 +905,7 @@ impl Core {
         let (hi, hki) = (lh as i32, c.cfg.lin_k_heads as i32);
         let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
         let chunked = t > 1 && c.use_chunked;
-        let (ti, ci) = (t as i32, cd as i32);
+        let ti = t as i32;
         if chunked {
             // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
             c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
@@ -1060,7 +1060,7 @@ impl Core {
     /// `layer` for one token of each of `n` requests (rows). `li`: the layer's index, for the slots' state addresses.
     fn layer_batch(&self, l: &Layer, li: usize, bt: &mut Batch, b: &mut Bufs, n: usize) -> R {
         let (c, hd) = (self, self.cfg.hidden);
-        let (pos, slot) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n));
+        let slot = b.tok.slice(2 * n..3 * n);
         match &l.mixer {
             Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out } => {
                 let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
