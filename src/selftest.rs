@@ -1474,12 +1474,17 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     let mut bad = 0;
     // no places twice: the second time decides whether a difference comes from the places or from the run
     // the last time with what the one before left on the card
-    for (run, places) in [0, 0, 37.min(all), all, all, all].into_iter().enumerate() {
-        if run < 5 { e.core.experts().unwrap().seat(places)?; }
+    let plain = [(0, false), (0, false), (37.min(all), false), (all, false), (all, false), (all, false)];
+    e.guesses(true);
+    // a model that guesses gives the same logits with its guesses, from empty places and then from full ones
+    let guessing = if e.can_guess() { &[(0, true), (37.min(all), true), (all, true), (all, true)][..] } else { &[] };
+    for (run, &(places, guess)) in plain.iter().chain(guessing).enumerate() {
+        if run != 5 && run != 9 { e.core.experts().unwrap().seat(places)?; }
         e.reset(0)?;
         e.prefill(0, &prompt, None)?;
         let first = e.read_token()?;
         if answer.is_empty() { answer.push(first); }
+        e.guesses(guess);
         e.core.experts().unwrap().counts();
         e.core.experts().unwrap().read_ns();
         let mut got = Vec::new();
@@ -1500,6 +1505,11 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         if want.is_empty() { want.clone_from(&got); }
         let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
         bad += differ;
+        if guess {
+            let [made, right] = e.guesses(true);
+            println!("{places:3} places, {right} of {made} guesses right: {differ} of {N} tokens have other logits, {:.1} tok/s", N as f64 / ms * 1e3);
+            continue;
+        }
         println!("{places:3} places: {differ} of {N} tokens have other logits, {:.1}% of the picks on the card, {:.1} copies per token, {:.1} tok/s; CPU {:.1} us per expert, {:.2} ms per token; {:.1} reads of the file per token, {:.2} ms in it and {:.2} ms at the bytes for each", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64, copies as f64 / N as f64, N as f64 * 1e3 / ms,
             work as f64 / 1e3 / misses.max(1) as f64, work as f64 / 1e6 / N as f64, reads as f64 / N as f64, file as f64 / 1e6 / reads.max(1) as f64, bytes as f64 / 1e6 / reads.max(1) as f64);
     }
@@ -1531,7 +1541,8 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         for i in 0..20 { step(&mut e, i)?; }
         let t = std::time::Instant::now();
         e.core.experts().unwrap().absent.set(true);
-        let error = step(&mut e, 20).is_err() && t.elapsed().as_secs() < 15;
+        // the first tokens may be guesses that the last step has checked
+        let error = (20..21 + crate::model::draft::GUESSES).any(|i| step(&mut e, i).is_err()) && t.elapsed().as_secs() < 15;
         e.core.experts().unwrap().absent.set(false);
         e.reset(0)?;
         e.prefill(0, &prompt, None)?;
@@ -1574,6 +1585,44 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     println!("kernels of {} tokens, {:.2} ms per token; moe.merge holds the wait for the CPU:", N - from, total / (N - from) as f64);
     metrics::print_prof(&table);
     println!("{}", tk.decode(&answer)?);
+    if e.can_guess() {
+        // other kinds of text: greedy answers of 200 tokens, from what the places have
+        for ask in ["Write a Python class for a binary search tree with insert, delete and in-order iteration.", "Give me a JSON list of the eight planets with name, diameter_km and moons.", "Tell me a short story about a lighthouse keeper who finds a letter.", "Explain what caused the French Revolution.",
+            "Print this file again, with `load` renamed to `read_config` and nothing else changed:\n```python\nimport json\nimport os\n\nDEFAULTS = {\"host\": \"localhost\", \"port\": 8080, \"debug\": False}\n\ndef load(path):\n    if not os.path.exists(path):\n        return dict(DEFAULTS)\n    with open(path) as f:\n        data = json.load(f)\n    unknown = set(data) - set(DEFAULTS)\n    if unknown:\n        raise ValueError(f\"unknown keys: {sorted(unknown)}\")\n    return {**DEFAULTS, **data}\n\ndef main():\n    config = load(\"config.json\")\n    print(f\"starting on {config['host']}:{config['port']}\")\n\nif __name__ == \"__main__\":\n    main()\n```"] {
+            let ask = tk.encode(&format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))?;
+            let (mut all, mut made, mut right): (Vec<(Vec<u32>, f64)>, u64, u64) = (Vec::new(), 0, 0);
+            for guess in [false, true, false] {
+                e.reset(0)?;
+                e.prefill(0, &ask, None)?;
+                e.guesses(guess);
+                let mut out = vec![e.read_token()?];
+                let t = std::time::Instant::now();
+                for i in 0..200 { e.forward_decode(0, out[i], ask.len() + i)?; out.push(e.read_token()?); }
+                all.push((out, 200.0 / t.elapsed().as_secs_f64()));
+                if guess { [made, right] = e.guesses(true); }
+            }
+            // the run with guesses stands between the two others
+            let (plain, differ) = ((all[0].1 + all[2].1) / 2.0, all.iter().filter(|a| a.0 != all[0].0).count());
+            bad += differ;
+            println!("{plain:.1} tok/s, with guesses {:.1} ({:+.0}%), {right} of {made} right; {differ} of 3 answers differ: {:?}", all[1].1, (all[1].1 / plain - 1.0) * 100.0, tk.decode(&all[0].0[..12])?);
+        }
+        let mut drawn = Vec::new();
+        for guess in [false, true] {
+            e.reset(0)?;
+            e.prefill(0, &prompt, None)?;
+            e.guesses(guess);
+            let mut out = vec![answer[0]];
+            for i in 0..100 {
+                let lane = crate::model::Lane { slot: 0, tok: out[i], pos: prompt.len() + i, sampling: Some((Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 7 }, i as u64)) };
+                out.push(e.step(&[lane], None)?[0].ok_or("a broken row")?);
+            }
+            drawn.push(out);
+        }
+        let [made, right] = e.guesses(true);
+        let differ = drawn[0].iter().zip(&drawn[1]).filter(|(a, b)| a != b).count();
+        bad += differ;
+        println!("drawn with temperature 0.8, {right} of {made} guesses right: {differ} of 100 tokens differ");
+    }
     println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
     if bad == 0 { Ok(()) } else { Err("expert-test failed".into()) }
 }

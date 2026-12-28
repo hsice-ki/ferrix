@@ -866,23 +866,31 @@ __global__ void deltanet(const half* qkv, const half* a, const half* bt, const f
 // state (Slot::ahead in src/model.rs).
 #define DN_HOLD 3
 #define DN_TAIL (32 + DN_HOLD * 2 * DK)
-FD void delta_token(const half* r, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S, half* out, int H, int Hk, int h) {
+// DRAFTS: rows r, a and bt are B tokens in a row of the request, and all but the first are guesses. A guess leaves its update in the tail, which has room for
+// DN_GUESS more here, and never writes the states. So `drop` guesses that were wrong are taken back by leaving out the last updates of the tail.
+#define DN_GUESS 3
+}  // extern "C"
+template <bool DRAFTS> FD void delta_token(const half* r, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S, half* out, int H, int Hk, int h,
+                                           int B = 1, int drop = 0, int ld = 0) {
+    constexpr int ROOM = DN_HOLD + (DRAFTS ? DN_GUESS : 0), TAIL = DN_TAIL + (ROOM - DN_HOLD) * 2 * DK;
     const int d = threadIdx.x, lane = d & 31, warp = d >> 5, kh = h / (H / Hk);
-    __shared__ float qs[DK], ks[DK], old[DN_HOLD][DK];
-    float s[DK], delta_old[DN_HOLD];
+    __shared__ float qs[DK], ks[DK], old[ROOM][DK];
+    float s[DK], delta_old[ROOM];
     float* Sg = S + (size_t)h * DK * DK;
-    float* tail = S + (size_t)H * DK * DK + (size_t)h * DN_TAIL;
+    float* tail = S + (size_t)H * DK * DK + (size_t)h * TAIL;
     // each request has its own state and reads it once per token: the cs hint keeps it from pushing other data out of L2
 #pragma unroll
     for (int i = 0; i < DK; i++) s[i] = __ldcs(&Sg[(size_t)i * DK + d]);
     const float head = __ldcs(&tail[lane]);
-    const int held = __shfl_sync(0xffffffffu, __float_as_int(head), 0);
+    int held = __shfl_sync(0xffffffffu, __float_as_int(head), 0) - drop;
 #pragma unroll
-    for (int e = 0; e < DN_HOLD; e++) if (e < held) {
+    for (int e = 0; e < ROOM; e++) if (e < held) {
         const float* u = tail + 32 + e * 2 * DK;
         old[e][d] = __ldcs(&u[d]);
         delta_old[e] = __ldcs(&u[DK + d]);
     }
+#pragma unroll 1
+    for (int b = 0; b < (DRAFTS ? B : 1); b++, r += (2 * Hk + H) * DK, a += ld, bt += ld, out += H * DK) {
     float qv = 0.f, kv = 0.f, qq = 0.f, kk = 0.f;  // every warp sums all 128 values, in the order of delta_cols
 #pragma unroll
     for (int i = 0; i < 4; i++) {
@@ -898,7 +906,7 @@ FD void delta_token(const half* r, const half* a, const half* bt, const float* A
     ks[d] = kd;
     __syncthreads();
 #pragma unroll
-    for (int e = 0; e < DN_HOLD; e++) if (e < held) {
+    for (int e = 0; e < ROOM; e++) if (e < held && b == 0) {
         const float decay = __shfl_sync(0xffffffffu, head, 1 + e), delta = delta_old[e];
 #pragma unroll
         for (int i = 0; i < DK; i++) s[i] = fmaf(old[e][i], delta, s[i] * decay);
@@ -913,22 +921,26 @@ FD void delta_token(const half* r, const half* a, const half* bt, const float* A
 #pragma unroll
     for (int i = 0; i < DK; i++) { s[i] = fmaf(ks[i], delta, s[i]); o += s[i] * qs[i]; }
     out[h * DK + d] = f2h(o);
-    if (held < DN_HOLD) {
+    if (held < DN_HOLD || b > 0) {
         float* u = tail + 32 + held * 2 * DK;
         u[d] = kd;
         u[DK + d] = delta;
-        if (d == 0) tail[0] = __int_as_float(held + 1);
         if (d == 1 + held) tail[d] = decay;
+        held++;
     } else {
 #pragma unroll
         for (int i = 0; i < DK; i++) __stcs(&Sg[(size_t)i * DK + d], s[i]);
-        if (d == 0) tail[0] = __int_as_float(0);
+        held = 0;
     }
+    if (DRAFTS) __syncthreads();  // qs and ks are free for the next row
+    }
+    if (d == 0) tail[0] = __int_as_float(held);
 }
+extern "C" {
 // grid (H, 1)
-extern "C" __global__ void __launch_bounds__(128) deltanet_1(const half* qkv, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S,
+__global__ void __launch_bounds__(128) deltanet_1(const half* qkv, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S,
                                                              half* out, int H, int Hk) {
-    delta_token(qkv, a, bt, A_log, dt_bias, S, out, H, Hk, blockIdx.x);
+    delta_token<false>(qkv, a, bt, A_log, dt_bias, S, out, H, Hk, blockIdx.x);
 }
 
 // ---- Chunked gated delta rule for prefill (chunk = 64 tokens), same math as HF torch_chunk_gated_delta_rule ----
@@ -2211,12 +2223,40 @@ extern "C" __global__ void conv_step_s(const half* x, half* const* st, const flo
     conv_one(x + (size_t)b * C, st[slot[b]], w, out + (size_t)b * C, C);
 }
 
+// conv_one for B tokens in a row of a request, all but the first of them guesses. Behind the state are the DN_GUESS values in front of it, the newest first: `drop`
+// guesses that were wrong are taken back with them. grid (C / 256)
+extern "C" __global__ void conv_step_d(const half* x, half* const* states, const float* w, half* out, const int* slot, const int* drop, int B, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    half* st = states[slot[0]];
+    half v[2 * DN_GUESS + 7];  // oldest first, the state from DN_GUESS on, then the tokens
+    half* lost = st + (size_t)C * 3;
+#pragma unroll
+    for (int i = 0; i < 3; i++) { v[DN_GUESS + i] = st[c * 3 + i]; v[DN_GUESS - 1 - i] = lost[(size_t)i * C + c]; }
+    int n = DN_GUESS + 3 - *drop;
+    for (int b = 0; b < B; b++) {
+        v[n++] = x[(size_t)b * C + c];
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc += w[c * 4 + i] * h2f(v[n - 4 + i]);
+        out[(size_t)b * C + c] = f2h(silu(acc));
+    }
+#pragma unroll
+    for (int i = 0; i < 3; i++) st[c * 3 + i] = v[n - 3 + i];
+    for (int i = 0; i < DN_GUESS && n - 4 - i >= 0; i++) lost[(size_t)i * C + c] = v[n - 4 - i];
+}
+
 // deltanet_1 per row; ab: rows of `ld` values, a in the first half of a row and b in the second; S[s]: this layer's state of slot s. grid (H, B)
 extern "C" __global__ void __launch_bounds__(128) deltanet_s(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S,
                                                              half* out, const int* slot, int H, int Hk, int ld) {
     int b = blockIdx.y;
-    delta_token(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * ld, ab + (size_t)b * ld + ld / 2, A_log, dt_bias, S[slot[b]],
-                out + (size_t)b * H * DK, H, Hk, blockIdx.x);
+    delta_token<false>(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * ld, ab + (size_t)b * ld + ld / 2, A_log, dt_bias, S[slot[b]],
+                       out + (size_t)b * H * DK, H, Hk, blockIdx.x);
+}
+// For the B tokens of a step with guesses. grid (H)
+extern "C" __global__ void __launch_bounds__(128) deltanet_d(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S, half* out,
+                                                             const int* slot, const int* drop, int B, int H, int Hk, int ld) {
+    delta_token<true>(qkv, ab, ab + ld / 2, A_log, dt_bias, S[slot[0]], out, H, Hk, blockIdx.x, B, *drop, ld);
 }
 
 // Any K % 256 == 0, read at runtime (KC = K / 256). Same element-to-lane mapping and the same per-lane accumulation order as `gemv`
@@ -2748,11 +2788,12 @@ FD void q8_load(Q8Part& p, const Q8Mat& m, size_t at, int lane) {
 }
 // Rows [lo, hi) of MATS matrices (2: gate and up with SwiGLU) of N rows and W x KB x 256 columns; lo and hi are multiples of 16. The block takes 16 rows at a
 // time, each warp KB x 256 columns of them, 128 at a time, with the next 128 on their way. Its part of x stays in registers. y[b * N + row] for b < B.
+// PARTS: the matrix is that many times as wide, and the block takes columns part x W x KB x 256 on; y[b * PARTS * N + row] is then the sum of a part.
 constexpr __host__ __device__ int Q8_SMEM(int W, int KB, int MATS) { return W * (MATS * 1024 + KB * 256); }
-template <int W, int KB, int MATS> FD void q8_rows(const half* x, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi, int B, unsigned char* smraw) {
+template <int W, int KB, int MATS, int PARTS = 1> FD void q8_rows(const half* x, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi, int B, unsigned char* smraw, int part_at = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int K = W * KB * 256, STEPS = KB * 2 * MATS;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 3, n = lane >> 2, first = warp * KB * 256;
+    constexpr int K = PARTS * W * KB * 256, STEPS = KB * 2 * MATS;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 3, n = lane >> 2, first = (part_at * W + warp) * KB * 256;
     float* part = (float*)smraw;  // [2][matrix][warp][lane][4]
     float* xs = part + W * MATS * 256 + warp * KB * 64;  // [32 columns][request]: 128 times the sum of x
     const Q8Mat mat[2] = {q8_mat(w0, (size_t)N * K), q8_mat(w1, (size_t)N * K)};
@@ -2812,7 +2853,7 @@ template <int W, int KB, int MATS> FD void q8_rows(const half* x, const char* w0
                 for (int u = 1; u < W; u++) v[m] += now[((m * W + u) * 32 + lane) * 4 + e];
             }
             if constexpr (MATS == 2) ((half*)y)[(size_t)b * N + at] = f2h(silu(rh(v[0])) * rh(v[1]));
-            else q_put(y, f32, b * N + at, v[0]);
+            else q_put(y, f32, b * PARTS * N + at, v[0]);
         }
     }
 #endif
@@ -3735,20 +3776,22 @@ extern "C" __global__ void moe_silu(float* t) {
 // The residual is four streams of HC_D values side by side, h [rows][4][HC_D] in fp32, and a hyper-connection makes the one input of a block from them.
 #define HC_D 2048
 #define HC_RANK 256
-// Row j of the embedding or of the n-gram table: IQ4_NL blocks of 32 values, an fp16 scale and 4-bit places in this list, values 0 to 15 in the low halves
+// Value j of a row of the n-gram table: IQ4_NL blocks of 32 values, an fp16 scale and 4-bit places in this list, values 0 to 15 in the low halves
 __constant__ float NL_VALUES[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 #define NL_ROW (HC_D / 32 * 18)
 FD float nl_value(const uint8_t* row, int j) {
     const uint8_t* b = row + j / 32 * 18;
     return h2f(*(const half*)b) * NL_VALUES[(b[2 + j % 16] >> (j % 32 / 16 * 4)) & 15];
 }
-// h = the embedding of the tokens in each of the four streams. grid (T)
-extern "C" __global__ void embed_nl(const uint8_t* table, const int* tok, float* h) {
-    const uint8_t* row = table + (size_t)tok[blockIdx.x] * NL_ROW;
-    for (int j = threadIdx.x; j < HC_D; j += blockDim.x) {
-        const float v = nl_value(row, j);
-        for (int s = 0; s < 4; s++) h[((size_t)blockIdx.x * 4 + s) * HC_D + j] = v;
-    }
+// Value j of row t of the rows that the CPU looked up in the embedding table (src/embed.rs): IQ4_NL (type 20) or Q8_0 (8), blocks of 32 values with an fp16 scale
+FD float embed_value(const uint8_t* rows, int type, size_t t, int D, int j) {
+    if (type == 20) return nl_value(rows + t * (D / 32 * 18), j);
+    const uint8_t* b = rows + (t * (D / 32) + j / 32) * 34;
+    return h2f(*(const half*)b) * (float)(int8_t)b[2 + j % 32];
+}
+// h [T][streams][D] = the embeddings, in each stream. grid (T, streams)
+extern "C" __global__ void embed_rows(const uint8_t* rows, float* h, int D, int type) {
+    for (int j = threadIdx.x; j < D; j += blockDim.x) h[((size_t)blockIdx.x * gridDim.y + blockIdx.y) * D + j] = embed_value(rows, type, blockIdx.x, D, j);
 }
 // The 16 rows of 128 values that the n-gram table has for each token, side by side. grid (T)
 extern "C" __global__ void ngram_rows(const uint8_t* rows, half* out) {
@@ -3795,18 +3838,34 @@ extern "C" __global__ void hc_mix(const half* xw, const half* gate, half* xn) {
         xn[(size_t)blockIdx.x * HC_D + d] = f2h(.25f * v);
     }
 }
-// hc_low, the product with `up` (Q8_0, [4 * HC_D][HC_RANK], see q8_at) and hc_mix in one launch, for the tokens of B requests. A block makes 64 values of each
-// row of xn, a warp for each stream, 16 at a time. grid (HC_D / 64)
-extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const half* lo, const char* up, const half* xw, half* xn, int ld, int B) {
-    __shared__ float x[8][HC_RANK], part[8][4][64];
+// The product with `down` (Q8_0, N rows, 4 * HC_D columns) for the tokens of B requests, in HC_PARTS sums that hc_up_mix adds up: the few rows alone would
+// keep only some of the SMs busy. parts [B][HC_PARTS][N]. grid (HC_PARTS, N / 16)
+#define HC_PARTS 4
+extern "C" __global__ void __launch_bounds__(128) hc_down(const half* x, const char* down, float* parts, int N, int B) {
+    __shared__ __align__(16) unsigned char sm[Q8_SMEM(4, 2, 1)];
+    q8_rows<4, 2, 1, HC_PARTS>(x, down, down, parts + blockIdx.x * N, 1, N, blockIdx.y * 16, blockIdx.y * 16 + 16, B, sm, blockIdx.x);
+}
+// hc_low, the product with `up` (Q8_0, [4 * HC_D][HC_RANK], see q8_at) and hc_mix in one launch, for the tokens of B requests. A block makes HC_V values of each
+// row of xn, a warp for each stream, 16 at a time. The first one also leaves the values for the streams (hc_norm) in `lo`. grid (HC_D / HC_V)
+#define HC_V 32
+extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const float* parts, half* lo, const char* up, const half* xw, half* xn, int ld, int B) {
+    __shared__ float x[8][HC_RANK], part[8][4][HC_V];
     const int tid = threadIdx.x, st = tid >> 5, lane = tid & 31, c = lane & 3;
     const Q8Mat m = q8_mat(up, (size_t)4 * HC_D * HC_RANK);
+    auto low = [&](int b, int i) {
+        const float* p = parts + (size_t)b * HC_PARTS * ld + i;
+        float s = p[0];
+#pragma unroll
+        for (int j = 1; j < HC_PARTS; j++) s += p[j * ld];
+        return s;
+    };
     for (int b = 0; b < B; b++)
-        for (int i = tid; i < HC_RANK; i += 128) x[b][i] = silu(.25f * h2f(lo[(size_t)b * ld + i]));
+        for (int i = tid; i < HC_RANK; i += 128) x[b][i] = silu(.25f * low(b, i));
+    if (blockIdx.x == 0 && tid < 4 * B) lo[(size_t)(tid >> 2) * ld + HC_RANK + (tid & 3)] = f2h(low(tid >> 2, HC_RANK + (tid & 3)));
     __syncthreads();
 #pragma unroll 1
-    for (int g = 0; g < 4; g++) {
-        const int d0 = blockIdx.x * 64 + g * 16;
+    for (int g = 0; g < HC_V / 16; g++) {
+        const int d0 = blockIdx.x * HC_V + g * 16;
         Q8Part p[2];
 #pragma unroll
         for (int j = 0; j < 2; j++) q8_load(p[j], m, (st * HC_D + d0) / 16 * 2 + j, lane);
@@ -3834,10 +3893,10 @@ extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const half* lo, cons
         }
     }
     __syncthreads();
-    for (int i = tid; i < 64 * B; i += 128) {
-        const float (&v)[4][64] = part[i / 64];
-        const int j = i % 64;
-        xn[(size_t)(i / 64) * HC_D + blockIdx.x * 64 + j] = f2h(.25f * (((v[0][j] + v[1][j]) + v[2][j]) + v[3][j]));
+    for (int i = tid; i < HC_V * B; i += 128) {
+        const float (&v)[4][HC_V] = part[i / HC_V];
+        const int j = i % HC_V;
+        xn[(size_t)(i / HC_V) * HC_D + blockIdx.x * HC_V + j] = f2h(.25f * (((v[0][j] + v[1][j]) + v[2][j]) + v[3][j]));
     }
 }
 
@@ -3898,9 +3957,28 @@ extern "C" __global__ void ngram_step(float* h, const half* y, half* const* past
     for (int r = 0; r < NG_PAST; r++) p[(size_t)r * NG_C] = v[r + 1];
 }
 
+// The same for B tokens in a row of a request, all but the first of them guesses (see conv_step_d). grid (NG_C / blockDim)
+extern "C" __global__ void ngram_step_d(float* h, const half* y, half* const* states, const float* w, const int* slot, const int* drop, int B) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    half* past = states[slot[0]];
+    half v[2 * DN_GUESS + NG_PAST + 1];
+#pragma unroll
+    for (int i = 0; i < NG_PAST; i++) v[DN_GUESS + i] = past[(size_t)i * NG_C + c];
+#pragma unroll
+    for (int i = 0; i < DN_GUESS; i++) v[DN_GUESS - 1 - i] = past[(size_t)(NG_PAST + i) * NG_C + c];
+    int n = DN_GUESS + NG_PAST - *drop;
+    for (int b = 0; b < B; b++) {
+        v[n++] = y[(size_t)b * NG_C + c];
+        h[(size_t)b * NG_C + c] += ngram_sum(w + c * 4, h2f(v[n - 10]), h2f(v[n - 7]), h2f(v[n - 4]), h2f(v[n - 1]));
+    }
+#pragma unroll
+    for (int i = 0; i < NG_PAST; i++) past[(size_t)i * NG_C + c] = v[n - NG_PAST + i];
+    for (int i = 0; i < DN_GUESS && n - NG_PAST - 1 - i >= 0; i++) past[(size_t)(NG_PAST + i) * NG_C + c] = v[n - NG_PAST - 1 - i];
+}
+
 // Sparse attention. Four small query heads per token score one key for every whole group of four tokens; the token attends to the QSA_KEEP groups with the
 // highest scores and to the tokens behind the last whole group. Behind the keys in kc [kvheads][maxlen][256] lie the group keys [maxlen / 4][QSA_D], and then
-// the raw keys of the group that is not whole yet, [4][QSA_D].
+// the raw keys of the last two groups, [8][QSA_D] by position % 8: guesses may begin the next group, and be wrong.
 #define QSA_D 128
 #define QSA_H 4
 #define QSA_PART 1024  // groups that a block scores
@@ -3935,7 +4013,7 @@ extern "C" __global__ void __launch_bounds__(QSA_D) qsa_pool(const half* raw, ha
     half* keys = qsa_keys(kc, maxlen, kvheads);
     const half* r = raw + (size_t)g * 4 * QSA_D + i;
     if (g == T / 4) {
-        for (int j = 0; j < T % 4; j++) keys[((size_t)(maxlen / 4) + j) * QSA_D + i] = r[j * QSA_D];
+        for (int j = 0; j < T % 4; j++) keys[((size_t)(maxlen / 4) + (pos0 + T / 4 * 4) % 8 + j) * QSA_D + i] = r[j * QSA_D];
         return;
     }
     v[i] = (((h2f(r[0]) + h2f(r[QSA_D])) + h2f(r[2 * QSA_D])) + h2f(r[3 * QSA_D])) * .25f;
@@ -3947,11 +4025,27 @@ extern "C" __global__ void __launch_bounds__(QSA_D) qsa_pool_s(const half* raw, 
     __shared__ float v[QSA_D];
     const int b = blockIdx.x, i = threadIdx.x, p = pos[b];
     half* keys = qsa_keys(kc[slot[b]], maxlen, kvheads);
-    half* r = keys + (size_t)(maxlen / 4) * QSA_D + i;
+    half* r = keys + ((size_t)(maxlen / 4) + p / 4 % 2 * 4) * QSA_D + i;
     const half x = raw[(size_t)b * QSA_D + i];
     if (p % 4 < 3) { r[p % 4 * QSA_D] = x; return; }
     v[i] = (((h2f(r[0]) + h2f(r[QSA_D])) + h2f(r[2 * QSA_D])) + h2f(x)) * .25f;
     qsa_finish(v, keys + (size_t)(p / 4) * QSA_D, w, p - 3, inv_freq, rot, eps);
+}
+// The same for B tokens in a row of a request. grid (1)
+extern "C" __global__ void __launch_bounds__(QSA_D) qsa_pool_d(const half* raw, half* const* kc, int maxlen, int kvheads, const float* w, const int* pos, const int* slot,
+                                                               const float* inv_freq, int rot, float eps, int B) {
+    __shared__ float v[QSA_D];
+    const int i = threadIdx.x;
+    half* keys = qsa_keys(kc[slot[0]], maxlen, kvheads);
+    for (int b = 0; b < B; b++) {
+        const int p = pos[b];
+        half* r = keys + ((size_t)(maxlen / 4) + p / 4 % 2 * 4) * QSA_D + i;
+        const half x = raw[(size_t)b * QSA_D + i];
+        if (p % 4 < 3) { r[p % 4 * QSA_D] = x; continue; }
+        v[i] = (((h2f(r[0]) + h2f(r[QSA_D])) + h2f(r[2 * QSA_D])) + h2f(x)) * .25f;
+        qsa_finish(v, keys + (size_t)(p / 4) * QSA_D, w, p - 3, inv_freq, rot, eps);
+        __syncthreads();
+    }
 }
 // s[g] = the score of group g for the token with queries q, for the block's part of the first G groups. The reference divides by sqrt(QSA_D), which changes no order.
 FD void qsa_scores(const half* q, const half* keys, float* s, int G) {
@@ -4057,4 +4151,43 @@ extern "C" __global__ void __launch_bounds__(256) qsa_dec_part_s(const half* q, 
 extern "C" __global__ void __launch_bounds__(256) qsa_dec_merge_s(const float* part, half* out, const int* pos, int heads, int len) {
     const int h = blockIdx.x, b = blockIdx.y, L = pos[b] + 1;
     if (L > 256) dec_merge_head(part + (size_t)b * len, out + (size_t)b * heads * 256, h, (qsa_len(L) + 255) / 256);
+}
+
+// ---- The layer of Qwen4 that guesses the next token (src/draft.rs) ----
+// y = the RMSNorm of the tokens' embeddings. grid (T)
+extern "C" __global__ void __launch_bounds__(256) draft_embed(const uint8_t* rows, half* y, const float* w, float eps, int type) {
+    __shared__ float sh[32];
+    float v[HC_D / 256], s = 0.f;
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) { v[j] = embed_value(rows, type, blockIdx.x, HC_D, threadIdx.x + j * 256); s += v[j] * v[j]; }
+    s = 1.f / sqrtf(block_sum(s, sh) / (float)HC_D + eps);
+#pragma unroll
+    for (int j = 0; j < HC_D / 256; j++) y[(size_t)blockIdx.x * HC_D + threadIdx.x + j * 256] = f2h(v[j] * s * (1.f + w[threadIdx.x + j * 256]));
+}
+// The streams of the layer: h [T][4][HC_D] = a [T][HC_D] for each of them + b [T][4][HC_D]. grid (T, 4)
+extern "C" __global__ void draft_sum(float* h, const half* a, const half* b) {
+    const size_t t = blockIdx.x, at = (t * 4 + blockIdx.y) * HC_D;
+    for (int i = threadIdx.x; i < HC_D; i += blockDim.x) h[at + i] = h2f(a[t * HC_D + i]) + h2f(b[at + i]);
+}
+// The most likely token of the logits z[n] and how likely it is (its bits), -1 if there is none. One block.
+extern "C" __global__ void __launch_bounds__(1024) draft_best(const float* z, int n, int* out) {
+    __shared__ float sh[32], top[32];
+    __shared__ int at[32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float m = -INFINITY, s = 0.f;
+    int mi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += 1024) if (z[i] > m) { m = z[i]; mi = i; }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float a = __shfl_xor_sync(~0u, m, o);
+        const int ai = __shfl_xor_sync(~0u, mi, o);
+        if (a > m || (a == m && ai < mi)) { m = a; mi = ai; }
+    }
+    if (lane == 0) { top[warp] = m; at[warp] = mi; }
+    __syncthreads();
+    m = top[0]; mi = at[0];
+    for (int w = 1; w < 32; w++) if (top[w] > m || (top[w] == m && at[w] < mi)) { m = top[w]; mi = at[w]; }
+    for (int i = threadIdx.x; i < n; i += 1024) s += expf(z[i] - m);
+    s = block_sum(s, sh);
+    if (threadIdx.x == 0) { out[0] = mi == 0x7fffffff ? -1 : mi; out[1] = __float_as_int(1.f / s); }
 }

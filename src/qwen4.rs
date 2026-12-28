@@ -15,6 +15,9 @@ const WIDE: usize = 2048;
 const RANK: usize = 256;
 /// Rows of a `down` matrix on the card: those, one per stream for the injection, and zeros up to a number that the quantized kernels take.
 pub(super) const LOW: usize = 272;
+/// Parts of a product with `down` in a decode step, and values of a row that a block of hc_up_mix makes (both in ferrix.cu).
+const HC_PARTS: usize = 4;
+const HC_V: usize = 32;
 /// Rows that the n-gram table has for a token, values and IQ4_NL bytes of a row, and the 32-bit words of all rows.
 const HEADS: usize = 16;
 const VALUES: usize = 128;
@@ -132,7 +135,7 @@ pub(super) struct Hc { down: W, up: W }
 
 impl Hc {
     pub(super) fn new(down: W, up: W) -> R<Self> {
-        if up.dtype != Dtype::Q8_0 { return Err("the kernels for the hyper-connections of Qwen4 take Q8_0 only, on a card with tensor cores".into()); }
+        if [up.dtype, down.dtype] != [Dtype::Q8_0; 2] { return Err("the kernels for the hyper-connections of Qwen4 take Q8_0 only, on a card with tensor cores".into()); }
         Ok(Self { down, up })
     }
     pub(super) fn bytes(&self) -> usize { self.down.bytes() + self.up.bytes() }
@@ -145,7 +148,7 @@ pub(super) struct Index { pub q: W, pub k: W, pub q_norm: CudaSlice<f32>, pub k_
 pub(super) struct Ngram { pub key: W, pub value: W, pub norm_key: CudaSlice<f32>, pub norm_query: CudaSlice<f32>, pub norm_out: CudaSlice<f32>, pub conv: CudaSlice<f32> }
 
 struct Kernels {
-    norm: CudaFunction, low: CudaFunction, mix: CudaFunction, up_mix: CudaFunction,
+    norm: CudaFunction, low: CudaFunction, mix: CudaFunction, down: CudaFunction, up_mix: CudaFunction,
     rows: CudaFunction, gate: CudaFunction, conv: CudaFunction, past: CudaFunction, conv_step: CudaFunction,
     query: CudaFunction, pool: CudaFunction, pool_s: CudaFunction, score: CudaFunction, score_s: CudaFunction, mask: CudaFunction, list: CudaFunction,
     attn: CudaFunction, dec_part: CudaFunction, dec_merge: CudaFunction,
@@ -158,26 +161,28 @@ pub(super) struct Parts {
     top: Hc,
     ngram: Ngram,
     table: Table,
+    /// steps have guesses
+    pub(super) drafts: Option<draft::Kernels>,
 }
 
 impl Parts {
-    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, top: Hc, ngram: Ngram) -> R<Self> {
+    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, top: Hc, ngram: Ngram, drafts: bool) -> R<Self> {
         let f = |n: &str| gpu.func(n);
         let k = Kernels {
-            norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, up_mix: f("hc_up_mix")?,
+            norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, down: f("hc_down")?, up_mix: f("hc_up_mix")?,
             rows: f("ngram_rows")?, gate: f("ngram_gate")?, conv: f("ngram_conv")?, past: f("ngram_past")?, conv_step: f("ngram_step")?,
             query: f("qsa_query")?, pool: f("qsa_pool")?, pool_s: f("qsa_pool_s")?, score: f("qsa_score")?, score_s: f("qsa_score_s")?, mask: f("qsa_mask")?, list: f("qsa_list")?,
             attn: f("attn_fa_picks")?, dec_part: f("qsa_dec_part_s")?, dec_merge: f("qsa_dec_merge_s")?,
         };
         k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
-        Ok(Self { k, top, ngram, table: Table::load(st, c)? })
+        Ok(Self { k, top, ngram, table: Table::load(st, c)?, drafts: if drafts { Some(draft::Kernels::new(gpu)?) } else { None } })
     }
 }
 
 /// Where the key of the group of token `pos` is behind the K.
 pub(super) fn group_at(pos: usize) -> usize { pos / 4 * INDEX }
-/// Values behind the K of `ctx` tokens: the keys of their groups, and the raw keys of a group that is not whole yet.
-pub(super) fn index_len(ctx: usize) -> usize { (ctx / 4 + 4) * INDEX }
+/// Values behind the K of `ctx` tokens: the keys of their groups, and the raw keys of the last two groups.
+pub(super) fn index_len(ctx: usize) -> usize { (ctx / 4 + 8) * INDEX }
 
 /// Where the rows in front of a call are that the convolution of the n-gram layer needs.
 pub(super) enum Past<'a, 'b> {
@@ -197,13 +202,18 @@ impl Engine {
     }
 }
 
+impl Parts {
+    /// The two fp16 matrices that a decode step runs in one launch.
+    pub(super) fn pair(&self) -> Vec<&W> { vec![&self.ngram.key, &self.ngram.value] }
+}
+
 impl Core {
     fn q4(&self) -> R<&Parts> { Ok(self.q4.as_ref().ok_or("not a Qwen4 model")?) }
 
     /// Add the output of a block (`tmp`, if `add`) to the streams and make the input of the next one from them: `xn`, or `last_n` for the lm_head. `to` is the
     /// hyper-connection for that and the weight of its norm. For `n` tokens, those of a prompt call from row `at` on, or with `step` one of each request.
     #[allow(clippy::too_many_arguments)]
-    fn hyper(&self, b: &mut Bufs, add: bool, to: Option<(&CudaSlice<f32>, &Hc)>, at: usize, n: usize, step: bool, last: bool) -> R {
+    pub(super) fn hyper(&self, b: &mut Bufs, add: bool, to: Option<(&CudaSlice<f32>, &Hc)>, at: usize, n: usize, step: bool, last: bool) -> R {
         if !add && to.is_none() { return Ok(()); }
         let (k, s, prof, none) = (&self.q4()?.k, &self.gpu.stream, &self.prof, 0u64);
         let Bufs { h, tmp, lo, conv: xw, qkv: gate, mg, xn, last_n, .. } = b;
@@ -215,13 +225,21 @@ impl Core {
         let Some((_, hc)) = to else { return Ok(()) };
         let xn = if last { last_n } else { xn };
         if step {
-            self.gemv_q("hc.down", false, xw, &[&hc.down], &[&*lo], n)?;
-            return prof.timed(&self.gpu, "hc.up+mix", hc.up.bytes() as u64, (2 * n * hc.up.n * hc.up.k) as u64, || launch!(self.gpu, k.up_mix, (WIDE / 64, 1), 128, 0; &*lo, &hc.up.buf, &*xw, &mut *xn, &ld, &rows));
+            // `gate` holds the parts of the sums of `down`
+            prof.timed(&self.gpu, "hc.down", hc.down.bytes() as u64, (2 * n * hc.down.n * hc.down.k) as u64, || launch!(self.gpu, k.down, (HC_PARTS, LOW / 16), 128, 0; &*xw, &hc.down.buf, &mut *gate, &ld, &rows))?;
+            return prof.timed(&self.gpu, "hc.up+mix", hc.up.bytes() as u64, (2 * n * hc.up.n * hc.up.k) as u64, || launch!(self.gpu, k.up_mix, (WIDE / HC_V, 1), 128, 0; &*gate, &mut *lo, &hc.up.buf, &*xw, &mut *xn, &ld, &rows));
         }
         self.gemm("hc.down", xw, &hc.down, lo, n)?;
         prof.timed(&self.gpu, "hc.low", (n * RANK * 4) as u64, 0, || launch!(self.gpu, k.low, (n, 1), 256, 0; &*lo, &mut *mg, &ld))?;
         self.gemm("hc.up", mg, &hc.up, gate, n)?;
         prof.timed(&self.gpu, "hc.mix", (n * STREAMS * WIDE * 4) as u64, 0, || launch!(self.gpu, k.mix, (n, 1), 256, 0; &*xw, &*gate, &mut *xn))
+    }
+
+    /// `conv` = the RMSNorm of every stream of `n` rows of `h` from row `at` on, with the weights `w`.
+    pub(super) fn hyper_norm(&self, b: &mut Bufs, w: &CudaSlice<f32>, at: usize, n: usize) -> R {
+        let (k, none, ld, eps) = (&self.q4()?.k, 0u64, LOW as i32, self.cfg.eps);
+        let h = b.h.device_ptr(&self.gpu.stream).0 + (at * STREAMS * WIDE * 4) as u64;
+        self.prof.timed(&self.gpu, "hc.add+norm", (n * STREAMS * WIDE * 6) as u64, 0, || launch!(self.gpu, k.norm, (n, STREAMS), 256, 0; &h, &none, &b.lo, &mut b.conv, w, &ld, &eps))
     }
 
     /// Between the mixer and the experts of a layer.
@@ -240,7 +258,7 @@ impl Core {
 
     /// From layer `li` - 1, whose output is still to be added with `add`, to the input of layer `li`.
     pub(super) fn enter(&self, b: &mut Bufs, li: usize, add: bool, n: usize, past: Past) -> R {
-        let (l, step) = (&self.layers[li], matches!(past, Past::Step(_)));
+        let (l, step) = (&self.layers[li], !matches!(past, Past::Call(..)));
         let first = Some((&l.in_norm, &l.hc.as_ref().ok_or("a layer without hyper-connections")?[0]));
         if self.cfg.q4.as_ref().is_none_or(|c| c.layer != li) { return self.hyper(b, add, first, 0, n, step, false); }
         self.hyper(b, add, None, 0, n, step, false)?;
@@ -251,8 +269,8 @@ impl Core {
     /// The n-gram layer. The table's rows are behind the ids in `tok`.
     fn ngram(&self, b: &mut Bufs, n: usize, past: Past) -> R {
         let (q, s, prof, eps, ti) = (self.q4()?, &self.gpu.stream, &self.prof, self.cfg.eps, n as i32);
-        let (k, g, step, wide) = (&q.k, &q.ngram, matches!(past, Past::Step(_)), STREAMS * WIDE);
-        let rows = b.tok.device_ptr(s).0 + (if step { 3 * n } else { n } * 4) as u64;
+        let (k, g, step, wide) = (&q.k, &q.ngram, !matches!(past, Past::Call(..)), STREAMS * WIDE);
+        let rows = b.tok.device_ptr(s).0 + (if step { 3 * n + usize::from(q.drafts.is_some()) } else { n } * 4) as u64;
         prof.timed(&self.gpu, "ngram.rows", (n * WORDS * 4) as u64, 0, || launch!(self.gpu, k.rows, (n, 1), 256, 0; &rows, &mut b.tmp))?;
         if step { self.gemv_q("ngram.key+value", false, &b.tmp, &[&g.key, &g.value], &[&b.qkv, &b.xn], n)?; }
         else { self.gemm("ngram.key", &b.tmp, &g.key, &mut b.qkv, n)?; self.gemm("ngram.value", &b.tmp, &g.value, &mut b.xn, n)?; }
@@ -266,8 +284,11 @@ impl Core {
                 Ok(())
             }
             Past::Step(past) => {
-                let slot = b.tok.slice(2 * n..3 * n);
-                prof.timed(&self.gpu, "ngram.conv", (n * wide * PAST * 4) as u64, 0, || launch!(self.gpu, k.conv_step, (wide / 256, n), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot))
+                let (slot, drop) = (b.tok.slice(2 * n..3 * n), b.tok.slice(3 * n..3 * n + 1));
+                prof.timed(&self.gpu, "ngram.conv", (n * wide * PAST * 4) as u64, 0, || match &q.drafts {
+                    Some(d) => launch!(self.gpu, d.ngram, (wide / 256, 1), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot, &drop, &ti),
+                    None => launch!(self.gpu, k.conv_step, (wide / 256, n), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot),
+                })
             }
         }
     }
@@ -302,15 +323,26 @@ impl Core {
         launch!(self.gpu, self.q4()?.k.attn, (div_ceil(t, FA_ROWS), groups as usize), 256, FA_SMEM; &b.q, kc, vc, &mut b.att, &p0, &mc, &ti, &nhi, &ATTN_SCALE, &per, &b.dk, &st)
     }
 
-    /// The attention of a token of each request (the buffers that this writes are nobody else's; a launch takes their address): whoever has more than ALL_KEYS tokens attends to the groups that the index picks. False: this context has none.
+    /// For a token of each request: the query of the index (`z`), and its key into the group of the slot's cache that it belongs to.
+    pub(super) fn index_keys(&self, ix: &Index, bt: &Batch, b: &Bufs, li: usize, n: usize) -> R {
+        if self.max_ctx <= ALL_KEYS { return Ok(()); }
+        let (k, prof, eps) = (&self.q4()?.k, &self.prof, self.cfg.eps);
+        let (mc, kvh, rot, ni) = (self.max_ctx as i32, self.cfg.kv_heads as i32, self.cfg.rot_dim as i32, n as i32);
+        let (pos, slot, kc) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n), &bt.tabs[li].0);
+        self.gemv_q("index.qk_proj", false, &b.xn, &[&ix.q, &ix.k], &[&b.z, &b.dn], n)?;
+        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || match &self.q4()?.drafts {
+            Some(d) => launch!(self.gpu, d.pool, (1, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps, &ni),
+            None => launch!(self.gpu, k.pool_s, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps),
+        })
+    }
+
+    /// The attention of a token of each request after `index_keys` (the buffers that this writes are nobody else's; a launch takes their address): whoever has more than ALL_KEYS tokens attends to the groups that the index picks. False: this context has none.
     pub(super) fn index_step(&self, ix: &Index, bt: &mut Batch, b: &Bufs, li: usize, n: usize) -> R<bool> {
         if self.max_ctx <= ALL_KEYS { return Ok(false); }
         let (k, prof, eps, groups) = (&self.q4()?.k, &self.prof, self.cfg.eps, self.max_ctx / 4);
         let (mc, kvh, rot, ld, zero) = (self.max_ctx as i32, self.cfg.kv_heads as i32, self.cfg.rot_dim as i32, groups as i32, 0i32);
         let (pos, slot) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n));
         let (kc, vc) = (&bt.tabs[li].0, &bt.tabs[li].1);
-        self.gemv_q("index.qk_proj", false, &b.xn, &[&ix.q, &ix.k], &[&b.z, &b.dn], n)?;
-        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || launch!(self.gpu, k.pool_s, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps))?;
         prof.timed(&self.gpu, "index.query", (n * INDEX_HEADS * INDEX * 4) as u64, 0, || launch!(self.gpu, k.query, (n * INDEX_HEADS, 1), INDEX, 0; &b.z, &ix.q_norm, &pos, &zero, &self.inv_freq, &rot, &eps))?;
         prof.timed(&self.gpu, "index.score", 0, 0, || launch!(self.gpu, k.score_s, (div_ceil(groups, PART), n), 256, 0; &b.z, kc, &b.dq, &mc, &kvh, &pos, &slot, &ld))?;
         prof.timed(&self.gpu, "index.pick", 0, 0, || launch!(self.gpu, k.list, (n, 1), 256, 0; &b.dq, &b.dk, &pos, &ld))?;
@@ -324,8 +356,8 @@ impl Core {
 /// Bytes of the picks of a token in a call that ends at `ctx`: one for the 8 groups of a key tile of the attention kernel.
 fn mask_bytes(ctx: usize) -> usize { ctx.div_ceil(32) }
 /// Longest context for which `dk` holds the picks of a prompt call, by the DeltaNet value heads.
-/// shortcut: half of what the model was trained for; no card that this engine runs on has the memory for the KV cache of more
-pub(super) fn most_ctx(lin_heads: usize) -> usize { lin_heads * LIN_DK * 4 * 32 }
+/// shortcut: a quarter of what the model was trained for; no card that this engine runs on has the memory for the KV cache of more
+pub(super) fn most_ctx(lin_heads: usize) -> usize { lin_heads * LIN_DK * 2 * 32 }
 
 #[cfg(test)]
 mod tests {

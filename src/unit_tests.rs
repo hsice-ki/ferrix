@@ -373,7 +373,54 @@ fn fp16_conversion_rounds_to_nearest_even() {
 }
 
 #[test]
+fn experts_come_early_if_a_token_will_pick_them() {
+    let mut s = crate::model::moe::Seats::new(8, 2);
+    for id in 0..2 { let (p, _) = s.place_for(id, ..).unwrap(); s.settle(p, true); }
+    s.count_rows(&[4096, 4000, 900, 2000, 100, 3, 0, 0], 4096);
+    assert_eq!(s.likely(4096, 0..2), [3, 2, 4]);
+    assert_eq!(s.likely(40, 0..2), [3, 2]); // one of 40 tokens will pick expert 4
+    s.count_rows(&[0, 0, 0, 4096, 0, 0, 0, 0], 4096);
+    assert!(!s.likely(4096, 0..2).contains(&3)); // it will get a place
+}
+
+#[test]
+fn the_tuner_knows_its_kernels() {
+    use crate::gpu::{CUBINS, DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
+    // sm_80 and later have all of them
+    for (arch, cubin) in CUBINS.iter().filter(|c| c.0 >= 80) {
+        let code = crate::model::tuned_code(cubin);
+        let has = |name: &str| code.iter().any(|c| c.0 == name.as_bytes() && !c.1.is_empty());
+        let names = TC_VARIANTS.iter().map(|v| v.name).chain(DUAL_VARIANTS.iter().map(|v| v.name)).chain(SCAN_VARIANTS.iter().map(|v| v.0)).chain(GEMV_VARIANTS.iter().map(|v| v.0));
+        for name in names.chain(["q_gemv_w8_r1", "q8_gemv_k8", "tq_64x64x64_s2w4_q8", "attn_fa", "dn_chunk"]) { assert!(has(name), "{name} is not in the cubin for sm_{arch}"); }
+        assert!(!has("moe_post") && !has("hc_down"));
+    }
+    assert_eq!(crate::model::tuned_code(b"other"), [(&b""[..], &b"other"[..])]);
+}
+
+#[test]
+fn embedding_rows_from_ram() {
+    use crate::{model::embed::Embed, weights::Dtype};
+    // rows of 64 values: two blocks of 34 or 18 bytes
+    for (dtype, len) in [(Dtype::Q8_0, 68), (Dtype::Iq4Nl, 36)] {
+        let e = Embed::new((0..3 * len).map(|i| i as u8).collect(), dtype, 64);
+        let row = |t: usize| (t * len..(t + 1) * len).map(|i| i as u8);
+        assert_eq!(e.rows(&[2, 0, 2]).unwrap(), row(2).chain(row(0)).chain(row(2)).collect::<Vec<_>>());
+        assert!(e.rows(&[3]).is_err() && e.rows(&[-1]).is_err());
+    }
+}
+
+#[test]
+fn text_that_comes_again_is_a_guess() {
+    use crate::model::draft::seen;
+    assert_eq!(seen(&[7, 1, 2, 3, 9, 9, 1, 2], 3), (&[3, 9, 9][..], 2));
+    assert_eq!(seen(&[5, 1, 2, 3, 4, 8, 1, 2, 6, 5, 1, 2], 2), (&[3, 4][..], 3)); // the longest place, not the last one
+    assert_eq!(seen(&[4, 4, 4], 3), (&[4][..], 2)); // what follows ends with the text
+    assert_eq!(seen(&[1, 2, 3], 3), (&[][..], 0));
+}
+
+#[test]
 fn the_state_tail_is_the_kernels_one() {
+    assert!(CU.contains(&format!("\n#define DN_GUESS {}", crate::model::draft::GUESSES)));
     assert!(CU.contains(&format!("\n#define DN_HOLD {}", (DN_TAIL - 32) / 256)) && CU.contains("\n#define DN_TAIL (32 + DN_HOLD * 2 * DK)"));
 }
 
@@ -801,6 +848,39 @@ fn a_quantized_matrix_counts_as_its_own_bytes() {
     assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q8_0, &[n, k], true, false), n * k * 2);
     assert_eq!(card_bytes("linear_attn.in_proj_a.weight", Dtype::Q8_0, &[16, k], true, true), 16 * k * 2);
     assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q4K, &[n, k], true, true), n * k * 2);
+    // the lm_head runs alone, so beside Q8_0 matrices it stays what it is
+    assert_eq!(card_bytes("lm_head.weight", Dtype::Q6K, &[n, k], true, true), Dtype::Q6K.bytes(n * k));
+}
+
+/// A block of Q5_K with scales, minima and values that differ, against the formula of ggml; Q8_0 is off by half a step at most.
+#[test]
+fn q5k_becomes_q8() {
+    use crate::weights::{f16_bits, f16_value};
+    let (d, dmin) = (0.01f32, 0.03f32);
+    let (scale, min): ([u8; 8], [u8; 8]) = (std::array::from_fn(|i| 7 * i as u8 + 3), std::array::from_fn(|i| 63 - 8 * i as u8));
+    let q = |i: usize| (i * 13 % 32) as u8;
+    let mut b = vec![0u8; 176];
+    b[..2].copy_from_slice(&f16_bits(d).to_le_bytes());
+    b[2..4].copy_from_slice(&f16_bits(dmin).to_le_bytes());
+    for j in 0..4 {
+        b[4 + j] = scale[j] | scale[4 + j] >> 4 << 6;
+        b[8 + j] = min[j] | min[4 + j] >> 4 << 6;
+        b[12 + j] = scale[4 + j] & 15 | min[4 + j] << 4;
+    }
+    for i in 0..256 { // 64 values share 32 bytes, the first 32 of them the low halves
+        let (part, at) = (i / 32, i % 32);
+        b[48 + part / 2 * 32 + at] |= (q(i) & 15) << (part % 2 * 4);
+        b[16 + at] |= (q(i) >> 4) << part;
+    }
+    let out = crate::gguf::q5k_to_q8(&b);
+    assert_eq!(out.len(), 8 * 34);
+    let half = |x: f32| f16_value(f16_bits(x)) as f32;
+    for i in 0..256 {
+        let block = &out[i / 32 * 34..];
+        let unit = f16_value(u16::from_le_bytes([block[0], block[1]])) as f32;
+        let (got, want) = (unit * f32::from(block[2 + i % 32] as i8), half(d) * f32::from(scale[i / 32]) * f32::from(q(i)) - half(dmin) * f32::from(min[i / 32]));
+        assert!((got - want).abs() <= unit * 0.6, "{i}: {got} instead of {want}");
+    }
 }
 
 /// A GGUF file with one string, one array and a 2 x 256 Q4_K tensor, written to a temporary file.

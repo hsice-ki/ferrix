@@ -55,6 +55,13 @@ const LAYER_NAMES: &[(&str, &str)] = &[
     ("ple.norm_query.weight", "ple_norm_query.weight"),
     ("ple.norm_conv.weight", "ple_norm_conv.weight"),
     ("ple.conv1d.weight", "ple_conv1d.weight"),
+    // of its layer that drafts (draft.rs)
+    ("nextn.eh_proj.weight", "nextn.eh_proj.weight"),
+    ("nextn.enorm.weight", "nextn.enorm.weight"),
+    ("nextn.hnorm.weight", "nextn.hnorm.weight"),
+    ("nextn.hc_head_norm.weight", "nextn.hc_head_norm.weight"),
+    ("nextn.hc_head_down.weight", "nextn.hc_head_down.weight"),
+    ("nextn.hc_head_up.weight", "nextn.hc_head_up.weight"),
 ];
 /// Tensors of the file that are two of Hugging Face's, one behind the other: GGUF name, first and second.
 const PAIRS: &[(&str, &str, &str)] = &[
@@ -155,7 +162,9 @@ pub fn parse(path: &Path, first: Option<&Meta>) -> Result<(Mmap, usize, Vec<(Str
         meta.insert(key, c.value(ty)?);
     }
     let mut table = Vec::new();
-    let layers = layers(first.unwrap_or(&meta)).unwrap_or(u64::MAX);
+    let model = first.unwrap_or(&meta);
+    // shortcut: only Qwen4 runs with the layer that drafts; Qwen3.5-35B-A3B has one too
+    let layers = if model.get("general.architecture").is_some_and(|a| a == "qwen4exp") { u64::MAX } else { layers(model).unwrap_or(u64::MAX) };
     for _ in 0..tensors {
         let name = c.string()?;
         let dims = (0..c.u32()?).map(|_| Ok(c.u64()? as usize)).collect::<Result<Vec<_>, Err>>()?;
@@ -190,4 +199,25 @@ pub fn parse(path: &Path, first: Option<&Meta>) -> Result<(Mmap, usize, Vec<(Str
         found.push((hf[0].clone(), TensorInfo { dtype, shape: dims, start: offset, end, shard: 0 }));
     }
     Ok((map, start, found, meta))
+}
+
+/// The matrix `b` of Q5_K blocks with Q8_0 weights: the kernels for a layer that only drafts are those for Q8_0, and what it loses here costs a few guesses.
+pub fn q5k_to_q8(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() / 176 * 8 * 34);
+    for b in b.chunks_exact(176) {
+        let half = |i: usize| crate::weights::f16_value(u16::from_le_bytes([b[i], b[i + 1]])) as f32;
+        let (d, dmin, s, high, low) = (half(0), half(2), &b[4..16], &b[16..48], &b[48..176]);
+        for part in 0..8 {
+            let six = |at: usize, up: u32| if part < 4 { s[at + part] & 63 } else { (s[4 + part] >> up & 15) | (s[at + part - 4] >> 6 << 4) };
+            let (scale, min) = (d * f32::from(six(0, 0)), dmin * f32::from(six(4, 4)));
+            let v: [f32; 32] = std::array::from_fn(|i| {
+                let q = (low[part / 2 * 32 + i] >> (part % 2 * 4) & 15) | (high[i] >> part & 1) << 4;
+                scale * f32::from(q) - min
+            });
+            let unit = v.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
+            out.extend(crate::weights::f16_bits(unit).to_le_bytes());
+            out.extend(v.iter().map(|x| if unit > 0.0 { (x / unit).round() as i8 as u8 } else { 0 }));
+        }
+    }
+    out
 }
