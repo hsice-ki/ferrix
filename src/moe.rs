@@ -10,6 +10,7 @@ use super::BATCH_MAX;
 use crate::disk::{Direct, Frames, Pages};
 use crate::graph::DecodeGraph;
 use crate::gpu::{Gpu, HostMem, Prof, HUGE, R};
+use crate::pages::{Pieces, Space, PIECE};
 use crate::weights::{f16_bits, f16_value, Dtype, Weights};
 use cudarc::driver::{result, CudaEvent, CudaFunction, CudaSlice, DevicePtr, PushKernelArg};
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -847,13 +848,12 @@ struct Shared {
     places: HostMem,
     /// by layer. A place whose expert `places` names is written only after two more posts, or by a prompt behind the launches that read it.
     held: Mutex<Vec<Seats>>,
-    /// places per layer; a change with `renew` empties all of them (Moe::seat)
-    seats: AtomicUsize,
-    /// how many of them are on the first card
+    /// how many of the places of a layer are on the first card. Only the engine's thread changes it, while no copy is under way (Moe::quiet)
     near: AtomicUsize,
     /// copies to the second card that a prompt asks for
     wishes: Mutex<Vec<Move>>,
-    renew: AtomicBool,
+    /// the engine waits until no copy is under way (Moe::quiet)
+    hush: AtomicBool,
     picks: AtomicU64,
     misses: AtomicU64,
     copies: AtomicU64,
@@ -997,28 +997,28 @@ impl Shared {
         // SAFETY: as above
         let (x, rows) = unsafe { (mail.add(ROWS) as *const u16, mail.add(OUTS) as *mut f32) };
         let (mut seen, mut spins, mut last) = (0u32, 0u32, Instant::now());
-        let empty = || self.experts.layers.iter().map(|_| Seats::new(c.experts, self.seats.load(Relaxed))).collect::<Vec<_>>();
         let (mut waiting, mut under_way) = (std::collections::VecDeque::<Move>::new(), 0);
         let mut tasks = Vec::<Task>::with_capacity(CHOICES);
+        let there = |m: Move, good: bool| {
+            self.held.lock().unwrap()[m.layer].settle(m.place, good);
+            if good { self.place(m.layer, m.id, c).store(self.number(m.place), SeqCst); self.copies.fetch_add(1, Relaxed); }
+        };
         loop {
             let post = word(0).load(Acquire);
             // copies that are there, and those that may begin: nothing on the card uses the place any more
-            while let Ok((m, good)) = movers.1.try_recv() {
-                under_way -= 1;
-                self.held.lock().unwrap()[m.layer].settle(m.place, good);
-                if good { self.place(m.layer, m.id, c).store(self.number(m.place), SeqCst); self.copies.fetch_add(1, Relaxed); }
-            }
+            while let Ok((m, good)) = movers.1.try_recv() { under_way -= 1; there(m, good); }
             while waiting.front().is_some_and(|m| post.wrapping_sub(m.after) as i32 >= 0) { let _ = movers.0.send(waiting.pop_front().unwrap()); }
             if post == seen {
                 if self.stop.load(Relaxed) { return; }
-                if self.renew.load(Acquire) {
-                    // the card is idle (Moe::seat)
+                if self.hush.load(Acquire) {
+                    // the card is idle; those that have not begun are given up
                     under_way -= waiting.len();
-                    for m in waiting.drain(..).chain(self.wishes.lock().unwrap().drain(..)) { self.experts.release(m.layer, std::iter::once(m.id)); }
-                    while under_way > 0 { if movers.1.recv().is_err() { return; } under_way -= 1; }
-                    for l in 0..self.experts.layers.len() { for id in 0..c.experts { self.place(l, id, c).store(-1, SeqCst); } }
-                    *self.held.lock().unwrap() = empty();
-                    self.renew.store(false, Release);
+                    for m in waiting.drain(..).chain(self.wishes.lock().unwrap().drain(..)) {
+                        self.held.lock().unwrap()[m.layer].settle(m.place, false);
+                        self.experts.release(m.layer, std::iter::once(m.id));
+                    }
+                    while under_way > 0 { let Ok((m, good)) = movers.1.recv() else { return }; under_way -= 1; there(m, good); }
+                    self.hush.store(false, Release);
                 }
                 for m in self.wishes.lock().unwrap().drain(..) { under_way += 1; waiting.push_back(m); }
                 let put = self.rows_put.load(Acquire);
@@ -1131,13 +1131,13 @@ impl Shared {
 
     /// Do the copies to the card that the leader asks for, on a stream of their own. Each is checked there: this path can flip a bit (issue #64).
     fn carry(&self, c: &Cfg, ends: &mut [End], moves: mpsc::Receiver<Move>, back: mpsc::Sender<(Move, bool)>) -> R {
-        let near = self.near.load(Relaxed);
         for m in moves {
+            let near = self.near.load(Relaxed);
             let (card, place) = if m.place < near { (0, m.place) } else { (1, m.place - near) };
-            let End { gpu, sum, pool, got } = &mut ends[card];
+            let End { gpu, sum, pool, each, got } = &mut ends[card];
             gpu.ctx.bind_to_thread()?;
             let (bytes, want) = (self.experts.bytes(m.layer, m.id), self.experts.sums[m.layer * (self.experts.sums.len() / self.experts.layers.len()) + m.id].load(Relaxed));
-            let (to, words) = (pool[m.layer] + (place * bytes.len()) as u64, (bytes.len() / 4) as i64);
+            let (to, words) = (pool[m.layer] + (place * *each) as u64, (bytes.len() / 4) as i64);
             if let Some(id) = m.loser { self.rescue(c, gpu, to, m.layer, id)?; }
             let mut good = false;
             for attempt in 1..=crate::gpu::UPLOAD_TRIES {
@@ -1180,23 +1180,27 @@ impl Shared {
     }
 }
 
-/// Where copies of experts go: a card with a stream for them, `word_sum`, its places by layer, and a number for the sum.
-struct End { gpu: Gpu, sum: CudaFunction, pool: Vec<u64>, got: CudaSlice<u64> }
+/// Where copies of experts go: a card with a stream for them, `word_sum`, its places by layer and the bytes from one to the next, and a number for the sum.
+struct End { gpu: Gpu, sum: CudaFunction, pool: Vec<u64>, each: usize, got: CudaSlice<u64> }
 impl End {
-    fn new(gpu: &Gpu, pool: &[u64]) -> R<Self> {
+    fn new(gpu: &Gpu, p: &Places) -> R<Self> {
         let gpu = Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() };
-        Ok(Self { sum: gpu.func("word_sum")?, pool: pool.to_vec(), got: gpu.stream.alloc_zeros(1)?, gpu })
+        Ok(Self { sum: gpu.func("word_sum")?, pool: p.at.clone(), each: p.each, got: gpu.stream.alloc_zeros(1)?, gpu })
     }
 }
 
-/// The kernels that run the experts of a decode step on a card, and their memory there. `each` layer has the same number of places.
+/// The kernels that run the experts of a decode step on a card, and their memory there. Each layer has the same number of places: the i-th ones of all layers lie
+/// behind each other, so the last ones can go and come back.
 struct Places {
     /// owns the places
-    _mem: CudaSlice<u8>,
+    mem: RefCell<Space>,
+    /// memory that neither they nor the engine have (Moe::back)
+    free: RefCell<Pieces>,
     /// how many a layer has
-    n: usize,
-    /// address of every layer's first place
+    n: Cell<usize>,
+    /// address of every layer's first place, and the bytes from one place of a layer to its next
     at: Vec<u64>,
+    each: usize,
     /// gate and up of the experts on the card, and their output rows by request and rank
     mid: CudaSlice<u16>,
     out: CudaSlice<f32>,
@@ -1209,16 +1213,19 @@ impl Places {
     fn new(gpu: &Gpu, layers: &[LayerAt], c: &Cfg, reserve: usize) -> R<Self> {
         let s = &gpu.stream;
         let (mid, out) = (s.alloc_zeros(CHOICES * c.inter)?, s.alloc_zeros(CHOICES * WIDE)?);
-        let n = (gpu.vram_free()?.saturating_sub(reserve) / layers.iter().map(|l| l.each).sum::<usize>()).min(c.experts);
-        let mem = s.alloc_zeros::<u8>(layers.iter().map(|l| l.each * n).sum::<usize>().max(1))?;
-        let at = layers.iter().scan(mem.device_ptr(s).0, |next, l| { let at = *next; *next += (l.each * n) as u64; Some(at) }).collect();
-        Ok(Self { _mem: mem, n, at, mid, out, gate_up: [gpu.func("moe_gate_up_q4")?, gpu.func("moe_gate_up_q5")?], down: [gpu.func("moe_down_q4")?, gpu.func("moe_down_q5")?, gpu.func("moe_down_q6")?] })
+        s.synchronize()?;
+        let each = layers.iter().map(|l| l.each).sum::<usize>();
+        let (mut free, mut mem) = (Pieces::new(gpu, gpu.vram_free()?.saturating_sub(reserve))?, Space::new(gpu, each * c.experts)?);
+        let n = (free.free() * PIECE / each).min(c.experts);
+        mem.back(&mut free, std::iter::once(0..n * each))?;
+        let at = layers.iter().scan(mem.at(), |next, l| { let at = *next; *next += l.each as u64; Some(at) }).collect();
+        Ok(Self { mem: RefCell::new(mem), free: RefCell::new(free), n: Cell::new(n), each, at, mid, out, gate_up: [gpu.func("moe_gate_up_q4")?, gpu.func("moe_gate_up_q5")?], down: [gpu.func("moe_down_q4")?, gpu.func("moe_down_q5")?, gpu.func("moe_down_q6")?] })
     }
 
     /// Run those of layer `li` that `pick` names for the rows `x` of `n` requests, or of any number of them (0).
     fn run(&self, gpu: &Gpu, prof: &Prof, c: &Cfg, layers: &[LayerAt], li: usize, x: &CudaSlice<u16>, pick: &CudaSlice<u32>, n: usize) -> R {
         let l = &layers[li];
-        let (pool, each, down_at) = (self.at[li], l.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
+        let (pool, each, down_at) = (self.at[li], self.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
         // shortcut: one shape of launch for every card, the best of a probe on the RTX 3060; tune it when #115 is worked on
         let blocks = gpu.info.sms * 2;
         // all of them, as if they were on the card
@@ -1344,6 +1351,8 @@ pub struct Moe {
     far: Option<Far>,
     /// for expert-test: the second card gets no part of a step
     pub absent: Cell<bool>,
+    /// for expert-test: most places of a layer that may be used (`seat`)
+    limit: Cell<usize>,
     rows: Option<Rows>,
     cpus: Vec<usize>,
     /// behind the threads that use it
@@ -1369,17 +1378,18 @@ impl Moe {
         let shared = Arc::new(Shared {
             experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(CHOICES) }), mid: UnsafeCell::new(vec![0; CHOICES * cfg.inter]),
             epoch: Line::default(), gate_next: Line::default(), down_next: Line::default(), down_done: Line::default(), ready: std::array::from_fn(|_| Line::default()), idle: Line::default(), asleep: Line::default(),
-            awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, held: Mutex::new(Vec::new()), seats: AtomicUsize::new(0), near: AtomicUsize::new(0), wishes: Mutex::new(Vec::new()), renew: AtomicBool::new(false),
+            awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, held: Mutex::new(Vec::new()), near: AtomicUsize::new(0), wishes: Mutex::new(Vec::new()), hush: AtomicBool::new(false),
             picks: AtomicU64::new(0), misses: AtomicU64::new(0), copies: AtomicU64::new(0), work: AtomicU64::new(0),
             rows: Mutex::new((0, Vec::new())), rows_put: AtomicU32::new(0), rows_done: AtomicU32::new(0), task_ns: AtomicU64::new(0),
         });
         let mail = HostMem::new(gpu, (OUTS + CHOICES * WIDE) * 4)?;
         Ok(Self { gpu: gpu.clone(), cfg, steps, hidden: hidden as i32, route: gpu.func("gemv_f32")?, route_rows: gpu.func("gemm_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
-            z: s.alloc_zeros(BATCH_MAX * (cfg.experts + 1))?, pick: s.alloc_zeros(PICK_WORDS)?, seq: s.alloc_zeros(1)?, shared, leader: None, mover: None, readers: Vec::new(), pool: None, second: None, far: None, absent: Cell::new(false), rows: None, cpus, mail })
+            z: s.alloc_zeros(BATCH_MAX * (cfg.experts + 1))?, pick: s.alloc_zeros(PICK_WORDS)?, seq: s.alloc_zeros(1)?, shared, leader: None, mover: None, readers: Vec::new(), pool: None, second: None, far: None, absent: Cell::new(false), limit: Cell::new(usize::MAX), rows: None, cpus, mail })
     }
 
     /// Take what prompt calls of up to `tmax` tokens need, and the rest of the card but `reserve` bytes for experts, and start the team. Once, before the first launch.
-    pub fn open(&mut self, tmax: usize, reserve: usize) -> R {
+    /// `kv_token`: bytes of the KV cache for a token.
+    pub fn open(&mut self, tmax: usize, reserve: usize, kv_token: usize) -> R {
         let (gpu, s, layers) = (&self.gpu, &self.gpu.stream, &self.shared.experts.layers);
         {
             let (each, picks) = (layers.iter().map(|l| l.each).max().unwrap_or(0), tmax * USED_MAX);
@@ -1403,21 +1413,21 @@ impl Moe {
                 g.ctx.bind_to_thread()?;
                 let s = &g.stream;
                 let (x, pick, seq) = (s.alloc_zeros(BATCH_MAX * WIDE)?, s.alloc_zeros(PICK_WORDS)?, s.alloc_zeros(1)?);
-                let mut places = Places::new(g, layers, c, reserve)?;
-                places.n = places.n.min(c.experts - pool.n);
+                let places = Places::new(g, layers, c, reserve)?;
+                places.n.set(places.n.get().min(c.experts - pool.n.get()));
                 Some(Far { places, x, pick, seq, take: g.func("moe_take")?, send: g.func("moe_send")?, step: RefCell::new(None), gpu: g.clone() })
             }
             None => None,
         };
-        self.shared.near.store(pool.n, Relaxed);
-        *self.shared.held.lock().unwrap() = layers.iter().map(|_| Seats::new(c.experts, pool.n + far.as_ref().map_or(0, |f| f.places.n))).collect();
-        self.shared.seats.store(pool.n + far.as_ref().map_or(0, |f| f.places.n), Relaxed);
-        eprintln!("ferrix: places for {} of the {} experts of each layer on the {}{}", pool.n, c.experts, gpu.info.name, far.as_ref().map_or(String::new(), |f| format!(" and {} on the {}", f.places.n, f.gpu.info.name)));
+        let there = far.as_ref().map_or(0, |f| f.places.n.get());
+        self.shared.near.store(pool.n.get(), Relaxed);
+        *self.shared.held.lock().unwrap() = layers.iter().map(|_| Seats::new(c.experts, pool.n.get() + there)).collect();
+        eprintln!("ferrix: places for {} of the {} experts of each layer on the {}{}; a long text takes {} MiB of them for every 1,024 tokens", pool.n.get(), c.experts, gpu.info.name, far.as_ref().map_or(String::new(), |f| format!(" and {there} on the {}", f.gpu.info.name)), (kv_token << 10) >> 20);
         // SAFETY of Send: the threads are joined before the mail and the places go (Drop)
         let (moves, todo) = mpsc::channel();
         let (back, done) = mpsc::channel();
-        let mut ends = vec![End::new(gpu, &pool.at)?];
-        if let Some(f) = &far { ends.push(End::new(&f.gpu, &f.places.at)?); }
+        let mut ends = vec![End::new(gpu, &pool)?];
+        if let Some(f) = &far { ends.push(End::new(&f.gpu, &f.places)?); }
         gpu.ctx.bind_to_thread()?;
         for _ in 0..if self.shared.experts.disk.is_some() { READERS } else { 0 } {
             let sh = self.shared.clone();
@@ -1454,13 +1464,119 @@ impl Moe {
         Ok(())
     }
 
-    /// Use at most `places` of the places of each layer, all of them empty now. For tests: the card must be idle. Returns the number before.
-    pub fn seat(&self, places: usize) -> R<usize> {
+    /// Wait until nothing runs on the card and no copy to one is under way. None begins before the next launch.
+    fn quiet(&self) -> R {
         self.gpu.stream.synchronize()?;
-        let before = self.shared.seats.swap(places, Relaxed);
-        self.shared.renew.store(true, Release);
-        while self.shared.renew.load(Acquire) { self.wake(); std::thread::yield_now(); }
-        Ok(before)
+        if let Some(w) = &self.rows { w.copy.stream.synchronize()?; }
+        self.shared.hush.store(true, Release);
+        while self.shared.hush.load(Acquire) { self.wake(); std::thread::yield_now(); }
+        Ok(())
+    }
+
+    /// Use at most `places` of the places of each layer, all of them empty now. For tests. Returns the number that there are.
+    pub fn seat(&self, places: usize) -> R<usize> {
+        self.quiet()?;
+        self.limit.set(places);
+        self.empty();
+        Ok(self.all_places())
+    }
+
+    /// Places of a layer on both cards.
+    fn all_places(&self) -> usize { self.pool.as_ref().map_or(0, |p| p.n.get()) + self.far.as_ref().map_or(0, |f| f.places.n.get()) }
+
+    fn empty(&self) {
+        let c = &self.cfg;
+        for l in 0..self.shared.experts.layers.len() { for id in 0..c.experts { self.shared.place(l, id, c).store(-1, SeqCst); } }
+        for s in self.shared.held.lock().unwrap().iter_mut() { *s = Seats::new(c.experts, self.all_places().min(self.limit.get())); }
+    }
+
+    fn pool(&self) -> R<&Places> { Ok(self.pool.as_ref().ok_or("the experts are not open")?) }
+
+    /// Bytes that the first card has for experts and for what `back` gives away.
+    pub fn memory(&self) -> usize { self.pool.as_ref().map_or(0, |p| p.free.borrow().all() * PIECE) }
+
+    /// Have memory for `parts` of `to`: free memory, or that of the places of experts in the least use.
+    pub fn back(&self, to: &mut Space, parts: &[std::ops::Range<usize>]) -> R {
+        let (p, lacks) = (self.pool()?, to.lacks(parts.iter().cloned()));
+        let free = p.free.borrow().free();
+        if lacks > free {
+            let has = p.mem.borrow().has() + free;
+            if lacks > has { return Err("the memory of the card is full".into()); }
+            self.resize((has - lacks) * PIECE / p.each)?;
+        }
+        to.back(&mut p.free.borrow_mut(), parts.iter().cloned())
+    }
+
+    /// Take back what `of` has beside `parts`. `fill` gives it to the experts.
+    pub fn keep(&self, of: &mut Space, parts: &[std::ops::Range<usize>]) -> R {
+        self.gpu.stream.synchronize()?;
+        of.keep(&mut self.pool()?.free.borrow_mut(), parts.iter().cloned())
+    }
+
+    /// The experts get the memory that nobody has.
+    pub fn fill(&self) -> R {
+        let p = self.pool()?;
+        let n = (p.mem.borrow().has() + p.free.borrow().free()) * PIECE / p.each;
+        if n > p.n.get() { self.resize(n)?; }
+        Ok(())
+    }
+
+    /// `n` places for each layer on the first card. When there are fewer than before, the experts in the least use lose theirs.
+    fn resize(&self, n: usize) -> R {
+        let (p, c, sh) = (self.pool()?, &self.cfg, &self.shared);
+        let (n, had, there) = (n.min(c.experts - self.far.as_ref().map_or(0, |f| f.places.n.get())), p.n.get(), sh.near.load(Relaxed));
+        if n == had { return Ok(()); }
+        self.quiet()?;
+        if n > had { p.mem.borrow_mut().back(&mut p.free.borrow_mut(), std::iter::once(0..n * p.each))?; }
+        if self.limit.get() < self.all_places() {
+            p.n.set(n);
+            sh.near.store(n, Relaxed);
+            self.empty();
+        } else {
+            let mut held = sh.held.lock().unwrap();
+            if n < had { self.close_ranks(p, &mut held, n, there)?; }
+            for s in held.iter_mut() {
+                s.held.splice(n.min(had)..had, std::iter::repeat_n(None, n.saturating_sub(had)));
+                s.busy.splice(n.min(had)..had, std::iter::repeat_n(false, n.saturating_sub(had)));
+            }
+            p.n.set(n);
+            sh.near.store(n, Relaxed);
+        }
+        if n < had { p.mem.borrow_mut().keep(&mut p.free.borrow_mut(), std::iter::once(0..n * p.each))?; }
+        Ok(())
+    }
+
+    /// Empty the places from `n` on of the first `had` of each layer: the experts in the least use lose theirs, and others move into those.
+    fn close_ranks(&self, p: &Places, held: &mut [Seats], n: usize, had: usize) -> R {
+        let (g, c, sh, w) = (&self.gpu, &self.cfg, &self.shared, self.rows.as_ref().ok_or("the experts are not open for prompts")?);
+        let mut moved = Vec::new();
+        for (li, s) in held.iter_mut().enumerate() {
+            let mut order: Vec<usize> = (0..had).collect();
+            order.sort_by(|&a, &b| s.held[a].map_or(-1.0, |h| s.used[h]).total_cmp(&s.held[b].map_or(-1.0, |h| s.used[h])));
+            let lose = &order[..had - n];
+            for &l in lose { if let Some(id) = s.held[l].take() { sh.place(li, id, c).store(-1, SeqCst); } }
+            let mut to = lose.iter().copied().filter(|&l| l < n);
+            for from in n..had {
+                let Some(id) = s.held[from].take() else { continue };
+                moved.push((li, id, from, to.next().ok_or("no place to move an expert to")?));
+            }
+        }
+        let sums = g.stream.alloc_zeros::<u64>(moved.len().max(1))?;
+        for (i, &(li, id, from, to)) in moved.iter().enumerate() {
+            sh.place(li, id, c).store(-1, SeqCst);
+            let (at, bytes, sum) = (p.at[li], sh.experts.layers[li].each, sums.device_ptr(&g.stream).0 + i as u64 * 8);
+            let (to, words) = (at + (to * p.each) as u64, (bytes / 4) as i64);
+            // SAFETY: two places of the layer that no launch and no copy uses (`quiet`)
+            unsafe { result::memcpy_dtod_async(to, at + (from * p.each) as u64, bytes, g.stream.cu_stream())?; }
+            launch!(g, w.sum, (32, 1), 256, 0; &to, &words, &sum)?;
+        }
+        // a copy on the card can flip a bit too: that expert comes from RAM again when somebody wants it
+        for (&(li, id, _, to), sum) in moved.iter().zip(g.read_verified("moved experts", &sums)?) {
+            if sum != sh.experts.sums[li * c.experts + id].load(Relaxed) { continue; }
+            held[li].held[to] = Some(id);
+            sh.place(li, id, c).store(to as i32, SeqCst);
+        }
+        Ok(())
     }
 
     /// The file types of the experts of a layer.
@@ -1634,7 +1750,7 @@ impl Moe {
                 if !runs {
                     if let Some((p, loser)) = seats.place_for(id, ..near) {
                         if let Some(loser) = loser { self.shared.place(layer, loser, c).store(-1, SeqCst); }
-                        stay.push((id, p as u16, at + (p * l.each) as u64));
+                        stay.push((id, p as u16, at + (p * pool.each) as u64));
                         continue;
                     }
                     guests.push((id, 0, 0));
@@ -1666,7 +1782,7 @@ impl Moe {
                 j
             };
             let (j, d) = (tiled(TILE), tiled(2 * TILE));
-            let (each, guest, down_at) = (l.each as i64, w.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
+            let (each, guest, down_at) = (pool.each as i64, w.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
             let (picks, bytes) = (jobs.iter().map(|j| n[j.0] as u64).sum::<u64>(), |b: usize, j: &Jobs| b as u64 * j.tiles as u64);
             prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes(), &j), picks * (4 * NARROW * WIDE) as u64, || launch!(g, w.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
             prof.timed(g, "moe.rows_down", bytes(l.down.bytes(), &d), picks * (2 * NARROW * WIDE) as u64, || launch!(g, w.down[l.down.high()], (d.tiles as usize * 4, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &d))
@@ -1725,7 +1841,7 @@ impl Moe {
     /// the layer before had to copy.
     fn early(&self, w: &Rows, layer: usize, t: usize, most: usize) -> R {
         if w.loads == 2 || layer >= self.steps { return Ok(()); }
-        let mut ids = self.shared.held.lock().unwrap()[layer].likely(t, 0..self.shared.near.load(Relaxed).min(self.shared.seats.load(Relaxed)));
+        let mut ids = self.shared.held.lock().unwrap()[layer].likely(t, 0..self.shared.near.load(Relaxed).min(self.limit.get()));
         // one that a prompt has still to bring to the second card comes as before
         ids.retain(|&id| { let p = self.shared.place(layer, id, &self.cfg).load(SeqCst); p >= FAR || p < 0 && self.far.is_none() });
         ids.truncate(most.min(w.fit.get() * GUESTS));

@@ -26,7 +26,7 @@ pub(super) const WORDS: usize = HEADS * ROW / 4;
 /// Rows in front of a token that the convolution of the n-gram layer reads (NG_PAST in ferrix.cu).
 pub(super) const PAST: usize = 9;
 /// Most tokens in front of and with one that it attends to without the index: 512 groups and up to three behind them (QSA_KEEP in ferrix.cu).
-const ALL_KEYS: usize = 2051;
+pub(super) const ALL_KEYS: usize = 2051;
 /// Values of a group's key, and small query heads of a token.
 const INDEX: usize = 128;
 const INDEX_HEADS: usize = 4;
@@ -186,8 +186,8 @@ pub(super) fn index_len(ctx: usize) -> usize { (ctx / 4 + 8) * INDEX }
 
 /// Where the rows in front of a call are that the convolution of the n-gram layer needs.
 pub(super) enum Past<'a, 'b> {
-    /// a prompt call: the slot's, and the states to save on the way
-    Call(&'a mut CudaSlice<u16>, &'a mut Keep<'b>),
+    /// a prompt call: those of its slots, with the states to save on the way
+    Call(&'a mut [Of<'b>]),
     /// a token of each request: the address of every slot's
     Step(&'a CudaSlice<u64>),
 }
@@ -276,11 +276,23 @@ impl Core {
         else { self.gemm("ngram.key", &b.tmp, &g.key, &mut b.qkv, n)?; self.gemm("ngram.value", &b.tmp, &g.value, &mut b.xn, n)?; }
         prof.timed(&self.gpu, "ngram.gate", (n * wide * 12) as u64, 0, || launch!(self.gpu, k.gate, (n, STREAMS), 256, 0; &mut b.h, &b.qkv, &b.xn, &mut b.conv, &g.norm_key, &g.norm_query, &g.norm_out, &eps))?;
         match past {
-            Past::Call(past, keep) => {
-                prof.timed(&self.gpu, "ngram.conv", (n * wide * 10) as u64, 0, || launch!(self.gpu, k.conv, (div_ceil(n * wide, 256).min(4096), 1), 256, 0; &mut b.h, &b.conv, &*past, &g.conv, &ti))?;
-                let roll = |to: &mut CudaSlice<u16>, t: usize| { let t = t as i32; prof.timed(&self.gpu, "ngram.past", (PAST * wide * 4) as u64, 0, || launch!(self.gpu, k.past, (wide / 256, 1), 256, 0; &b.conv, to, &t)) };
-                roll(past, n)?;
-                for &(at, i) in &keep.at { roll(&mut keep.saved[i].st.last_mut().ok_or("no saved state")?.0, at)?; }
+            Past::Call(of) => {
+                for o in of.iter_mut() {
+                    let LState::Lin { conv: past, .. } = &mut *o.st else { return Err("no state for the n-gram layer".into()) };
+                    // the rows of its prompt. SAFETY: both are gone before `b`
+                    let (n, mut h, y) = unsafe { (o.t, Lent(lend(&b.h, o.row * wide..(o.row + o.t) * wide)), Lent(lend(&b.conv, o.row * wide..(o.row + o.t) * wide))) };
+                    let ti = n as i32;
+                    prof.timed(&self.gpu, "ngram.conv", (n * wide * 10) as u64, 0, || launch!(self.gpu, k.conv, (div_ceil(n * wide, 256).min(4096), 1), 256, 0; &mut h.0, &y.0, &*past, &g.conv, &ti))?;
+                    let roll = |to: &mut CudaSlice<u16>, t: usize| { let t = t as i32; prof.timed(&self.gpu, "ngram.past", (PAST * wide * 4) as u64, 0, || launch!(self.gpu, k.past, (wide / 256, 1), 256, 0; &y.0, to, &t)) };
+                    roll(past, n)?;
+                    let last = self.cfg.states() - 1;
+                    for (j, &(at, i)) in o.at.iter().enumerate() {
+                        let mut to = self.save_to(&o.saved[i], last, j)?;
+                        roll(&mut to.0.0, at)?;
+                        self.gpu.stream.memset_zeros(&mut to.1.0)?;
+                        self.stow(&mut o.saved[i], last, j)?;
+                    }
+                }
                 Ok(())
             }
             Past::Step(past) => {
@@ -293,24 +305,32 @@ impl Core {
         }
     }
 
-    /// A prompt call: store the group keys of its tokens behind the K in `kc`. True: some of its tokens do not attend to all in front of them, and `dk` has a bit
+    /// The products of the index with the `t` rows of a prompt call: raw keys in `dn` and, with `ask`, raw queries in `z`.
+    pub(super) fn index_in(&self, ix: &Index, b: &mut Bufs, t: usize, ask: bool) -> R {
+        if self.max_ctx <= ALL_KEYS { return Ok(()); }
+        self.gemm("index.k_proj", &b.xn, &ix.k, &mut b.dn, t)?;
+        if ask { self.gemm("index.q_proj", &b.xn, &ix.q, &mut b.z, t)?; }
+        Ok(())
+    }
+
+    /// Behind `index_in`, for the `t` tokens of a prompt in the rows from `row` on: store the keys of their groups behind the K in `kc`. True: some of them do not attend to all in front of them, and `dk` has a bit
     /// for every group that they do attend to. Without `full` nothing attends to anything.
-    pub(super) fn index_rows(&self, ix: &Index, b: &mut Bufs, kc: &CudaSlice<u16>, t: usize, pos0: usize, full: bool) -> R<bool> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn index_rows(&self, ix: &Index, b: &mut Bufs, kc: &CudaSlice<u16>, row: usize, t: usize, pos0: usize, full: bool) -> R<bool> {
         if self.max_ctx <= ALL_KEYS { return Ok(false); }
         if pos0 % 4 != 0 { return Err(format!("a prompt call from position {pos0} on: it must be a multiple of 4").into()); }
         let (k, s, prof, eps, ctx) = (&self.q4()?.k, &self.gpu.stream, &self.prof, self.cfg.eps, pos0 + t);
         let (mc, kvh, p0, ti, rot, none) = (self.max_ctx as i32, self.cfg.kv_heads as i32, pos0 as i32, t as i32, self.cfg.rot_dim as i32, 0u64);
-        self.gemm("index.k_proj", &b.xn, &ix.k, &mut b.dn, t)?;
-        prof.timed(&self.gpu, "index.pool", (t * INDEX * 3) as u64, 0, || launch!(self.gpu, k.pool, (t / 4 + 1, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &p0, &ti, &self.inv_freq, &rot, &eps))?;
+        let (raw, asked) = (b.dn.device_ptr(s).0 + (row * INDEX * 2) as u64, b.z.device_ptr(s).0 + (row * INDEX_HEADS * INDEX * 2) as u64);
+        prof.timed(&self.gpu, "index.pool", (t * INDEX * 3) as u64, 0, || launch!(self.gpu, k.pool, (t / 4 + 1, 1), INDEX, 0; &raw, kc, &mc, &kvh, &ix.k_norm, &p0, &ti, &self.inv_freq, &rot, &eps))?;
         if !full || ctx <= ALL_KEYS { return Ok(false); }
-        self.gemm("index.q_proj", &b.xn, &ix.q, &mut b.z, t)?;
-        prof.timed(&self.gpu, "index.query", (t * INDEX_HEADS * INDEX * 4) as u64, 0, || launch!(self.gpu, k.query, (t * INDEX_HEADS, 1), INDEX, 0; &mut b.z, &ix.q_norm, &none, &p0, &self.inv_freq, &rot, &eps))?;
+        prof.timed(&self.gpu, "index.query", (t * INDEX_HEADS * INDEX * 4) as u64, 0, || launch!(self.gpu, k.query, (t * INDEX_HEADS, 1), INDEX, 0; &asked, &ix.q_norm, &none, &p0, &self.inv_freq, &rot, &eps))?;
         // the DeltaNet's buffers are free here: scores in `dq`, for as many tokens at a time as it holds
         let (groups, stride) = (ctx / 4, mask_bytes(ctx));
         let (some, ld, st) = ((b.dq.len() / groups).min(t), groups as i32, stride as i32);
         for at in (0..t).step_by(some) {
             let (n, p) = (some.min(t - at), (pos0 + at) as i32);
-            let (q, mask) = (b.z.device_ptr(s).0 + (at * INDEX_HEADS * INDEX * 2) as u64, b.dk.device_ptr(s).0 + (at * stride) as u64);
+            let (q, mask) = (asked + (at * INDEX_HEADS * INDEX * 2) as u64, b.dk.device_ptr(s).0 + (at * stride) as u64);
             prof.timed(&self.gpu, "index.score", (groups * INDEX * 2 + n * groups * 4) as u64, (2 * n * groups * INDEX_HEADS * INDEX) as u64, || launch!(self.gpu, k.score, (div_ceil(groups, PART), n), 256, 0; &q, kc, &mut b.dq, &mc, &kvh, &p, &ld))?;
             prof.timed(&self.gpu, "index.pick", (n * groups * 20) as u64, 0, || launch!(self.gpu, k.mask, (n, 1), 256, 0; &b.dq, &mask, &p, &ld, &st))?;
         }
@@ -318,9 +338,10 @@ impl Core {
     }
 
     /// attn_flash for the groups that `index_rows` picked.
-    pub(super) fn attn_picks(&self, b: &mut Bufs, kc: &CudaSlice<u16>, vc: &CudaSlice<u16>, pos0: usize, t: usize) -> R {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attn_picks(&self, q: &CudaSlice<u16>, picks: &CudaSlice<f32>, kc: &CudaSlice<u16>, vc: &CudaSlice<u16>, out: &mut CudaSlice<u16>, pos0: usize, t: usize) -> R {
         let (p0, mc, ti, nhi, st, (groups, per)) = (pos0 as i32, self.max_ctx as i32, t as i32, self.cfg.heads as i32, mask_bytes(pos0 + t) as i32, self.cfg.head_groups());
-        launch!(self.gpu, self.q4()?.k.attn, (div_ceil(t, FA_ROWS), groups as usize), 256, FA_SMEM; &b.q, kc, vc, &mut b.att, &p0, &mc, &ti, &nhi, &ATTN_SCALE, &per, &b.dk, &st)
+        launch!(self.gpu, self.q4()?.k.attn, (div_ceil(t, FA_ROWS), groups as usize), 256, FA_SMEM; q, kc, vc, &mut *out, &p0, &mc, &ti, &nhi, &ATTN_SCALE, &per, picks, &st)
     }
 
     /// For a token of each request: the query of the index (`z`), and its key into the group of the slot's cache that it belongs to.

@@ -1242,7 +1242,7 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
         sched.admit(i, r);
     }
     while sched.reading() > 0 {
-        if let Some((_, r)) = sched.read(e, &mut on_tok, None) { r?; return Err("batch-test: a speed request ended at its first token".into()); }
+        if let Some((_, r)) = sched.read(e, &mut on_tok, None).pop() { r?; return Err("batch-test: a speed request ended at its first token".into()); }
     }
     let mut run = |e: &mut Engine, sched: &mut Sched<()>, steps: usize| -> R {
         for _ in 0..steps {
