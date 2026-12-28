@@ -3,7 +3,7 @@
 An LLM inference engine written in Rust and CUDA, with no Python in the engine. NVIDIA GPUs only, CUDA 12.x.
 Ferrix measures your GPU when a model loads and picks its kernel variants (GEMM tiles, DeltaNet scan slicing, decode GEMV) from those measurements instead of from hard-coded values for one card.
 
-Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end, and so do GGUF files of them: Q8_0 of all three, Q4_K_M of the 2B. The kernels read the quantized weights directly. At a short context the 2B takes 2.5 GiB of GPU memory in Q8_0 and 1.7 GiB in Q4_K_M, where the bf16 model takes 4.0 GiB. The 4B takes 5.2 GiB in Q8_0 and so runs on an 8 GB card, where its bf16 model does not fit. Qwen3.5-35B-A3B, a mixture of 256 experts per layer, runs from its 20.7 GiB UD-Q4_K_XL GGUF file on one card that cannot hold it (see [Models with experts](#models-with-experts)). Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
+Status: early. Qwen3.5 0.8B, 2B and 4B (bf16, safetensors) run end to end, and so do GGUF files of them: Q8_0 of all three, Q4_K_M of the 2B. The kernels read the quantized weights directly. At a short context the 2B takes 2.5 GiB of GPU memory in Q8_0 and 1.7 GiB in Q4_K_M, where the bf16 model takes 4.0 GiB. The 4B takes 5.2 GiB in Q8_0 and so runs on an 8 GB card, where its bf16 model does not fit. Qwen3.5-35B-A3B, a mixture of 256 experts per layer, runs from its 20.7 GiB UD-Q4_K_XL GGUF file on one card that cannot hold it (see [Models with experts](#models-with-experts)). So does Qwen4-35B-A3B with its n-gram table of 10.7 GiB (see [Qwen4-35B-A3B](#qwen4-35b-a3b)). Weights are read as bf16 and multiplied in fp16; the residual stream, every total and the final logits are fp32. On the nine suite prompts, the mean logit error against Hugging Face's fp32 model is 0.0023 for the 0.8B, 0.0016 for the 2B and 0.0011 for the 4B. Hugging Face's own bf16 model has 0.0137, 0.0130 and 0.0115.
 
 ## Speed
 
@@ -57,7 +57,7 @@ The first launch of a model on a card times the kernels (45 s for the 0.8B and 7
 - CUDA toolkit 12.x (tested with 12.9). CUDA 13 is not supported because it drops Pascal.
 - A host compiler that nvcc accepts: `g++-12`, `g++-13` or `g++-14`.
 - Rust (edition 2024) and cargo.
-- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a Qwen3.5 `.gguf` file, which needs no other file: Q8_0 (0.8B, 2B, 4B), Q4_K_M (2B) or UD-Q4_K_XL (35B-A3B, best with 19 GiB of free RAM). Other types are refused by name.
+- A Hugging Face model folder in safetensors format (`config.json`, `tokenizer.json`, `model*.safetensors`), or a `.gguf` file, which needs no other file: Qwen3.5 in Q8_0 (0.8B, 2B, 4B), Q4_K_M (2B) or UD-Q4_K_XL (35B-A3B, best with 19 GiB of free RAM), and Qwen4-35B-A3B in UD-Q4_K_XL (two files, best with 33 GiB of free RAM). Other types are refused by name.
 
 ## How to run
 
@@ -67,7 +67,7 @@ cargo run --release -- generate /path/to/Qwen3.5-0.8B --prompt "The capital of F
 cargo run --release -- generate /path/to/Qwen3.5-2B-Q4_K_M.gguf --prompt "The capital of France is" -n 32
 ```
 
-Chat (Qwen3.5 0.8B, 2B and 4B; a model with another chat template is refused):
+Chat (Qwen3.5 and Qwen4; a model with another chat template is refused):
 
 - One answer: `ferrix generate <model> --chat --prompt "Why is the sky blue?" [--system TEXT] [--think | --no-think]`
 - A conversation: `ferrix chat <model> [--system TEXT] [--think | --no-think]`, one message per line; `/clear` forgets, `/exit` ends.
@@ -141,6 +141,28 @@ Decode on an RTX 3060 by the RAM for experts, with the file on a Samsung 970 EVO
 | The first 160 tokens with nothing on the card yet | 78 | 53 | 32 | 29 |
 | Experts read from the file per token | 0 | 0.2 | 1.0 | 6.2 |
 | Prompt of 4,096 tokens in a text that goes on, tokens per second | 2,095 | 1,974 | 1,566 | 793 |
+
+### Qwen4-35B-A3B
+
+```
+cargo run --release -- generate /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --prompt "The capital of France is" -n 32
+```
+
+Give the first of the two files; the second one must be next to it. All of the above holds for this model too. What is new:
+
+- **The n-gram table.** The model looks up every pair and every triple of tokens in a table of 160 million rows. Ferrix keeps the whole table in RAM (10.7 GiB) if that fits beside the experts (20 GiB). If not, the experts get the RAM, and the rows are read from the file: 16 short reads per token, done before the card needs them. The output has the same bits, and answers are about 4% slower. There is nothing to set.
+- **Sparse attention.** Above 2,048 tokens the model itself picks which 2,048 earlier tokens a new one looks at.
+- Decode runs at 60 tokens per second on an RTX 3060, where 90 of the 256 experts of each layer fit and 89% of the picks are on the card, and at 40 on an RTX 3050 (40 of 256, 71%). llama.cpp's best placement gives 36 and 27.
+- Prompts, tokens per second. Ferrix: the first one after a load; later ones are faster. llama.cpp: the best placement for each length.
+
+  | | 64 tokens | 512 | 4,096 |
+  |---|---|---|---|
+  | RTX 3060: Ferrix / llama.cpp | 204 / 91 | 783 / 404 | 1,669 / 938 |
+  | RTX 3050: Ferrix / llama.cpp | 145 / 52 | 352 / 250 | 765 / 591 |
+
+- The mean logit error against the exact result of the file is 0.074 on the nine suite prompts, 0.119 for llama.cpp and 0.119 for Hugging Face in bf16. Close calls between experts make almost all of it: if Hugging Face's fp32 model takes the experts that Ferrix picked, the two are 0.001 apart.
+- With an RTX 3050 beside the RTX 3060, 182 of the 256 experts of each layer are on a card, and decode runs at 64 tokens per second. Eight requests at once get 154 tokens per second together on the RTX 3060 alone (34% of eight times one request) and 49 on the RTX 3050 (23%).
+- On an 8 GB card, 8 slots leave no room for experts there ([issue 137](https://github.com/hsice-ki/ferrix/issues/137)). They work, but slowly.
 
 ## Which GPUs work
 

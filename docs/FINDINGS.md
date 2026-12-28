@@ -143,6 +143,10 @@ Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97
 
 **F58. Counters, not arguments, say whether RAM is the limit.** The CPU team for the experts was taken to run at the speed of the RAM, and a count of its instructions agreed. The counters of the memory controllers showed 18 to 21 GB/s while it worked, and two channels of DDR4-2400 give 38. With integer arithmetic, which has no chains of additions that wait for each other, an expert went from 94 to 65 us on the same RAM.
 
+**F59. The exact reference needs a check of its own.** The reference for a quantized model is Hugging Face's code with weights that our own script unpacks from the GGUF. The first unpacking of IQ4_NL took the two halves of a byte in the wrong order: 85% of the values were wrong, and nothing in the calculation itself would have said so. The script now unpacks 64 rows of every type in the file, compares them with gguf-py's result, and stops if one value differs.
+
+**F60. Free RAM is not the same as RAM in the right place.** Two effects made the CPU side of Qwen4 2.5 times slower than that of Qwen3.5, with the same code. After a load, Linux had kept the pages of the model file and moved 6 GiB of the copied experts to the swap space. And with old file pages on the socket of the CPU threads, 9 of 20 GiB of new memory came from the other socket. An expert then took 164 us on the CPU, and 66 after both were fixed; a prompt of 512 tokens went from 413 to 791 tokens per second on the RTX 3060, because the copies to the card come from the same memory. Ferrix now lets go of the file's pages once they are copied, if RAM cannot hold both, and asks for memory next to the CPUs that use it. `MemAvailable` showed neither.
+
 ## What worked
 
 **G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.
