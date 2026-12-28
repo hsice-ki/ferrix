@@ -2031,12 +2031,14 @@ impl Engine {
         self.forward(0, &toks[..CHUNK_STEP], 0, false, None)?;
         self.core.time_call(CHUNK_STEP, t.elapsed());
         self.reset(0)?;
-        self.trim(0, 0)?;
+        // the next prompt goes here and needs a step at least
+        self.trim(0, 1)?;
         self.loose = true;
         self.tidy(true)?;
         if let Some(m) = &self.core.moe {
             let t = std::time::Instant::now();
-            if m.recall()? { eprintln!("ferrix: the experts that earlier texts used most are on the card, in {:.1} s", t.elapsed().as_secs_f64()); }
+            m.recall()?;
+            eprintln!("ferrix: the experts that texts use most are on the card, in {:.1} s", t.elapsed().as_secs_f64());
         }
         Ok(())
     }

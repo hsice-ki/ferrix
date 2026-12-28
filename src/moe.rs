@@ -750,7 +750,8 @@ const ROWS_SUMS: usize = 258;
 const HALF: f64 = 128.0;
 const MARGIN: f64 = 1.5;
 const MORE: f64 = 0.25;
-/// The use of the experts over many texts halves every LONG tokens, is kept in a file every NOTE, and counts like RECALL tokens of the first text after a start.
+/// The use of the experts over many texts halves every LONG tokens, is kept in a file every NOTE, and counts like RECALL tokens of the first text after a start:
+/// with 512, prompts of 64 and 512 tokens are 6 to 7% faster, because they replace fewer experts, and the answers after them 12% slower.
 const LONG: f64 = 65536.0;
 const NOTE: Duration = Duration::from_secs(60);
 const RECALL: usize = 64;
@@ -1595,12 +1596,11 @@ impl Moe {
         for s in self.shared.held.lock().unwrap().iter_mut() { *s = Seats::new(c.experts, self.all_places().min(self.limit.get())); }
     }
 
-    /// Put the experts on the cards, and into RAM if not all are there, that the texts before this run used most. False: nobody knows them.
-    pub fn recall(&self) -> R<bool> {
+    /// Put the experts on the cards, and into RAM if not all are there, that the texts before this run and the tokens since the load (Engine::warm) used most.
+    pub fn recall(&self) -> R {
         let (c, sh, p, w) = (&self.cfg, &self.shared, self.pool()?, self.rows.as_ref().ok_or("the experts are not open for prompts")?);
-        for s in sh.held.lock().unwrap().iter_mut() { s.new.fill(0); } // what loading ran was no text
-        let long = sh.long.lock().unwrap().clone();
-        if long.iter().all(|x| *x == 0.0) { return Ok(false); }
+        let mut long = sh.long.lock().unwrap().clone();
+        for (s, long) in sh.held.lock().unwrap().iter_mut().zip(long.chunks_mut(c.experts)) { for (l, n) in long.iter_mut().zip(&mut s.new) { *l += std::mem::take(n) as f64; } }
         self.quiet()?;
         self.empty();
         for (li, long) in long.chunks(c.experts).enumerate() {
@@ -1632,7 +1632,7 @@ impl Moe {
             }
         }
         while sh.held.lock().unwrap().iter().any(|s| s.busy.contains(&true)) { self.wake(); std::thread::sleep(Duration::from_millis(1)); }
-        Ok(true)
+        Ok(())
     }
 
     /// For expert-test: the texts from here on are all that `recall` knows of, and the file stays as it is.
