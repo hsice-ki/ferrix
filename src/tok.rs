@@ -19,7 +19,7 @@ impl Tok {
     /// The tokenizer.json of Qwen3.5 or Qwen4, with the vocabulary, merges and added tokens of a GGUF file.
     pub fn from_gguf(m: &Meta) -> Result<Self, Box<dyn std::error::Error>> {
         let get = |k: &str| m.get(&format!("tokenizer.ggml.{k}")).ok_or_else(|| format!("GGUF: missing tokenizer.ggml.{k}"));
-        // Qwen4 takes a word that is in the vocabulary as it is; the split and the merges are those of Qwen3.5
+        // Qwen4 takes a word that is in the vocabulary as it is, and the text without normalizing it (NFC); the split and the merges are those of Qwen3.5
         let whole = get("pre")? == "qwen4";
         if get("model")? != "gpt2" || !(whole || get("pre")? == "qwen35") {
             return Err(format!("GGUF: tokenizer {} / {} is not supported, only gpt2 / qwen35 and gpt2 / qwen4", get("model")?, get("pre")?).into());
@@ -36,7 +36,7 @@ impl Tok {
             }
         }
         let bytes = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-        let j = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": {"type": "NFC"},
+        let j = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": if whole { Value::Null } else { json!({"type": "NFC"}) },
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex": QWEN35_SPLIT}, "behavior": "Isolated", "invert": false}, bytes]},
             "post_processor": bytes, "decoder": bytes,
             "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false,

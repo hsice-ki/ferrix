@@ -1343,3 +1343,13 @@ fn room_on_a_node_is_free_memory_and_file_pages() {
     assert_eq!(crate::model::moe::node_room(text), Some(123 * 1024));
     assert_eq!(crate::model::moe::node_room("Node 1 MemFree: 5 kB"), None);
 }
+
+/// The Kelvin sign is a K after NFC, which Qwen3.5's tokenizer applies and Qwen4's does not.
+#[test]
+fn only_qwen35_normalizes_text() {
+    for (pre, want) in [("qwen35", &[0u32][..]), ("qwen4", &[1, 2, 3])] {
+        let meta = [("model", serde_json::json!("gpt2")), ("pre", pre.into()), ("tokens", serde_json::json!(["K", "\u{e2}", "\u{126}", "\u{aa}"])), ("token_type", serde_json::json!([1, 1, 1, 1])), ("merges", serde_json::json!([]))];
+        let t = crate::tok::Tok::from_gguf(&meta.into_iter().map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)).collect()).unwrap();
+        assert_eq!(t.encode("\u{212a}").unwrap(), want, "{pre}");
+    }
+}
