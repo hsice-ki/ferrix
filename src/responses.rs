@@ -1,7 +1,7 @@
 //! The Responses API of OpenAI: a request becomes one of `/v1/chat/completions`, so that both have the same rules, and the reply is written as output items. The
 //! server keeps nothing: a client sends the items so far with every request, as it does with `store` false.
 use crate::chat::Part;
-use crate::messages::named;
+use crate::messages::{content, named};
 use crate::serve::{field, listed, Ev, Head, Log, Refusal, Reply};
 use serde_json::{json, Map, Value};
 
@@ -16,6 +16,17 @@ fn text(v: &Value) -> Result<String, Refusal> {
         Value::Array(parts) => parts.iter().map(|p| p["text"].as_str().ok_or_else(|| field("input", format!("a part of type {} is not supported, only text", p["type"])))).collect(),
         _ => Err(field("input", "expected text or a list of parts")),
     }
+}
+
+/// The same with pictures.
+fn parts(v: &Value) -> Result<Value, Refusal> {
+    let Value::Array(all) = v else { return Ok(json!(text(v)?)) };
+    let one = |p: &Value| match (p["type"].as_str(), p["image_url"].as_str()) {
+        (Some("input_image"), Some(url)) => Ok(json!({"type": "image_url", "image_url": {"url": url, "detail": p["detail"]}})),
+        (Some("input_image"), None) => Err(field("input", "a picture must have its data in image_url")),
+        _ => Ok(json!(text(&json!([p]))?)),
+    };
+    Ok(content(all.iter().map(one).collect::<Result<_, _>>()?, ""))
 }
 
 /// The items of `input` as messages. What the assistant did in one turn, thinking, text and calls, is one message.
@@ -35,7 +46,7 @@ fn messages(items: &[Value], out: &mut Vec<Value>) -> Result<(), Refusal> {
                 Some(first) => { let all = format!("{}\n\n{}", first["content"].as_str().unwrap_or(""), text(&item["content"])?); first["content"] = json!(all); }
                 None => out.insert(0, json!({"role": "system", "content": text(&item["content"])?})),
             },
-            ("message", Some("user")) => out.push(json!({"role": "user", "content": text(&item["content"])?})),
+            ("message", Some("user")) => out.push(json!({"role": "user", "content": parts(&item["content"])?})),
             ("reasoning", _) => {
                 let said = [text(&item["content"])?, text(&item["summary"])?].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
                 if !said.is_empty() { turn(out, "reasoning_content")["reasoning_content"] = json!(said); }
@@ -44,7 +55,7 @@ fn messages(items: &[Value], out: &mut Vec<Value>) -> Result<(), Refusal> {
                 let call = json!({"id": item["call_id"], "type": "function", "function": {"name": item["name"], "arguments": item["arguments"]}});
                 match &mut turn(out, "tool_calls")["tool_calls"] { Value::Array(a) => a.push(call), none => *none = json!([call]) }
             }
-            ("function_call_output", _) => out.push(json!({"role": "tool", "tool_call_id": item["call_id"], "content": text(&item["output"])?})),
+            ("function_call_output", _) => out.push(json!({"role": "tool", "tool_call_id": item["call_id"], "content": parts(&item["output"])?})),
             (kind, role) => return Err(field("input", format!("an item of type {kind:?} and role {role:?} is not supported"))),
         }
     }

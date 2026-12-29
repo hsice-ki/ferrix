@@ -10,6 +10,7 @@ mod messages;
 mod metrics;
 mod model;
 mod pages;
+mod picture;
 mod responses;
 mod rules;
 mod sample;
@@ -852,6 +853,7 @@ fn main() -> R {
         Some("guess-test") => selftest::guess_test(&PathBuf::from(&a[1]), num(&a, "-n", 200)?, slots_pin(&a)?),
         Some("pair-test") => selftest::pair_test(&PathBuf::from(&a[1]), &a[2..]),
         Some("expert-test") => selftest::expert_test(&PathBuf::from(&a[1]), &PathBuf::from(a.get(2).ok_or("expert-test <model> <text file>")?)),
+        Some("picture-test") => selftest::picture_test(&PathBuf::from(&a[1]), &PathBuf::from(a.get(2).ok_or("picture-test <model> <folder of eval/dump_pictures.py>")?)),
         Some("cache-test") => selftest::cache_test(&PathBuf::from(&a[1])),
         _ => probe(),
     }

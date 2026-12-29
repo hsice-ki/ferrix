@@ -1257,6 +1257,91 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[Ask]) -> R<(Vec
     Ok((replies, most, mixed, reused))
 }
 
+/// picture-test <model> <folder>: the pictures of eval/dump_pictures.py. Where the folder is of the same model: how far patches, rows and logits are from Hugging
+/// Face fp32, beside bf16 there; the rows must be nearer than bf16 and the most likely token the same. For all models: a prompt read again from what the slot
+/// holds, the next turn after it, and all pictures at once beside a text must give the tokens and logits of each alone from a zero state.
+pub fn picture_test(dir: &std::path::Path, refs: &std::path::Path) -> R {
+    use crate::{picture::{put_in, Picture}, read_f32, rel_l2, top1};
+    const N: usize = 32;
+    let mut e = Engine::load_slots(dir, Some(16_384), None, 4)?;
+    let most = e.pictures().ok_or("picture-test: this model reads no pictures here")?;
+    let tk = crate::tok::Tok::load(dir)?;
+    let pad = tk.id("<|image_pad|>").ok_or("no <|image_pad|>")?;
+    let mut folders: Vec<_> = std::fs::read_dir(refs)?.filter_map(|d| Some(d.ok()?.path())).filter(|d| d.join("ids.json").exists()).collect();
+    folders.sort();
+    if folders.is_empty() { return Err(format!("picture-test: no pictures in {}", refs.display()).into()); }
+    let (mut bad, mut asks, mut kept, mut want) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let greedy = |e: &mut Engine, slot: usize, prompt: &[u32]| crate::run(e, slot, true, prompt, N, &[], None, |_| true);
+    for d in &folders {
+        let name = d.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let file = std::fs::read_dir(d)?.filter_map(|f| Some(f.ok()?.path())).find(|f| f.extension().is_some_and(|x| x == "png" || x == "jpg")).ok_or("no picture in the folder")?;
+        let file = std::fs::read(file)?;
+        let t = std::time::Instant::now();
+        let p = Picture::read(&file, most)?;
+        let read_ms = t.elapsed().as_secs_f64() * 1e3;
+        let patches = p.patches();
+        // the first run brings what stays on the card
+        let mut ms = [0.0; 2];
+        for (i, ms) in ms.iter_mut().enumerate() {
+            let one = if i == 0 { p.clone() } else { Picture::again(&p) };
+            let t = std::time::Instant::now();
+            e.see(&one, None)?;
+            *ms = t.elapsed().as_secs_f64() * 1e3;
+            if one.seen.get() != p.seen.get() { bad.push(format!("{name}: seen twice, other rows")); }
+        }
+        println!("{name}: {} x {} tokens, file read in {read_ms:.0} ms, seen in {:.0} ms, then {:.0} ms", p.rows, p.cols, ms[0], ms[1]);
+        let mut ids: Vec<u32> = serde_json::from_slice(&std::fs::read(d.join("ids.json"))?)?;
+        ids.dedup_by(|a, b| *a == pad && *b == pad);
+        let prompt = put_in(&ids, pad, std::slice::from_ref(&p))?;
+        e.forget(0);
+        let first = greedy(&mut e, 0, &prompt)?;
+        println!("{name}: {} tokens of prompt in {:.0} ms: {:?}", prompt.len(), first.prefill_ms, tk.decode(&first.out)?);
+        let file = |n: &str| read_f32(&d.join(n).to_string_lossy());
+        let (rows, ours) = (file("rows.bin")?, p.seen.get().ok_or("not seen")?);
+        if rows.len() == ours.len() && file("logits_last.bin")?.len() == e.core.cfg.whole().vocab {
+            // Hugging Face has each patch twice, once for each frame, colour by colour
+            let half = |c: &[f32]| c.chunks_exact(512).flat_map(|c| c[..256].to_vec()).collect::<Vec<_>>();
+            let theirs = half(&file("pixels.bin")?);
+            let far = patches.iter().zip(&theirs).map(|(a, b)| (f16_value(*a) as f32 - b).abs() * 127.5).fold(0.0, f32::max);
+            e.forget(0);
+            e.prefill_session(0, &prompt)?;
+            let (logits, l32, lbf, rbf) = (e.read_logits()?, file("logits_last.bin")?, file("logits_last_bf16.bin")?, file("rows_bf16.bin")?);
+            let [r, rb, l, lb] = [rel_l2(ours, &rows), rel_l2(&rbf, &rows), rel_l2(&logits, &l32), rel_l2(&lbf, &l32)];
+            let theirs: Vec<u32> = serde_json::from_slice(&std::fs::read(d.join("greedy.json"))?)?;
+            let same = first.out.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+            println!("{name}: against Hugging Face fp32: pixels at most {far:.1} of 255 away, rows {r:.5} (bf16 {rb:.5}), logits {l:.5} (bf16 {lb:.5}), {same} of {} tokens the same", theirs.len());
+            if patches.len() != theirs_len(&d.join("pixels.bin"))? / 8 || r > rb || top1(&logits) != top1(&l32) { bad.push(format!("{name}: too far from Hugging Face")); }
+        }
+        let again = greedy(&mut e, 0, &prompt)?;
+        if again.out != first.out || again.reused == 0 { bad.push(format!("{name}: read again with {} tokens reused, other tokens", again.reused)); }
+        // the next turn, after the picture and the answer
+        let next = [&prompt[..], &first.out, &ids[ids.len().saturating_sub(24)..]].concat();
+        let after = greedy(&mut e, 0, &next)?;
+        e.forget(1);
+        if greedy(&mut e, 1, &next)?.out != after.out { bad.push(format!("{name}: the next turn has other tokens than alone")); }
+        e.forget_all();
+        asks.push((prompt, N, None));
+        kept.push(p);
+    }
+    asks.push((tk.encode("The history of the printing press begins with")?, N, None));
+    for a in &asks {
+        e.forget_all();
+        want.push(batch_run(&mut e, 1, 1, std::slice::from_ref(a))?.0.remove(0));
+    }
+    e.forget_all();
+    let (got, together, _, _) = batch_run(&mut e, 4, 2, &asks)?;
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        if g.toks != w.toks || g.logits.iter().flatten().map(|x| x.to_bits()).ne(w.logits.iter().flatten().map(|x| x.to_bits())) { bad.push(format!("request {i} of {together} at once: other tokens or logits than alone")); }
+    }
+    drop(kept);
+    for b in &bad { println!("FAILED {b}"); }
+    println!("FEATURE picture-test {} pictures, {together} requests at once, {} checks failed", folders.len(), bad.len());
+    if bad.is_empty() { Ok(()) } else { Err("picture-test failed".into()) }
+}
+
+/// Bytes of a file.
+fn theirs_len(f: &std::path::Path) -> R<usize> { Ok(std::fs::metadata(f)?.len() as usize) }
+
 /// Decode steps until the experts of new texts are on the card.
 const LATER: usize = 200;
 

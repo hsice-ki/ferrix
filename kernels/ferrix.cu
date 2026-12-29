@@ -78,6 +78,14 @@ __global__ void rope(half* x, int heads, int pos0, const float* inv_freq, int ro
     rope_pair(x + (size_t)r * 256, i, pos0 + t, inv_freq, rot);
 }
 
+// `rope` where a token has three positions, `at` [T][3]: in time, row and column. Pair i turns with the one that its place in a group of three says; the pairs behind
+// the last whole groups turn with time. Three equal positions give the bits of `rope`.
+__global__ void rope_at(half* x, int heads, const int* at, const float* inv_freq, int rot, int rows, int cols) {
+    int r = blockIdx.x, t = r / heads, i = threadIdx.x;
+    if (i >= rot / 2) return;
+    rope_pair(x + (size_t)r * 256, i, at[t * 3 + (i % 3 == 1 && i < 3 * rows ? 1 : i % 3 == 2 && i < 3 * cols ? 2 : 0)], inv_freq, rot);
+}
+
 FD void kv_put(const half* k, const half* v, half* kc, half* vc, int t, int h, int pos, int maxlen, int kvheads) {
     for (int d = threadIdx.x; d < 256; d += blockDim.x) {
         size_t dst = ((size_t)h * maxlen + pos) * 256 + d;
@@ -473,23 +481,27 @@ FD float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : 
 #define FA_TILE (FA_BK * FA_LD)
 // PICK: row t attends to the groups of four keys whose bits are set in `picks` [T][stride], a byte per key tile (qsa_mask). A tile that no row of the block picked
 // adds nothing to a sum, so it is not read. A bit for each picked tile stands in the columns behind the 256 that a row of a tile has.
-extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* kc, const half* vc, half* out, int pos0,
+// HD: values per head. ALL: every row attends to all T keys, and a block has 128 rows of one head, which has a K and a V of its own; the first OD values of a
+// head go to `out` (vis_attn).
+extern "C++" template <bool PICK, int HD = 256, bool ALL = false, int OD = HD> FD void attn_fa_t(const half* q, const half* kc, const half* vc, half* out, int pos0,
                                                     int maxlen, int T, int heads, float scale, int per, const uint8_t* picks = nullptr, int stride = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char smraw[];
     half* sm = (half*)smraw;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
-    int kvh = blockIdx.y / per, h = blockIdx.y * 4 + (warp & 3), q0 = blockIdx.x * FA_ROWS, t0 = q0 + (warp >> 2) * 16;
+    constexpr int LD = HD + 8, TILE = FA_BK * LD;
+    int kvh = ALL ? blockIdx.y : blockIdx.y / per, h = ALL ? blockIdx.y : blockIdx.y * 4 + (warp & 3);
+    int q0 = blockIdx.x * (ALL ? 128 : FA_ROWS), t0 = q0 + (ALL ? warp : warp >> 2) * 16;
     int L = pos0 + T;
-    int nkt = (pos0 + min(q0 + FA_ROWS, T) - 1) / FA_BK + 1;  // key tiles the block's last row sees
+    int nkt = (ALL ? L - 1 : pos0 + min(q0 + FA_ROWS, T) - 1) / FA_BK + 1;  // key tiles the block's last row sees
     auto load_pair = [&](int jt, int i) {  // i: how many tiles came before it
-        half* dst = sm + 2 * (i % 3) * FA_TILE;
-        for (int c = tid; c < FA_BK * 32; c += 256) {
-            int r = c >> 5, ch = c & 31, j = jt * FA_BK + r;
+        half* dst = sm + 2 * (i % 3) * TILE;
+        for (int c = tid; c < FA_BK * (HD / 8); c += 256) {
+            int r = c / (HD / 8), ch = c % (HD / 8), j = jt * FA_BK + r;
             bool ok = j < L;
-            size_t src = ((size_t)kvh * maxlen + (ok ? j : 0)) * 256 + ch * 8;
-            cp_async16(smem_u32(&dst[r * FA_LD + ch * 8]), kc + src, ok);
-            cp_async16(smem_u32(&dst[FA_TILE + r * FA_LD + ch * 8]), vc + src, ok);
+            size_t src = ((size_t)kvh * maxlen + (ok ? j : 0)) * HD + ch * 8;
+            cp_async16(smem_u32(&dst[r * LD + ch * 8]), kc + src, ok);
+            cp_async16(smem_u32(&dst[TILE + r * LD + ch * 8]), vc + src, ok);
         }
     };
     auto used = [&](int w) -> uint32_t& { return *(uint32_t*)(sm + (w >> 2) * FA_LD + 256 + (w & 3) * 2); };
@@ -519,35 +531,35 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
     load_pair(jt, 0);
     cp_commit();
     // the warp's 16 query rows as mma A fragments (rows g and g + 8); rows past T are zero
-    uint32_t qa[16][4];
+    uint32_t qa[HD / 16][4];
 #pragma unroll
     for (int r = 0; r < 2; r++) {
         int row = t0 + g + r * 8;
-        const __half2* qr = (const __half2*)(q + ((size_t)(row < T ? row : 0) * heads + h) * 256) + tq;
+        const __half2* qr = (const __half2*)(q + ((size_t)(row < T ? row : 0) * heads + h) * HD) + tq;
         float m = row < T ? scale : 0.f;
 #pragma unroll
-        for (int i = 0; i < 32; i++) {
+        for (int i = 0; i < HD / 8; i++) {
             __half2 e = qr[i * 4];
             __half2 u = __floats2half2_rn(__low2float(e) * m, __high2float(e) * m);
             qa[i >> 1][(i & 1) * 2 + r] = *(uint32_t*)&u;
         }
     }
-    float o[32][4];
+    float o[HD / 8][4];
 #pragma unroll
-    for (int i = 0; i < 32; i++) { o[i][0] = 0.f; o[i][1] = 0.f; o[i][2] = 0.f; o[i][3] = 0.f; }
+    for (int i = 0; i < HD / 8; i++) { o[i][0] = 0.f; o[i][1] = 0.f; o[i][2] = 0.f; o[i][3] = 0.f; }
     float mrow[2] = {-INFINITY, -INFINITY}, lrow[2] = {0.f, 0.f};
-    int prow[2] = {pos0 + t0 + g, pos0 + t0 + g + 8};
-    uint32_t kaddr = (((lane >> 4) & 1) * 8 + (lane & 7)) * FA_LD + ((lane >> 3) & 1) * 8;
-    uint32_t vaddr = FA_TILE + (((lane >> 3) & 1) * 8 + (lane & 7)) * FA_LD + (lane >> 4) * 8;
+    int prow[2] = {ALL ? L - 1 : pos0 + t0 + g, ALL ? L - 1 : pos0 + t0 + g + 8};  // the last key each row sees
+    uint32_t kaddr = (((lane >> 4) & 1) * 8 + (lane & 7)) * LD + ((lane >> 3) & 1) * 8;
+    uint32_t vaddr = TILE + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + (lane >> 4) * 8;
     uint32_t pa[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
     auto add_pv = [&](int i) {  // O += P V for the i-th key tile
-        uint32_t V = smem_u32(sm + 2 * (i % 3) * FA_TILE) + 2 * vaddr;
+        uint32_t V = smem_u32(sm + 2 * (i % 3) * TILE) + 2 * vaddr;
 #pragma unroll
-        for (int dp = 0; dp < 16; dp++)
+        for (int dp = 0; dp < HD / 16; dp++)
 #pragma unroll
             for (int kk = 0; kk < 2; kk++) {
                 uint32_t r[4], c0[2], c1[2];
-                ldmatrix_x4_t(r, V + 2 * (kk * 16 * FA_LD + dp * 16));
+                ldmatrix_x4_t(r, V + 2 * (kk * 16 * LD + dp * 16));
                 mma16816h(c0, pa[kk], r);
                 mma16816h(c1, pa[kk], r + 2);
                 add_half4(o[dp * 2], c0);
@@ -565,16 +577,16 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
         if (after < nkt) load_pair(after, i + 1);
         cp_commit();
         if (late && i > 0) add_pv(i - 1);
-        uint32_t K = smem_u32(sm + 2 * (i % 3) * FA_TILE) + 2 * kaddr;
+        uint32_t K = smem_u32(sm + 2 * (i % 3) * TILE) + 2 * kaddr;
         float s[4][4];
 #pragma unroll
         for (int i = 0; i < 4; i++) { s[i][0] = 0.f; s[i][1] = 0.f; s[i][2] = 0.f; s[i][3] = 0.f; }
 #pragma unroll
-        for (int ks = 0; ks < 16; ks++)
+        for (int ks = 0; ks < HD / 16; ks++)
 #pragma unroll
             for (int np = 0; np < 2; np++) {
                 uint32_t r[4], c0[2], c1[2];
-                ldmatrix_x4(r, K + 2 * (np * 16 * FA_LD + ks * 16));
+                ldmatrix_x4(r, K + 2 * (np * 16 * LD + ks * 16));
                 mma16816h(c0, qa[ks], r);
                 mma16816h(c1, qa[ks], r + 2);
                 add_half4(s[np * 2], c0);
@@ -597,7 +609,7 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
                 }
         };
         // a tile that ends at or before the warp's first row is visible to all of its rows: no causal mask
-        if (jt * FA_BK + FA_BK - 1 <= pos0 + t0) row_max(false); else row_max(true);
+        if (jt * FA_BK + FA_BK - 1 <= (ALL ? L - 1 : pos0 + t0)) row_max(false); else row_max(true);
         float alpha[2], rs[2] = {0.f, 0.f}, off[2];
 #pragma unroll
         for (int r = 0; r < 2; r++) {
@@ -621,7 +633,7 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
         }
         if (alpha[0] != 1.f || alpha[1] != 1.f) {  // a new maximum rescales the totals; x * 1 is exact, so skipping it keeps the bits
 #pragma unroll
-            for (int nd = 0; nd < 32; nd++) { o[nd][0] *= alpha[0]; o[nd][1] *= alpha[0]; o[nd][2] *= alpha[1]; o[nd][3] *= alpha[1]; }
+            for (int nd = 0; nd < HD / 8; nd++) { o[nd][0] *= alpha[0]; o[nd][1] *= alpha[0]; o[nd][2] *= alpha[1]; o[nd][3] *= alpha[1]; }
         }
 #pragma unroll
         for (int i = 0; i < 8; i++) {
@@ -637,8 +649,8 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
         if (row < T) {
             float inv = KV_V / lrow[r];
 #pragma unroll
-            for (int nd = 0; nd < 32; nd++)
-                *(__half2*)(out + ((size_t)row * heads + h) * 256 + nd * 8 + tq * 2) = __floats2half2_rn(o[nd][r * 2] * inv, o[nd][r * 2 + 1] * inv);
+            for (int nd = 0; nd < OD / 8; nd++)
+                *(__half2*)(out + ((size_t)row * heads + h) * OD + nd * 8 + tq * 2) = __floats2half2_rn(o[nd][r * 2] * inv, o[nd][r * 2 + 1] * inv);
         }
     }
 #endif
@@ -2274,10 +2286,11 @@ GEMV_BATCH(7)
 GEMV_BATCH(8)
 
 // rope on [B, heads, 256]. grid (B * heads)
-extern "C" __global__ void rope_s(half* x, int heads, const int* pos, const float* inv_freq, int rot) {
+// `shift`: by slot, what the position of a token has beside its place in the text (pictures take fewer positions than tokens)
+extern "C" __global__ void rope_s(half* x, int heads, const int* pos, const int* slot, const int* shift, const float* inv_freq, int rot) {
     int r = blockIdx.x, i = threadIdx.x;
     if (i >= rot / 2) return;
-    rope_pair(x + (size_t)r * 256, i, pos[r / heads], inv_freq, rot);
+    rope_pair(x + (size_t)r * 256, i, pos[r / heads] + shift[slot[r / heads]], inv_freq, rot);
 }
 
 // grid (B, kvheads); kc[s], vc[s]: this layer's cache of slot s
@@ -4377,4 +4390,90 @@ extern "C" __global__ void __launch_bounds__(1024) draft_best(const float* z, in
     for (int i = threadIdx.x; i < n; i += 1024) s += expf(z[i] - m);
     s = block_sum(s, sh);
     if (threadIdx.x == 0) { out[0] = mi == 0x7fffffff ? -1 : mi; out[1] = __float_as_int(1.f / s); out[2] = __float_as_int(m); }
+}
+
+// ---- The picture part of Qwen3.5 and Qwen4 (vision.rs): a vision transformer. h: fp32 [N patches][D], everything else fp16.
+// Rows r0.. of a matrix [n][k] in fp16 from raw rows of k0 values of ggml type `type` (fp32, fp16 or bf16). What the raw one lacks is 0: the GEMM tiles take K in
+// steps of 32.
+extern "C" __global__ void vis_put(const void* raw, half* w, int r0, int rows, int k0, int n0, int k, int type) {
+    const long all = (long)rows * k;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < all; i += (long)gridDim.x * blockDim.x) {
+        const long r = i / k; const int c = (int)(i % k);
+        half v = __float2half_rn(0.f);
+        if (c < k0 && r0 + r < n0) {
+            const long at = r * k0 + c;
+            if (type == 0) v = f2h(((const float*)raw)[at]);
+            else { const ushort u = ((const ushort*)raw)[at]; v = type == 30 ? f2h(__uint_as_float((uint)u << 16)) : *(const half*)&u; }
+        }
+        w[(size_t)(r0 + r) * k + c] = v;
+    }
+}
+// Where patch t is: the four patches of a token stand together, the tokens row by row.
+FD int2 vis_at(int t, int cols) {  // x: row, y: column
+    const int token = t >> 2;
+    return make_int2(token / (cols >> 1) * 2 + (t >> 1 & 1), token % (cols >> 1) * 2 + (t & 1));
+}
+// h = x + bias + the table of positions [side][side][D] at the patch's place in it (bilinear, corner on corner). grid (N)
+extern "C" __global__ void __launch_bounds__(256) vis_start(const half* x, const float* bias, const float* table, float* h, int rows, int cols, int D, int side) {
+    const int t = blockIdx.x; const int2 p = vis_at(t, cols);
+    const float y = (float)p.x * (side - 1) / max(rows - 1, 1), z = (float)p.y * (side - 1) / max(cols - 1, 1);
+    const int y0 = (int)y, z0 = (int)z, y1 = min(y0 + 1, side - 1), z1 = min(z0 + 1, side - 1);
+    const float a = y - y0, b = z - z0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        auto at = [&](int r, int c) { return table[((size_t)r * side + c) * D + d]; };
+        const float pos = at(y0, z0) * ((1.f - a) * (1.f - b)) + at(y0, z1) * ((1.f - a) * b) + at(y1, z0) * (a * (1.f - b)) + at(y1, z1) * (a * b);
+        const size_t i = (size_t)t * D + d;
+        h[i] = h2f(x[i]) + bias[d] + pos;
+    }
+}
+// LayerNorm: y = (h - mean) / sqrt(variance + 1e-6) * w + b. grid (N)
+extern "C" __global__ void __launch_bounds__(256) vis_norm(const float* h, const float* w, const float* b, half* y, int D) {
+    __shared__ float sh[32];
+    h += (size_t)blockIdx.x * D; y += (size_t)blockIdx.x * D;
+    float s = 0.f, v = 0.f;
+    for (int d = threadIdx.x; d < D; d += 256) s += h[d];
+    const float mean = block_sum(s, sh) / D;
+    __syncthreads();
+    for (int d = threadIdx.x; d < D; d += 256) { const float x = h[d] - mean; v += x * x; }
+    const float inv = 1.f / sqrtf(block_sum(v, sh) / D + 1e-6f);
+    for (int d = threadIdx.x; d < D; d += 256) y[d] = f2h((h[d] - mean) * inv * w[d] + b[d]);
+}
+// Q, K and V + bias of patches r0.. (x [rows][3][heads][hd]) as attn_fa_t takes them: q [N][heads][pad], k and v [heads][N][pad]. Q and K turn with the patch's row
+// in one half of the pairs (i, i + hd / 2) and with its column in the other; Q has the scale 1 / sqrt(hd) in it. grid (rows, heads), hd / 2 threads or more
+extern "C" __global__ void vis_qkv(const half* x, const float* bias, half* q, half* k, half* v, int r0, int N, int cols, int heads, int hd, int pad) {
+    const int t = r0 + blockIdx.x, h = blockIdx.y, half_ = hd / 2, i = threadIdx.x;
+    if (i >= pad / 2) return;
+    half *qt = q + ((size_t)t * heads + h) * pad, *kt = k + ((size_t)h * N + t) * pad, *vt = v + ((size_t)h * N + t) * pad;
+    if (i >= half_) {  // the values behind the head's own
+        const half zero = __float2half_rn(0.f); const int d = hd + (i - half_) * 2;
+        for (int j = d; j < d + 2; j++) { qt[j] = zero; kt[j] = zero; vt[j] = zero; }
+        return;
+    }
+    const int D = heads * hd, quarter = hd / 4; const int2 p = vis_at(t, cols);
+    const float ang = (float)(i < quarter ? p.x : p.y) * (1.f / powf(10000.f, (float)(2 * (i % quarter)) / (float)half_)), c = cosf(ang), s = sinf(ang);
+    auto in = [&](int m, int d) { const int at = m * D + h * hd + d; return h2f(x[(size_t)blockIdx.x * 3 * D + at]) + bias[at]; };
+    const float qa = in(0, i), qb = in(0, i + half_), ka = in(1, i), kb = in(1, i + half_), m = 1.f / sqrtf((float)hd);
+    qt[i] = f2h((qa * c - qb * s) * m); qt[i + half_] = f2h((qb * c + qa * s) * m);
+    kt[i] = f2h(ka * c - kb * s); kt[i + half_] = f2h(kb * c + ka * s);
+    vt[i] = f2h(in(2, i) * (1.f / KV_V)); vt[i + half_] = f2h(in(2, i + half_) * (1.f / KV_V));
+}
+// Attention of all patches to all: out [N][D]. grid (ceil(N / 128), heads), dynamic shared memory 3 * 2 * 32 * (pad + 8) * 2
+extern "C" __global__ void __launch_bounds__(256) vis_attn_64(const half* q, const half* k, const half* v, half* out, int N, int heads) {
+    attn_fa_t<false, 64, true>(q, k, v, out, 0, N, N, heads, 1.f, 1);
+}
+extern "C" __global__ void __launch_bounds__(256) vis_attn_72(const half* q, const half* k, const half* v, half* out, int N, int heads) {
+    attn_fa_t<false, 80, true, 72>(q, k, v, out, 0, N, N, heads, 1.f, 1);
+}
+// h += x + bias, n values in rows of D
+extern "C" __global__ void vis_add(float* h, const half* x, const float* bias, long n, int D) {
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) h[i] += h2f(x[i]) + bias[i % D];
+}
+// x = gelu(x + bias) for the first D of the ld values of a row; `exact`: with the error function, else as PyTorch's "tanh"
+extern "C" __global__ void vis_gelu(half* x, const float* bias, long n, int D, int ld, int exact) {
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
+        const int d = (int)(i % ld);
+        if (d >= D) continue;
+        const float v = h2f(x[i]) + bias[d];
+        x[i] = f2h(exact ? v * normcdff(v) : 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v))));
+    }
 }

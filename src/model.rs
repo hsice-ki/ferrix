@@ -139,6 +139,8 @@ pub mod park;
 pub mod shelf;
 #[path = "relay.rs"]
 pub mod relay;
+#[path = "vision.rs"]
+pub mod vision;
 use multi::Part;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
@@ -584,7 +586,7 @@ enum LState {
 
 struct Kern {
     embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
-    attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction,
+    attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction, rope_at: CudaFunction,
     sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction,
     dn_scan_keep: CudaFunction, count_diff: CudaFunction, conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction, deltanet_1: CudaFunction,
     /// tensor-core GEMM tile variants (index = position in TC_VARIANTS; None if it does not fit this GPU)
@@ -609,6 +611,8 @@ struct Kern {
 }
 
 struct Bufs {
+    /// [tmax][3], the positions of the tokens of a call with pictures (vision::Turn)
+    turn: CudaSlice<i32>,
     tok: CudaSlice<i32>, h: CudaSlice<f32>, xn: CudaSlice<u16>, tmp: CudaSlice<u16>,
     qkv: CudaSlice<u16>, conv: CudaSlice<u16>, z: CudaSlice<u16>, a: CudaSlice<u16>, bb: CudaSlice<u16>,
     dn: CudaSlice<u16>, gn: CudaSlice<u16>,
@@ -637,6 +641,7 @@ impl Drop for Bufs {
         if self.guest { give_back(&mut self.logits); give_back(&mut self.next); }
         if !self.placed { return; }
         give_back(&mut self.tok);
+        give_back(&mut self.turn);
         for b in [&mut self.xn, &mut self.tmp, &mut self.qkv, &mut self.conv, &mut self.z, &mut self.a, &mut self.bb, &mut self.dn, &mut self.gn, &mut self.kp, &mut self.vp, &mut self.mg, &mut self.mu, &mut self.ma,
             &mut self.ab, &mut self.last, &mut self.last_n, &mut self.all, &mut self.lo] { give_back(b); }
         for b in [&mut self.h, &mut self.dq, &mut self.dk, &mut self.dv, &mut self.du, &mut self.dw, &mut self.dg, &mut self.dbeta, &mut self.dcum, &mut self.daq, &mut self.dcl] { give_back(b); }
@@ -766,6 +771,9 @@ struct Slot {
     graphs: [Option<DecodeGraph>; 2],
     /// the prompt tokens whose KV entries are those a prefill of them wrote (Engine::prefill_session)
     held: Vec<u32>,
+    /// the pictures of its text, and what the position of a token behind them has beside its place in the text
+    pics: Vec<vision::Placed>,
+    shift: i32,
     /// Qwen4: all tokens up to the last one, for the n-grams of the next
     log: Vec<u32>,
     saved: Vec<Saved>,
@@ -813,6 +821,7 @@ struct Seg {
     row: usize,
     t: usize,
     pos0: usize,
+    turn: vision::Turn,
     /// (tokens of the part in front of the state, saved state that takes it); at most two (Engine::next_end)
     at: Vec<(usize, usize)>,
 }
@@ -831,18 +840,21 @@ struct Call {
     stop: usize,
     /// its buffers (SETS)
     set: usize,
+    /// for Bufs::turn, and the pictures in it
+    turns: Option<std::sync::Arc<Vec<i32>>>,
+    shown: Vec<vision::Shown>,
     took: std::time::Duration,
 }
 
 /// A Seg with what one layer needs: the state of its slot, and the saved ones.
-struct Of<'a> { row: usize, t: usize, pos0: usize, st: &'a mut LState, at: Vec<(usize, usize)>, saved: &'a mut [Saved] }
+struct Of<'a> { row: usize, t: usize, pos0: usize, turn: vision::Turn, st: &'a mut LState, at: Vec<(usize, usize)>, saved: &'a mut [Saved] }
 
 impl Call {
     /// The parts of the call in state `li` of their slots.
     fn parts<'a>(&self, slots: &'a mut [Slot], li: usize) -> Vec<Of<'a>> {
         slots.iter_mut().enumerate().filter_map(|(i, s)| {
             let g = self.segs.iter().find(|g| g.slot == i)?;
-            Some(Of { row: g.row, t: g.t, pos0: g.pos0, st: &mut s.st[li], at: g.at.clone(), saved: &mut s.saved })
+            Some(Of { row: g.row, t: g.t, pos0: g.pos0, turn: g.turn, st: &mut s.st[li], at: g.at.clone(), saved: &mut s.saved })
         }).collect()
     }
 }
@@ -897,6 +909,8 @@ struct Batch {
     gemv: Vec<[CudaFunction; 3]>,
     rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction, dec_part: CudaFunction, dec_merge: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction,
     last_n: CudaSlice<u16>, logits: CudaSlice<f32>, next: CudaSlice<i32>, part: CudaSlice<f32>,
+    /// Slot::shift by slot
+    shift: CudaSlice<i32>,
     /// one graph per number of rows, rows - 1; captured on first use
     graphs: [Option<DecodeGraph>; BATCH_MAX],
 }
@@ -941,6 +955,8 @@ pub struct Engine {
     park: park::Park,
     /// chats in files, if somebody wants that
     shelf: Option<shelf::Shelf>,
+    /// reads pictures
+    tower: Option<vision::Tower>,
     /// looks after the weights in RAM
     _watch: Option<Watch>,
 }
@@ -1176,12 +1192,17 @@ impl Core {
                 let (nhi, kvhi) = (nh as i32, kvh as i32);
                 if let Some(ix) = index { c.index_in(ix, b, t, full && of.iter().any(|o| o.pos0 + o.t > qwen4::ALL_KEYS))?; }
                 for o in of.iter_mut() {
-                    let (t, pos0, row, p0) = (o.t, o.pos0, o.row, o.pos0 as i32);
+                    let (t, pos0, row, p0, turn) = (o.t, o.pos0, o.row, o.pos0 as i32, o.turn);
                     let LState::Attn { k: kc, v: vc } = &mut *o.st else { return Err("layer kind / state mismatch".into()) };
                     // its rows of the call. SAFETY: all are gone before `b`
                     let (mut bq, mut bk, bv, mut att) = unsafe { (Lent(lend(&b.q, row * nh * D_HEAD..(row + t) * nh * D_HEAD)), Lent(lend(&b.att2, row * kvh * D_HEAD..(row + t) * kvh * D_HEAD)), Lent(lend(&b.vp, row * kvh * D_HEAD..(row + t) * kvh * D_HEAD)), Lent(lend(&b.att, row * nh * D_HEAD..(row + t) * nh * D_HEAD))) };
-                    if full { c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut bq.0, &nhi, &p0, &c.inv_freq, &rot))?; }
-                    c.prof.timed(&c.gpu, "attn.rope_k", (t * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * kvh, 1), 32, 0; &mut bk.0, &kvhi, &p0, &c.inv_freq, &rot))?;
+                    let ([rows, cols], turns) = (vision::thirds(rot), b.turn.slice(3 * if let vision::Turn::Rows(r) = turn { r } else { 0 }..));
+                    let rope = |name: &'static str, x: &mut CudaSlice<u16>, heads: i32| c.prof.timed(&c.gpu, name, (t * heads as usize * rot as usize * 4) as u64, 0, || match turn {
+                        vision::Turn::From(p) => launch!(c.gpu, c.k.rope, (t * heads as usize, 1), 32, 0; &mut *x, &heads, &p, &c.inv_freq, &rot),
+                        vision::Turn::Rows(_) => launch!(c.gpu, c.k.rope_at, (t * heads as usize, 1), 32, 0; &mut *x, &heads, &turns, &c.inv_freq, &rot, &rows, &cols),
+                    });
+                    if full { rope("attn.rope_q", &mut bq.0, nhi)?; }
+                    rope("attn.rope_k", &mut bk.0, kvhi)?;
                     // the layer that guesses begins anew with a prompt
                     let cell = if l.cells.is_some() { 0 } else { p0 };
                     c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &bk.0, &bv.0, &mut *kc, &mut *vc, &cell, &mc, &kvhi))?;
@@ -1311,7 +1332,7 @@ impl Core {
                 c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, n * nh, D_HEAD)?;
                 let (rot, keys, nhi, kvhi) = (c.cfg.rot_dim as i32, c.keys(l), nh as i32, kvh as i32);
                 let mc = keys as i32;
-                c.prof.timed(&c.gpu, "attn.rope_q", (n * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, bt.rope, (n * nh, 1), 32, 0; &mut b.q, &nhi, &pos, &c.inv_freq, &rot))?;
+                c.prof.timed(&c.gpu, "attn.rope_q", (n * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, bt.rope, (n * nh, 1), 32, 0; &mut b.q, &nhi, &pos, &slot, &bt.shift, &c.inv_freq, &rot))?;
                 let (kc, vc) = (&bt.tabs[li].0, &bt.tabs[li].1);
                 // each row takes the path it takes alone: the plain kernel up to DEC_SPLIT_KEYS keys, the split-KV pair above; the other returns at once
                 c.prof.timed(&c.gpu, "attn.core", 0, 0, || launch!(c.gpu, bt.attn, (n, nh), 256, DEC_SPLIT_KEYS * 4; &b.q, kc, vc, &mut b.att, &last, &slot, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
@@ -1363,7 +1384,7 @@ impl Core {
         }
         c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, n * kvh, D_HEAD)?;
         let (rot, mc, kvhi) = (c.cfg.rot_dim as i32, c.keys(l) as i32, kvh as i32);
-        c.prof.timed(&c.gpu, "attn.rope_k", (n * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, bt.rope, (n * kvh, 1), 32, 0; &mut b.att2, &kvhi, &pos, &c.inv_freq, &rot))?;
+        c.prof.timed(&c.gpu, "attn.rope_k", (n * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, bt.rope, (n * kvh, 1), 32, 0; &mut b.att2, &kvhi, &pos, &slot, &bt.shift, &c.inv_freq, &rot))?;
         let (kc, vc) = (&bt.tabs[li].0, &bt.tabs[li].1);
         c.prof.timed(&c.gpu, "attn.kv_store", (n * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, bt.kv_store, (n, kvh), 256, 0; &b.att2, &b.vp, kc, vc, &cell, &slot, &mc, &kvhi))?;
         if let Some(ix) = index { c.index_keys(ix, bt, b, li, n)?; }
@@ -1497,6 +1518,7 @@ impl Engine {
             second => Self::load_part(&st, cfg, first, second, max_ctx, chunk, true, nslots, &|ctx| Ok(ctx))?,
         };
         e.graph_identity()?;
+        e.size_tower()?;
         Ok(e)
     }
 
@@ -1710,7 +1732,7 @@ impl Engine {
             q: Q_KERNELS.iter().map(|v| Ok([g.func(&format!("q_gemv_{}", v.0))?, g.func(&format!("q_gemv3_{}", v.0))?, g.func(&format!("q_swiglu_{}", v.0))?])).collect::<R<Vec<_>>>()?,
             q8: Q8_KERNELS.iter().map(|v| Ok((g.func(&format!("q8_gemv_k{}", v.0))?, if v.2 { Some(g.func(&format!("q8_swiglu_k{}", v.0))?) } else { None }))).collect::<R<Vec<_>>>()?,
             rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
-            attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?,
+            attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?, rope_at: g.func("rope_at")?,
             attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
             gemm: g.func("gemm")?, dn_scan_keep: g.func("dn_scan_keep")?, count_diff: g.func("count_diff")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
             deltanet: g.func("deltanet")?, deltanet_1: g.func("deltanet_1")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gvs: [(4, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().map(|&(kc, n)| g.func(n).map(|f| (kc, f))).collect::<R<Vec<_>>>()?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func(if cfg.q4.is_some() { "gated_rmsnorm_sigmoid" } else { "gated_rmsnorm" })?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
@@ -1737,6 +1759,7 @@ impl Engine {
             // the scores of the index for a step's tokens, in a set for steps only
             let scores = if cfg.q4.is_some() { BATCH_MAX * cfg.max_pos.div_ceil(4) } else { 0 };
             let mut b = Bufs {
+            turn: zeros::<i32>(&s, from, 3 * tmax)?,
             tok: zeros::<i32>(&s, from, (tmax * if cfg.q4.is_some() { 1 + qwen4::WORDS } else { 1 }).max(if in_ram { BATCH_MAX * (4 + qwen4::WORDS + hd) } else { 0 }))?, h: f(tmax * cfg.width())?, xn: z(tmax * hd)?, tmp: z(tmax * hd)?,
             qkv: z((tdn * cd).max(tmax * streams))?, conv: z((tdn * cd).max(tmax * streams))?, z: z(tdn * lh * LIN_DK)?, a: z(tdn * lh)?, bb: z(tdn * lh)?, ab: z(tdn * 2 * wh.lin_heads)?,
             dn: z(tdn * lh * LIN_DK)?, gn: z(tdn * lh * LIN_DK)?,
@@ -1808,13 +1831,13 @@ impl Engine {
                 rope: gpu.func("rope_s")?, kv_store: gpu.func("kv_store_s")?, attn: gpu.func("attn_s")?, dec_part: gpu.func("attn_dec_part_s")?,
                 dec_merge: gpu.func("attn_dec_merge_s")?, conv_step: gpu.func("conv_step_s")?, deltanet: gpu.func("deltanet_s")?,
                 last_n: z(rows * hd)?, logits: s.alloc_zeros::<f32>(rows * cfg.vocab)?, next: s.alloc_zeros::<i32>(rows)?,
-                part: s.alloc_zeros::<f32>(rows * dec_part_len(cfg.heads))?, graphs: Default::default(),
+                part: s.alloc_zeros::<f32>(rows * dec_part_len(cfg.heads))?, shift: s.alloc_zeros::<i32>(nslots)?, graphs: Default::default(),
             })
         } else {
             None
         };
         let mut saved = Some(saved);
-        let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false, kv: None, backed: 0, idle: None, away: None }).collect();
+        let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), pics: Vec::new(), shift: 0, log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false, kv: None, backed: 0, idle: None, away: None }).collect();
         // with experts the saved states of all slots go to RAM, once there are some
         let aside = if cfg.moe.is_some() { nslots * SAVED_STATES * cfg.state_at(cfg.states()) } else { 0 };
         let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses, use_path(st, &(cfg.from..cfg.from + cfg.layers)), aside)).transpose()?;
@@ -1828,8 +1851,9 @@ impl Engine {
             pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width(), nslots)).transpose()?;
+        let tower = if core.cfg.from > 0 || lender.is_some() { None } else { vision::Tower::open(&core.gpu, st, core.cfg.hidden).unwrap_or_else(|e| { eprintln!("ferrix: no pictures: {e}"); None }) };
         if draft.is_some() { eprintln!("ferrix: this model guesses its next tokens, and checks them in the same step"); }
-        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), shelf: None, _watch: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, tower, park: Default::default(), _watch: None, shelf: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -1877,7 +1901,8 @@ impl Engine {
         // the KV cache takes its memory from the experts when a text needs it, and `open` sees how much that can be
         if c.moe.is_some() { return if want.is_some_and(|n| n > c.cfg.max_pos) { pick_ctx(want, c.cfg.max_pos, 1, usize::MAX, usize::MAX).map_err(Into::into) } else { Ok(want.unwrap_or(0)) }; }
         // the tuner prefills prompts of one of the longest calls, so the context must hold one
-        Ok(slot_ctx(want, c.cfg.max_pos, self.kv_token() + kv, c.gpu.vram_free()?.saturating_sub(st), smem_keys, self.slots.len(), state, c.tmax)?)
+        let pictures = self.tower.as_ref().map_or(0, |t| t.bytes(vision::ROOM));
+        Ok(slot_ctx(want, c.cfg.max_pos, self.kv_token() + kv, c.gpu.vram_free()?.saturating_sub(st + pictures), smem_keys, self.slots.len(), state, c.tmax)?)
     }
 
     /// The second step of loading: the slots, with `max_ctx` tokens of context each. `lender` as in `begin`: its slots have the KV cache of its layers.
@@ -2135,7 +2160,7 @@ impl Engine {
             }
         }
         if let Some(n) = &mut self.next { n.e.reset(slot)?; }
-        Ok(())
+        self.place(slot, &[])
     }
 
     /// Estimated bytes moved per decoded token at context length `ctx` (weights + recurrent state + KV read).
@@ -2504,7 +2529,8 @@ impl Engine {
         let mut saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();
         self.slots[slot].cut(pos);
         self.trim(slot, toks.len())?;
-        self.slots[slot].log = toks[..pos].to_vec();
+        self.slots[slot].log = self.plain(&toks[..pos]).into_owned();
+        self.place(slot, toks)?;
         // which saved state each save point of this prompt takes
         saved.iter_mut().for_each(|p| if *p > pos { *p = 0 });
         let mut snaps: Vec<(usize, usize)> = Vec::new();
@@ -2612,11 +2638,18 @@ impl Engine {
     pub fn read_call(&mut self, parts: &mut [Prompt], within: Option<f64>) -> R<bool> {
         self.row_ends.clear();
         if let ([p], false) = (&mut *parts, self.cuts()) {
-            let Some((calls, n, _)) = within.and_then(|ms| self.window(ms, p.r.at)) else { return self.read_one(p, None).map(|_| true) };
-            for _ in 0..calls { if self.read_one(p, Some(n))? { break; } }
+            let cut = within.and_then(|ms| self.window(ms, p.r.at));
+            if !self.see_all(&p.toks[p.r.at..p.r.next_end(cut.map(|c| c.1))], within)? { return Ok(false); }
+            let Some((calls, n, _)) = cut else { return self.read_one(p, None).map(|_| true) };
+            for i in 0..calls {
+                // a picture in the next part has its own turn
+                if i > 0 && p.toks[p.r.at..p.r.next_end(Some(n))].iter().any(|&t| crate::picture::of_token(t).is_some()) { break; }
+                if self.read_one(p, Some(n))? { break; }
+            }
             return Ok(true);
         }
         let ends: Vec<usize> = parts.iter().map(|p| if parts.len() == 1 { p.r.next_end(None) } else { p.toks.len() }).collect();
+        for (p, &end) in parts.iter().zip(&ends) { if !self.see_all(&p.toks[p.r.at..end], within)? { return Ok(false); } }
         if let ([p], [end]) = (&mut *parts, &ends[..]) && end - p.r.at == 1 { return self.read_one(p, None).map(|_| true); }
         self.read_ends()?;
         let t = Instant::now();
@@ -3134,23 +3167,24 @@ impl Engine {
         self.read_ends()?;
         let t: usize = parts.iter().map(|p| p.1.len()).sum();
         let (mut segs, mut ids) = (Vec::new(), Vec::new());
-        for &(slot, toks, pos0, snaps) in parts {
+        let ((turns, of), shown) = (self.turns(parts, t), Self::shows(parts)?);
+        for (&(slot, toks, pos0, snaps), turn) in parts.iter().zip(of) {
             if toks.is_empty() || t > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
                 return Err(format!("forward: t={t} pos0={pos0} out of range (tmax {}, max_ctx {})", self.core.tmax, self.core.max_ctx).into());
             }
             self.slots[slot].cut(pos0);
             self.back_kv(slot, pos0 + toks.len())?;
             let at = snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + toks.len()).map(|&(p, i)| (p - pos0, i)).collect();
-            segs.push(Seg { slot, row: ids.len(), t: toks.len(), pos0, at });
-            ids.extend(toks.iter().map(|&x| x as i32));
+            segs.push(Seg { slot, row: ids.len(), t: toks.len(), pos0, turn, at });
+            ids.extend(self.plain(toks).iter().map(|&x| x as i32));
         }
         let set = self.take_set(t)?;
         let own = ids.clone();
-        for &(slot, toks, pos0, _) in parts { self.look_up(slot, toks, pos0, &mut ids); }
+        for &(slot, toks, pos0, _) in parts { let toks = self.plain(toks); self.look_up(slot, &toks, pos0, &mut ids); }
         if t == 1 { self.core.add_rows(&own, &mut ids)?; } else { self.core.send_rows(&mut self.b, &own)?; }
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         if let Some(m) = &self.core.moe { if t == 1 { m.step()?; } else { m.wake(); } }
-        Ok(Call { segs, t, logits, layer: 0, lin: 0, stop: usize::MAX, set, took: Default::default() })
+        Ok(Call { segs, t, logits, layer: 0, lin: 0, stop: usize::MAX, set, turns, shown, took: Default::default() })
     }
 
     /// `forward_launches` here and, on two cards, for the layers behind them.
@@ -3177,7 +3211,7 @@ impl Engine {
 
     /// The launches of the decode token at `pos` from a CUDA graph, captured on first use.
     fn replay(&mut self, slot: usize, pos: usize) -> R {
-        let ctx = pos + 1;
+        let (ctx, turn) = (pos + 1, pos as i32 + self.slots[slot].shift);
         let long = ctx > DEC_SPLIT_KEYS;
         if self.slots[slot].graphs[long as usize].is_none() {
             let (stream, k) = (self.core.gpu.stream.clone(), &self.core.k);
@@ -3185,8 +3219,8 @@ impl Engine {
             let al = self.core.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
             let g = DecodeGraph::capture(&stream, &kernels, al, long, || {
                 let before = self.core.prof.launches.get();
-                let one = Seg { slot, row: 0, t: 1, pos0: pos, at: Vec::new() };
-                self.forward_launches(&mut Call { segs: vec![one], t: 1, logits: true, layer: 0, lin: 0, stop: usize::MAX, set: 0, took: Default::default() }, None, None)?;
+                let one = Seg { slot, row: 0, t: 1, pos0: pos, turn: vision::Turn::From(turn), at: Vec::new() };
+                self.forward_launches(&mut Call { segs: vec![one], t: 1, logits: true, layer: 0, lin: 0, stop: usize::MAX, set: 0, turns: None, shown: Vec::new(), took: Default::default() }, None, None)?;
                 Ok(self.core.prof.launches.get() - before)
             })?;
             self.slots[slot].graphs[long as usize] = Some(g);
@@ -3196,7 +3230,7 @@ impl Engine {
         self.core.prof.launches.set(self.core.prof.launches.get() + g.launches);
         self.core.gpu.ctx.bind_to_thread()?;
         if let Some(m) = &self.core.moe { m.step()?; }
-        g.run(pos, ctx, if long { dec_splits(ctx) } else { 0 })?;
+        g.run(pos, turn, ctx, if long { dec_splits(ctx) } else { 0 })?;
         self.pass_on(1, false, |e| e.replay(slot, pos))
     }
 
@@ -3390,7 +3424,11 @@ impl Engine {
                 if t > 1 && *ahead { return Err("a prompt can only be read after a reset or a restored state, not after decoded tokens".into()); }
                 *ahead = t == 1;
             }
-            if !*fed { c.embed_rows(b, t, (t == 1).then_some(1))?; }
+            if let Some(turns) = &call.turns { c.gpu.put_verified("positions", turns, &mut b.turn)?; }
+            if !*fed {
+                c.embed_rows(b, t, (t == 1).then_some(1))?;
+                for s in &call.shown { c.show(b, s)?; }
+            }
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
             if c.q4.is_none() { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &c.layers[0].in_norm, t, hd)?; }
         }

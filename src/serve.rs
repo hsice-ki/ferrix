@@ -6,6 +6,7 @@ use crate::chat::{self, Conversation, Part};
 use crate::gpu::R;
 use crate::json::J;
 use crate::model::Engine;
+use crate::picture::{self, Picture};
 use crate::rules::{self, Grammars, Known, Rules};
 use crate::sample::{self, Sampling};
 use crate::sched::{Request, Sched};
@@ -34,7 +35,8 @@ const CHOICES: u64 = 32;
 /// Open connections; one more is answered 503.
 const CONNECTIONS: usize = 128;
 const MAX_HEAD: usize = 16 * 1024;
-pub const MAX_BODY: usize = 4 << 20;
+/// Pictures come in the body, as text.
+pub const MAX_BODY: usize = 32 << 20;
 const MAX_STOPS: usize = 16;
 const MAX_STOP_BYTES: usize = 1024;
 /// The whole request must have arrived this long after the connection opened; a write that blocks this long gives the client up.
@@ -176,6 +178,8 @@ pub enum Input {
 #[derive(Debug)]
 pub struct Params {
     pub input: Input,
+    /// the files of the pictures in the messages, in order
+    pub pictures: Vec<Vec<u8>>,
     pub max_tokens: Option<usize>,
     pub sampling: Option<Sampling>,
     pub stop: Vec<String>,
@@ -217,8 +221,8 @@ fn tool_call(c: &Value) -> Result<J, Refusal> {
     Ok(J::Obj(vec![("function".into(), J::Obj(vec![("name".into(), J::Str(name.into())), ("arguments".into(), args)]))]))
 }
 
-/// One message of `messages`, as the chat template takes it.
-fn message(m: &Value) -> Result<J, Refusal> {
+/// One message of `messages`, as the chat template takes it. The files of its pictures go to `pictures`.
+fn message(m: &Value, pictures: &mut Vec<Vec<u8>>) -> Result<J, Refusal> {
     let m = m.as_object().ok_or_else(|| field("messages", "every message must be an object"))?;
     let role = m.get("role").and_then(Value::as_str);
     let mut out = Vec::new();
@@ -230,8 +234,15 @@ fn message(m: &Value) -> Result<J, Refusal> {
             ("content", Value::Array(parts)) => {
                 let mut list = Vec::new();
                 for p in parts {
+                    if p["type"] == "image_url" && matches!(role, Some("user" | "tool")) {
+                        let url = p["image_url"]["url"].as_str().ok_or_else(|| field("messages", "a picture must be {\"type\": \"image_url\", \"image_url\": {\"url\": ...}}"))?;
+                        if !matches!(p["image_url"]["detail"].as_str(), None | Some("auto" | "high")) { return Err(field("messages", "detail must be auto or high")); }
+                        pictures.push(picture::from_url(url).map_err(|e| field("messages", e))?);
+                        list.push(J::Obj(vec![("type".into(), J::Str("image_url".into()))]));
+                        continue;
+                    }
                     let ok = p.as_object().is_some_and(|p| p.len() == 2 && p.get("type").and_then(Value::as_str) == Some("text") && p.get("text").is_some_and(Value::is_string));
-                    if !ok { return Err(field("messages", "content parts must be {\"type\": \"text\", \"text\": ...}: images, audio and video are not supported")); }
+                    if !ok { return Err(field("messages", "content parts must be {\"type\": \"text\", \"text\": ...}, or {\"type\": \"image_url\", ...} from the user or a tool: audio and video are not supported")); }
                     list.push(J::Obj(vec![("type".into(), J::Str("text".into())), ("text".into(), J::Str(p["text"].as_str().unwrap_or("").into()))]));
                 }
                 Some(J::Arr(list))
@@ -257,7 +268,7 @@ pub fn params(chat: bool, body: &[u8], model: &str) -> Result<Params, Refusal> {
         f.remove(name).map(|v| read(&v).ok_or_else(|| field(name, format!("expected {what}")))).transpose()
     }
     let f = &mut fields;
-    let mut asks = Asks::default();
+    let (mut asks, mut pictures) = (Asks::default(), Vec::new());
     // the parts of a request whose keys stay in the order sent
     let ordered = |name: &str| J::parse(text).map_err(|e| field(name, e)).map(|b| b.get(name).cloned());
     take(f, "model", &format!("\"{model}\", the model this server has"), |v| v.as_str().filter(|m| *m == model).map(|_| ()))?;
@@ -291,7 +302,7 @@ pub fn params(chat: bool, body: &[u8], model: &str) -> Result<Params, Refusal> {
             Some(2) => ordered("response_format")?.and_then(|r| r.get("json_schema")?.get("schema").cloned()),
             _ => None,
         };
-        Input::Chat { messages: messages.iter().map(message).collect::<Result<_, _>>()?, think, tools, most_calls: if parallel { usize::MAX } else { 1 } }
+        Input::Chat { messages: messages.iter().map(|m| message(m, &mut pictures)).collect::<Result<_, _>>()?, think, tools, most_calls: if parallel { usize::MAX } else { 1 } }
     } else {
         Input::Prompt(take(f, "prompt", "one string", |v| v.as_str().map(String::from))?.ok_or_else(|| field("prompt", "required"))?)
     };
@@ -340,7 +351,7 @@ pub fn params(chat: bool, body: &[u8], model: &str) -> Result<Params, Refusal> {
         take(f, "logprobs", "a whole number from 0 to 5", |v| if v == false { Some(None) } else { few(5)(v).map(Some) })?.flatten()
     };
     if let Some(k) = fields.keys().next() { return Err(field(k, "not supported by this server")); }
-    Ok(Params { input, max_tokens, sampling, stop, stream, usage: usage.unwrap_or(false), n, priority, asks })
+    Ok(Params { input, pictures, max_tokens, sampling, stop, stream, usage: usage.unwrap_or(false), n, priority, asks })
 }
 
 /// One server-sent event.
@@ -373,6 +384,8 @@ struct Job {
     /// the lowest goes first
     priority: i64,
     ids: Vec<u32>,
+    /// those in `ids`, until the prompt is read
+    pictures: Vec<Arc<Picture>>,
     n: usize,
     sampling: Option<Sampling>,
     rules: Option<Box<Rules>>,
@@ -422,6 +435,7 @@ impl Job {
         stats.generated.fetch_add(1, Ordering::Relaxed);
         if self.first.is_none() {
             self.first = Some(Instant::now());
+            self.pictures.clear();
             stats.first.add(self.came.elapsed().as_secs_f64());
         }
         if self.left.load(Ordering::Relaxed) { return false; }
@@ -608,7 +622,7 @@ fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats) -> ! 
 }
 
 /// What is known once the model is loaded.
-struct Loaded { chat: Result<chat::Model, String>, max_ctx: usize, vocab: usize, eos: Vec<u32>, slots: usize }
+struct Loaded { chat: Result<chat::Model, String>, pictures: Option<usize>, max_ctx: usize, vocab: usize, eos: Vec<u32>, slots: usize }
 
 struct Shared {
     tk: Tok,
@@ -762,13 +776,20 @@ fn jobs(sh: &Shared, api: Api, body: &[u8], out: Sender<(usize, Ev)>, left: Arc<
         }
     };
     let name = if chat.is_some() { "messages" } else { "prompt" };
-    let ids = encode(name, &text)?;
+    let mut ids = encode(name, &text)?;
+    let mut pictures = Vec::new();
+    if !p.pictures.is_empty() {
+        let most = l.pictures.ok_or_else(|| field(name, "this model reads no pictures here: a GGUF model needs its mmproj file next to it, and the card memory for them"))?;
+        for f in std::mem::take(&mut p.pictures) { pictures.push(Picture::read(&f, most).map_err(|e| field(name, e))?); }
+        let pad = sh.tk.id("<|image_pad|>").ok_or_else(|| refusal(500, "the tokenizer has no <|image_pad|>"))?;
+        ids = picture::put_in(&ids, pad, &pictures).map_err(|e| field(name, e))?;
+    }
     if ids.is_empty() { return Err(field(name, "empty")); }
     (rules.bias, rules.presence, rules.frequency, rules.top) = (std::mem::take(&mut p.asks.bias), p.asks.presence, p.asks.frequency, p.asks.top);
     let rules = rules.any().then_some(rules);
     let (id, now) = (sh.requests.fetch_add(1, Ordering::Relaxed) + 1, Instant::now());
     let jobs = (0..p.n).map(|choice| Job {
-        id, choice, priority: p.priority, ids: ids.clone(), n: p.max_tokens.unwrap_or(usize::MAX), rules: rules.clone().map(Box::new), ends: ends.clone(),
+        id, choice, priority: p.priority, ids: ids.clone(), pictures: pictures.clone(), n: p.max_tokens.unwrap_or(usize::MAX), rules: rules.clone().map(Box::new), ends: ends.clone(),
         sampling: p.sampling.map(|s| Sampling { seed: s.seed.wrapping_add(choice as u64), ..s }),
         decoder: match &chat { None => Decoder::Raw(chat::Stream::raw()), Some((model, think)) => Decoder::Chat(Box::new(Conversation::new(model, Some(*think)))) },
         stops: Stops::new(p.stop.clone()), hold: hold.clone().map(|(tools, most)| Hold::new(tools, most)), out: out.clone(), left: left.clone(),
@@ -1039,7 +1060,7 @@ pub fn serve(a: &[String]) -> R {
     let (second, mut e) = (engines.split_off(1).pop(), engines.remove(0));
     let cfg = &e.core.cfg;
     let chat = template.and_then(|t| chat::Model::new(t, |t| sh.tk.id(t), &cfg.eos));
-    let _ = sh.loaded.set(Loaded { chat, max_ctx: e.core.max_ctx, vocab: cfg.whole().vocab, eos: cfg.eos.clone(), slots });
+    let _ = sh.loaded.set(Loaded { chat, pictures: e.pictures(), max_ctx: e.core.max_ctx, vocab: cfg.whole().vocab, eos: cfg.eos.clone(), slots });
     sh.stats.ready.store(true, Ordering::Relaxed);
     let each = if slots > 1 { format!(" for each of {slots} slots") } else { String::new() };
     let key = if sh.keys.is_empty() { "" } else { "; requests need a key" };
