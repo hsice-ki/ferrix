@@ -502,9 +502,13 @@ impl Queue {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Job>> { self.waiting.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// All of `jobs` or none of them. Those whose client has left make room.
-    fn put(&self, jobs: Vec<Job>) -> Result<(), Refusal> {
+    fn put(&self, jobs: Vec<Job>, stats: &Stats) -> Result<(), Refusal> {
         let mut waiting = self.lock();
-        waiting.retain(|j| !j.left.load(Ordering::Relaxed));
+        waiting.retain(|j| {
+            let left = j.left.load(Ordering::Relaxed);
+            if left { stats.end("cancelled"); }
+            !left
+        });
         if waiting.len() + jobs.len() > self.most { return Err(refusal(503, format!("{} requests are already waiting, {} may: try again later", waiting.len(), self.most))); }
         waiting.extend(jobs);
         self.came.notify_one();
@@ -758,7 +762,7 @@ fn complete(s: &mut TcpStream, sh: &Shared, api: Api, body: &[u8]) -> Result<(),
         Api::Responses => Box::new(responses::Response::new(head, body)),
         _ => Box::new(OpenAi::new(head, api == Api::Chat)),
     };
-    sh.queue.put(jobs)?;
+    sh.queue.put(jobs, &sh.stats)?;
     let _ = answer(s, reply.as_mut(), p.stream, p.n, &rx);
     // whatever still runs for this client has nobody to read it
     left.store(true, Ordering::Relaxed);
