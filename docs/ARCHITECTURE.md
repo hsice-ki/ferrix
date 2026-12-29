@@ -52,7 +52,7 @@ All kernels are in `kernels/ferrix.cu`. `build.rs` compiles them for sm_60, 70, 
 | `moe.rs`, `disk.rs`, `watch.rs`, `embed.rs` | experts in RAM and on the card, experts read from the file, checksums, embedding table in RAM |
 | `qwen4.rs` | the parts that only Qwen4 has |
 | `draft.rs` | guessed tokens |
-| `multi.rs` | two cards |
+| `multi.rs`, `relay.rs` | two cards; and how they read a prompt in turns |
 | `pages.rs` | memory of the card that changes hands while the engine runs |
 | `metrics.rs`, `selftest.rs`, `unit_tests.rs` | result rows and tests |
 
