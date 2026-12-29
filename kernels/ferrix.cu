@@ -1,4 +1,4 @@
-// Ferrix CUDA kernels, baseline (no fused / flash kernels yet; see GitHub issues).
+// Ferrix CUDA kernels. How they work together: docs/ARCHITECTURE.md.
 // Activations are fp16 [T, dim] row-major. All math is fp32 (tensor cores: fp16 products, fp32 totals); results are rounded to fp16
 // at the same points the HF reference rounds (so errors stay comparable).
 // Compiled by build.rs to a cubin per native arch plus compute_60 PTX (JIT fallback). No fast-math.
@@ -1602,7 +1602,7 @@ TC_VARIANT(tc_64x256x64_s2w8, 64, 256, 64, 2, 2, 4, false)
 TC_VARIANT(tc_64x32x64_s4, 64, 32, 64, 4, 2, 2, false)
 TC_VARIANT(tc_64x64x64_s3w8, 64, 64, 64, 3, 2, 4, false)
 TC_VARIANT(tc_128x192x64_s2w16, 128, 192, 64, 2, 4, 4, false)
-// Tested and dropped (results/kernels.jsonl gemm-tune-v3): 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
+// Tested and dropped: 128x128 / 128x256 / 256x128 tiles with split-K 2-4 reach 15.7 TFLOP/s on
 // the narrow GEMMs, below the 17.9 of plain 64x64x32_s4 (the 8-warp kernels run one block per SM). See docs/FINDINGS.md F26.
 
 // ---- Fused gate+up GEMM with SwiGLU epilogue (prefill MLP): Y[M,N] = silu(X Wg^T) * (X Wu^T), fp16 in and out, sm_80+ ----
@@ -1748,7 +1748,7 @@ extern "C" __global__ void splitk_reduce(const float* __restrict__ ws, half* __r
 
 // ---- dn_scan family: NS column slices per head (grid 16 x NS), widths chosen so the block count fits the SMs ----
 // v3 used 4 slices of 32 columns: 64 blocks, 3 resident per SM, so 8 SMs held 3 blocks and 20 held 2 and the busiest SM
-// ran 21% longer than the average (Nsight, docs/PROFILES.md). NS = 5 (28,28,24,24,24) gives 80 blocks, NS = 7
+// ran 21% longer than the average (Nsight, docs/FINDINGS.md F23). NS = 5 (28,28,24,24,24) gives 80 blocks, NS = 7
 // (20 x4, 16 x3) gives 112 = 4 per SM on a 28-SM GPU. Columns of S are independent, so every NS gives bit-identical output.
 // Threads = 64/RT row groups x (width/4) column groups, sized for the widest slice; narrower slices idle the extra threads.
 // NS = 3 and 6 and the RT = 2 kernel (2 rows per thread instead of 4) are for cards with an SM for every block. There a chunk takes as long as one

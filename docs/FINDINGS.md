@@ -1,181 +1,107 @@
-# Findings: mistakes, surprises, and what worked
+# Findings
+
+What we tried and what it taught us, so that nobody has to learn it twice. Search here before you start on a kernel or a measurement. The numbers (F1 to F66) are fixed, because code and issues cite them; new entries go to the end of their section with the next number.
+
+Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long version of every entry, with tables, is in the history: [docs at `36428dd`](https://github.com/hsice-ki/ferrix/tree/36428dd/docs).
+
+1. [Tried and dropped](#tried-and-dropped)
+2. [Kernels for prompts](#kernels-for-prompts)
+3. [Kernels for answers](#kernels-for-answers)
+4. [The tuner](#the-tuner)
+5. [Accuracy and equal bits](#accuracy-and-equal-bits)
+6. [Models with experts](#models-with-experts)
+7. [Two cards](#two-cards)
+8. [Measuring](#measuring)
+9. [The machine](#the-machine)
+
+## Tried and dropped
+
+| | Idea | Result |
+|---|---|---|
+| F15 | Larger tiles for every matrix | 128x128 and larger lose on narrow matrices: too few blocks for the SMs. The best tile depends on the shape |
+| F20 | Vector loads in the DeltaNet scan | 5% instead of the hoped-for half; the limit was the number of blocks per SM (F18) |
+| F24 | Thinner column slices in the scan, for a balance over the SMs | 6 to 50% slower: every block repeats the same loads and barriers |
+| F26 | Split K for the narrow multiplications | 0 to 1% on a whole prompt, and the bits then depend on the tile |
+| F33 | Two buffers in the scan, for half the barriers | 57% slower: 8 KB more shared memory, so 2 blocks per SM instead of 3 |
+| F34 | A scan with 256 threads and smaller register tiles | 28 to 36% slower: twice the reads of shared memory for each operation |
+| F35 | Attention heads that share K and V in one block | no gain at 512 tokens, slower on short prompts |
+| #118 | Guessing the next experts and reading them early (35B model) | 5% faster while the card fills up, 4 to 5% slower ever after |
+
+## Kernels for prompts
+
+- **F8.** The tensor-core kernels are empty in builds for cards below sm_80. An empty kernel writes nothing and reports nothing, so `tc_capable` must keep it from being started.
+- **F11.** A limit from operation counts is not a forecast. The first DeltaNet scan took 69 us per chunk where the count said 9, because loads, barriers and multiplications waited for each other. Loading the parts that do not depend on the state ahead of time halved it.
+- **F12.** What a prompt kernel brings depends on the length: flash attention gave 2% at 128 tokens and 19% at 1,024. Measure several lengths before you rank ideas.
+- **F18.** The number of blocks that fit on an SM decides. 64 blocks at 2 per SM leave 8 for a second round, which doubles the time; at 33 KB instead of 43 KB of shared memory all fit. `ferrix kernel-info` shows it.
+- **F19.** Long chains of dependent operations cap a kernel far below its operation count. The triangular solve became 1.9 times faster by working on 16 independent chains.
+- **F23.** 64 blocks on 28 SMs leave the busiest SM 20% more work than the average (Nsight). F24 is the attempt to fix it.
+- **F25.** Narrow matrices are limited by the L2 cache, wide ones reach 88% of what the tensor cores can do.
+- **F37.** Deep in a prompt, attention decides the speed, since every token scores every earlier one. Keeping Q in registers halved the shared memory and gave 20 to 25% with the same bits.
+- **F38.** Attention in fp16 with fp32 totals is twice as fast as in bf16, and more exact, because a sum of only 16 products is made in fp16. V is stored divided by 16; divided by 256 it lost faint keys.
+- **F43.** On a card with an SM for every block, only the time of a single block counts. A layout should have as many blocks as the card has SMs, and no more.
+- **F47.** Unpack quantized weights between the tensor instructions, not after them: 2 to 4% on whole prompts. Tiles of 64 rows lose with it.
+- **F49.** A Q8_0 byte becomes fp16 fastest inside the number 1024 + byte, with one paired subtraction and one paired multiplication.
+- **F55.** A fully unrolled kernel can be too long for the instruction caches: 170 KB of code ran at less than half speed, and no memory counter showed why. Look at the size with `cuobjdump -sass`.
+- **F61.** A kernel that is right for one row can be wrong for two: four partial sums of the second token overwrote those of the first, and every test with one token passed.
+
+## Kernels for answers
+
+- **F28.** Each multiplication of a decode step had 6.5 us of fixed cost. Keeping x in registers and issuing all loads before the first use saved 6% per token.
+- **F29.** The gaps between the kernels of a step are 5% of its time. The CUDA graph removed them.
+- **F45.** Indexing an array in a struct parameter (`d.n[i]`) puts the struct into slow local memory. Choose the field with `?:`.
+- **F46.** A load after a store waits for it. All loads first, then all stores: 2.3 us instead of 4.0.
+- **F48.** The DeltaNet state need not be written back for every token. Writing it on every fourth and keeping the small updates in between saves 17 to 36% of that kernel with the same bits.
+
+## The tuner
+
+- **F16.** All plain tiles give the same bits, because each output adds its products in the same order. Split-K tiles do not, so they are not allowed.
+- **F31.** Under Nsight the tuner picks other kernels than in a normal run. Replay a table with `FERRIX_TUNE_FILE`.
+- **F32.** Two builds that tune themselves may pick different tiles, so give both one table for a comparison.
+- **F39.** The length of the calls could change a prompt's output through the last call: under 16 tokens other kernels run. No prompt ends in a call of fewer than 64 tokens any more.
+- **F42.** A probe of 2,048 tokens punished the call lengths that do not divide it, by 3%. Single calls of every length are timed now, and each prompt gets its own best cut.
+- **F44.** A short probe never meets the power limit. In a long prompt the card lowers its clock by what the work draws, so the sizes that keep it busiest lose most. The last candidates are timed for 0.2 s each on real keys and values; zeros draw less.
+
+## Accuracy and equal bits
+
+- **F7, F14.** One prompt proves nothing. Correct variants of a kernel moved the error of one prompt from 0.99 to 1.69 times the reference and back. Use the mean over nine prompts.
+- **F10.** Equal greedy text is no measure either: Hugging Face's own fp32 and bf16 models part after 5 tokens where two tokens are close. The suite feeds fixed tokens and compares the distributions.
+- **F13.** Reading prompts in chunks of 64, as Hugging Face does, lowered the error against the token-by-token formula.
+- **F40.** Judge a rounding next to the others around it. fp16 sums looked too coarse alone; with fp16 instead of bf16 inputs and results the whole multiplication became three times more exact.
+- **F41.** Rounding where torch's bf16 model rounds only adds error. Without it the mean error fell from 0.0100 to 0.0016 (2B).
+- **F53.** Compare tables that may hold NaN as integers. As floats, no copy of a NaN is equal to the original.
+- **F59.** The reference needs a test of its own. Our first unpacking of IQ4_NL had 85% of the values wrong, and nothing in the result said so.
+
+## Models with experts
+
+- **F52.** Near ties between experts make most of the logit error. The 8th and 9th expert are often almost equal, and the smallest rounding swaps them. To compare the arithmetic, make the reference take the same experts: then the error is 0.001. [More](BENCHMARKS.md#accuracy)
+- **F54.** Check on which cores the threads run. A failed system call was taken for "no error", and all threads ran on the wrong socket at half speed.
+- **F57.** 8-bit integer products on tensor cores are exact, so card and processor can give the same bits. The order of fp16 products inside a tensor core is not documented.
+- **F58.** Counters, not arguments, say whether RAM is the limit. The processor team was thought to be limited by RAM and used half of it. Integer arithmetic then made it 1.4 times faster.
+- **F60.** Free RAM may be in the wrong place. Pages of the model file pushed experts into swap and onto the other socket, and an expert took 164 us instead of 66.
+- **F62.** A copy that nobody waits for can still be in the way. Work with a deadline needs a stream of its own.
+- **F63.** More experts on the card brought nothing until the copies were counted. A prompt copied experts for single tokens: 150 us, where the processor needs 66.
+- **F64.** Memory of the card can change owners while the engine runs: 80 MiB in 3 to 4 ms, and it is read as fast as any other.
+- **F65.** A long prompt does not need short calls to let answers through. Stopping a long call between two layers keeps its speed. Page-locked memory is slow to get (9 to 14 ms for 16 MiB), so get it in small pieces.
+- **F66.** With two cards, the experts of a prompt must be on the card that reads it. The second and third prompt after a start show this, the first does not.
+
+## Two cards
+
+- **F50.** GeForce cards can trade data from inside their kernels through pinned RAM: 7 to 10 us for 5 KB. For large parts the copy engines are faster. Each card needs its own host thread, and the wait needs a limit.
+- **F51.** Split prompts by layers and answers by rows. Prompts by rows would move 2.4 GB per call; answers by layers lose 23 to 26%, by rows they gain 12 to 42%.
+
+## Measuring
+
+- **F1, F9, F21.** Results that are too good are errors of the estimate. Three times bytes were counted twice, up to 150% of what the memory can do. `sanity_warnings` catches this now. Count each byte once, also if a kernel reads it again from the cache.
+- **F2.** The first sample of `llama-bench` is cold. Take medians.
+- **F5.** Test a cause before you write it down. Slow small multiplications were blamed on the clock; a longer warm-up changed nothing. One block was waiting for its own loads.
+- **F6.** Timing every kernel adds 2 us to each. Use the sum to rank kernels, never to compute gaps.
+- **F17.** A label must come from what ran, not from what was asked for. Our first tuned rows named the wrong tile.
+- **F22, F30.** Nsight holds the clock at about 1.3 GHz, so its times are 35% too long; use its ratios. It counts "tensor pipe active" against the fp16 rate, so 40% can be 88% of what bf16 allows.
+- **F56.** Drop the model file from the page cache before a benchmark. With old pages on the wrong socket llama.cpp ran at 23 instead of 43 tokens per second, and we published that wrong number for a day.
+
+## The machine
 
-Read this before benchmarking or changing a kernel. Each entry says what went wrong or right, how it was caught, and the check that now prevents it. IDs are stable; add new ones at the bottom.
-
-## Checklist before quoting any number
-
-1. Commit first. Rows with `dirty: true` are not comparable (`sanity_warnings` says so).
-2. `sanity_warnings` is empty. A warning means the number is probably wrong; fix the cause, do not silence the check.
-3. Speed: GPU idle and locked, warm-up done, A-B-A against the previous kernel, medians, 30 s pauses for final protocol.
-4. Accuracy: more than one prompt (F7). Report mean, median, max of the error ratio vs the HF bf16 noise floor, never one prompt.
-5. Name the protocol and warm/cold state next to every claim.
-
-## Mistakes and surprises
-
-**F1. Bytes double-counted, decode bandwidth looked like 96% of peak (bug, fixed).**
-The embedding table was added to `weight_bytes` twice (once by the loader helper, once by an explicit line for the tied lm_head). Naive kernels cannot reach 96% of peak, which is what gave it away; the true figure is 72%.
-Check now: `metrics::sanity` warns when whole-token decode bandwidth is above 97% of peak or any op claims over 105% of peak. Rule: when a number looks too good, derive the physical limit first.
-
-**F2. llama-bench's first sample is cold.** pp128 samples were 7072, 8824, 8844, 8852, 8874 tok/s. Quote medians, or discard the first sample. The same applies to our own `bench` (it does 1 warm-up run).
-
-**F3. Truncated tool output corrupted a JSON parse.** Piping `llama-bench -o json` through `tail -60` cut off the start. Write tool output to a file, parse the whole file.
-
-**F4. Toolchain traps.** nvcc 12.9 rejects the system gcc 15 ("unsupported GNU version"): `build.rs` now picks `g++-14/13/12` for `-ccbin`. The llama.cpp reference binary on this host links the CUDA 13 runtime (`libcudart.so.13`), found in a Python venv; it is used only as a test reference and never for Ferrix, which stays on CUDA 12.x because 13 drops Pascal.
-
-**F5. Tiny GEMMs are latency bound, and the first explanation was wrong.** The (5,16,1024) fp32 GEMM takes 114 us. I first blamed GPU clock ramp-up; a longer warm-up did not change it. The cause is a single thread block walking 64 K-tiles serially with a load-compute-sync loop. The tensor-core version takes 18 us because its cp.async pipeline overlaps loads. Lesson: test a hypothesis (longer warm-up) before writing it down as the cause.
-
-**F6. Per-kernel event timing inflates short kernels, so "launch gap = wall - kernel sum" is invalid.** Decode kernel-time sum from the profiled pass was 6.8 ms against 5.9 ms wall, giving a negative gap. Each event pair adds about 2 us per kernel (424 kernels per token). Use `gpu_span_ms` (one event pair around the whole forward, no per-kernel events) and `host_enqueue_ms` instead. Measured: host enqueue is 1.05 ms per decoded token while the GPU span is about 5.9 ms, so decode is limited on the GPU side, not by host launch cost. The v0 note that launch overhead is a large share of the decode gap was not supported by measurement; real GPU idle bubbles between kernels need nsys/CUPTI (issue filed).
-
-**F7. A single prompt cannot show an accuracy regression or improvement.** Swapping only the GEMM accumulation order moved the 1060-token logit error from 0.0171 to 0.0086 and the 5-token error the other way (0.0067 to 0.0090), while the kernel self-test showed identical error for both GEMMs. Error ratio vs the HF bf16 noise floor over 9 prompts: fp32 GEMM mean 1.14 (range 0.80-1.75), tensor-core GEMM mean 1.11 (range 0.81-1.45). The 1.75x that prompted issue #21 is inside this spread. Rounding differences are amplified through the recurrent layers, so per-prompt error is partly luck. Always aggregate over a prompt set.
-
-**F8. The tensor-core kernel is an empty stub outside sm_80+ cubins.** The compute_60 PTX that the driver JIT-compiles for unlisted GPUs has the mma body compiled out. If it were launched on an sm_86 GPU through the PTX path it would silently write nothing. Dispatch therefore requires `tc_capable()` (cc >= 8.0 and a native cubin loaded); otherwise the fp32 kernel runs. `FERRIX_GEMM=fp32` forces the fallback for A-B-A runs (dev override, not a user setting).
-
-**F9. `attn.core` bandwidth claimed 127-150% of peak (estimate bug, fixed).** The byte estimate counted K/V re-reads by each of the 4 query heads and each query token, which are served from L2. Fixed to unique bytes. Found by the new sanity check on its first run.
-
-**F10. Free-running greedy token equality is not an accuracy metric.** Even HF bf16 and HF fp32 diverge after about 5 tokens on near-ties. Use logit error ratios over many prompts; teacher-forced per-position agreement is a planned addition.
-
-**F11. My FLOP-count estimate for the chunked DeltaNet scan was 7x too optimistic.** I estimated about 9 us per chunk from FMA throughput; the first version took 69 us per chunk and was no faster than the sequential kernel overall (0.89 vs 0.97 ms at T=512). The kernel was latency bound: 12 tiles per chunk, each global load, sync, 512 FMAs, sync in series, with only about 9 warps per SM. Prefetching the state-independent operand tiles with cp.async (double buffer) and moving row scalings onto the accumulators halved it (550 to 296 us per call). Lesson: a throughput bound is not a prediction; profile the first version before claiming a target, and look for work that does not depend on the sequential state (here: every A operand).
-
-**F12. Speedup from a prefill kernel depends strongly on prompt length.** Flash attention changed prefill by -1.8% at 128 tokens, -9.7% at 512 and -18.9% at 1024 (A-B-A), because the old kernel is O(T^2) at 2 TFLOP/s. Chunked DeltaNet gave -6.2% at 128 and -9.6% at 512 (2 chunks vs 8 give very different parallelism). Always benchmark at least 128, 512 and 1024 before ranking an optimisation.
-
-**F13. Prefilling with the same chunked algorithm as the reference lowered the error.** HF runs prefill through its chunked gated delta rule. Our chunked kernels gave a mean error ratio of 1.01 (median 0.90) over 9 prompts against 1.11 for the recurrent kernel on the same prompts, with unchanged per-kernel accuracy vs f64. The recurrent kernel remains the decode path (t = 1), as in HF.
-
-**F14. One prompt moved from 0.99 to 1.69 and back to 1.13 across three correct kernel variants (p6, 735 tokens).** Another instance of F7: max-over-prompts is the noisiest statistic; compare means and medians over 9+ prompts and treat a single outlier as a reason to add prompts, not as a bug report.
-
-**F15. The best GEMM tile depends on the matrix shape, and bigger is not better.** Swept 12 tile shapes on the six prefill GEMMs at M = 128, 256, 512. The 128x64x32 tile (4 warps, 3 stages) won every large-N GEMM (`in_qkv` +62%, MLP gate/up +35%, `q_proj` +37% at M = 512). The 128x128 and 128x256 tiles with 8 warps were slower than 64x64 on the narrow GEMMs (N = 1024, e.g. MLP down at M = 128: 5.6 vs 14.2 TFLOP/s) because there are too few blocks to fill 28 SMs and the extra shared memory limits residency. The narrow GEMMs (MLP down, out_proj, in_z) gained only 0-9%. I expected the larger tiles to win everywhere; the data said otherwise.
-
-**F16. Tile choice does not change numerics.** All 12 variants gave bit-identical outputs (max difference 0.0) and the same error vs f64 (0.00155-0.00178), because each output element accumulates its K products in the same order. The 9-prompt accuracy run after switching to autotuned tiles was identical to the run before, number for number. The autotuner still cross-checks its pick against the baseline tile, since this equivalence holds for these kernels, not in general.
-
-**F17. A config label said one thing while the code did another.** The first tuned bench rows reported `gemm mma_bf16_64x64x32_s3` although the autotuned tiles were running (the label function did not know about the tuner). Caught by reading the row, fixed (`mma_bf16_autotuned`) and the runs were repeated. Any field that names a variant must be derived from what actually ran, and `gemm_tuning.choices` in the row lists the pick per shape.
-
-**F18. Block residency decided the DeltaNet scan's speed.** `dn_scan` launches 64 blocks (16 heads x 4 slices) and used 43.5 KB of shared memory, so only 2 blocks fit per SM (56 slots on 28 SMs). The last 8 blocks ran alone in a second wave. Timing the same kernel with 16 / 32 / 48 / 64 blocks gave 130 / 185 / 185 / 311 us: 311 is 185 + 130, a full block-latency added for 8 blocks. Cutting shared memory to 33 KB (one register-prefetched A tile instead of a cp.async double buffer, cum values instead of scale arrays) gave 3 blocks per SM, all 64 resident, and 311 to 255 us. `dn_chunk` had the same limit (189 registers, 34.8 KB: 2 blocks, 128 blocks, 3 waves); 16-wide Gram tiles and `__launch_bounds__(128, 3)` gave 3 per SM. `ferrix kernel-info` now reports registers, spills and resident blocks per SM; run it before tuning any kernel with a small grid, and compare grid size with `SMs x blocks/SM`.
-
-**F19. The triangular solve was limited by dependent chains and code size, not by FMA count.** Splitting `dn_chunk` by ablation (skip the solve: 137 us; skip the Gram phase: 136 us; both: 223 us) showed the solve ran at about 18 cycles per FMA: each thread did 64 steps, each a serial chain of up to 63 dependent FMAs with 2 chains in flight. Blocking the solve into 8-row groups (16 independent chains per thread, `__restrict__` so global loads hoist) and giving the Gram phase transposed shared tiles with 4x8 register blocking took `dn_chunk` from 223 to 118 us with identical outputs.
-
-**F20. Vectorizing the scan's shared-memory reads helped only 5%.** Reading the A tile as float4 over 4 k-steps cut shared loads from 0.31 to 0.125 per FMA but moved the scan from 327 to 311 us. The real limit was residency (F18). Test the cheapest hypothesis for the dominant cost (here: a block-count sweep) before polishing the inner loop.
-
-**F21. A second byte-estimate error caught by the sanity check.** `dn_conv_prep` claimed 110% of peak bandwidth because I counted the 4-tap window re-reads (served from L2) as DRAM traffic, the same mistake as F9. The estimate now counts unique bytes (read x once, write q/k/v once). Rule for any new kernel: write its byte estimate as unique bytes, then read the sanity warnings on the first bench.
-
-**F22. Nsight Compute was blocked by GPU counter permissions and is now enabled.** On the test machine `ncu` first failed with `ERR_NVGPUCTRPERM`; setting `NVreg_RestrictProfilingToAdminUsers=0` and rebooting fixed it, and profiles now work (`docs/PROFILES.md`). Before that, `kernel-info`, block-count sweeps, phase ablation and per-kernel timing were the substitutes and gave the right diagnosis for F18. ncu pins the SM clock near 1.3 GHz, so profiled durations are about 35% longer than normal runs; use its ratios, not its microseconds.
-
-**F23. The profile of `dn_scan` showed a cause the block-count sweep could not: 17-20% load imbalance.** After all 64 blocks became resident (3 per SM) the busiest SM was still active 21% longer than the average (448K vs 370K cycles), because 64 blocks do not divide over 28 SMs (8 SMs hold 3 blocks, 20 hold 2). Together with shared-memory load latency (24% of issue cycles) and barriers (8%), the FMA pipe sits at 40%. Memory is not the limit (DRAM 36%, L2 30%) and there are no bank conflicts. Full table in `PROFILES.md`.
-
-**F24. Balancing the dn_scan grid by slicing columns finer made it slower.** Nsight showed 17-20% load imbalance (64 blocks on 28 SMs). I made the slice count a template (4, 5, 7, 8 slices of 32 / 28-24 / 20-16 / 16 columns: 64 / 80 / 112 / 128 blocks, 3-4 resident per SM, all bit-identical to the 4-slice kernel). Measured at T=333: 0.194 / 0.205 / 0.229 / 0.291 ms, and at T=512 in the autotuner 0.237 / 0.249 / 0.276 / 0.350 ms. Every block still stages the full A tiles and pays the same per-step barriers and address work for fewer columns, so narrower blocks cost more than the balance returns. The autotuner picks 4 slices at every length; the variants stay because the best slicing depends on the SM count (an 82-SM GPU leaves 64 blocks mostly idle). The barrier cost (8%) was not reduced: fewer steps need a bigger A tile (16 KB) or a second buffer, and either one drops residency from 3 blocks per SM to 2, which brings the second wave back (F18).
-
-**F25. The narrow GEMMs are L2-bandwidth bound, not wave bound.** Nsight on the best narrow kernel (64x64x32_s4, MLP down, M = 512): L2 throughput 81% of peak, DRAM 40%, tensor pipe 37% active, stalls led by math pipe throttle (2.9) and wait (2.5), 128 blocks over 56 resident slots (2.29 waves). A 64x64 tile moves 0.031 bytes per FLOP through L2, 128x64 0.023, 128x128 0.016, which is why the wide GEMMs (N >= 3584) reach 22 TFLOP/s with 128x64 tiles and the N = 1024 ones sit at 18. The RTX 3060 peaks near 25 TFLOP/s for bf16 with fp32 accumulate, so the wide GEMMs are at about 88% and the narrow ones at 70%.
-
-**F26. Split-K did not help the narrow GEMMs end to end, and bigger tiles did not rescue it.** Split-K (partials in an fp32 workspace, added in fixed split order, then rounded) lifts the 128x128 tile from 11.2 to 15.7 TFLOP/s but the plain 64x64x32_s4 tile still wins at 17.9; the 8-warp kernels fit one block per SM. The best split-K variants only match the best plain tile at M = 512 (MLP down 17.89 vs 17.89) and win by 9% at M = 128 (1024x3584: 0.061 vs 0.067 ms), and the extra partial-sum traffic and reduce kernel eat the rest. A-B-A of the whole change (split-K variants + scan variants) against the previous commit: prefill 13.14 to 12.98 ms at 128 tokens (+1%) and 38.62 to 38.60 ms at 512 tokens (0%). The 7 large-tile split-K variants were removed (`gemm-tune-v3` keeps the numbers). Two consequences: (1) split-K breaks the "autotune cannot change numerics" property of F16 (different summation order), so the tuner takes it only when it is at least 5% faster than the best plain tile; variants with the same split count are bit-identical to each other. (2) The remaining idea that could still pay is a fused reduction (the last block to finish a tile sums the partials, no second kernel), worth about 5% on 3 GEMMs, so about 0.5 ms of 39.
-
-**F27. A reboot wipes `/tmp` on the test machine, including the A-B-A helper scripts.** After the profiling-permission reboot the helper scripts were gone and the first A-B-A call failed with exit 127. Keep helper scripts where they are version-controlled or at least regenerable (issue #34 replaces them with a bench subcommand), and never rely on `/tmp` surviving between sessions.
-
-**F28. Each decode GEMV paid about 6.5 us of fixed cost, 1.2 ms per token.** Comparing every call's time with its data volume at 340 GB/s (Nsight, per matrix shape) left a constant of 4.7-8 us per call: the 16x1024 projections took 4.8 us for 40 KB, `k`/`v` 8.1 us for 1.2 MB. The v0 kernel loaded x into shared memory and synchronized before the first weight load. New variants keep x in registers (raw bf16 chunks), issue every weight load of a row group first and use streaming loads (`__ldcs`): MLP gate/up 30.9 to 23.7 us, MLP down 28.7 to 23.7 us, `out_proj` 17.5 to 14.4 us, tiny ones 4.8 to 2.3 us (weights rotated so L2 cannot help). They map elements to lanes exactly as v0 does, so every variant is bit-identical to it, which the autotuner verifies on the real weights. Whole-token effect: GEMV time 5.05 to 4.74 ms (average 325 GB/s, 90% of peak), decode 5.92 to 5.59 ms/token (1.06x). Which of the variants wins differs by under 1% per shape; the structure was the gain.
-
-**F29. CUDA graphs would save at most about 5% of decode.** nsys timeline of 19 decode steps (424 kernels each): the GPU is idle between consecutive kernels for only 282 us per step (4.7% of the 6.06 ms span), median gap 0.64 us, p99 1.0 us; no gap above 5 us; the host-side idle between steps is 20 us. The earlier worry that launch overhead dominated (F6) is closed with data: decode is limited by the kernels themselves. Rows: `results/timeline.jsonl` (`eval/timeline.py`).
-
-**F30. The tensor pipe metric is normalized to the fp16-accumulate rate.** Nsight reports the HMMA pipe about 40% active on the GEMM tiles that reach 88% of the spec-sheet bf16/fp32-accumulate peak. Reading: the pipe's nominal peak is twice the fp32-accumulate rate. Do not read "40% tensor" as 60% headroom for bf16; the headroom needs fp16 accumulation (docs/COMPUTE.md).
-
-**F31. The load-time autotune picks different kernels under Nsight, so profiles must replay the table.** The first census showed tiles the model never picks in a normal run (for example 128x128x64_s2 for the MLP gate/up) because injection changes the timings the tuner sees. `FERRIX_TUNE_FILE=results/autotune.jsonl` loads the recorded table (no timing) and the census then matches a normal run (same tiles, 38.4 ms). It is also the first step of persisting the table (#36).
-
-**F32. Live autotune makes accuracy comparisons between commits unreliable.** Two binaries that differ only in a kernel fusion gave different logits on 5 of 9 prompts when each ran its own autotune (the picks change between loads), but matched exactly when the same tuning table was replayed. A/B accuracy must use `FERRIX_TUNE_FILE` with one fixed table. Also one unexplained reading: the pre-fusion binary gave 0.01626 on p2 once, then 0.0164588 on 8 later runs with the same table. Not reproduced; open as #45 (determinism).
-
-**F33. Halving the barriers in dn_scan by double-buffering its staging tile is a net loss.** The scan's per-tile staging buffer `Tl` was read and written in turn, so each of the 112 tiles per block paid two `__syncthreads`. Ping-pong buffers (`Tl2[2][2048]`) need one barrier per tile, but the extra 8 KB of shared memory takes a block from 33 KB to 41 KB, and an SM then holds 2 blocks instead of 3. The scan launches 64 blocks, so 8 of them run in a second wave. Result on the RTX 3060, T=512: dn_scan 237 us to 371 us per call, prefill 512 38.9 ms to 41.3 ms. Output is unchanged (`deltanet-test` PASS, variants bit-identical), so the loss is pure occupancy. Not merged. The branch `scan-overhead` keeps the attempt. See `docs/SCAN.md`.
-
-**F34. A 256-thread dn_scan with 2-row thread tiles is slower: the smaller register tile reads shared memory twice as often per FMA.** Same k order per output element, so output is bit-identical (`deltanet-test` PASS, same errors as base). Prefill-512 dn_scan: 237 us (base, 128 threads, 4x4 tiles) to 322 us (256 threads, 85 registers, 2 blocks per SM). Forcing 3 blocks per SM (`__launch_bounds__(256, 3)`, 80 registers, 16 B spill) gives 304 us. Single profile runs, no A-B-A. Not merged. Branch `scan-b-256`. See `docs/SCAN.md`.
-
-**F35. GQA packing in `attn_fa` (4 query heads share each K/V tile, Q held in registers) is no faster.** One block now covers 32 positions x 4 heads (8 warps), so the grid drops from 64 to 32 blocks at T=512. `attn-test` relL2 values are identical to the per-head kernel (same per-row arithmetic). Time per call: T=512 pos0=0 0.121 ms to 0.126 ms; T=128 pos0=300 0.054 to 0.090 ms; T=37 pos0=100 0.020 to 0.038 ms. The fewer blocks lose on short and offset cases, and K/V traffic was never the limit (K/V for one layer at 512 tokens is 0.5 MB, L2-resident). Prefill attention is 0.66 ms of 38.9 ms at 512, so the gain could not exceed 1.7% anyway. Not merged. Branch `attn-gqa`. The real limit is parallelism and shared-memory occupancy, not K/V fills.
-
-**F36. The GPU copy path flips one bit in about 1 of every 1.6 GB copied, so weights differ from run to run.** Standalone driver-API tests on the RTX 3060, no ferrix code: 256 MB random buffers mismatched after host-to-device copy in 10 of 60 iterations and after device-to-device copy in 23 of 200 and 61 of 400; memset writes were clean over about 15 GB, and device-to-host reads were clean in that test. Later, in gemm-var runs, seven device-to-host transfers flipped the same bit (XOR 0x0400 on a bf16 word, the same byte-offset pattern), and a second read of the same device buffer returned the right value in all three cases checked. The device data was intact; one transfer was wrong. So device-to-host copies can fail too, at a rate that varies over time. Every flipped byte sat at an offset 1 mod 8 and was XORed with 0x4. In the engine, a process whose uploaded weights held one flipped bit gave odd logits, while its in-process repeats matched, which is why per-kernel determinism tests passed (#51, #64). The check that now prevents it: `Gpu::upload_verified` reads each weight back and uploads it again on mismatch. Not covered: the device-to-device copy of the last hidden state, the token-id upload, and the engine readbacks of logits and token ids (issue #64).
-
-**F37. Deep in a prompt, prefill speed is attention speed, and the old `attn_fa` ran at about two thirds of the bf16 tensor rate there.** Every prompt token scores every key in front of it, so attention time per token grows linearly with depth while everything else stays constant. At 64K tokens of context the old kernel reached 13 to 14 TFLOP/s on the RTX 3050 and 17 to 19 on the RTX 3060. It read the 64 query rows of a block back from shared memory for every key tile and waited at two barriers per key tile. Keeping Q in registers (each warp holds 16 rows of one head) and cycling K and V through a ring of single tiles needs half the shared memory, so more blocks run on an SM, and gives the same output bits at 16 to 17 (RTX 3050) and 21 to 24 TFLOP/s (RTX 3060). F35 found no gain from sharing K and V between the 4 query heads of a KV head; that was measured up to 512 tokens, where K and V come from L2. At depth they come from DRAM and the sharing pays: it is part of the fp16 kernel (F38).
-
-**F38. fp16 attention with fp32 totals is about twice as fast as the bf16 kernel at depth, and its own rounding error is smaller.** Ampere GeForce cards run fp16 tensor math with fp16 accumulation at twice the bf16 rate (`COMPUTE.md`). The kernel uses that without keeping a long sum in fp16: every `mma` sums 16 products from zero, and the result is added to an fp32 total. At 64K tokens of context it reaches 25 to 27 TFLOP/s on the RTX 3050 and 34 on the RTX 3060. Error against f64 on the same bf16 inputs is 0.0002 to 0.0007 before the output is rounded to bf16 and 0.0017 to 0.0019 after; the bf16 kernel has 0.0016 to 0.0026 after rounding. The V scale matters: with V / 256 the case of one dominant key and small V (0.01) lost the faint keys below the smallest fp16 step and had 0.0028, worse than bf16. V / 16 has 0.0017 there and is as good or better in every other case, and its range is still more than 20 times larger than what the model weights can produce. `attn-test` now contains that case. Summing 32 products in fp16 before each conversion to fp32 is slower (26 against 35 TFLOP/s on the RTX 3060) and 64 gives no gain, so 16 stays.
-
-**F39. The chunk size could change a prompt's output after all: through the last chunk.** A call of 2 to 15 tokens runs the simple attention kernel, and a 1-token call also the recurrent DeltaNet and the GEMVs. Their bits differ from the prefill kernels'. A 2049-token prompt ended in a 1-token call at chunk 512 and in a 257-token call at chunk 896. The chunk is tuned per card, so two cards could give different bits for the same prompt; for the chunks of the RTX 3050 (640) and the RTX 3060 (896) that is 3.4% of all prompt lengths. `chunk-test` missed it because its prompts never left a short rest while the simple kernel was in reach. With prompts of 2049 and 2057 tokens added, the chunks 640, 768, 896 and 960 all gave other bits than 512. `chunk_end` now moves the last boundary so that no prompt ends in a chunk of under 64 tokens. That also removed the reason for the 25,056-token limit: only such short last chunks ran the simple attention kernel deep in a prompt.
-
-**F40. Judge a kernel's rounding next to the roundings around it.** fp16 sums were rejected for the GEMMs on 2026-12-18, because a sum of 64 products in fp16 has about 100 times the error of an fp32 sum (4.4e-4 against 4.5e-6, `COMPUTE.md`). But the activations going in and every result were rounded to bf16, at 1.7e-3 each time, so the kernel with the perfect sums was the less accurate one. With fp16 activations and fp16 results the whole multiply is at about 0.0005 (`gemm-test`). In a 2B prefill the GEMMs run at 22 to 24 TFLOP/s on the RTX 3050 (17.5 to 18.6 in bf16) and at 31 to 34 on the RTX 3060 (23 to 24 in bf16); both cards are at their power limit.
-
-**F41. Rounding like torch bf16 is only an error.** The rotary embedding rounded cos, sin and both products to bf16, and the DeltaNet gate and the convolution output were rounded once more on the way, "like torch bf16 ops". That was meant to follow Hugging Face's bf16 model. Against the fp32 model, which is the reference since #95, it only adds error. On the 0.8B at 64 to 2,048 tokens the mean logits error was 0.0061 with fp16 attention only, 0.0046 with fp16 multiplies on top, and 0.0011 once every activation was fp16 and those roundings were gone. On the nine suite prompts it fell from 0.0100 to 0.0016 with the 2B and from 0.0069 to 0.0011 with the 4B. Hugging Face's bf16 model has 0.0088, 0.0130 and 0.0115 on the same prompts. Greedy output now equals the fp32 model's on all 288 tokens of the 2B and of the 4B set.
-
-**F42. A probe prompt punishes the candidates that do not divide it.** The chunk tuner timed one 2,048-token prompt at every chunk. 640 and 960 do not divide 2,048, so their prompts ended in a 128-token call, and a token costs about a fifth more in such a short call. That made both look about 3% slower than they are, and the RTX 3050 ran at 1,024 or 896 tokens where 640 is up to 2.6% faster (8,192 tokens, 0.8B). Another probe length would only move the error: at 640 a 1,024-token prompt becomes 640 + 384 and is 3% slower than one call. No single number is right for every prompt length, so the tuner now times single calls of every size, and each prompt gets the fastest cut from those times.
-
-**F43. On a card with an SM for every block, only the time of one block counts.** The DeltaNet scan walks the prompt in steps of 64 tokens, so its blocks cannot be split along the prompt. To see what a large card would get, `dn_scan` was timed on the RTX 3060 with so few heads that every block had an SM for itself (1,024 tokens, 16 steps). One block takes 285 us with 4 slices per head, 267 with 6, 290 with 8 and 351 with 16. Thinner slices hardly shorten a step, because the loads, barriers and dependent additions of a thread stay the same. With 8 slices, half the rows per thread do help: 220 us. A second block on the same SM costs more than any of this: 415 us with 4 slices. A card therefore wants the layout with as many blocks as it has SMs and no more. Three layouts joined the candidates: 6 slices (96 blocks for 16 heads, 6% faster than 4 slices on 96 SMs or more), 8 slices with 2 rows per thread (128 blocks, 23% faster on 128 SMs or more) and 3 slices (360 us, 96 blocks for the 32 heads of the 4B, where 4 slices would put two blocks on some of the 108 SMs of an A100). The RTX 3050 and RTX 3060 still pick 4 slices.
-
-**F44. A short timing never meets the power limit.** Deep in a long prompt the RTX 3050 runs at its 130 W limit, and at that limit a card sets its clock by the power that the work draws. Calls of 1,920 tokens keep the SMs busiest: in a 131,072-token prompt the card ran at 1,897 MHz with them, at 1,919 MHz with 1,280 and at 1,934 MHz with 640. The tuner timed the attention kernel alone, a few milliseconds at a time, on a cache of zeros. Zeros draw less power, so 640 and 1,920 looked equal (1.93 us per token for every 1,024 tokens of depth), and a prompt of 262,016 tokens came out 0.5% slower than with the old schedule. Launched back to back on real keys and values the same kernels take 1.99 and 2.06 us. The clock settles within 0.1 s. The tuner now fills its scratch cache with the probe's own keys and values, and times the sizes whose attention grows least with depth (within 5% of the best) again for 0.2 s each, twice, in opposite order. All sizes that can win must get this second timing: mixed with short ones, the order comes out wrong.
-
-**F45. An index into a struct parameter puts the struct on the stack.** The quantized decode kernel takes the sizes of up to three matrices in one struct and picked them with `d.n[i]`. nvcc copied the struct to local memory for that, and the output layer went from 1,240 to 1,287 us on the RTX 3060. Picking the field with `i == 0 ? d.n[0] : ...` brought the time back. `numRegs` and `localSizeBytes` from `cudaFuncGetAttributes` show such a copy at once.
-
-**F46. A load after a store waits for it.** `add_rmsnorm_f32` read, added and stored eight values per thread in turn, so eight memory latencies came one after the other. With every load before the first store the call takes 2.3 us instead of 4.0, with the same bits. It runs 47 times per token.
-
-**F47. Unpacking weights and multiplying them must overlap.** A quantized prefill tile first unpacked the next weight tile after all multiplies of the current one, so between two barriers either the tensor cores or the other units had nothing to do. With the unpacking spread between the multiplies, all matrices of a 2,048-token call went from 252 to 246 ms on the RTX 3050 and from 184 to 177 ms on the RTX 3060. Tiles of 64 rows lose with it. They wait for memory, and gain from weights that are loaded two to four steps ahead (13.7 ms with fp16 weights, 11.4 ms with quantized ones at 64 tokens on the RTX 3050).
-
-**F48. A recurrent state need not be written back for every token.** A decoded token changes each DeltaNet state by a decay and one outer product, `S = decay * S + k delta^T`. Reading the 1 MiB of a layer and writing it back take equally long, but the change itself is 1 KiB a head. `deltanet_1` and `deltanet_s` write the state on every 4th token only: the three tokens between append `k`, `delta` and the decay behind it, and later ones apply them after reading. Each element goes through the same operations in the same order, so the bits do not change. The call takes 17 to 30% less time for one request and 34 to 36% less for eight.
-
-**F49. Integer weights become fp16 fastest inside an fp16.** A Q8_0 byte (weight + 128) put into the low bits of the fp16 number 1024 makes exactly 1024 + byte. One paired subtraction gives the weight and one paired multiplication applies the scale, two weights at a time, with a single rounding. The way before, through fp32 and back, took eight conversions for eight weights, and on Ampere these run in the same units as the additions and multiplications. The bits are the same and the prefill tiles are about 5% faster.
-
-**F50. Two GeForce cards can trade data from inside their kernels.** They cannot read each other's memory, but both can map the same pinned host memory. A kernel writes its part there with a sequence number and two check words, and spins on the part of the other card. An exchange of 5 KB takes 7 to 10 us between the RTX 3060 and the RTX 3050, short enough for four in each layer of a decoded token. Large parts are slower that way, 3.6 GB/s for 2,048 rows of the 4B, where the copy engines reach 6 and 11 GB/s. Each card needs a host thread of its own for its launches: one card's kernel waits for the other's, and its queue can be full before the other has any work. A card that never comes must end the wait, so the kernel counts clocks and reports an error.
-
-**F51. Prompts are split by layers, answers by rows.** With the rows of every matrix shared, a call of 2,048 tokens of the 4B has to move about 2.4 GB between the cards, and a prompt of 16,384 tokens takes 6,128 ms where the RTX 3060 alone takes 4,976. With the layers shared only one residual crosses, and the cards work on two calls at once: 3,152 ms. A decoded token cannot overlap with the next, so there the split by layers loses 23 to 26%, and the split by rows gains 42% (4B) and 12% (0.8B). Both layouts together take little more memory than one, because each decode engine borrows the matrices of the layers that its card has anyway.
-
-**F52. With experts, near ties set the logit error.** Each layer of Qwen3.5-35B-A3B takes the 8 experts with the largest router logits out of 256. The 8th and the 9th are often close: the median gap is 0.03 to 0.04 and one token in a hundred has a gap below 0.0005, so a rounding error of 0.0005 now and then picks another 8th expert. That moves one token by 2 to 10% in one layer, and the layers behind it pick others too. Hugging Face's own fp32 model does the same: with a relative noise of 0.001 on the embeddings, 5% (58 tokens) and 26% (245 tokens) of its picks change and the logits move by 0.006 and 0.041. With the picks held, the same noise moves them by 0.0002. So a logit error says little about such a model. The test that does: give Hugging Face's fp32 model the picks that Ferrix made. Against that, Ferrix's logits are off by 0.0010 and 0.0006, less than for the 2B.
-
-  In plain words: both sides use the same Q4 file, so what Q4 loses is not in the number. The arithmetic is as accurate as with the other models, about 0.1%. But a choice between two experts with equal scores is a photo finish, and any rounding decides it. Then another expert does the work, which was as good by the model's own scores, and the logits move by a few percent. How much of this is luck, measured with Hugging Face's fp32 model against itself, with 8 different noises on the embeddings, mean over the nine prompts:
-
-  | | mean logit error |
-  |---|---|
-  | Hugging Face fp32, noise 0.001 | 0.0315 to 0.0383, median 0.0347 |
-  | Hugging Face fp32, noise 0.0005 | 0.0222 to 0.0321, median 0.0285 |
-  | Ferrix, prompt token by token | 0.0337 |
-  | Ferrix, prompt in calls | 0.0348 |
-  | Hugging Face bf16 | 0.060 |
-  | llama.cpp | 0.068 |
-
-  All 144 runs with noise kept the most likely token. On one prompt (308 tokens) the exact model moves by 0.059 without any noise when nine copies of the prompt are computed at once instead of one.
-
-**F53. Compare tables that hold NaN as integers.** The table of silu for every fp16 value has a NaN for each NaN. Read back as floats, no copy of it is equal to another, and the check for flipped bits reported a broken memory on three reads of a sound one.
-
-**F54. Check where the threads run.** The CPU threads for the experts took 130 us per expert, and a probe with the same arithmetic took 75. The probe named its cores. The engine asked the system which ones it may use, took the answer 0 ("no error") for a failure, and fell back to the first half of the machine: the wrong socket, 14.5 GB/s from the experts. On the right one it is 29 GB/s and 66 us. `expert_cpus` tests it.
-
-**F55. An unrolled kernel can be too long for the instruction caches.** The first kernels for the experts of a prompt were fully unrolled, 170 KB of code each. They ran at less than half of what their instructions should take, and no memory counter explained it. With the outer loop rolled up again, the code fits: gate and up went from 1,313 to 3,081 GFLOP/s on the RTX 3050 and down from 1,356 to 2,051, with the same bits. `cuobjdump -sass` shows the size; look at it when a compute-bound kernel is slow.
-
-**F56. Drop a mapped file from the page cache before a benchmark.** llama.cpp with experts on the CPU decoded at 23 tokens per second with the pages that earlier programs had left in the cache, and at 43 after they were dropped. A run with a RAM limit, which has to drop them first, was suddenly faster than the unlimited one; that is how we found it. On a machine with two CPUs a mapped file is read from wherever its pages already are, also when `numactl` binds the program to the other side, which is the most likely reason. `dd if=<file> iflag=nocache count=0` drops the pages.
-
-**F57. Integer products make a tensor core repeatable.** How a tensor core adds fp16 products is not specified, so no CPU and no other kernel can give the same bits. Its 8-bit integer products are exact. For Q4 weights that is enough: 32 columns share a scale, so x of these columns can become 16-bit integers with one power of two, and the sum over them is an exact integer, from a tensor core in two halves of 8 bits as well as from a CPU. Of 256 columns only 16 products are left for fp32, in a fixed order. The experts of the 35B run this way in prompts, in decode steps and on the CPU. The kernels of a prompt became 3 to 6 times faster than on the fp32 cores, and rounding x to 16 bits adds far less error than its fp16 already had.
-
-**F58. Counters, not arguments, say whether RAM is the limit.** The CPU team for the experts was taken to run at the speed of the RAM, and a count of its instructions agreed. The counters of the memory controllers showed 18 to 21 GB/s while it worked, and two channels of DDR4-2400 give 38. With integer arithmetic, which has no chains of additions that wait for each other, an expert went from 94 to 65 us on the same RAM.
-
-**F59. The exact reference needs a check of its own.** The reference for a quantized model is Hugging Face's code with weights that our own script unpacks from the GGUF. The first unpacking of IQ4_NL took the two halves of a byte in the wrong order: 85% of the values were wrong, and nothing in the calculation itself would have said so. The script now unpacks 64 rows of every type in the file, compares them with gguf-py's result, and stops if one value differs.
-
-**F60. Free RAM is not the same as RAM in the right place.** Two effects made the CPU side of Qwen4 2.5 times slower than that of Qwen3.5, with the same code. After a load, Linux had kept the pages of the model file and moved 6 GiB of the copied experts to the swap space. And with old file pages on the socket of the CPU threads, 9 of 20 GiB of new memory came from the other socket. An expert then took 164 us on the CPU, and 66 after both were fixed; a prompt of 512 tokens went from 413 to 791 tokens per second on the RTX 3060, because the copies to the card come from the same memory. Ferrix now lets go of the file's pages once they are copied, if RAM cannot hold both, and asks for memory next to the CPUs that use it. `MemAvailable` showed neither.
-
-**F61. A kernel that is right for one row can be wrong for two.** The product with the narrow matrix of Qwen4's hyper-connections was split into four sums to keep all SMs busy. The four sums of a second token were written over those of the first. Every test that decodes one token passed. The check at load (12 tokens with a graph per step against plain launches) found it as soon as a step had a guess in it: 12 of 12 tokens differed. A kernel with a batch needs its test with a batch, also if the change was made for one row.
-
-**F62. A copy that nobody waits for can still be in the way.** Prompts copy experts of the next layer ahead of time. The first version made prompts of 512 tokens slower (324 instead of 357 tokens per second on the RTX 3050, and 319 instead of 430 where the text goes on). The rows that the CPU team waits for went over the same CUDA stream, behind up to 80 copies, and experts with one or two tokens were copied, which the CPU would have run beside it for free. Work with a deadline needs a stream of its own.
-
-**F63. Free memory brought nothing until the copies were counted.** The embedding table of the models with experts moved to RAM, and attention shared buffers with the DeltaNet, which made room for 5 to 9 more experts per layer. Two things then ate the gain. The CPU unpacked the rows to fp32, 32 MB for a call of 4,096 tokens, and sent and read them back twice: 1,949 tokens per second instead of 2,096 on the RTX 3060. As the file has them they are 4 to 7 times smaller. And prompts of 64 tokens did not get faster with more places at all (202 tokens per second with 94 places, 204 with 90): a prompt copied every expert that was used more than the least used one on the card, also for a single token. A copy takes 150 us and a token on the CPU 66. Now the CPU takes those with the fewest tokens first: 221.
-
-**F64. Memory of a card can change hands while the engine runs, and costs nothing to read.** The KV cache of a model with experts was allocated for the whole context at load, so 9 slots of 8,192 tokens left room for 60 experts per layer on the RTX 3060 and 9 on the RTX 3050, however short the texts were. Now it is a range of addresses (`cuMemAddressReserve`) that gets real memory in pieces of 2 MiB when a text grows (`cuMemCreate` once at load, then `cuMemMap`). Measured on both cards: 80 MiB change hands in 3 to 4 ms, a kernel reads such memory as fast as any other (342.8 GB/s on the RTX 3060, 213.4 on the RTX 3050), and copies may cross the border of two pieces. 2 MiB is also exactly what 4,096 tokens take in one half of a K or V, so the cache grows in steps of 4,096 tokens without waste.
-
-**F65. A long prompt does not need short calls to let others by.** While others were being answered, a prompt was cut into calls of 64 tokens, because a call could not be interrupted. With experts each call waits for its own set of them, so 7,000 tokens took 14 to 22 times as long as alone. A call now stops between two layers: the rows of the prompt stay in buffers of their own, the answers take a step in others, and the call goes on. The prompt keeps the speed of long calls: 3.4 to 3.7 times as long as alone, of which 3.3 is the share of the time that it is given. After that the longest pause, 532 ms on the RTX 3050, was not the prompt's: chats that had rested went to RAM in one step, several at once, and to get 16 MiB of page-locked RAM from the driver takes 9 to 14 ms. Now one chat goes a step, its memory comes block by block, and a block is made of pages of 2 MiB that four threads clear (3 ms). The longest pause is 150 to 195 ms on the RTX 3050 (516 to 580 before) and 99 to 134 on the RTX 3060 (217 to 244 before).
-
-**F66. On two cards the experts of a prompt must be on the card that runs it.** Prompts run on the first card alone, and an expert that is only on the second one is copied from RAM for each call. The rule for a free or badly used place skipped every expert that had a place already, on whichever card. This did no harm while the second card was nearly empty after a start. When a start began to fill both cards with the experts in most use, those that a text needed next stayed on the second card for good, and the prompts behind the first one got up to 17% slower than before. Now an expert that a prompt copies anyway may keep a place on the first card and leaves its place on the second one to others. The first prompt after a start does not show such a thing, because the start has just sorted the experts: compare the next ones too.
-
-## What worked
-
-**G1. Tensor-core bf16 GEMM (mma.sync m16n8k16, 64x64x32 tile, 3-stage cp.async, ldmatrix).** Kernel level 5-8x over the fp32 tiled kernel at 12-20 TFLOP/s on the model's shapes, same error vs an f64 reference (0.0016, limited by bf16 output rounding). End to end prefill 3.8-4.2x (see `PERF_LOG.md`). Tile shape was not tuned; a per-shape/per-arch tile choice belongs to the dynamic-tuning issue.
-
-**G2. Self-test before the model.** `gemm-test` compares each kernel with an f64 host reference on sampled outputs over awkward shapes (M not a tile multiple, N = 16). It separates "kernel is wrong" from "model error moved".
-
-**G3. Per-layer error against both fp32 and bf16 HF references** locates the first layer that deviates, and the bf16-vs-fp32 column gives the noise floor to judge against.
-
-**G4. Row upsert keyed by (label, kind)** keeps `results/*.jsonl` free of duplicates and stale dirty rows.
-
-**G5. A kernel self-test per new kernel (`deltanet-test`, `attn-test`).** Each compares the new kernel with the old one and an f64 host reference on random data with awkward shapes (partial chunks, state carried across two calls, nonzero pos0). Both caught nothing wrong on the first run, and made the model-level accuracy runs a confirmation instead of a search.
-
-**G6. cp.async prefetch of state-independent operands** (DeltaNet scan: 550 to 296 us per call) and **a tensor-core flash attention** (8.9x at T=512, 8.9 TFLOP/s, error 0.0013-0.0022 vs f64, bf16 P as in flash/sdpa).
-
-**G7. Load-time autotune of the GEMM tile (225 ms at load).** For each distinct (N, K) and M bucket (128, 256, 512) it times every tile variant that fits the GPU's shared memory on the real weights, takes the fastest of 3 runs, and verifies the winner against the baseline tile before using it. Nothing is hard-coded for the 3060: another GPU gets its own table. Prefill gain over the pinned 64x64x32 tile: 1.14x / 1.16x / 1.16x at 128 / 512 / 1024 tokens.
-
-**G8. Ablation timing** (return early or skip a phase, time the rest, ignore the wrong output): the cheapest way to split a kernel's time without a profiler.
-
-**G9. Fusing the causal conv into the DeltaNet prep kernel** (`dn_conv_prep`): bit-identical output (checked by `deltanet-test`), 82 + 63 us down to 95 us per layer at 512 tokens, and one fewer round trip through memory.
-
+- **F3.** Write the output of a tool to a file and parse all of it; a cut-off JSON looks like a bug elsewhere.
+- **F4.** nvcc 12.9 refuses gcc 15. `build.rs` looks for `g++-14`, 13 and 12.
+- **F27.** A restart empties `/tmp`. Keep helper scripts elsewhere.
+- **F36.** One bit in 1.6 GB copied to the card was wrong on our machine, always the same bit: faulty RAM. Copies are checked since then. If a result changes between runs, think of this ([how to tell](TESTING.md#when-results-change-from-run-to-run)).

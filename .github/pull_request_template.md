@@ -1,11 +1,25 @@
 ## What and why
 
-## Tested on
-- GPU and compute capability:
-- Driver and CUDA toolkit (`nvidia-smi`, `nvcc --version`):
-- `eval/suite.sh` result:
+<!-- What gets better for a user, and how. Link the issue. -->
 
-## Speed claims (skip if none)
-Baseline vs this change, same GPU, same protocol (docs/MEASUREMENTS.md), at several prompt lengths.
+## Tested on
+
+- Card and driver (`nvidia-smi`):
+- Tests from [CONTRIBUTING.md](https://github.com/hsice-ki/ferrix/blob/main/CONTRIBUTING.md#which-tests-to-run) and their result:
+
+```
+paste target/suite-out/summary.txt here if you ran eval/suite.sh
+```
+
+## Output
+
+- [ ] Every bit is the same as on `main`
+- [ ] The output changes. Why, and the error against Hugging Face fp32 before and after:
+
+## Speed (leave out if you claim nothing)
+
+<!-- main, yours, main, on the same card on the same day, at 64, 1,024 and 4,096 tokens -->
 
 ## Not tested
+
+<!-- Cards, models or cases that you could not run -->
