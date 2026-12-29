@@ -32,13 +32,13 @@ impl Park {
         Some(self.free.split_off(self.free.len() - bytes.div_ceil(BLOCK)))
     }
 
-    /// One step of `room`: true when `free` has enough. To page-lock a block takes about 14 ms.
+    /// One step of `room`: true when `free` has enough. A block takes about 2 ms.
     fn grow(&mut self, gpu: &Gpu, bytes: usize, away: usize) -> Option<bool> {
         let need = bytes.div_ceil(BLOCK);
         if self.free.len() >= need { return Some(true); }
         let new = (need - self.free.len()) * BLOCK;
         let taken = self.free.iter().chain(&self.states).chain(self.chats.iter().flat_map(|c| c.mem.iter().chain(&c.state))).map(HostMem::len).sum::<usize>() + away;
-        let block = if fits(taken, new, moe::ram_free()) { HostMem::raw(gpu, BLOCK).ok() } else { None };
+        let block = if fits(taken, new, moe::ram_free()) { HostMem::quick(gpu, BLOCK).ok() } else { None };
         match block {
             Some(b) => self.free.push(b),
             None if self.chats.is_empty() => return None,
@@ -206,6 +206,12 @@ impl Engine {
 
     /// For batch-test: how many chats wait, and how many slots have their KV cache in RAM.
     pub fn parked(&self) -> [usize; 2] { [self.park.chats.len(), self.slots.iter().filter(|s| s.away.is_some()).count()] }
+
+    /// For batch-test: no slot and no chat in RAM spares a prompt any reading.
+    pub fn forget_all(&mut self) {
+        for s in 0..self.slots.len() { self.forget(s); }
+        while let Some(c) = self.park.chats.pop() { self.park.leave(c); }
+    }
 
     /// For batch-test: every chat that rests does so for long enough.
     pub fn age(&mut self) { for s in &mut self.slots { s.idle = s.idle.and_then(|t| t.checked_sub(2 * REST)); } }

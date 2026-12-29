@@ -1051,7 +1051,7 @@ impl Core {
     /// Send what `save_to` gave a place for on to RAM, with its sum, once the card has written it.
     fn stow(&self, to: &mut Saved, lin: usize, j: usize) -> R {
         let Some(stage) = &self.stage else { return Ok(()) };
-        if to.ram.is_none() { to.ram = Some(HostMem::raw(&self.gpu, self.cfg.state_at(self.cfg.states()))?); }
+        if to.ram.is_none() { to.ram = Some(HostMem::quick(&self.gpu, self.cfg.state_at(self.cfg.states()))?); }
         let (s, [conv, st], ram) = (&self.gpu.stream, self.cfg.state_len(lin), to.ram.as_ref().unwrap());
         let (bytes, at) = (conv * 2 + st * 4, stage.device_ptr(s).0 + (j * self.cfg.state_most()) as u64);
         let (words, sum) = ((bytes / 4) as i64, at + bytes as u64);

@@ -1235,7 +1235,7 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
     const WARM: usize = 8;
     const STEPS: usize = 64;
     const PROFILED: usize = 8;
-    for s in 0..e.slots() { e.forget(s); }
+    e.forget_all();
     let mut sched: Sched<()> = Sched::new(false);
     let mut on_tok = |_: &mut (), _: u32| true;
     for i in 0..b {
@@ -1398,6 +1398,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     let mut runs: Vec<(usize, usize)> = [(2, 2), (4, 4), (8, 8), (9, 9)].into_iter().filter(|r| r.0 <= most_slots).collect();
     if runs.last().is_some_and(|r| r.0 < most_slots) { runs.push((most_slots, most_slots)); }
     for (slots, start) in runs {
+        e.forget_all(); // the run before had the same prompts
         let (got, most, mixed, _) = batch_run(&mut e, slots, start, &reqs)?;
         let (steps, words, toks) = differ(&alone, &got);
         let ok = words == 0 && toks == 0 && most == slots.min(reqs.len()) && mixed > 0;
@@ -1608,20 +1609,6 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             println!("{places:3} places, prompt cut at {ends:?}: {differ} logits differ");
         }
     }
-    // a bit that changed in RAM: a copy to the card notices, and the bytes are read again; so does the check that runs beside the answers
-    for seen in ["a copy to the card", "the check"] {
-        let read = |e: &mut Engine| -> R<Vec<u32>> { e.reset(0)?; e.prefill(0, &text[..600], None)?; Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect()) };
-        let want = read(&mut e)?;
-        let m = e.core.experts().unwrap();
-        let id = m.flip(0);
-        let fixed = seen == "the check" && m.kept().check(id)?;
-        m.seat(0)?;
-        let differ = read(&mut e)?.iter().zip(&want).filter(|(a, b)| a != b).count();
-        let left = e.core.experts().unwrap().kept().check(id)?;
-        let good = differ == 0 && !left && fixed == (seen == "the check");
-        bad += usize::from(!good);
-        println!("a bit of expert {id} of layer 0 changed in RAM, and {seen} finds it: {differ} logits differ, {}", if good { "repaired" } else { "NOT repaired" });
-    }
     if e.core.experts().unwrap().two() {
         // the second card does not take part in a step: an error within seconds, and the next request is right again
         let step = |e: &mut Engine, i: usize| -> R<u32> { e.forward_decode(0, answer[i], prompt.len() + i)?; e.read_token() };
@@ -1639,6 +1626,20 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         for i in 0..N - 1 { differ += usize::from(step(&mut e, i)? != answer[i + 1]); }
         bad += differ + usize::from(!error);
         println!("a second card that stays away is an error: {}; {differ} of {N} tokens differ in the next answer", if error { "yes" } else { "no" });
+    }
+    // a bit that changed in RAM: a copy to the card notices, and the bytes are read again; so does the check that runs beside the answers
+    for seen in ["a copy to the card", "the check"] {
+        let read = |e: &mut Engine| -> R<Vec<u32>> { e.reset(0)?; e.prefill(0, &text[..600], None)?; Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect()) };
+        let want = read(&mut e)?;
+        let m = e.core.experts().unwrap();
+        let id = m.flip(0);
+        let fixed = seen == "the check" && m.kept().check(id)?;
+        m.seat(0)?;
+        let differ = read(&mut e)?.iter().zip(&want).filter(|(a, b)| a != b).count();
+        let left = e.core.experts().unwrap().kept().check(id)?;
+        let good = differ == 0 && !left && fixed == (seen == "the check");
+        bad += usize::from(!good);
+        println!("a bit of expert {id} of layer 0 changed in RAM, and {seen} finds it: {differ} logits differ, {}", if good { "repaired" } else { "NOT repaired" });
     }
     // other texts than those below, as the runs before this one
     e.core.experts().unwrap().forget_use();
