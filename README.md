@@ -122,9 +122,15 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
 
 - It takes 19 GiB of RAM if that much is free. With less, the experts used most stay in RAM and the others are read from the file when a token wants them, so put the file on an SSD. `--expert-ram 8` limits the experts to 8 GiB; the least is 3.5 GiB. The output has the same bits.
 - Any 64-bit PC gives the same output; AVX2 gives the speed.
-- Decode runs at 78.8 tokens per second on an RTX 3060, where 113 of the 256 experts of each layer fit and 88% of the picks are on the card, and at 52.3 on an RTX 3050 (58 of 256, 71%), with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement gives 43 and 32.
+- Decode runs at 78.8 tokens per second on an RTX 3060, where 115 of the 256 experts of each layer fit and 88% of the picks are on the card, and at 52.4 on an RTX 3050 (59 of 256, 71%), with 12 cores of a Xeon E5-2650 v4. llama.cpp's best placement gives 43 and 32.
 - The output has the same bits wherever an expert runs and however a prompt is cut: the card and the CPU compute the same integers, and add the rest in the same order ([FINDINGS F57](docs/FINDINGS.md)). So moving experts changes only the speed.
-- The context is as long as the memory allows, up to the model's 262,144 tokens, and costs nothing until a text fills it. The KV cache takes memory from the experts in steps of 4,096 tokens (80 MiB, the room of one expert per layer) and gives it back when the text is gone.
+- The context is the model's 262,144 tokens on 12 GB and 225,280 on 8 GB, and costs nothing until a text fills it: the KV cache takes memory from the experts in steps of 4,096 tokens (80 MiB, the room of one expert per layer) and gives it back when the text is gone. So long texts are answered more slowly, in tokens per second:
+
+  | tokens in front of the answer | 128 | 4,096 | 32,768 | 131,072 | 261,800 |
+  |---|---|---|---|---|---|
+  | RTX 3060 | 79 | 76 | 60 | 32 | 20 |
+  | RTX 3050 | 51 | 49 | 39 | 20 | 14 (224,980 tokens) |
+
 - A bit that changes in RAM does not stay: every expert, the embedding table and the n-gram table have checksums, a background check goes through all of them every few minutes, and wrong bytes are read from the file again, with a line in the log.
 - Ferrix remembers which experts your texts use (in `~/.cache/ferrix/experts`, counts only) and puts those on the card at the next start.
 - The mean logit error against the exact result of the file is 0.030 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
@@ -132,12 +138,12 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
 
   | | 64 tokens | 512 | 4,096 |
   |---|---|---|---|
-  | RTX 3060: Ferrix / llama.cpp | 311 / 139 | 954 / 550 | 2,729 / 1,256 |
-  | RTX 3050: Ferrix / llama.cpp | 202 / 65 | 413 / 257 | 1,376 / 622 |
+  | RTX 3060: Ferrix / llama.cpp | 319 / 139 | 914 / 550 | 2,791 / 1,256 |
+  | RTX 3050: Ferrix / llama.cpp | 194 / 65 | 412 / 257 | 1,395 / 622 |
 
 - `--slots N` works, and each request gets the bits it gets alone. A slot costs nothing until a request uses it, so a request that runs alone in a server with 8 slots is as fast as with one. Without `--ctx` every slot gets an equal share of what the memory of the card can hold.
 - Several requests gain less than with the other models: 8 together get 209 tokens per second on the RTX 3060 and 112 on the RTX 3050, which is about a third of eight times one request, where the other models get 70% and more. llama.cpp gets 70 on the RTX 3060. Eight different texts need about 53 different experts per layer in every step, and the CPU runs those that are not on the card. Making this faster is [issue #113](https://github.com/hsice-ki/ferrix/issues/113).
-- @storm@
+- A long prompt does not hold up the answers beside it: while `serve` reads 7,000 tokens, three answers keep 68% of their speed or more and pause for up to 0.1 s on the RTX 3060 and 0.2 s on the RTX 3050. The prompt takes about 3.6 times as long as alone: 9 s and 15 s.
 - A second card holds more experts and runs them in answers: with an RTX 3050 beside the RTX 3060, 214 of the 256 experts of each layer are on a card, and decode runs at 84 tokens per second. Several requests gain more: 8 together get 240 tokens per second instead of 142, with 9 slots of 8,192 tokens. Prompts still run on the first card alone. As with other models there is nothing to set.
 
 Decode on an RTX 3060 by the RAM for experts, with the file on a Samsung 970 EVO:
@@ -164,14 +170,14 @@ Give the first of the two files; the second one must be next to it. All of the a
 
   | | no guesses | story | explanation | code | JSON | a given file with one change | llama.cpp |
   |---|---|---|---|---|---|---|---|
-  | RTX 3060 (94 of 256 experts per layer on the card) | 69.1 | 90.7 | 97.5 | 98.3 | 107.8 | 119.5 | 36 |
-  | RTX 3050 (44 of 256) | 46.5 | 60.0 | 60.4 | 61.4 | 65.3 | 70.5 | 27 |
+  | RTX 3060 (96 of 256 experts per layer on the card) | 69.1 | 90.7 | 97.5 | 98.3 | 107.8 | 119.5 | 36 |
+  | RTX 3050 (46 of 256) | 46.8 | 60.0 | 60.4 | 61.4 | 65.3 | 70.5 | 27 |
 - Prompts, tokens per second. Ferrix: the first one after a load; later ones are faster. llama.cpp: the best placement for each length.
 
   | | 64 tokens | 512 | 4,096 |
   |---|---|---|---|
-  | RTX 3060: Ferrix / llama.cpp | 221 / 91 | 811 / 404 | 2,096 / 938 |
-  | RTX 3050: Ferrix / llama.cpp | 148 / 52 | 360 / 250 | 1,148 / 591 |
+  | RTX 3060: Ferrix / llama.cpp | 229 / 91 | 774 / 404 | 2,213 / 938 |
+  | RTX 3050: Ferrix / llama.cpp | 151 / 52 | 364 / 250 | 1,170 / 591 |
 
 - The mean logit error against the exact result of the file is 0.074 on the nine suite prompts, 0.119 for llama.cpp and 0.119 for Hugging Face in bf16. Close calls between experts make almost all of it: if Hugging Face's fp32 model takes the experts that Ferrix picked, the two are 0.001 apart.
 - With an RTX 3050 beside the RTX 3060, 184 of the 256 experts of each layer are on a card, and decode runs at 73 tokens per second (103 with guesses). Eight requests at once get 217 tokens per second together on the RTX 3060 alone and 128 on the RTX 3050, about a third of eight times one request.

@@ -1645,11 +1645,16 @@ impl Moe {
     /// What a watch looks after (watch.rs).
     pub fn kept(&self) -> Arc<dyn crate::watch::Kept> { self.shared.clone() }
 
-    /// For expert-test: change a bit in RAM of the expert that layer `layer` uses most. Its number.
+    /// For expert-test: change a bit of the expert that layer `layer` uses most of those in RAM. Its number.
     pub fn flip(&self, layer: usize) -> usize {
-        let id = { let s = &self.shared.held.lock().unwrap()[layer]; (0..self.cfg.experts).max_by(|&a, &b| s.used[a].total_cmp(&s.used[b])).unwrap_or(0) };
+        let used = self.shared.held.lock().unwrap()[layer].used.clone();
+        let mut order: Vec<usize> = (0..self.cfg.experts).collect();
+        order.sort_by(|&a, &b| used[b].total_cmp(&used[a]));
+        let ex = &self.shared.experts;
+        let Some(id) = order.into_iter().find(|&id| ex.hold(layer, id)) else { return 0 };
         // SAFETY: a word of the expert, which is in RAM: nothing else runs in the test
-        if self.shared.experts.hold(layer, id) { unsafe { AtomicU32::from_ptr((self.shared.experts.bytes(layer, id).as_ptr() as *mut u32).add(id)) }.fetch_xor(1 << 17, Relaxed); self.shared.experts.release(layer, std::iter::once(id)); }
+        unsafe { AtomicU32::from_ptr((ex.bytes(layer, id).as_ptr() as *mut u32).add(id)) }.fetch_xor(1 << 17, Relaxed);
+        ex.release(layer, std::iter::once(id));
         id
     }
 
