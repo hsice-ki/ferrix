@@ -850,9 +850,9 @@ const EARLY: f64 = 4.0;
 const CPU_ROWS: usize = 256;
 /// How far the share of the CPU team in a prompt moves after each layer (Rows::share).
 const STEER: f64 = 1.04;
-/// Most rows of a prompt call and layer that the second card takes. A row takes it about 2 us and the copy of an expert to the first card 170, so those with
-/// the fewest tokens go there.
+/// Most rows of a prompt call and layer that the second card takes, and the fewest that it is held to when the first card waits for it.
 const FAR_ROWS: usize = 2048;
+const FAR_LEAST: f64 = 64.0;
 /// The slot of a guest (MoeJob in ferrix.cu).
 const GUEST: u16 = 1 << 15;
 
@@ -1476,6 +1476,8 @@ struct FarRows {
     /// the lists of moe_rows_gate_up and of moe_rows_down that take the i-th row from and to the i-th place
     list: [CudaSlice<u32>; 2],
     of: RowKernels,
+    /// how many rows it takes, by the size of the call: more while it is done before the first card, and fewer when that waits (STEER)
+    most: [Cell<f64>; 16],
 }
 impl FarRows {
     fn new(g: &Gpu) -> R<Self> {
@@ -1484,6 +1486,7 @@ impl FarRows {
         Ok(Self {
             host: HostMem::new(g, FAR_ROWS * WIDE * 6 + 257 * 4)?, x: s.alloc_zeros(FAR_ROWS * WIDE)?, mid: s.alloc_zeros(FAR_ROWS * NARROW)?, out: s.alloc_zeros(FAR_ROWS * WIDE)?, off: s.alloc_zeros(257)?,
             list: [up(|i| i << 3)?, up(|i| i >> 1 << 3 | i & 1)?], of: RowKernels::new(g)?,
+            most: [const { Cell::new(FAR_ROWS as f64 / 2.0) }; 16],
         })
     }
 
@@ -1991,8 +1994,9 @@ impl Moe {
         let mut held_back = false;
         let (mut here, mut guests, mut stay): (Vec<(usize, u16)>, Vec<Load>, Vec<Load>) = Default::default();
         let mut cpu = Jobs { n: 0, tiles: 0, job: [OneJob::default(); 256] };
-        // number and place of the experts that the second card runs
+        // number and place of the experts that the second card runs, and whether only its limit keeps it from more
         let mut apart: Vec<(usize, u16)> = Vec::new();
+        let mut far_full = false;
         {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
             seats.count_rows(&n, t);
@@ -2005,27 +2009,23 @@ impl Moe {
             // by use: none of them takes the place of one that got it here
             let by_use = |ids: &mut Vec<usize>, used: &[f64]| ids.sort_by(|&a, &b| used[b].total_cmp(&used[a]));
             by_use(&mut away, &seats.used);
-            // the second card runs what it has, but for experts that are now in more use than others here
-            let bring = |id: usize, seats: &mut Seats, stay: &mut Vec<Load>| -> bool {
-                let Some((p, loser)) = seats.place_near(id, near) else { return false };
-                for id in loser.into_iter().chain([id]) { self.shared.place(layer, id, c).store(-1, SeqCst); }
-                stay.push((id, p as u16, at + (p * pool.each) as u64));
-                true
-            };
-            let mut rows = 0;
-            let mut theirs: Vec<(usize, i32)> = away.iter().map(|&id| (id, self.shared.place(layer, id, c).load(SeqCst))).filter(|t| t.1 >= FAR).collect();
-            theirs.sort_by_key(|t| n[t.0]);
-            for (id, p) in theirs {
-                rows += n[id] as usize;
-                if rows > FAR_ROWS { break; }
-                if !bring(id, seats, &mut stay) {
+            // The second card runs what it has, those with the fewest tokens first: for them a copy to this card takes the longest. The others come here if they
+            // are in more use than one that is here, or as guests.
+            if let Some(f) = &self.far {
+                let mut left = f.rows.most[t.ilog2().min(15) as usize].get() as i32;
+                let mut theirs: Vec<(usize, i32)> = away.iter().map(|&id| (id, self.shared.place(layer, id, c).load(SeqCst))).filter(|t| t.1 >= FAR).collect();
+                theirs.sort_by_key(|t| n[t.0]);
+                for (id, p) in theirs {
+                    left -= n[id];
+                    far_full = left < 0;
+                    if far_full { break; }
                     // no copy takes this place meanwhile
                     seats.busy[near + (p - FAR) as usize] = true;
                     apart.push((id, (p - FAR) as u16));
                 }
+                apart.sort_unstable();
+                away.retain(|&id| !apart.iter().any(|a| a.0 == id));
             }
-            apart.sort_unstable();
-            away.retain(|&id| !apart.iter().any(|a| a.0 == id) && !stay.iter().any(|s| s.0 == id));
             // Free places are filled. Of the others the CPU takes those with the fewest tokens, as many as it can while the rest are copied: a copy takes as long
             // as about two tokens there, whether the expert then keeps a place or not. Those that are not in RAM yet are read meanwhile.
             let free = seats.held[..near].iter().filter(|h| h.is_none()).count();
@@ -2044,9 +2044,15 @@ impl Moe {
             }
             away.extend(rest.into_iter().chain(late));
             by_use(&mut away, &seats.used);
-            for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| (j.id as usize, true)).chain(away.into_iter().map(|id| (id, false))) {
+            // with a second card those that came early keep a place there too
+            let came_early = early.iter().map(|e| e.0).filter(|&id| self.far.is_some() && n[id] > 0 && self.shared.place(layer, id, c).load(SeqCst) < 0);
+            for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| j.id as usize).chain(came_early).map(|id| (id, true)).chain(away.into_iter().map(|id| (id, false))) {
                 if !runs {
-                    if bring(id, seats, &mut stay) { continue; }
+                    if let Some((p, loser)) = seats.place_near(id, near) {
+                        for id in loser.into_iter().chain([id]) { self.shared.place(layer, id, c).store(-1, SeqCst); }
+                        stay.push((id, p as u16, at + (p * pool.each) as u64));
+                        continue;
+                    }
                     guests.push((id, 0, 0));
                 }
                 if self.far.is_none() || !ex.hold_long(layer, id) { continue; }
@@ -2140,7 +2146,11 @@ impl Moe {
             prof.timed(g, "moe.put_rows", (cpu.tiles as usize * WIDE * 4) as u64, 0, || launch!(g, w.put, (cpu.tiles, 1), 256, 0; &put, &out, &w.list, &w.off, &cpu))?;
         }
         if let Some((f, j, end)) = theirs {
+            let (own, early) = (g.stream.record_event(None)?, end.is_complete());
             end.synchronize()?;
+            let most = &f.rows.most[t.ilog2().min(15) as usize];
+            let steer = match own.is_complete() { true if !early => 1.0 / STEER, false if early && far_full => STEER, _ => 1.0 };
+            most.set((most.get() * steer).clamp(FAR_LEAST, FAR_ROWS as f64));
             g.ctx.bind_to_thread()?;
             let (near, from) = (self.shared.near.load(Relaxed), f.rows.back());
             let seats = &mut self.shared.held.lock().unwrap()[layer];
@@ -2156,8 +2166,6 @@ impl Moe {
     /// the layer before had to copy.
     fn early(&self, w: &Rows, layer: usize, t: usize, most: usize) -> R {
         if w.loads == 2 || layer >= self.steps { return Ok(()); }
-        // with two cards one that no card has is also brought to the second one, which `merge_rows` does
-        if self.far.is_some() { return Ok(()); }
         let mut ids = self.shared.held.lock().unwrap()[layer].likely(t, 0..self.shared.near.load(Relaxed).min(self.limit.get()));
         ids.retain(|&id| self.shared.place(layer, id, &self.cfg).load(SeqCst) < 0);
         ids.truncate(most.min(w.fit.get() * GUESTS));
