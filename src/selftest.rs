@@ -1293,7 +1293,7 @@ fn prompts_at_once(e: &mut Engine, text: &[u32]) -> R {
                 let mut all = prompts.iter().enumerate().map(|(s, p)| Ok((s, e.read_begin(s, p, &[])?))).collect::<R<Vec<_>>>()?;
                 for group in all.chunks_mut(if how == 0 { 1 } else { n }) {
                     let mut call: Vec<Prompt> = group.iter_mut().map(|(slot, r)| Prompt { slot: *slot, toks: &prompts[*slot], r }).collect();
-                    e.read_call(&mut call, None)?;
+                    while call.iter().any(|p| !p.r.done()) { e.read_call(&mut call, None)?; }
                     for i in 0..call.len() { e.last_of(i)?; e.read_token()?; }
                 }
                 if round > 0 { ms.push(t.elapsed().as_secs_f64() * 1e3); }
