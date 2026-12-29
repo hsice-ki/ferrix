@@ -1626,7 +1626,7 @@ impl Moe {
             }
             // the next ones in RAM
             if let Some(d) = &sh.experts.disk {
-                let n = d.frames.lock().unwrap()[li].len().min(c.experts - all) / 2;
+                let n = d.frames.lock().unwrap()[li].len().min(c.experts - all);
                 sh.fetch(li, c, &order[all..], n, true);
                 sh.experts.release(li, order[all..all + n].iter().copied());
             }

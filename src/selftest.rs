@@ -1676,11 +1676,12 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         e.reset(0)?;
         e.prefill(0, &prompt, None)?;
         let mut tok = e.read_token()?;
+        e.core.experts().unwrap().counts();
         let t = std::time::Instant::now();
         for i in 0..N { e.forward_decode(0, tok, prompt.len() + i)?; tok = e.read_token()?; }
-        speeds.push(N as f64 / t.elapsed().as_secs_f64());
+        speeds.push((N as f64 / t.elapsed().as_secs_f64(), e.core.experts().unwrap().counts()[4]));
     }
-    println!("first answer after a load: {:.1} tok/s, the same one again {:.1} tok/s", speeds[0], speeds[1]);
+    println!("first answer after a load: {:.1} tok/s with {} reads of the file, the same one again {:.1} tok/s with {}", speeds[0].0, speeds[0].1, speeds[1].0, speeds[1].1);
     e.reset(0)?;
     e.prefill(0, &prompt, None)?;
     for i in 0..N - 40 { e.forward_decode(0, answer[i], prompt.len() + i)?; }
