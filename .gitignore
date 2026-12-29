@@ -1,5 +1,6 @@
 target/
 eval/ref/
 /results/
+/SPEC.md
 __pycache__/
 .venv/
