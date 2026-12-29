@@ -199,7 +199,7 @@ impl Tower {
         let rows = RAW / row;
         for (j, part) in bytes.chunks(rows * row).enumerate() {
             let (first, have, words) = (j * rows, part.len() / row, (part.len() / 4) as i64);
-            let want: u64 = part.chunks_exact(4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).sum();
+            let want = moe::word_sum(part, 0);
             let mut tries = 0;
             loop {
                 s.memcpy_htod(part, &mut raw.slice_mut(..part.len()))?;
