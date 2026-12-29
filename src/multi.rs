@@ -24,8 +24,9 @@ pub struct Share {
 
 /// `n` slots for two cards, of which the first has the share `first` of the speed: whole steps of BATCH_MAX for it, where there are enough.
 pub fn shares(n: usize, first: f64) -> [usize; 2] {
-    let want = n as f64 * first;
-    let a = if n > BATCH_MAX { ((want / BATCH_MAX as f64).round() as usize).max(1) * BATCH_MAX } else { want.round() as usize }.clamp(1, n - 1);
+    // the time of the card that needs longer
+    let time = |a: &usize| (*a as f64 / first).max((n - a) as f64 / (1.0 - first));
+    let a = if n > BATCH_MAX { (1..=(n - 1) / BATCH_MAX).map(|k| k * BATCH_MAX).min_by(|a, b| time(a).total_cmp(&time(b))).unwrap() } else { ((n as f64 * first).round() as usize).clamp(1, n - 1) };
     [a, n - a]
 }
 
