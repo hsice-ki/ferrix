@@ -23,8 +23,8 @@ struct Leg {
 
 struct Side {
     out: HostMem,
-    /// for copies and their sums
-    s: Arc<CudaStream>,
+    /// for what goes to the host and its sums, and for what comes from there: with one for both, what comes would wait for the layer in front of what goes
+    s: [Arc<CudaStream>; 2],
     /// by call: the sum of what was sent, and of what arrived
     sums: [CudaSlice<u64>; 2],
 }
@@ -64,38 +64,44 @@ fn parts(e: &Engine, leg: &Leg, li: usize) -> Vec<(u64, usize)> {
 impl Side {
     fn new(e: &Engine, bytes: usize) -> R<Self> {
         let g = &e.core.gpu;
-        Ok(Self { out: HostMem::quick(g, bytes)?, s: g.ctx.new_stream()?, sums: [g.stream.alloc_zeros(CALLS)?, g.stream.alloc_zeros(CALLS)?] })
+        Ok(Self { out: HostMem::quick(g, bytes)?, s: [g.ctx.new_stream()?, g.ctx.new_stream()?], sums: [g.stream.alloc_zeros(CALLS)?, g.stream.alloc_zeros(CALLS)?] })
     }
 
-    fn sum_at(&self, which: usize, call: usize) -> u64 { self.sums[which].device_ptr(&self.s).0 + (call % CALLS * 8) as u64 }
+    fn sum_at(&self, which: usize, call: usize) -> u64 { self.sums[which].device_ptr(&self.s[which]).0 + (call % CALLS * 8) as u64 }
 
     /// Begin the sum `which` of a call.
-    fn clear(&mut self, which: usize, call: usize) -> R { let i = call % CALLS; Ok(self.s.memset_zeros(&mut self.sums[which].slice_mut(i..i + 1))?) }
+    fn clear(&mut self, which: usize, call: usize) -> R { let i = call % CALLS; Ok(self.s[which].memset_zeros(&mut self.sums[which].slice_mut(i..i + 1))?) }
 
-    /// Add up `bytes` at `at` on this card.
-    fn add(&self, e: &Engine, (at, bytes): (u64, usize), sum: u64) -> R {
-        let words = (bytes / 4) as i64;
+    /// Add up `bytes` at `at` on this card, for the sum `which` of a call.
+    fn add(&self, e: &Engine, (at, bytes): (u64, usize), which: usize, call: usize) -> R {
+        let (words, sum) = ((bytes / 4) as i64, self.sum_at(which, call));
         let cfg = cudarc::driver::LaunchConfig { grid_dim: (div_ceil(bytes / 4, 256).clamp(1, 4096) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: the range is that of a buffer of this card
-        unsafe { self.s.launch_builder(&e.core.k.word_sum).arg(&at).arg(&words).arg(&sum).launch(cfg)?; }
+        unsafe { self.s[which].launch_builder(&e.core.k.word_sum).arg(&at).arg(&words).arg(&sum).launch(cfg)?; }
         Ok(())
     }
+}
+
+impl Drop for Relay {
+    // a copy may still be on its way to the host's memory
+    fn drop(&mut self) { for s in self.sides.iter().flat_map(|s| &s.s) { let _ = s.synchronize(); } }
 }
 
 impl Relay {
     /// Send what `leg` left at `li` on its card `e` to the host.
     fn send(&self, e: &Engine, leg: &mut Leg, li: usize) -> R {
         let side = &self.sides[leg.card];
-        side.s.wait(&e.core.gpu.stream.record_event(None)?)?;
+        let s = &side.s[0];
+        s.wait(&e.core.gpu.stream.record_event(None)?)?;
         e.core.gpu.ctx.bind_to_thread()?;
         let mut at = self.at[li];
         for (from, bytes) in parts(e, leg, li) {
-            side.add(e, (from, bytes), side.sum_at(0, leg.call))?;
+            side.add(e, (from, bytes), 0, leg.call)?;
             // SAFETY: this layer's part of `out`; the other card has taken what was there, or nobody wants it
-            unsafe { memcpy_dtoh_async(std::slice::from_raw_parts_mut((side.out.at() as *mut u8).add(at), bytes), from, side.s.cu_stream())?; }
+            unsafe { memcpy_dtoh_async(std::slice::from_raw_parts_mut((side.out.at() as *mut u8).add(at), bytes), from, s.cu_stream())?; }
             at += bytes;
         }
-        leg.sent.push(side.s.record_event(None)?);
+        leg.sent.push(s.record_event(None)?);
         Ok(())
     }
 
@@ -109,11 +115,11 @@ impl Relay {
         e.core.gpu.ctx.bind_to_thread()?;
         for (to, bytes) in parts(e, leg, li) {
             // SAFETY: that part stays as it is until the call after the next one, which waits for this one
-            unsafe { memcpy_htod_async(to, std::slice::from_raw_parts(from.add(at), bytes), side.s.cu_stream())?; }
-            side.add(e, (to, bytes), side.sum_at(1, leg.call))?;
+            unsafe { memcpy_htod_async(to, std::slice::from_raw_parts(from.add(at), bytes), side.s[1].cu_stream())?; }
+            side.add(e, (to, bytes), 1, leg.call)?;
             at += bytes;
         }
-        Ok(e.core.gpu.stream.wait(&side.s.record_event(None)?)?)
+        Ok(e.core.gpu.stream.wait(&side.s[1].record_event(None)?)?)
     }
 
     /// Layers and saved states that `leg` has something of.
