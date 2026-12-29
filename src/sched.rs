@@ -173,7 +173,7 @@ impl<J> Sched<J> {
         let mut calls: Vec<(usize, Request<J>, Reading)> = Vec::new();
         while !taken.is_empty() {
             // to begin takes 10 to 200 ms with experts, and the answers wait: the others in the next call
-            if self.live && !self.running.is_empty() && !calls.is_empty() && taken[0].2.is_none() && started.elapsed().as_secs_f64() * 1e3 > CALL_MS {
+            if self.live && !self.running.is_empty() && !calls.is_empty() && taken[0].2.is_none() && started.elapsed().as_secs_f64() * 1e3 > SHORT_MS {
                 while let Some(waits) = taken.pop() { self.reading.push_front(waits); }
                 break;
             }
