@@ -1263,7 +1263,7 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[Ask]) -> R<(Vec
 pub fn picture_test(dir: &std::path::Path, refs: &std::path::Path) -> R {
     use crate::{picture::{put_in, Picture}, read_f32, rel_l2, top1};
     const N: usize = 32;
-    let mut e = Engine::load_slots(dir, Some(8_192), None, 4)?;
+    let (mut e, slots) = most_slots(Some(4), |slots| Engine::load_slots(dir, Some(4_608), None, slots))?;
     let most = e.pictures().ok_or("picture-test: this model reads no pictures here")?;
     let tk = crate::tok::Tok::load(dir)?;
     let pad = tk.id("<|image_pad|>").ok_or("no <|image_pad|>")?;
@@ -1331,7 +1331,7 @@ pub fn picture_test(dir: &std::path::Path, refs: &std::path::Path) -> R {
         want.push(batch_run(&mut e, 1, 1, std::slice::from_ref(a))?.0.remove(0));
     }
     e.forget_all();
-    let (got, together, _, _) = batch_run(&mut e, 4, 2, &asks)?;
+    let (got, together, _, _) = batch_run(&mut e, slots, 2, &asks)?;
     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
         if g.toks != w.toks || g.logits.iter().flatten().map(|x| x.to_bits()).ne(w.logits.iter().flatten().map(|x| x.to_bits())) { bad.push(format!("request {i} of {together} at once: other tokens or logits than alone")); }
     }
