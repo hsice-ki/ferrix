@@ -1263,7 +1263,7 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[Ask]) -> R<(Vec
 pub fn picture_test(dir: &std::path::Path, refs: &std::path::Path) -> R {
     use crate::{picture::{put_in, Picture}, read_f32, rel_l2, top1};
     const N: usize = 32;
-    let mut e = Engine::load_slots(dir, Some(16_384), None, 4)?;
+    let mut e = Engine::load_slots(dir, Some(8_192), None, 4)?;
     let most = e.pictures().ok_or("picture-test: this model reads no pictures here")?;
     let tk = crate::tok::Tok::load(dir)?;
     let pad = tk.id("<|image_pad|>").ok_or("no <|image_pad|>")?;

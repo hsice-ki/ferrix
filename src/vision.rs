@@ -37,6 +37,26 @@ pub struct Tower {
     run: Option<Run>,
     /// tokens of the largest picture that fits
     pub most: usize,
+    /// two parts of RAW bytes on their way to the card
+    ram: Option<HostMem>,
+}
+
+/// Copy `from` to the start of `to` with some threads. The `word_sum` of what is there then.
+fn copy(from: &[u8], to: &mut [u8]) -> u64 {
+    let per = from.len().div_ceil(8).next_multiple_of(4);
+    std::thread::scope(|t| {
+        let parts: Vec<_> = from.chunks(per).zip(to.chunks_mut(per)).enumerate().map(|(i, (from, to))| t.spawn(move || {
+            let to = &mut to[..from.len()];
+            to.copy_from_slice(from);
+            moe::word_sum(to, i * per / 4)
+        })).collect();
+        parts.into_iter().fold(0u64, |s, p| s.wrapping_add(p.join().unwrap()))
+    })
+}
+
+/// `copy` beside other work.
+fn fetch<'s, 'e: 's>(t: &'s std::thread::Scope<'s, 'e>, from: &'e [u8], to: &'e mut [u8]) -> std::thread::ScopedJoinHandle<'s, (&'e mut [u8], u64)> {
+    t.spawn(move || { let sum = copy(from, to); (to, sum) })
 }
 
 /// A picture on its way through the blocks.
@@ -77,7 +97,7 @@ impl Tower {
         if !gpu.tc_capable() { return Err("pictures need a card with tensor cores (RTX 30 or later)".into()); }
         let f = |n: &str| gpu.func(n);
         let k = Kernels { put: f("vis_put")?, start: f("vis_start")?, norm: f("vis_norm")?, qkv: f("vis_qkv")?, attn: f(if hd == 64 { "vis_attn_64" } else { "vis_attn_72" })?, add: f("vis_add")?, gelu: f("vis_gelu")? };
-        Ok(Some(Self { st, k, width, heads, inter, blocks, hidden, side, pad, small: None, kept: None, space: None, run: None, most: 0 }))
+        Ok(Some(Self { st, k, width, heads, inter, blocks, hidden, side, pad, small: None, kept: None, space: None, run: None, most: 0, ram: None }))
     }
 
     fn head(&self) -> (usize, usize) { let hd = self.width / self.heads; (hd, hd.next_multiple_of(16)) }
@@ -178,44 +198,61 @@ impl Tower {
     /// The matrices of block `i`, on the card.
     fn block(&mut self, c: &Core, r: &mut Run, i: usize) -> R<Vec<W>> {
         let (mut at, there) = match &self.kept { Some((_, n)) => ((0..i).map(|j| self.block_bytes(j)).sum(), i < *n), None => (0, false) };
-        let mut all = Vec::new();
-        for (name, n, k) in self.matrices(i) {
+        let (mut all, names) = (Vec::new(), self.matrices(i));
+        for &(_, n, k) in &names {
             let (pn, pk) = (padded(n), padded(k));
             let from = self.kept.as_ref().map_or(&r.area.0, |k| &k.0);
             // SAFETY: inside the buffer, which lives longer than the step that uses it
-            let mut w = W { buf: unsafe { lend(from, at..at + pn * pk * 2) }, n: pn, k: pk, dtype: Dtype::F16, half: None, lent: true };
-            if !there { self.bring(c, &mut r.raw.0, &mut r.sum.0, &name, (n, k), &mut w)?; }
+            all.push(W { buf: unsafe { lend(from, at..at + pn * pk * 2) }, n: pn, k: pk, dtype: Dtype::F16, half: None, lent: true });
             at += pn * pk * 2;
-            all.push(w);
+        }
+        if !there {
+            let mut ram = match self.ram.take() { Some(m) => m, None => HostMem::quick(&c.gpu, 2 * RAW)? };
+            let done = self.bring(c, &mut ram, r, &names, &mut all);
+            self.ram = Some(ram);
+            done?;
         }
         if let Some((_, n)) = &mut self.kept { *n = (*n).max(i + 1); }
         Ok(all)
     }
 
-    /// Send the matrix `name` [n][k] to `w`. The card adds up what arrived (word_sum), and what differs is sent again.
-    fn bring(&self, c: &Core, raw: &mut CudaSlice<u8>, sum: &mut CudaSlice<u64>, name: &str, (n, k): (usize, usize), w: &mut W) -> R {
-        let t = self.st.tensors.get(name).filter(|t| t.shape == [n, k] && [Dtype::Bf16, Dtype::F16, Dtype::F32].contains(&t.dtype)).ok_or_else(|| format!("{name}: missing, or not [{n}, {k}] in bf16, fp16 or fp32"))?;
-        let (bytes, ty, row, s) = (self.st.bytes(name).unwrap(), t.dtype.ggml(), t.dtype.bytes(k), c.gpu.stream.clone());
-        let rows = RAW / row;
-        for (j, part) in bytes.chunks(rows * row).enumerate() {
-            let (first, have, words) = (j * rows, part.len() / row, (part.len() / 4) as i64);
-            let want = moe::word_sum(part, 0);
-            let mut tries = 0;
-            loop {
-                s.memcpy_htod(part, &mut raw.slice_mut(..part.len()))?;
-                s.memset_zeros(sum)?;
-                launch!(c.gpu, c.k.word_sum, (div_ceil(part.len() / 4, 256).min(4096), 1), 256, 0; &*raw, &words, &*sum)?;
-                if c.gpu.read_verified("the sum of a matrix", sum)?[0] == want { break; }
-                tries += 1;
-                eprintln!("ferrix: {name} arrived wrong (try {tries} of {UPLOAD_TRIES})");
-                if tries == UPLOAD_TRIES { return Err(format!("{name}: arrived wrong {UPLOAD_TRIES} times").into()); }
-            }
-            // the last part writes the empty rows too
-            let out = if first + have == n { w.n - first } else { have };
-            let [r0, ri, k0, n0, ki] = [first, out, k, n, w.k].map(|x| x as i32);
-            launch!(c.gpu, self.k.put, (div_ceil(out * w.k, 256).min(4096), 1), 256, 0; &*raw, &mut w.buf, &r0, &ri, &k0, &n0, &ki, &ty)?;
+    /// Send the matrices `names` of a block to `all`. While one part of them is on its way, threads put the next one into `ram`. The card adds up what arrived
+    /// (word_sum), and what differs is sent again.
+    fn bring(&self, c: &Core, ram: &mut HostMem, r: &mut Run, names: &[(String, usize, usize)], all: &mut [W]) -> R {
+        let (s, raw, sum) = (c.gpu.stream.clone(), &mut r.raw.0, &mut r.sum.0);
+        // matrix, first row, rows, type and bytes
+        let mut parts = Vec::new();
+        for (m, (name, n, k)) in names.iter().enumerate() {
+            let t = self.st.tensors.get(name).filter(|t| t.shape == [*n, *k] && [Dtype::Bf16, Dtype::F16, Dtype::F32].contains(&t.dtype)).ok_or_else(|| format!("{name}: missing, or not [{n}, {k}] in bf16, fp16 or fp32"))?;
+            let row = t.dtype.bytes(*k);
+            parts.extend(self.st.bytes(name).unwrap().chunks(RAW / row * row).enumerate().map(|(j, b)| (m, j * (RAW / row), b.len() / row, t.dtype.ggml(), b)));
         }
-        Ok(())
+        let (one, two) = ram.bytes().split_at_mut(RAW);
+        std::thread::scope(|t| {
+            let (mut next, mut free) = (parts.first().map(|p| fetch(t, p.4, one)), Some(two));
+            for (i, &(m, first, have, ty, from)) in parts.iter().enumerate() {
+                let (now, mut want) = next.take().ok_or("no part")?.join().map_err(|_| "the thread that reads a picture part stopped")?;
+                next = parts.get(i + 1).zip(free.take()).map(|(p, to)| fetch(t, p.4, to));
+                let ((name, n, k), w, words) = (&names[m], &mut all[m], (from.len() / 4) as i64);
+                let mut tries = 0;
+                loop {
+                    s.memcpy_htod(&now[..from.len()], &mut raw.slice_mut(..from.len()))?;
+                    s.memset_zeros(sum)?;
+                    launch!(c.gpu, c.k.word_sum, (div_ceil(from.len() / 4, 256).min(4096), 1), 256, 0; &*raw, &words, &*sum)?;
+                    if c.gpu.read_verified("the sum of a matrix", sum)?[0] == want { break; }
+                    tries += 1;
+                    eprintln!("ferrix: {name} arrived wrong (try {tries} of {UPLOAD_TRIES})");
+                    if tries == UPLOAD_TRIES { return Err(format!("{name}: arrived wrong {UPLOAD_TRIES} times").into()); }
+                    want = copy(from, now);
+                }
+                // the last part writes the empty rows too
+                let out = if first + have == *n { w.n - first } else { have };
+                let [r0, ri, k0, n0, ki] = [first, out, *k, *n, w.k].map(|x| x as i32);
+                launch!(c.gpu, self.k.put, (div_ceil(out * w.k, 256).min(4096), 1), 256, 0; &*raw, &mut w.buf, &r0, &ri, &k0, &n0, &ki, &ty)?;
+                free = Some(now);
+            }
+            Ok(())
+        })
     }
 
     /// The next step of `r`. With the last one the rows of the picture are there.
