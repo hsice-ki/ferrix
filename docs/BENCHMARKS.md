@@ -160,11 +160,11 @@ Short prompts start a little later on two cards, and eight requests with the 2B 
 
 ## Accuracy
 
-The error is the distance of the logits from the exact result, relative to their size, for the last token of a prompt: the mean over nine prompts of 5 to 1,060 tokens. The exact result comes from Hugging Face's code in fp32. For a quantized file it uses the weights of that file, so what the quantization loses is not in the number.
+The error is the distance of the logits from the exact result, relative to their size, for the last token of a prompt: the mean over nine prompts of 5 to 1,060 tokens, which [the test suite](TESTING.md#references) uses too. The exact result comes from Hugging Face's code in fp32. For a quantized file it uses the weights of that file, so what the quantization loses is not in the number.
 
 | Model | Ferrix | llama.cpp | Hugging Face in bf16 |
 |---|---|---|---|
-| 0.8B / 2B / 4B, bf16 | 0.0023 / 0.0016 / 0.0011 | not measured | 0.0137 / 0.0130 / 0.0115 |
+| 0.8B / 2B / 4B, bf16 | 0.0018 / 0.0016 / 0.0011 | not measured | 0.0147 / 0.0130 / 0.0115 |
 | 0.8B / 2B / 4B, Q8_0 | 0.0021 / 0.0016 / 0.0012 | 0.028 / 0.027 / 0.019 | |
 | 2B, Q4_K_M | 0.0017 | 0.025 | |
 | Qwen3.5-35B-A3B, UD-Q4_K_XL | 0.030 | 0.068 | 0.060 |

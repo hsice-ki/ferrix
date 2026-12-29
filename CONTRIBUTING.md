@@ -98,7 +98,7 @@ Run the first row for every change, and the rows that fit yours. `M` is the mode
 | You changed | Run | Time |
 |---|---|---|
 | Anything in the code | `cargo test --release` and `cargo clippy --release --all-targets -- -D clippy::correctness -D clippy::suspicious` | 1 min, or 3 to 10 when the kernels are compiled again |
-| A kernel, or how the model runs | `cargo test --release -- --include-ignored --test-threads=1`, then `eval/suite.sh --model M --ref R --base upstream/main --speed` | 17 min |
+| A kernel, or how the model runs | `cargo test --release -- --include-ignored --test-threads=1`, then `eval/suite.sh --model M --ref R --base upstream/main --speed` | 15 min |
 | Requests at once, the server, chat, sampling, tools | the matching script in [`eval/checks`](docs/TESTING.md#check-the-program-from-outside), for example `server.sh` and `batch.sh` | 1 min each |
 | Reading of GGUF files, quantized kernels | the same scripts with a GGUF file as the model, and [`verify` before and after](docs/TESTING.md#quantized-files) | 5 min |
 | Two cards | `target/release/ferrix pair-test M` | 1 min |
