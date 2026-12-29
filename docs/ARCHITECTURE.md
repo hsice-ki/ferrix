@@ -44,6 +44,9 @@ All kernels are in `kernels/ferrix.cu`. `build.rs` compiles them for sm_60, 70, 
 | `tok.rs`, `chat.rs`, `tools.rs`, `json.rs` | tokens, chat templates, tool calls, JSON with the order of its keys |
 | `sample.rs` | temperature and filters |
 | `serve.rs`, `batch.rs`, `sched.rs` | HTTP server, files of requests, and the scheduler that both use |
+| `messages.rs`, `responses.rs` | the Messages API of Anthropic and the Responses API of OpenAI: a request becomes one of the chat API, the reply is written in their form |
+| `rules.rs` | what a request asks of the logits before a token is picked: a grammar, penalties, bias, the end of the thinking, log probabilities |
+| `stats.rs` | health and metrics of the server |
 | `park.rs` | chats that wait in RAM |
 | `moe.rs`, `disk.rs`, `watch.rs`, `embed.rs` | experts in RAM and on the card, experts read from the file, checksums, embedding table in RAM |
 | `qwen4.rs` | the parts that only Qwen4 has |

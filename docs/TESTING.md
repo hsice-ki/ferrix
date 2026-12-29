@@ -80,6 +80,7 @@ bash eval/checks/server.sh
 | `chat.sh` | chat templates against Hugging Face, a conversation, a file of requests |
 | `chat_cache.sh` | a second turn reads only the new text and gives the same answer |
 | `sampling.sh` | the kept tokens against Hugging Face's filters |
+| `api.sh` | JSON, forced calls, log probabilities, `n`, the other two APIs, keys, priorities, metrics |
 | `server.sh` | the API: streaming, stop strings, bad requests, clients that leave, speed |
 | `tools.sh` | tool calls, streamed and as history |
 | `batch.sh` | 1 to 8 requests at once: same bits as alone, and the total speed |
