@@ -1313,7 +1313,9 @@ pub fn picture_test(dir: &std::path::Path, refs: &std::path::Path) -> R {
             if patches.len() != theirs_len(&d.join("pixels.bin"))? / 8 || r > rb || top1(&logits) != top1(&l32) { bad.push(format!("{name}: too far from Hugging Face")); }
         }
         let again = greedy(&mut e, 0, &prompt)?;
-        if again.out != first.out || again.reused == 0 { bad.push(format!("{name}: read again with {} tokens reused, other tokens", again.reused)); }
+        if again.out != first.out { bad.push(format!("{name}: read again with {} tokens reused, other tokens", again.reused)); }
+        // a shorter prompt has no saved state (save_points)
+        if again.reused == 0 && prompt.len() >= 2 * CHUNK_STEP { bad.push(format!("{name}: read again, nothing reused")); }
         // the next turn, after the picture and the answer
         let next = [&prompt[..], &first.out, &ids[ids.len().saturating_sub(24)..]].concat();
         let after = greedy(&mut e, 0, &next)?;
