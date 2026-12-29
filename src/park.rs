@@ -4,22 +4,33 @@
 //! With two cards each copies what it has of a chat, into blocks of its own.
 //! With experts the KV cache of a chat that rests in its slot goes to RAM too: its memory on the card is worth more to the experts of those that run.
 use super::*;
+use std::sync::Arc;
 
 /// Fewest tokens that are worth the copies: without experts, and with them, where prompts are read more slowly and the state is in RAM anyway.
 const LEAST: [usize; 2] = [512, 256];
 /// How long a chat rests before its KV cache leaves the card. To come back takes it about 7 ms for 1,000 tokens.
 const REST: std::time::Duration = std::time::Duration::from_secs(10);
 /// Page-locked memory comes in blocks of this size, which chats of any length take in turn.
-const BLOCK: usize = 16 << 20;
+pub(super) const BLOCK: usize = 16 << 20;
 /// Bytes for all chats where the system does not tell how much RAM is free.
 const UNKNOWN: usize = 2 << 30;
 
-/// Its tokens up to the saved state, its parts one behind the other in `mem`, and their sums. With experts the state was in RAM already.
-struct Chat { toks: Vec<u32>, mem: Vec<HostMem>, sums: Vec<u64>, state: Option<HostMem> }
+/// Its tokens up to the saved state, its parts one behind the other in `mem`, their sums, and the bytes of each card's. With experts the state was in RAM already.
+pub(super) struct Chat { pub toks: Vec<u32>, pub mem: Vec<HostMem>, pub sums: Vec<u64>, pub cards: Vec<usize>, pub state: Option<HostMem> }
+
+/// The chat, once the thread that writes it to a file is done with it.
+fn own(mut c: Arc<Chat>) -> Chat {
+    loop {
+        match Arc::try_unwrap(c) {
+            Ok(c) => return c,
+            Err(shared) => { c = shared; std::thread::sleep(std::time::Duration::from_millis(1)); }
+        }
+    }
+}
 
 /// The chats, the one that waits longest first, and memory that they left.
 #[derive(Default)]
-pub struct Park { chats: Vec<Chat>, free: Vec<HostMem>, states: Vec<HostMem> }
+pub struct Park { chats: Vec<Arc<Chat>>, free: Vec<HostMem>, states: Vec<HostMem> }
 
 impl Park {
     /// How many tokens of the prompt `toks` need not be read if a chat from here goes on with it, and which.
@@ -43,14 +54,24 @@ impl Park {
         match block {
             Some(b) => self.free.push(b),
             None if self.chats.is_empty() => return None,
-            None => { let c = self.chats.remove(0); self.leave(c); }
+            None => { let c = own(self.chats.remove(0)); self.leave(c); }
         }
         Some(false)
     }
 
-    fn leave(&mut self, c: Chat) {
+    pub(super) fn leave(&mut self, c: Chat) {
         self.free.extend(c.mem);
         self.states.extend(c.state);
+    }
+
+    pub(super) fn add(&mut self, c: Arc<Chat>) { self.chats.push(c); }
+
+    /// The chat of exactly these tokens.
+    pub(super) fn with(&self, toks: &[u32]) -> Option<Arc<Chat>> { self.chats.iter().find(|c| c.toks == toks).cloned() }
+
+    /// Memory for a saved state.
+    pub(super) fn state(&mut self, gpu: &Gpu, bytes: usize) -> R<HostMem> {
+        match self.states.pop() { Some(s) if s.len() == bytes => Ok(s), _ => HostMem::raw(gpu, bytes) }
     }
 }
 
@@ -89,12 +110,18 @@ impl Engine {
     fn away(&self) -> usize { self.slots.iter().filter_map(|s| s.away.as_ref()).flat_map(|a| &a.0).map(HostMem::len).sum() }
 
     /// This card, and the one with the other layers or rows.
-    fn parts(&self) -> impl Iterator<Item = &Engine> { std::iter::once(self).chain(self.next.as_ref().map(|n| &n.e)) }
+    pub(super) fn parts(&self) -> impl Iterator<Item = &Engine> { std::iter::once(self).chain(self.next.as_ref().map(|n| &n.e)) }
 
-    /// Bytes in whole blocks for what `parts_of` names, on every card.
-    fn blocks(&self, (slot, i, n): (usize, usize, usize)) -> usize {
-        self.parts().map(|e| e.parts_of(slot, i, n).iter().map(|p| p.1).sum::<usize>().next_multiple_of(BLOCK)).sum()
-    }
+    /// Bytes of what `parts_of` names, on every card.
+    pub(super) fn bytes_of(&self, (slot, i, n): (usize, usize, usize)) -> Vec<usize> { self.parts().map(|e| e.parts_of(slot, i, n).iter().map(|p| p.1).sum()).collect() }
+
+    /// The same in whole blocks.
+    fn blocks(&self, of: (usize, usize, usize)) -> usize { self.bytes_of(of).into_iter().map(|b| b.next_multiple_of(BLOCK)).sum() }
+
+    pub(super) fn blocks_for(&mut self, bytes: usize) -> Option<Vec<HostMem>> { let away = self.away(); self.park.room(&self.core.gpu, bytes, away) }
+
+    /// Fewest tokens that are worth keeping.
+    pub(super) fn least(&self) -> usize { LEAST[usize::from(self.core.stage.is_some())] }
 
     fn sums_of(&self, parts: &[(u64, usize)]) -> R<Vec<u64>> {
         let c = &self.core;
@@ -107,8 +134,8 @@ impl Engine {
     }
 
     /// Copy what `parts_of` names to RAM, and its sums. None: there is no room.
-    fn copy_out(&mut self, (slot, i, n): (usize, usize, usize)) -> R<Option<(Vec<HostMem>, Vec<u64>)>> {
-        let Some(mem) = self.park.room(&self.core.gpu, self.blocks((slot, i, n)), self.away()) else { return Ok(None) };
+    pub(super) fn copy_out(&mut self, (slot, i, n): (usize, usize, usize)) -> R<Option<(Vec<HostMem>, Vec<u64>)>> {
+        let Some(mem) = self.blocks_for(self.blocks((slot, i, n))) else { return Ok(None) };
         let (mut sums, mut rest) = (Vec::new(), &mem[..]);
         for e in self.parts() {
             let (parts, s) = (e.parts_of(slot, i, n), &e.core.gpu.stream);
@@ -150,7 +177,7 @@ impl Engine {
     }
 
     /// The furthest saved state of a slot: its tokens, and which it is.
-    fn furthest(&self, slot: usize) -> (usize, usize) { self.slots[slot].saved.iter().enumerate().map(|(i, s)| (s.pos, i)).max().unwrap_or((0, 0)) }
+    pub(super) fn furthest(&self, slot: usize) -> (usize, usize) { self.slots[slot].saved.iter().enumerate().map(|(i, s)| (s.pos, i)).max().unwrap_or((0, 0)) }
 
     /// Slot `slot` is about to read the prompt `toks`: keep the chat that it has, if that is another one and nobody else has it.
     pub(super) fn park(&mut self, slot: usize, toks: &[u32]) -> R {
@@ -160,27 +187,30 @@ impl Engine {
         let (n, i) = self.furthest(slot);
         let chat = self.slots[slot].held[..n].to_vec();
         let has = |s: &Slot| s.held.starts_with(&chat) && s.saved.iter().any(|s| s.pos == n);
-        let lost = n >= LEAST[usize::from(self.core.stage.is_some())] && !toks.starts_with(&chat) && !self.slots.iter().enumerate().any(|(o, s)| o != slot && has(s)) && !self.park.chats.iter().any(|c| c.toks == chat);
+        let lost = n >= self.least() && !toks.starts_with(&chat) && !self.slots.iter().enumerate().any(|(o, s)| o != slot && has(s)) && !self.park.chats.iter().any(|c| c.toks == chat);
         if !lost {
             if let Some((mem, _)) = away { self.park.free.extend(mem); self.slots[slot].cut(0); }
             return Ok(());
         }
         // the same chat some turns ago
-        for j in (0..self.park.chats.len()).rev() { if chat.starts_with(&self.park.chats[j].toks) { let c = self.park.chats.remove(j); self.park.leave(c); } }
-        let gone = away.is_some();
+        for j in (0..self.park.chats.len()).rev() { if chat.starts_with(&self.park.chats[j].toks) { let c = own(self.park.chats.remove(j)); self.park.leave(c); } }
+        let (gone, cards) = (away.is_some(), self.bytes_of((slot, i, n)));
         let Some((mem, sums)) = (match away { Some(a) => Some(a), None => self.copy_out((slot, i, n))? }) else { return Ok(()) };
         let state = if self.core.stage.is_some() { std::mem::replace(&mut self.slots[slot].saved[i].ram, self.park.states.pop()) } else { None };
         self.slots[slot].saved[i].pos = 0;
         if gone { self.slots[slot].cut(0); }
-        self.park.chats.push(Chat { toks: chat, mem, sums, state });
+        let chat = Arc::new(Chat { toks: chat, mem, sums, cards, state });
+        if let Some(s) = &mut self.shelf { s.put(&chat); }
+        self.park.chats.push(chat);
         Ok(())
     }
 
     /// If a chat from here spares the prompt `toks` more reading than any slot does, put it into slot `slot`.
     pub(super) fn unpark(&mut self, slot: usize, toks: &[u32]) -> R {
+        self.from_shelf(toks, self.in_slots(toks).max(self.park.find(toks).map_or(0, |x| x.0)))?;
         let Some((n, j)) = self.park.find(toks).filter(|x| x.0 > self.in_slots(toks)) else { return Ok(()) };
         self.slots[slot].cut(0);
-        let mut chat = self.park.chats.remove(j);
+        let mut chat = own(self.park.chats.remove(j));
         if chat.state.is_some() { std::mem::swap(&mut self.slots[slot].saved[0].ram, &mut chat.state); }
         if self.copy_in((slot, 0, n), &chat.mem, &chat.sums)? {
             let s = &mut self.slots[slot];
@@ -232,7 +262,7 @@ impl Engine {
     /// For batch-test: no slot and no chat in RAM spares a prompt any reading.
     pub fn forget_all(&mut self) {
         for s in 0..self.slots.len() { self.forget(s); }
-        while let Some(c) = self.park.chats.pop() { self.park.leave(c); }
+        while let Some(c) = self.park.chats.pop() { self.park.leave(own(c)); }
     }
 
     /// For batch-test: every chat that rests does so for long enough.
@@ -258,7 +288,7 @@ mod tests {
 
     #[test]
     fn a_chat_is_found_by_its_start() {
-        let chat = |toks: std::ops::Range<u32>| Chat { toks: toks.collect(), mem: Vec::new(), sums: Vec::new(), state: None };
+        let chat = |toks: std::ops::Range<u32>| Arc::new(Chat { toks: toks.collect(), mem: Vec::new(), sums: Vec::new(), cards: Vec::new(), state: None });
         let p = Park { chats: vec![chat(0..512), chat(0..1024), chat(7..700)], ..Default::default() };
         let find = |toks: std::ops::Range<u32>| p.find(&toks.collect::<Vec<_>>());
         assert_eq!((find(0..5000), find(0..1087), find(0..1088)), (Some((1024, 1)), Some((512, 0)), Some((1024, 1))));

@@ -48,6 +48,7 @@ All kernels are in `kernels/ferrix.cu`. `build.rs` compiles them for sm_60, 70, 
 | `rules.rs` | what a request asks of the logits before a token is picked: a grammar, penalties, bias, the end of the thinking, log probabilities |
 | `stats.rs` | health and metrics of the server |
 | `park.rs` | chats that wait in RAM |
+| `shelf.rs` | the same chats in files |
 | `moe.rs`, `disk.rs`, `watch.rs`, `embed.rs` | experts in RAM and on the card, experts read from the file, checksums, embedding table in RAM |
 | `qwen4.rs` | the parts that only Qwen4 has |
 | `draft.rs` | guessed tokens |

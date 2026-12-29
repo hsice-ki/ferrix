@@ -87,7 +87,9 @@ It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
 - **Who may use it.** Only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`. To offer the server to other machines, put a proxy with a certificate in front that sends `Host: 127.0.0.1`.
 - **When it is busy.** Requests wait for a slot, 32 at most (`--queue N`). One more gets the status 503 and is asked to come again after a second, which the usual clients do by themselves.
 
-Saved text is used by itself. The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM (with one card), in at most half of the RAM that is free.
+Saved text is used by itself. The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM, in at most half of the RAM that is free.
+
+With `--chats DIR` chats also survive a restart of the server. Ferrix writes them to files in that folder, once the server has had nothing to do for two seconds or when a chat loses its slot, and takes at most half of the space that is free there. The chat that nobody used for longest goes first. A chat of 8,000 tokens takes about 220 MB with Qwen3.5-35B-A3B. The files hold what people wrote, so only you can read them, and without the option nothing is written.
 
 ## Several requests at once
 
@@ -157,6 +159,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `--slots N` | `serve`, `batch` | requests at once |
 | `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
 | `--port N` | `serve` | default 8000 |
+| `--chats DIR` | `serve` | keep chats in files there, for the next start |
 | `--expert-ram G` | models with experts | GiB of RAM for the experts |
 | `--chunk N` | all | fixes how many tokens of a prompt are read per call, a multiple of 64; without it the measured best |
 | `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--seed` | `generate`, `chat` | sampling |

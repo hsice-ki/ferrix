@@ -135,6 +135,8 @@ pub mod draft;
 pub mod embed;
 #[path = "park.rs"]
 pub mod park;
+#[path = "shelf.rs"]
+pub mod shelf;
 use multi::Part;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
@@ -933,6 +935,8 @@ pub struct Engine {
     decoder: Option<Box<multi::Decoder>>,
     /// chats that lost their slot
     park: park::Park,
+    /// chats in files, if somebody wants that
+    shelf: Option<shelf::Shelf>,
     /// looks after the weights in RAM
     _watch: Option<Watch>,
 }
@@ -1818,7 +1822,7 @@ impl Engine {
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width(), nslots)).transpose()?;
         if draft.is_some() { eprintln!("ferrix: this model guesses its next tokens, and checks them in the same step"); }
-        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), _watch: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), shelf: None, _watch: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -2514,7 +2518,7 @@ impl Engine {
     }
 
     /// Tokens of the prompt `toks` that no slot need read again.
-    pub fn known(&self, toks: &[u32]) -> usize { self.in_slots(toks).max(if self.reuse() { self.park.find(toks).map_or(0, |x| x.0) } else { 0 }) }
+    pub fn known(&self, toks: &[u32]) -> usize { self.in_slots(toks).max(if self.reuse() { self.park.find(toks).max(self.shelf.as_ref().and_then(|s| s.find(toks))).map_or(0, |x| x.0) } else { 0 }) }
 
     /// Those of them that a slot has.
     fn in_slots(&self, toks: &[u32]) -> usize { (0..self.slots.len()).map(|s| self.resume(s, toks)).max().unwrap_or(0) }

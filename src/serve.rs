@@ -553,9 +553,9 @@ impl Queue {
         Ok(())
     }
 
-    /// The next one for engine `me` that has not been given up while it waited. None: nothing waits for it now; with `block` it comes when something does.
-    fn take(&self, stats: &Stats, me: usize, block: bool) -> Option<Job> {
-        let mut waiting = self.lock();
+    /// The next one for engine `me` that has not been given up while it waited. None: nothing waits for it now, nor came in the time `wait`.
+    fn take(&self, stats: &Stats, me: usize, wait: Duration) -> Option<Job> {
+        let (mut waiting, since) = (self.lock(), Instant::now());
         loop {
             while let Some(i) = next_of(waiting.iter().map(|j| j.priority)) {
                 let busy = [0, 1].map(|i| stats.engines[i].busy.load(Ordering::Relaxed));
@@ -569,13 +569,17 @@ impl Queue {
                 eprintln!("ferrix: request {}: the client left while it waited", job.id);
                 stats.end("cancelled");
             }
-            if !block { return None; }
+            let left = wait.saturating_sub(since.elapsed());
+            if left.is_zero() { return None; }
             // the other engine is to take what waits; if its last slot goes to something else, this one does
-            let soon = if waiting.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(5) };
+            let soon = left.min(if waiting.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(5) });
             waiting = self.came.wait_timeout(waiting, soon).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
+
+/// How long the server has nothing to do before it writes chats to files.
+const QUIET: Duration = Duration::from_secs(2);
 
 /// The thread of engine `me`: whatever waits takes the free slots, then one prefill call and one decode step in turn.
 fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats) -> ! {
@@ -584,15 +588,17 @@ fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats) -> ! 
     let mut on_tok = |job: &mut Job, t: u32, known: Option<Known>| job.push(tk, stats, t, known);
     loop {
         while sched.busy() < slots {
-            let idle = sched.busy() == 0;
+            // without a request there is time to write chats to files, once nobody has gone on with them for a moment
+            let wait = if sched.busy() > 0 { Duration::ZERO } else if e.to_shelve() { QUIET } else { Duration::MAX };
             stats.beat(me, sched.busy());
-            let Some(mut job) = queue.take(stats, me, idle) else { break };
+            let Some(mut job) = queue.take(stats, me, wait) else { break };
             job.begin(stats);
             let prompt = std::mem::take(&mut job.ids);
             let (n, stops, sampling, rules) = (job.n, job.ends.clone(), job.sampling, job.rules.take());
             let slot = sched.free_slot(e, slots, &prompt).expect("a slot is free");
             sched.admit(slot, Request { job, prompt, n, stops, sampling, rules });
         }
+        if sched.busy() == 0 { if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); } continue; }
         stats.beat(me, sched.busy());
         for job in sched.drop_reading(e, |j| j.left.load(Ordering::Relaxed)) { job.done(tk, stats, Ok(0)); }
         for (job, r) in sched.read(e, &mut on_tok, None) { job.done(tk, stats, r); }
@@ -976,7 +982,7 @@ pub fn written(v: &J) -> String {
 
 pub fn serve(a: &[String]) -> R {
     let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--port N] [--slots N]")?);
-    let (mut port, mut ctx, mut chunk, mut most) = (PORT, None, None, QUEUE);
+    let (mut port, mut ctx, mut chunk, mut most, mut chats) = (PORT, None, None, QUEUE, None);
     let slots = crate::slots_pin(a)?;
     for pair in a[2..].chunks(2) {
         let [flag, value] = pair else { return Err(format!("serve: {} needs a value", pair[0]).into()) };
@@ -985,8 +991,9 @@ pub fn serve(a: &[String]) -> R {
             "--queue" => most = value.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("--queue {value}: expected a whole number from 1"))?,
             "--ctx" => ctx = crate::ctx_pin(a)?,
             "--chunk" => chunk = crate::chunk_pin(a)?,
+            "--chats" => chats = Some(PathBuf::from(value)),
             "--slots" | "--expert-ram" => {}
-            _ => return Err(format!("serve takes --port, --queue, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
+            _ => return Err(format!("serve takes --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
         }
     }
     let keys: Vec<String> = std::env::var(KEYS).unwrap_or_default().split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
@@ -1027,6 +1034,7 @@ pub fn serve(a: &[String]) -> R {
         }
     });
     let mut engines = Engine::load_copies(&dir, ctx, chunk, slots)?;
+    if let Some(to) = &chats { for e in &mut engines { e.keep_chats(to, &dir)?; } }
     if let [a, b] = &engines[..] { let _ = sh.queue.places.slots.set([a.slots(), b.slots()]); }
     let (second, mut e) = (engines.split_off(1).pop(), engines.remove(0));
     let cfg = &e.core.cfg;
