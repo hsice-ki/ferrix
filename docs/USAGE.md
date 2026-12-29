@@ -4,10 +4,11 @@
 2. [Commands](#commands)
 3. [The server](#the-server)
 4. [Several requests at once](#several-requests-at-once)
-5. [Models with experts](#models-with-experts)
-6. [Two cards](#two-cards)
-7. [Options and variables](#options-and-variables)
-8. [Problems](#problems)
+5. [Pictures](#pictures)
+6. [Models with experts](#models-with-experts)
+7. [Two cards](#two-cards)
+8. [Options and variables](#options-and-variables)
+9. [Problems](#problems)
 
 ## Install
 
@@ -30,7 +31,7 @@ A model is either a Hugging Face folder (`config.json`, `tokenizer.json`, `model
 |---|---|
 | `ferrix chat M` | a conversation in the terminal; `/clear` forgets it, `/exit` ends |
 | `ferrix generate M --prompt "..."` | continues a text; `--prompt-file F` for long ones |
-| `ferrix generate M --chat --prompt "..."` | answers one question |
+| `ferrix generate M --chat --prompt "..."` | answers one question; with `--image F`, about a picture |
 | `ferrix batch M --input in.jsonl --output out.jsonl` | answers a file of requests |
 | `ferrix serve M` | the server |
 | `ferrix render M cases.jsonl` | shows the prompt and tokens that chat requests turn into |
@@ -100,6 +101,28 @@ With `--chats DIR` chats also survive a restart of the server. Ferrix writes the
 - Short prompts that wait are read together, up to eight.
 - Every request gets the answer that it would get alone. One exception: a Q4_K_M file runs other kernels when there is more than one slot. They are 4 to 5% slower for a single request, and where two tokens are almost equally likely the text can differ from that with `--slots 1`.
 
+## Pictures
+
+The Qwen3.5 and Qwen4 models read PNG and JPEG files. A Hugging Face folder has all that is needed. A GGUF model needs its picture part next to it, a file `mmproj*.gguf` that the same page offers. A line at the start says that the model reads pictures.
+
+```
+ferrix generate M --chat --image receipt.jpg --prompt "What is the total?" -n 200
+```
+
+In a request to the server a picture is a part of a message from the user, or of what a tool gave back:
+
+```json
+{"messages": [{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ..."}},
+  {"type": "text", "text": "What is the total?"}]}]}
+```
+
+- The two other APIs take pictures in their own form: `image` blocks with a `base64` source, and `input_image` parts.
+- The picture must be in the request. The server fetches nothing from the web.
+- A picture takes one token of the context for each 32 x 32 pixels, so 300 for 640 x 480. One with more than 4,096 tokens is made smaller, and so is a larger one than the memory of the card allows; the line at the start says how many tokens fit.
+- The next turn of a chat sends the picture again, as the APIs want it, but the server does not read it again.
+- Pictures need a card with tensor cores (RTX 30 or later).
+
 ## Models with experts
 
 Qwen3.5-35B-A3B and Qwen4-35B-A3B have 256 small networks ("experts") in each of 40 layers, and a token uses 8 of them. The file is larger than the card, but the part in use at any moment is not. Ferrix keeps the experts in RAM and those that your text uses most also on the card. If a token picks one that is not on the card, the processor computes it.
@@ -164,6 +187,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `--chunk N` | all | fixes how many tokens of a prompt are read per call, a multiple of 64; without it the measured best |
 | `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--seed` | `generate`, `chat` | sampling |
 | `--system`, `--think`, `--no-think` | `generate --chat`, `chat` | the conversation |
+| `--image F` | `generate --chat` | a PNG or JPEG file in front of the prompt; more than once for several |
 | `--profile` | `generate` | time of each kernel |
 
 | Variable | Meaning |

@@ -31,6 +31,8 @@ Answers with guesses are the mean of 30 questions, and llama.cpp guesses there t
 | Qwen3.5-35B-A3B | GGUF in UD-Q4_K_XL | a card with 8 GB or more; best with 19 GiB of free RAM, 3.5 GiB is the least |
 | Qwen4-35B-A3B | GGUF in UD-Q4_K_XL (two files) | the same card; best with 33 GiB of free RAM |
 
+All of them read pictures; a GGUF model needs its `mmproj` file for that ([how](docs/USAGE.md#pictures)).
+
 | Card | State |
 |---|---|
 | RTX 30 series | tested on the RTX 3060 and the RTX 3050 |
@@ -38,7 +40,7 @@ Answers with guesses are the mean of 30 questions, and llama.cpp guesses there t
 | RTX 50 series | open work, [#72](https://github.com/hsice-ki/ferrix/issues/72) |
 | GTX 10 series, V100, RTX 20 series | a slower path without tensor cores, not tested by us; Qwen4 does not run. Open work: [#71](https://github.com/hsice-ki/ferrix/issues/71), [#67](https://github.com/hsice-ki/ferrix/issues/67), [#70](https://github.com/hsice-ki/ferrix/issues/70) |
 
-Not supported: AMD, Apple and CPU-only machines, Windows, other model families, images, more than two cards. A file or option that Ferrix cannot handle is refused with a message.
+Not supported: AMD, Apple and CPU-only machines, Windows, other model families, video, audio, more than two cards. A file or option that Ferrix cannot handle is refused with a message.
 
 ## How to run
 
