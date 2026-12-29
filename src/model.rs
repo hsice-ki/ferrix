@@ -1965,7 +1965,11 @@ impl Engine {
         if self.core.moe.is_none() || !self.loose && self.resting().is_none() { return Ok(()); }
         self.calm += 1;
         if !now && self.calm < CALM || self.open.iter().any(|c| c.set >= BIG) { return Ok(()); }
-        while let Some(slot) = self.resting() { self.send_away(slot)?; }
+        if let Some(slot) = self.resting() {
+            self.send_away(slot)?;
+            self.calm = CALM; // the next one in the next step
+            return Ok(());
+        }
         let Some(m) = &self.core.moe else { return Ok(()) };
         if let Some(big) = &mut self.big { m.keep(big, &[])?; }
         self.loose = false;

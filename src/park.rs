@@ -28,18 +28,23 @@ impl Park {
 
     /// Memory for `bytes`, which other chats may have to leave. `away`: what the slots have of it. None: there is not enough.
     fn room(&mut self, gpu: &Gpu, bytes: usize, away: usize) -> Option<Vec<HostMem>> {
+        while !self.grow(gpu, bytes, away)? {}
+        Some(self.free.split_off(self.free.len() - bytes.div_ceil(BLOCK)))
+    }
+
+    /// One step of `room`: true when `free` has enough. To page-lock a block takes about 14 ms.
+    fn grow(&mut self, gpu: &Gpu, bytes: usize, away: usize) -> Option<bool> {
         let need = bytes.div_ceil(BLOCK);
-        while self.free.len() < need {
-            let new = (need - self.free.len()) * BLOCK;
-            let taken = self.free.iter().chain(&self.states).chain(self.chats.iter().flat_map(|c| c.mem.iter().chain(&c.state))).map(HostMem::len).sum::<usize>() + away;
-            let block = if fits(taken, new, moe::ram_free()) { HostMem::raw(gpu, BLOCK).ok() } else { None };
-            match block {
-                Some(b) => self.free.push(b),
-                None if self.chats.is_empty() => return None,
-                None => { let c = self.chats.remove(0); self.leave(c); }
-            }
+        if self.free.len() >= need { return Some(true); }
+        let new = (need - self.free.len()) * BLOCK;
+        let taken = self.free.iter().chain(&self.states).chain(self.chats.iter().flat_map(|c| c.mem.iter().chain(&c.state))).map(HostMem::len).sum::<usize>() + away;
+        let block = if fits(taken, new, moe::ram_free()) { HostMem::raw(gpu, BLOCK).ok() } else { None };
+        match block {
+            Some(b) => self.free.push(b),
+            None if self.chats.is_empty() => return None,
+            None => { let c = self.chats.remove(0); self.leave(c); }
         }
-        Some(self.free.split_off(self.free.len() - need))
+        Some(false)
     }
 
     fn leave(&mut self, c: Chat) {
@@ -79,6 +84,9 @@ impl Engine {
         parts
     }
 
+    /// Bytes in RAM of the chats that rest.
+    fn away(&self) -> usize { self.slots.iter().filter_map(|s| s.away.as_ref()).flat_map(|a| &a.0).map(HostMem::len).sum() }
+
     fn sums_of(&self, parts: &[(u64, usize)]) -> R<Vec<u64>> {
         let c = &self.core;
         let sums = c.gpu.stream.alloc_zeros::<u64>(parts.len())?;
@@ -92,8 +100,7 @@ impl Engine {
     /// Copy what `parts_of` names to RAM, and its sums. None: there is no room.
     fn copy_out(&mut self, (slot, i, n): (usize, usize, usize)) -> R<Option<(Vec<HostMem>, Vec<u64>)>> {
         let parts = self.parts_of(slot, i, n);
-        let away = self.slots.iter().filter_map(|s| s.away.as_ref()).flat_map(|a| &a.0).map(HostMem::len).sum();
-        let Some(mem) = self.park.room(&self.core.gpu, parts.iter().map(|p| p.1).sum(), away) else { return Ok(None) };
+        let Some(mem) = self.park.room(&self.core.gpu, parts.iter().map(|p| p.1).sum(), self.away()) else { return Ok(None) };
         let (sums, s) = (self.sums_of(&parts)?, &self.core.gpu.stream);
         for (b, at, from, bytes) in pieces(&parts) {
             // SAFETY: inside the block, which nobody else has and which lives until the copies are over (below)
@@ -170,13 +177,20 @@ impl Engine {
         self.slots.iter().position(|s| s.kv.is_some() && s.backed > 0 && s.idle.is_some_and(|t| s.held.is_empty() || t.elapsed() > REST))
     }
 
-    /// Give the experts the memory of the KV cache of slot `slot`, whose chat rests (`resting`). RAM keeps it.
+    /// Give the experts the memory of the KV cache of slot `slot`, whose chat rests (`resting`). RAM keeps it. The answers wait for this: a call does it, or
+    /// gets one more block of the RAM that it takes.
     pub(super) fn send_away(&mut self, slot: usize) -> R {
         let (n, i) = self.furthest(slot);
         self.slots[slot].cut(n);
         if n > 0 {
-            let Some(away) = self.copy_out((slot, i, n))? else { self.slots[slot].idle = None; return Ok(()) };
-            self.slots[slot].away = Some(away);
+            let bytes = self.parts_of(slot, i, n).iter().map(|p| p.1).sum();
+            let away = match self.park.grow(&self.core.gpu, bytes, self.away()) {
+                Some(false) => return Ok(()),
+                Some(true) => self.copy_out((slot, i, n))?,
+                None => None,
+            };
+            if away.is_none() { self.slots[slot].idle = None; return Ok(()); }
+            self.slots[slot].away = away;
         }
         self.trim(slot, 0)
     }

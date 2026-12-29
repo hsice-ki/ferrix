@@ -172,6 +172,11 @@ impl<J> Sched<J> {
         self.reading = all.into_iter().flatten().collect();
         let mut calls: Vec<(usize, Request<J>, Reading)> = Vec::new();
         while !taken.is_empty() {
+            // to begin takes 10 to 200 ms with experts, and the answers wait: the others in the next call
+            if self.live && !self.running.is_empty() && !calls.is_empty() && taken[0].2.is_none() && started.elapsed().as_secs_f64() * 1e3 > CALL_MS {
+                while let Some(waits) = taken.pop() { self.reading.push_front(waits); }
+                break;
+            }
             let (slot, r, reading) = taken.remove(0);
             let reading = match reading.map_or_else(|| {
                 // the first message of a chat, often the system prompt of many, and what the prompts that wait here have in common with this one
