@@ -43,6 +43,8 @@ pub(super) struct Relay {
     pub(super) end: usize,
     /// milliseconds for all that a call leaves
     hop: f64,
+    /// and, on each card, for the end of a prompt (Engine::end_ms)
+    tail: [f64; 2],
     /// for pair-test: flip a bit of the next copy while it is in the host's memory
     pub(super) flip: bool,
     /// the last prompt was read from something wrong, and how many in a row were
@@ -193,14 +195,15 @@ impl Relay {
 
 impl Engine {
     /// Two engines with the whole model as one that reads prompts with both.
-    pub(super) fn in_turns(a: Engine, b: Engine) -> R<Self> {
+    pub(super) fn in_turns(mut a: Engine, mut b: Engine) -> R<Self> {
+        let tail = [a.end_ms()?, b.end_ms()?];
         let c = &a.core.cfg;
         let state = |lin: &mut dyn Iterator<Item = &LState>| lin.map(|l| match l { LState::Lin { conv, s } => conv.len() * 2 + s.len() * 4, LState::Attn { .. } => 0 }).sum::<usize>();
         let keys = 2 * c.kv_heads * a.core.tmax.max(b.core.tmax) * D_HEAD * 2;
         let (mut at, mut next) = (Vec::new(), 0);
         for l in &a.slots[0].st { at.push(next); next += state(&mut std::iter::once(l)).max(if matches!(l, LState::Attn { .. }) { keys } else { 0 }); }
         for _ in 0..SAVED_STATES { at.push(next); next += state(&mut a.slots[0].st.iter()); }
-        let relay = Relay { sides: [Side::new(&a, next)?, Side::new(&b, next)?], at, calls: 0, last: None, open: Vec::new(), first: Cell::new(0), end: 0, hop: 0.0, flip: false, wrong: false, tries: 0 };
+        let relay = Relay { sides: [Side::new(&a, next)?, Side::new(&b, next)?], at, calls: 0, last: None, open: Vec::new(), first: Cell::new(0), end: 0, hop: 0.0, tail, flip: false, wrong: false, tries: 0 };
         let mut a = a.beside(b, relay);
         let t = a.core.tmax.min(a.core.max_ctx);
         let toks: Vec<u32> = (0..t as u32).collect();
@@ -217,6 +220,23 @@ impl Engine {
         a.reset(0)?;
         a.relay().unwrap().hop = hop;
         Ok(a)
+    }
+
+    /// Milliseconds that a call takes longer if the prompt ends in it: the rest of the last layer, the logits and the token.
+    fn end_ms(&mut self) -> R<f64> {
+        let toks: Vec<u32> = (0..CHUNK_STEP as u32).collect();
+        let mut best = [f64::INFINITY; 2];
+        for ends in [false, true].into_iter().cycle().take(6) {
+            self.reset(0)?;
+            self.sync()?;
+            let t = Instant::now();
+            self.forward(0, &toks, 0, ends, None)?;
+            self.sync()?;
+            let b = &mut best[usize::from(ends)];
+            *b = b.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        self.reset(0)?;
+        Ok((best[1] - best[0]).max(0.0))
     }
 
     fn relay(&mut self) -> Option<&mut Relay> { self.next.as_mut()?.relay.as_mut() }
@@ -263,7 +283,7 @@ impl Engine {
 impl Relay {
     /// Ends of the calls of a prompt of `len` tokens, by the calls measured on each card.
     pub(super) fn ends(&self, len: usize, calls: [&[CallRec]; 2], layers: usize) -> Vec<usize> {
-        let (_, ends, first) = turns(len, calls, layers, self.hop);
+        let (_, ends, first) = turns(len, calls, layers, self.hop, self.tail);
         self.first.set(first);
         ends
     }
@@ -273,8 +293,8 @@ impl Relay {
 }
 
 /// How two cards read a prompt of `len` tokens in turns the fastest: the milliseconds, the ends of the calls, and the card that begins. A call can begin when the one before it is a
-/// layer ahead, and `hop` milliseconds are what the copies of all layers take.
-pub fn turns(len: usize, calls: [&[CallRec]; 2], layers: usize, hop: f64) -> (f64, Vec<usize>, usize) {
+/// layer ahead, and `hop` milliseconds are what the copies of all layers take. `tail`: what the end of the prompt takes on each card.
+pub fn turns(len: usize, calls: [&[CallRec]; 2], layers: usize, hop: f64, tail: [f64; 2]) -> (f64, Vec<usize>, usize) {
     #[derive(Clone, Copy)]
     struct At { card: usize, pos: usize, free: [f64; 2], begin: f64, layer: f64, end: f64 }
     let ms = |card: usize, pos: usize, t: usize| { let c = &calls[card][(t.div_ceil(CHUNK_STEP) - 1).min(calls[card].len() - 1)]; c.ms + c.ms_per_ki * pos as f64 / 1024.0 };
@@ -286,6 +306,7 @@ pub fn turns(len: usize, calls: [&[CallRec]; 2], layers: usize, hop: f64) -> (f6
         free[a.card] = end;
         At { card: 1 - a.card, pos: a.pos + t, free, begin, layer: ms / layers as f64, end }
     };
+    let done = |a: At| a.end + tail[1 - a.card];
     let most = [calls[0].len() * CHUNK_STEP, calls[1].len() * CHUNK_STEP];
     let mut best = (f64::INFINITY, Vec::new(), 0);
     for first in 0..2 {
@@ -300,12 +321,12 @@ pub fn turns(len: usize, calls: [&[CallRec]; 2], layers: usize, hop: f64) -> (f6
                 // a prompt does not end in a short call, unless it is one
                 if left < CHUNK_STEP && at.pos > 0 { break; }
                 if left <= most[first] {
-                    let one = step(at, left).end;
+                    let one = done(step(at, left));
                     if one < best.0 { best = (one, [&ends[..], &[len]].concat(), first); }
                 }
                 if left <= most[0] + most[1] {
                     for a in (1..=calls[first].len()).map(|j| j * CHUNK_STEP).filter(|&a| a + CHUNK_STEP <= left && left - a <= most[1 - first]) {
-                        let two = step(step(at, a), left - a).end;
+                        let two = done(step(step(at, a), left - a));
                         if two < best.0 { best = (two, [&ends[..], &[at.pos + a, len]].concat(), first); }
                     }
                 }
