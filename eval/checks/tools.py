@@ -219,9 +219,9 @@ for q in (CALL[0][1], CALL[5][1], NO_CALL[0]):
     a, b = reply(body(q, tool_choice="none")), reply(plain)
     check(a == b and not a[2], f"tool_choice none differs from no tools: {q!r}", a, b)
 for choice in ("required", {"type": "function", "function": {"name": "set_timer"}}):
-    e = post("/v1/chat/completions", body("hi", tool_choice=choice), status=400)["error"]
-    check(e["param"] == "tool_choice" and "cannot force a call" in e["message"], f"tool_choice {choice}", e)
-print("FEATURE tools: tool_choice none answers as without tools; required and a named function are 400s that say why")
+    r = reply(body("hi", tool_choice=choice))
+    check(r[2] and r[3] == "tool_calls" and (choice == "required" or r[2][0][0] == "set_timer"), f"tool_choice {choice}", r)
+print("FEATURE tools: tool_choice none answers as without tools; required and a named function bring a call")
 
 # ---- the official client, when this Python has it ----
 try:
