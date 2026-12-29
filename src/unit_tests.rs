@@ -384,6 +384,18 @@ fn experts_come_early_if_a_token_will_pick_them() {
 }
 
 #[test]
+fn a_prompt_brings_an_expert_over_from_the_second_card() {
+    let mut s = crate::model::moe::Seats::new(6, 4); // two places on each card
+    for id in 0..4 { let (p, _) = s.place_for(id, ..).unwrap(); s.settle(p, true); }
+    s.count_rows(&[10, 0, 0, 200, 0, 90], 256);
+    assert_eq!(s.place_near(2, 2), None); // in no more use than those on the first card
+    assert_eq!(s.place_near(3, 2), Some((1, Some(1))));
+    assert_eq!(s.place_near(3, 2), None); // on its way
+    assert_eq!(s.place_near(5, 2), Some((0, Some(0)))); // one that no card has takes a place as before
+    assert_eq!(s.place_for(1, 2..), Some((3, None))); // the place that 3 left is free
+}
+
+#[test]
 fn the_tuner_knows_its_kernels() {
     use crate::gpu::{CUBINS, DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
     // sm_80 and later have all of them
@@ -402,8 +414,11 @@ fn embedding_rows_from_ram() {
     use crate::{model::embed::Embed, weights::Dtype};
     // rows of 64 values: two blocks of 34 or 18 bytes
     for (dtype, len) in [(Dtype::Q8_0, 68), (Dtype::Iq4Nl, 36)] {
-        let e = Embed::new((0..3 * len).map(|i| i as u8).collect(), dtype, 64);
-        let row = |t: usize| (t * len..(t + 1) * len).map(|i| i as u8);
+        let (path, bytes) = (std::env::temp_dir().join(format!("ferrix-rows-{len}-{}", std::process::id())), (0..3 * len).map(|i| i as u8).collect::<Vec<_>>());
+        std::fs::write(&path, &bytes).unwrap();
+        let e = Embed::new(crate::watch::InRam::of(&bytes, (&path, 0), |_| {}).unwrap(), dtype, 64);
+        std::fs::remove_file(path).unwrap();
+        let row = |t: usize| bytes[t * len..(t + 1) * len].chunks(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
         assert_eq!(e.rows(&[2, 0, 2]).unwrap(), row(2).chain(row(0)).chain(row(2)).collect::<Vec<_>>());
         assert!(e.rows(&[3]).is_err() && e.rows(&[-1]).is_err());
     }
@@ -1432,4 +1447,16 @@ fn only_qwen35_normalizes_text() {
         let t = crate::tok::Tok::from_gguf(&meta.into_iter().map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)).collect()).unwrap();
         assert_eq!(t.encode("\u{212a}").unwrap(), want, "{pre}");
     }
+}
+
+#[test]
+fn the_use_of_experts_is_kept() {
+    use crate::model::moe::read_use;
+    let path = std::env::temp_dir().join(format!("ferrix-use-{}", std::process::id()));
+    for (text, want) in [("[[1,2,3],[0,5.5,0]]", Some(vec![1.0, 2.0, 3.0, 0.0, 5.5, 0.0])), ("[[1,2],[3,4]]", None), ("[[1,2,3]]", None), ("[[1,-2,3],[0,0,0]]", None), ("[[1,2", None)] {
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(read_use(&path, 2, 3), want, "{text}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(read_use(&path, 2, 3), None);
 }

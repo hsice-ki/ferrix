@@ -1408,3 +1408,116 @@ On both cards together the speed is level: 0.4 to 1.2% lower here, and 0.6% lowe
 **Tuning (#124).** The tune table is now kept if only kernels change that the tuner does not time. All models time their kernels once more after this update, because the name of the table changed.
 
 **Verdict.** Keep.
+
+## 2026-12-28 Models with experts: many requests, long texts, little RAM (#120, third batch; #56, #113, #116, #117, #133, #134, #137)
+
+Qwen3.5-35B-A3B and Qwen4-35B-A3B, UD-Q4_K_XL, 12 cores of a Xeon E5-2650 v4.
+
+**Memory when it is used (#116).** The KV cache of a model with experts was allocated for the whole context at load. Now it is a range of addresses that gets memory in pieces of 2 MiB while a text grows, and the experts in the least use give up their places for it (FINDINGS F64). The saved states of the slots went to RAM, with checksums. So `--slots` and `--ctx` cost nothing until they are used, and the default context is what the memory of the card can hold, up to 262,144 tokens (32,768 before). Experts per layer on the card, before and now:
+
+| | RTX 3060 | RTX 3050 |
+|---|---|---|
+| 35B, one slot | 113, 115 | 58, 59 |
+| 35B, 9 slots of 8,192 tokens | 60, 116 | 9, 60 |
+| Qwen4, one slot | 94, 96 | 44, 46 |
+| Qwen4, 9 slots of 8,192 tokens | 48, 101 | 3, 50 |
+
+The default context is now 262,144 tokens on 12 GB, and on 8 GB 225,280 for the 35B and 172,032 for Qwen4. Decode of the 35B in an engine with that context, 240 tokens behind real text of each length, one slot, tokens per second (experts per layer that then fit on the card), and the prompt:
+
+| tokens in front | 128 | 4,096 | 32,768 | 131,072 | 261,800 (RTX 3050: 224,980) |
+|---|---|---|---|---|---|
+| RTX 3060, decode | 79 (115) | 76 (114) | 60 (107) | 32 (80) | 20 (46) |
+| RTX 3060, prompt | | | 2,254 | 1,521 | 826 |
+| RTX 3050, decode | 51 (60) | 49 (59) | 39 (51) | 20 (25) | 13.5 (1) |
+| RTX 3050, prompt | | | 1,185 | 858 | 650 |
+| both, decode | 89 (216) | 85 (215) | 64 (208) | 36 (181) | 22 (147) |
+| both, prompt | | | 2,251 | 1,502 | 813 |
+
+Both models name a fact that is planted in a text of 30,000, 120,000 and 240,000 tokens (`ctx-35b-q4`, `ctx-qwen4-q4`, RTX 3060). Qwen4 decodes at 53, 47 and 35 tokens per second there: from 2,048 tokens on, a token of its answers looks at 2,048 earlier ones only. On the RTX 3050 it finds the fact in 30,000 and 120,000 tokens, with prompts at 1,049 and 666 tokens per second and answers at 34 and 30.
+
+**A long prompt beside answers (#133).** A prompt call stops between two layers, the answers take a step, and the call goes on (FINDINGS F65). A prompt of about 7,000 tokens beside three answers (`storm`, 8 slots):
+
+| before, now | alone | beside three answers | speed the answers keep | longest pause | a short request's first token |
+|---|---|---|---|---|---|
+| 35B, RTX 3060 | 2.52 s, 2.55 s | 55.9 s, 9.3 s | 62%, 71% | 217 ms, 99 ms | 228 ms, 116 ms |
+| 35B, RTX 3050 | 9.36 s, 4.47 s | 132.1 s, 15.4 s | 62%, 67% | 580 ms, 152 ms | 503 ms, 209 ms |
+| Qwen4, RTX 3060 | 3.0 s, 3.2 s | 48.4 s, 11.3 s | 77%, 83% | 244 ms, 134 ms | 269 ms, 168 ms |
+| Qwen4, RTX 3050 | 7.38 s, 4.74 s | 127.6 s, 17.3 s | 70%, 87% | 516 ms, 195 ms | 593 ms, 281 ms |
+
+On both cards together (35B) the prompt takes 8.8 s beside three answers and 2.5 alone, the answers keep 72%, the longest pause is 95 ms and the short request has its first token after 104.
+
+Eight chats that begin at the same moment with the same system prompt of 1,664 tokens have their first tokens after 0.8 to 2.1 s (35B, RTX 3060; before 0.9 to 2.8 s) and 2.0 to 4.9 s (Qwen4, RTX 3050; before 2.9 to 7.4 s).
+
+**Several requests**, decode tokens per second of all together, 9 slots (`batch-test`), before and now. "Before" is `main` with the same test on the same day:
+
+| requests at once | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 35B, RTX 3060, 128 tokens of context | 55 / 56 | 92 / 105 | 118 / 165 | 142 / 209 |
+| the same 200 steps later | 63 / 64 | 91 / 113 | 120 / 169 | 134 / 200 |
+| 1,024 tokens | 64 / 69 | 76 / 90 | 93 / 129 | 108 / 139 |
+| 35B, RTX 3050, 128 tokens | 34 / 49 | 50 / 76 | 59 / 99 | 67 / 115 |
+| the same 200 steps later | 37 / 51 | 48 / 75 | 57 / 101 | 63 / 111 |
+| 1,024 tokens | 37 / 48 | 45 / 64 | 52 / 80 | 59 / 91 |
+| Qwen4, RTX 3060, 128 tokens | 59 / 70 | 102 / 116 | 137 / 170 | 171 / 217 |
+| the same 200 steps later | 67 / 73 | 104 / 117 | 144 / 170 | 181 / 219 |
+| 1,024 tokens | 68 / 69 | 81 / 106 | 112 / 158 | 142 / 204 |
+| Qwen4, RTX 3050, 128 tokens | 30 / 48 | 44 / 78 | 52 / 108 | 60 / 128 |
+| the same 200 steps later | 33 / 51 | 44 / 79 | 53 / 111 | 61 / 136 |
+| 1,024 tokens | 34 / 48 | 39 / 67 | 47 / 93 | 55 / 113 |
+| 35B, both cards, 128 tokens | 80 / 88 | 131 / 145 | 187 / 215 | 240 / 282 |
+
+(Both cards before: the numbers of the second batch.) The one request of this test comes right after tests with other texts, whose experts are on the card. In an engine that has just started (35B, RTX 3060), one request in 9 slots gets 70 tokens per second in the first 72 tokens and 76 to 80 later, and with one slot 71 and 78 to 80.
+
+**Several prompts in one call (#56).** Milliseconds until four prompts have their first token, one after the other and in one call:
+
+| | 32 tokens each | 128 tokens each |
+|---|---|---|
+| 35B, RTX 3060 | 321, 175 | 1,275, 558 |
+| 35B, RTX 3050 | 601, 370 | 1,780, 1,125 |
+| Qwen4, RTX 3060 | 353, 195 | 779, 439 |
+| Qwen4, RTX 3050 | 650, 377 | 1,518, 898 |
+| 0.8B, RTX 3050 | 44, 27 | 59, 52 |
+| 2B Q4, RTX 3050 | 65, 38 | 108, 100 |
+
+**The first answer after a start (#134).** Ferrix counts which experts the texts use, keeps the counts in its cache folder, and puts those in most use on the card at the next start, together with those that the first tokens of the vocabulary pick, which was all it had before. Tokens per second of the first prompt after a load (mean of five texts, two rounds) and of the first answer, `main` and now, on the same day:
+
+| | 64 tokens | 512 | 4,096 (one text) | first answer |
+|---|---|---|---|---|
+| 35B, RTX 3060 | 297 / 297 | 916 / 914 | 2,691 / 2,716 | 74.7 / 77.4 |
+| 35B, RTX 3050 | 198 / 192 | 401 / 402 | 1,359 / 1,376 | 46.7 / 50.5 |
+| Qwen4, RTX 3060 | 217 / 229 | 718 / 746 | 1,968 / 2,136 | 88.0 / 91.5 |
+| Qwen4, RTX 3050 | 151 / 154 | 353 / 358 | 1,128 / 1,167 | 53.7 / 57.5 |
+
+The rounds differ by 1 to 7%. The first 64 tokens of the 35B on the RTX 3050 take 10 ms longer (3%), most of it from two of the five texts: the experts of earlier texts take some of the 59 places that the vocabulary had. The counts of earlier texts alone make the first answer as fast as this, but the first prompts of 64 and 512 tokens 2 to 9% slower, so the vocabulary stays.
+
+The next three prompts, one card, mean tokens per second (`expert-test`), before and now:
+
+| | 64 tokens | 512 | 4,096 |
+|---|---|---|---|
+| 35B, RTX 3060 | 495 / 465 | 1,305 / 1,325 | 2,832 / 2,924 |
+| 35B, RTX 3050 | 279 / 286 | 509 / 522 | 1,397 / 1,417 |
+| Qwen4, RTX 3060 | 375 / 359 | 1,115 / 1,125 | 2,361 / 2,301 |
+| Qwen4, RTX 3050 | 205 / 216 | 467 / 490 | 1,223 / 1,258 |
+
+On the RTX 3060 the prompts of 64 tokens behind the first one take 4 to 14 ms longer: they bring more experts of their text to the card, which makes the answers behind them faster (`RECALL` in `src/moe.rs`). Qwen4 at 4,096 tokens is level in a run right behind one of `main` (2,358 / 2,351).
+
+**Prompts on two cards.** They run on the first card, but an expert that had a place on the second one never moved over, so the new start, which fills both cards, first made the prompts behind the first one 7 to 17% slower (FINDINGS F66). Now a prompt brings them over. Tokens per second of the first prompt after a start and the mean of the next three, RTX 3060 with the RTX 3050 beside it (35B now: mean of three runs, which differ by up to 13% at 512 tokens):
+
+| before, now | 64 tokens | the next | 512 | the next | 4,096 | the next |
+|---|---|---|---|---|---|---|
+| 35B | 305, 311 | 415, 454 | 953, 886 | 1,109, 1,214 | 2,737, 2,778 | 2,873, 2,879 |
+| Qwen4 | 211, 220 | 311, 337 | 776, 752 | 974, 1,078 | 2,081, 2,196 | 2,358, 2,342 |
+
+The first 512 tokens after a start take 20 to 40 ms longer than before, because more experts change their place for the texts behind them. The first answer runs at 90 (35B) and 110 (Qwen4, with guesses) tokens per second.
+
+With 8 GiB of RAM for the experts (35B, RTX 3060) the rest of that RAM is filled too, with those next in use. First prompts of 64, 512 and 4,096 tokens: 166, 646 and 2,359 tokens per second (`main` 78, 293, 1,392). First answer: 56 tokens per second (`main` 44, llama.cpp with 10 GiB for the whole process 41), 79 the second time. The 704 experts that it reads from the file make the difference: no earlier text had used them.
+
+**Chats in RAM.** A chat that loses its slot goes to RAM and comes back from there, with every model on one card. Who takes the slot waits for the copy, about 0.1 s for 30,000 tokens of the 0.8B, which spares 2.9 s of reading; eight clients that arrive together and push out two such chats have their last first token after 1.13 s instead of 0.83 (RTX 3050). With experts, the KV cache of a chat that rests for 10 seconds does too, so its memory goes to the experts of the others. `batch-test` runs five chats of two turns in two slots: the second turns read only their new text, with the bits of reading everything.
+
+**Checksums (#117).** A thread checks every expert, the embedding table and the n-gram table in RAM, one part after the other, all of them in about 4 minutes. A part with a wrong sum is read from the file again. A copy to the card that arrives wrong twice does the same. `expert-test` flips a bit both ways: 0 logits differ afterwards. Decode speed with and without the thread: 83.4 and 83.3 tokens per second.
+
+**One request** (`expert-test`), decode over 160 tokens from empty places: 78.8 (35B, RTX 3060), 52.4 (RTX 3050), 69.1 (Qwen4, RTX 3060) and 46.8 (RTX 3050) tokens per second; `main` 78.8, 52.3, 69.1 and 46.5.
+
+**Accuracy.** `verify` on all prompts, both models, both cards: every number is that of `main` (35B 0.0300, Qwen4 0.0716 against Hugging Face fp32), and so are the greedy answers.
+
+**Verdict.** Keep.

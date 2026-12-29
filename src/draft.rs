@@ -211,7 +211,7 @@ impl Engine {
             let n = ids.len();
             c.send_rows(b, &ids)?;
             c.draft_input(b, &d.layer, &d.parts, 0, n, false)?;
-            c.layer(&d.layer, &mut d.st, b, n, pos0, false, &mut Keep { at: Vec::new(), saved: &mut [], lin: 0 })?;
+            c.layer(&d.layer, &mut [Of { row: 0, t: n, pos0, st: &mut d.st, at: Vec::new(), saved: &mut [] }], b, n, false, 0)?;
         }
         s.memcpy_dtod(&d.last, &mut b.h.slice_mut(..w))?;
         (d.rows, d.at, d.used) = (vec![toks[t - 1]], pos0 + t - 1, 1);

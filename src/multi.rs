@@ -923,7 +923,14 @@ impl Engine {
     }
 
     /// About how long it takes to read `n` tokens from position `pos` on in turns of `ms` milliseconds.
-    pub fn read_ms(&self, pos: usize, n: usize, ms: f64) -> f64 { self.window(ms, pos).map_or(f64::INFINITY, |(k, c, t)| n as f64 * t / (k * c) as f64) }
+    pub fn read_ms(&self, pos: usize, n: usize, ms: f64) -> f64 {
+        // calls that can stop are not cut shorter
+        if self.cuts() { let c = self.calls(); return c.iter().rev().find(|c| c.tokens <= n).or(c.first()).map_or(f64::INFINITY, |c| c.ms * (n as f64 / c.tokens as f64).max(1.0)); }
+        self.window(ms, pos).map_or(f64::INFINITY, |(k, c, t)| n as f64 * t / (k * c) as f64)
+    }
+
+    /// The tokens of a prefill call that takes `ms` milliseconds.
+    pub fn within(&self, ms: f64) -> usize { self.window(ms, 0).map_or(usize::MAX, |w| w.1) }
 
     /// For pair-test: flip a bit of one of the next copies between the cards while it is in the host's memory, in each layout there is.
     pub fn flip_next(&mut self) -> R {

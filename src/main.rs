@@ -8,6 +8,7 @@ mod graph;
 mod json;
 mod metrics;
 mod model;
+mod pages;
 mod sample;
 mod sched;
 mod selftest;
@@ -16,6 +17,7 @@ mod tok;
 mod tools;
 #[cfg(test)]
 mod unit_tests;
+mod watch;
 mod weights;
 
 use gpu::R;
@@ -503,15 +505,14 @@ fn batch_cmd(a: &[String]) -> R {
     };
     while written < total {
         let mut ended = Vec::new();
-        if sched.busy() < slots {
-            if let Some((i, job)) = queue.next() {
-                match job.request.and_then(|r| Line::new(&e, &tk, &model, r, n, think).map_err(|e| e.to_string())) {
-                    Ok((line, prompt, n, stops)) => {
-                        let slot = sched.free_slot(&e, slots, &prompt).expect("a slot is free");
-                        sched.admit(slot, sched::Request { job: (i, line), prompt, n, stops, sampling });
-                    }
-                    Err(error) => rows[i] = Some(failed(job.line, error)),
+        while sched.busy() < slots {
+            let Some((i, job)) = queue.next() else { break };
+            match job.request.and_then(|r| Line::new(&e, &tk, &model, r, n, think).map_err(|e| e.to_string())) {
+                Ok((line, prompt, n, stops)) => {
+                    let slot = sched.free_slot(&e, slots, &prompt).expect("a slot is free");
+                    sched.admit(slot, sched::Request { job: (i, line), prompt, n, stops, sampling });
                 }
+                Err(error) => rows[i] = Some(failed(job.line, error)),
             }
         }
         ended.extend(sched.read(&mut e, &mut on_tok, None));

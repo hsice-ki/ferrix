@@ -416,8 +416,8 @@ fn work(e: &mut Engine, tk: &Tok, jobs: &Receiver<Job>) {
                 None => break,
             }
         }
-        for job in sched.drop_reading(|j| j.left.load(Ordering::Relaxed)) { job.done(tk, Ok(0)); }
-        if let Some((job, r)) = sched.read(e, &mut on_tok, None) { job.done(tk, r); }
+        for job in sched.drop_reading(e, |j| j.left.load(Ordering::Relaxed)) { job.done(tk, Ok(0)); }
+        for (job, r) in sched.read(e, &mut on_tok, None) { job.done(tk, r); }
         for (job, r) in sched.step(e, &mut on_tok, None) { job.done(tk, r); }
     }
 }

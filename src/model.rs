@@ -1,11 +1,13 @@
 //! Qwen3.5 and Qwen4 text models: config, weights on GPU, forward pass (prefill and decode share one path).
-use crate::gpu::{Agg, Gpu, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS, Q_TILES, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS, UPLOAD_TRIES};
+use crate::gpu::{Agg, Gpu, HostMem, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS, Q_TILES, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS, UPLOAD_TRIES};
 use crate::graph::{DecodeGraph, Kernels};
+use crate::pages::{Space, PIECE};
 use crate::sample::{Sampler, Sampling};
+use crate::watch::{InRam, Watch};
 use crate::weights::{f16_bits, Dtype, Weights};
-use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, PushKernelArg};
+use cudarc::driver::{result, CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, PushKernelArg};
 use serde_json::Value;
-use std::{borrow::Cow, cell::RefCell, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
+use std::{borrow::Cow, cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}, path::Path, time::Instant};
 
 /// Tokens that the prefill buffers hold on every card.
 pub const TMAX: usize = 1024;
@@ -132,6 +134,8 @@ pub mod qwen4;
 pub mod draft;
 #[path = "embed.rs"]
 pub mod embed;
+#[path = "park.rs"]
+pub mod park;
 use multi::Part;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
@@ -147,8 +151,17 @@ pub const DEC_PART: usize = 258;
 const _: () = assert!(DEC_SPLIT_KEYS == 256 && DEC_MAX_SPLITS == 64);
 /// Static shared memory of the simple attention kernel (red[32] + qs[256] floats), on top of its per-key scores.
 pub const ATTN_STATIC_SMEM: usize = 1152;
-/// Context of a model with experts when none is asked for. With the 35B every 1024 tokens cost 11 of about 4,700 places for experts on a 12 GB card.
-const MOE_CTX: usize = 32_768;
+/// Tokens that the KV cache of a model with experts gets memory for at a time: with fewer, the 2 MiB pieces of its parts would not be full.
+const KV_STEP: usize = 4096;
+/// Tokens behind the last one that have memory too: kernels read keys in tiles of 32, and a step may hold guesses.
+const KV_SPARE: usize = 32;
+/// Rows of the buffers for prompt calls beside answers, with experts and more than one slot: one of the steps, one for short prompts, the others share memory
+/// that the experts have until a prompt needs it.
+const SETS: [usize; 5] = [BATCH_MAX, 512, 1024, 2048, 4096];
+/// The first set that shares.
+const BIG: usize = 2;
+/// Steps without a long prompt after which the experts get that memory back.
+const CALM: usize = 16;
 /// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
 const VRAM_RESERVE: usize = 256 << 20;
 /// Refuse a model whose `weights` bytes do not leave VRAM_RESERVE of the `free` bytes, before anything is uploaded.
@@ -348,6 +361,35 @@ impl Cfg {
     /// Values of a row of the residual.
     pub fn width(&self) -> usize { self.hidden * if self.q4.is_some() { qwen4::STREAMS } else { 1 } }
     fn conv_dim(&self) -> usize { (2 * self.lin_k_heads + self.lin_heads) * LIN_DK }
+    /// Values of a K, with the index of Qwen4 behind it, and of a V for `ctx` tokens.
+    fn kv_len(&self, ctx: usize) -> [usize; 2] { let n = self.kv_heads * ctx * D_HEAD; [n + if self.q4.is_some() { qwen4::index_len(ctx) } else { 0 }, n] }
+    /// Where the `i`-th K of a slot is in its Space. A V lies behind each; both begin with a piece.
+    fn kv_at(&self, ctx: usize, i: usize) -> usize { i * self.kv_len(ctx).iter().map(|n| (n * 2).next_multiple_of(PIECE)).sum::<usize>() }
+    /// Tokens that get memory when `n` are wanted.
+    fn kv_step(&self, n: usize, ctx: usize) -> usize { (n + KV_SPARE).next_multiple_of(KV_STEP).min(ctx) }
+    /// The bytes of a slot's Space that the first `n` tokens are in, with `full` pairs of K and V.
+    fn kv_parts(&self, ctx: usize, full: usize, n: usize) -> Vec<std::ops::Range<usize>> {
+        let (row, mut all) = (D_HEAD * 2, Vec::new());
+        for (at, len) in (0..full).flat_map(|i| { let at = self.kv_at(ctx, i); [(at, self.kv_len(ctx)[0]), (at + (self.kv_len(ctx)[0] * 2).next_multiple_of(PIECE), 0)] }) {
+            if n == 0 { break; }
+            all.extend((0..self.kv_heads).map(|h| at + h * ctx * row..at + (h * ctx + n) * row));
+            if self.q4.is_some() && len > 0 {
+                let index = at + self.kv_heads * ctx * row;
+                all.extend([index..index + qwen4::group_at(n + 4) * 2, index + qwen4::group_at(ctx) * 2..at + len * 2]);
+            }
+        }
+        all
+    }
+    /// Recurrent states of a slot: one for each recurrent layer, and Qwen4's for the convolution of the n-gram layer.
+    fn states(&self) -> usize { self.linear.iter().filter(|x| **x).count() + usize::from(self.q4.is_some()) }
+    /// fp16 and fp32 values of the `i`-th of them, without what only decode steps keep there.
+    fn state_len(&self, i: usize) -> [usize; 2] {
+        if self.q4.is_some() && i + 1 == self.states() { [qwen4::PAST * self.width(), 2] } else { [self.conv_dim() * 3, self.lin_heads * LIN_DK * LIN_DK] }
+    }
+    /// Where it is in Saved::ram: each has its sum behind it.
+    fn state_at(&self, i: usize) -> usize { (0..i).map(|i| self.state_len(i)).map(|[a, b]| a * 2 + b * 4 + 8).sum() }
+    /// Bytes of the largest, up to where another one can begin: the kernels read 16 bytes at a time.
+    fn state_most(&self) -> usize { [0, self.states() - 1].map(|i| self.state_at(i + 1) - self.state_at(i)).into_iter().max().unwrap_or(0).next_multiple_of(256) }
     /// Groups of 4 query heads, which the attention kernels take per block, and how many of them share a KV head.
     fn head_groups(&self) -> (i32, i32) { ((self.heads / 4) as i32, (self.heads / (4 * self.kv_heads)) as i32) }
     /// The model with only these of its layers.
@@ -382,15 +424,30 @@ pub fn tuned_code(cubin: &[u8]) -> Vec<(&[u8], &[u8])> {
     sections().filter(|s| !s.is_empty()).unwrap_or_else(|| vec![(b"", cubin)])
 }
 
+/// Where Ferrix keeps what it learned about a card or a model.
+fn cache_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("FERRIX_CACHE_DIR").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ferrix")))
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ferrix")))
+        .or_else(|| std::env::var_os("HOME").map(|d| std::path::PathBuf::from(d).join(".cache").join("ferrix")))
+}
+
+/// The file with the use of the experts of these layers (moe::Shared::keep_use), whatever the card. By the path of the model: one with other weights and the
+/// same shape uses other experts.
+fn use_path(st: &Weights, layers: &std::ops::Range<usize>) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let (path, _) = st.place(&format!("model.language_model.layers.{}.mlp.experts.gate_proj.weight", layers.start))?;
+    std::path::absolute(path).ok()?.hash(&mut h);
+    Some(cache_dir()?.join("experts").join(format!("{}-{}-{:016x}.json", layers.start, layers.end, h.finish())))
+}
+
 /// Tuning cache file for this GPU, this model and this kernel build (issues #36, #24). FERRIX_CACHE_DIR overrides the folder.
 /// The key is GPU name, SM count, compute capability, the model's shape and a hash of the kernels that the tuner times (`tuned_code`), so a new card,
 /// a new model or a change of one of those gets its own table and re-tunes automatically.
 fn tune_cache_path(info: &crate::gpu::GpuInfo, cfg: &Cfg, cap: usize) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
-    let base = std::env::var_os("FERRIX_CACHE_DIR").map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ferrix")))
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ferrix")))
-        .or_else(|| std::env::var_os("HOME").map(|d| std::path::PathBuf::from(d).join(".cache").join("ferrix")))?;
+    let base = cache_dir()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (arch, bytes) in crate::gpu::CUBINS { arch.hash(&mut h); tuned_code(bytes).hash(&mut h); }
     // bucket and split-K rules pick the table layout: a change must re-tune, never replay a stale table
@@ -564,10 +621,30 @@ struct Bufs {
     lo: CudaSlice<u16>,
     /// `qg`, `q`, `att` and `att2` of full attention are parts of `dv`, `du` and `daq`, which only the DeltaNet and the experts write
     shared: bool,
+    /// `logits` and `next` are those of another set; or all of it lies in a Space
+    guest: bool,
+    placed: bool,
 }
 
 impl Drop for Bufs {
-    fn drop(&mut self) { if self.shared { for b in [&mut self.qg, &mut self.q, &mut self.att, &mut self.att2] { give_back(b); } } }
+    fn drop(&mut self) {
+        if self.shared { for b in [&mut self.qg, &mut self.q, &mut self.att, &mut self.att2] { give_back(b); } }
+        if self.guest { give_back(&mut self.logits); give_back(&mut self.next); }
+        if !self.placed { return; }
+        give_back(&mut self.tok);
+        for b in [&mut self.xn, &mut self.tmp, &mut self.qkv, &mut self.conv, &mut self.z, &mut self.a, &mut self.bb, &mut self.dn, &mut self.gn, &mut self.kp, &mut self.vp, &mut self.mg, &mut self.mu, &mut self.ma,
+            &mut self.ab, &mut self.last, &mut self.last_n, &mut self.all, &mut self.lo] { give_back(b); }
+        for b in [&mut self.h, &mut self.dq, &mut self.dk, &mut self.dv, &mut self.du, &mut self.dw, &mut self.dg, &mut self.dbeta, &mut self.dcum, &mut self.daq, &mut self.dcl] { give_back(b); }
+    }
+}
+
+/// `n` zeros, or with `from` the next `n` values of a Space, whose first byte and next free one these are.
+fn zeros<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(s: &std::sync::Arc<cudarc::driver::CudaStream>, from: Option<(u64, &Cell<usize>)>, n: usize) -> R<CudaSlice<T>> {
+    let Some((at, next)) = from else { return Ok(s.alloc_zeros(n)?) };
+    let here = next.get();
+    next.set((here + n * std::mem::size_of::<T>()).next_multiple_of(4096));
+    // SAFETY: the addresses are reserved; Engine::take_set gets memory for them before a kernel sees them, and Drop for Bufs does not free them
+    Ok(unsafe { s.upgrade_device_ptr(at + here as u64, n) })
 }
 
 pub struct Core {
@@ -597,6 +674,8 @@ pub struct Core {
     pub tmax: usize,
     /// tokens that a DeltaNet layer takes at a time: with experts at most TMAX, because its buffers take the place of experts
     tdn: usize,
+    /// with experts the saved states lie in RAM: two of them on the card, on their way there or back
+    stage: Option<CudaSlice<u8>>,
     /// prefill GEMM variant: tensor-core mma (sm_80+ cubin only) or the fp32 CUDA-core fallback
     pub use_tc: bool,
     /// prefill DeltaNet: chunked parallel kernels (t > 1) or the sequential recurrent kernel for every t
@@ -688,10 +767,17 @@ struct Slot {
     /// with a decoder of its own (multi::Decoder): how many of the KV entries it has, and whether it has the live states
     given: usize,
     live: bool,
+    /// with experts: where the KV cache is, and for how many tokens of it there is memory
+    kv: Option<Space>,
+    backed: usize,
+    /// since when nobody uses the slot; and what it holds of the KV cache, with its sums, if that is in RAM (park.rs)
+    idle: Option<Instant>,
+    away: Option<(Vec<HostMem>, Vec<u64>)>,
 }
 
 /// The DeltaNet and conv states after the first `pos` held tokens (0: empty). Only prefill makes them: the decode kernels give other bits.
-struct Saved { pos: usize, st: Vec<(CudaSlice<u16>, CudaSlice<f32>)> }
+/// With experts, for which the card has too little memory anyway, they are in `ram`: for each layer the two states and the `word_sum` that the card made of them.
+struct Saved { pos: usize, st: Vec<(CudaSlice<u16>, CudaSlice<f32>)>, ram: Option<HostMem> }
 
 impl Slot {
     /// The KV entries from `pos` on are about to be written: what was held from there is gone.
@@ -706,20 +792,50 @@ impl Slot {
 fn saves(gpu: &Gpu, cfg: &Cfg) -> R<Vec<Saved>> {
     let s = &gpu.stream;
     (0..SAVED_STATES).map(|_| -> R<Saved> {
+        if cfg.moe.is_some() { return Ok(Saved { pos: 0, st: Vec::new(), ram: None }); }
         let lin = cfg.linear.iter().filter(|x| **x);
         let mut st = lin.map(|_| -> R<_> { Ok((s.alloc_zeros::<u16>(cfg.conv_dim() * 3)?, s.alloc_zeros::<f32>(cfg.lin_heads * LIN_DK * LIN_DK)?)) }).collect::<R<Vec<_>>>()?;
-        if cfg.q4.is_some() { st.push((s.alloc_zeros::<u16>(qwen4::PAST * cfg.width())?, s.alloc_zeros::<f32>(1)?)); }
-        Ok(Saved { pos: 0, st })
+        Ok(Saved { pos: 0, st, ram: None })
     }).collect()
 }
 
-/// The states that a prefill call saves on its way.
-struct Keep<'a> {
-    /// (tokens of the call in front of the state, saved state that takes it); at most two (Engine::read_call)
+/// What a prompt call reads of one prompt: `t` tokens from `pos0` on, in the rows of the call from `row` on.
+#[derive(Clone)]
+struct Seg {
+    slot: usize,
+    row: usize,
+    t: usize,
+    pos0: usize,
+    /// (tokens of the part in front of the state, saved state that takes it); at most two (Engine::next_end)
     at: Vec<(usize, usize)>,
-    saved: &'a mut [Saved],
-    /// recurrent layers so far
+}
+
+/// A prompt call on its way through the layers (Engine::forward_launches).
+#[derive(Clone)]
+struct Call {
+    segs: Vec<Seg>,
+    t: usize,
+    /// the prompts end here
+    logits: bool,
+    /// the next layer, and how many recurrent ones are in front of it
+    layer: usize,
     lin: usize,
+    /// its buffers (SETS)
+    set: usize,
+    took: std::time::Duration,
+}
+
+/// A Seg with what one layer needs: the state of its slot, and the saved ones.
+struct Of<'a> { row: usize, t: usize, pos0: usize, st: &'a mut LState, at: Vec<(usize, usize)>, saved: &'a mut [Saved] }
+
+impl Call {
+    /// The parts of the call in state `li` of their slots.
+    fn parts<'a>(&self, slots: &'a mut [Slot], li: usize) -> Vec<Of<'a>> {
+        slots.iter_mut().enumerate().filter_map(|(i, s)| {
+            let g = self.segs.iter().find(|g| g.slot == i)?;
+            Some(Of { row: g.row, t: g.t, pos0: g.pos0, st: &mut s.st[li], at: g.at.clone(), saved: &mut s.saved })
+        }).collect()
+    }
 }
 
 /// Rows of the largest batched kernel: more requests than this decode in groups.
@@ -743,9 +859,25 @@ pub struct Reading {
 impl Reading {
     /// Tokens of the prompt in the slot.
     pub fn at(&self) -> usize { self.at }
+    /// Where the next call ends, if it takes at most `most` tokens.
+    fn next_end(&self, most: Option<usize>) -> usize {
+        let Some(&planned) = self.ends.front() else { return self.at };
+        let end = most.map_or(planned, |n| chunk_end(self.at, planned, n));
+        // a call saves two states at most
+        let inside: Vec<usize> = self.saves().filter(|&p| p <= end).collect();
+        if inside.len() > 2 { inside[1] } else { end }
+    }
+    /// All of the prompt is read.
+    pub fn done(&self) -> bool { self.ends.is_empty() }
     /// Where the calls that are left save states, ascending.
     pub fn saves(&self) -> impl Iterator<Item = usize> + '_ { self.snaps.iter().map(|s| s.0).filter(|&p| p > self.at) }
 }
+
+/// A prompt in a prefill call (Engine::read_call).
+pub struct Prompt<'a> { pub slot: usize, pub toks: &'a [u32], pub r: &'a mut Reading }
+
+/// Buffers for calls of up to `rows` tokens. None: they are in use (Engine::b). `bytes` of Engine::big, or 0: they have memory of their own.
+struct Set { rows: usize, b: Option<Bufs>, bytes: usize }
 
 /// What a decode step of several requests needs beside the engine's buffers (--slots above 1). Qwen4 decodes one request this way too, with its results where a
 /// prompt leaves them (Bufs).
@@ -763,6 +895,18 @@ struct Batch {
 pub struct Engine {
     pub core: Core,
     b: Bufs,
+    /// with experts and more than one slot: the buffers by size (SETS), and which of them `b` is. A prompt call can then stop between two layers and let others by
+    sets: Vec<Set>,
+    set: usize,
+    /// the memory of the large ones
+    big: Option<Space>,
+    /// calls that have stopped
+    open: Vec<Call>,
+    /// there is memory that the experts could have, and the steps since then
+    loose: bool,
+    calm: usize,
+    /// where the prompts of the last call end, if there were several
+    row_ends: Vec<usize>,
     slots: Vec<Slot>,
     /// None with one slot
     batch: Option<Batch>,
@@ -785,10 +929,18 @@ pub struct Engine {
     lent: std::ops::Range<usize>,
     /// what decodes instead of this engine, which then only reads prompts
     decoder: Option<Box<multi::Decoder>>,
+    /// chats that lost their slot
+    park: park::Park,
+    /// looks after the weights in RAM
+    _watch: Option<Watch>,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // kernels may still use what has no owner that waits for them (Space)
+        if self.core.moe.is_some() { let _ = self.core.gpu.stream.synchronize(); }
+        let theirs = self.draft.iter_mut().map(|d| &mut d.st);
+        for l in self.slots.iter_mut().filter(|s| s.kv.is_some()).flat_map(|s| &mut s.st).chain(theirs) { if let LState::Attn { k, v } = l { give_back(k); give_back(v); } }
         for s in &mut self.slots {
             for l in s.st.iter_mut().take(self.lent.end).skip(self.lent.start) { if let LState::Attn { k, v } = l { give_back(k); give_back(v); } }
         }
@@ -886,12 +1038,39 @@ fn f32s(cfg: &Cfg, st: &Weights, name: &str) -> R<Vec<f32>> {
 }
 
 impl Core {
-    /// The mixer of a DeltaNet layer for `t` tokens of a call, from its token `from` on: at most `tdn` of them, as its buffers hold no more.
+    /// Where a prompt call leaves recurrent layer `lin` of saved state `to`: there, or on its way to RAM as the `j`-th of the call (`stow`).
+    fn save_to(&self, to: &Saved, lin: usize, j: usize) -> R<(Lent<u16>, Lent<f32>)> {
+        // SAFETY: both live as long as the engine
+        let Some(stage) = &self.stage else { let (a, b) = to.st.get(lin).ok_or("no saved state")?; return Ok(unsafe { (Lent(lend(a, 0..a.len())), Lent(lend(b, 0..b.len()))) }) };
+        let (s, [conv, st]) = (&self.gpu.stream, self.cfg.state_len(lin));
+        let at = stage.device_ptr(s).0 + (j * self.cfg.state_most()) as u64;
+        // SAFETY: as above; a block of `stage` holds the states of any layer
+        Ok(unsafe { (Lent(s.upgrade_device_ptr(at, conv)), Lent(s.upgrade_device_ptr(at + conv as u64 * 2, st))) })
+    }
+
+    /// Send what `save_to` gave a place for on to RAM, with its sum, once the card has written it.
+    fn stow(&self, to: &mut Saved, lin: usize, j: usize) -> R {
+        let Some(stage) = &self.stage else { return Ok(()) };
+        if to.ram.is_none() { to.ram = Some(HostMem::quick(&self.gpu, self.cfg.state_at(self.cfg.states()))?); }
+        let (s, [conv, st], ram) = (&self.gpu.stream, self.cfg.state_len(lin), to.ram.as_ref().unwrap());
+        let (bytes, at) = (conv * 2 + st * 4, stage.device_ptr(s).0 + (j * self.cfg.state_most()) as u64);
+        let (words, sum) = ((bytes / 4) as i64, at + bytes as u64);
+        assert!(self.cfg.state_at(lin) + bytes + 8 <= ram.len());
+        // SAFETY: inside the block and inside `ram`, which nobody reads or frees before the stream was waited for
+        unsafe {
+            result::memset_d8_async(sum, 0, 8, s.cu_stream())?;
+            launch!(self.gpu, self.k.word_sum, (div_ceil(bytes / 4, 256).min(4096), 1), 256, 0; &at, &words, &sum)?;
+            result::memcpy_dtoh_async(std::slice::from_raw_parts_mut((ram.at() as *mut u8).add(self.cfg.state_at(lin)), bytes + 8), at, s.cu_stream())?;
+        }
+        Ok(())
+    }
+
+    /// The mixer of a DeltaNet layer for `t` tokens of a call, from its token `from` on: at most `tdn` of them, as its buffers hold no more. `lin`: how many
+    /// recurrent layers are in front of it.
     #[allow(clippy::too_many_arguments)]
-    fn linear(&self, m: &Mixer, (conv, s): (&mut CudaSlice<u16>, &mut CudaSlice<f32>), b: &mut Bufs, (x, y): (&CudaSlice<u16>, &mut CudaSlice<u16>), from: usize, t: usize, keep: &mut Keep) -> R {
+    fn linear(&self, m: &Mixer, of: &mut [Of], b: &mut Bufs, (x, y): (&CudaSlice<u16>, &mut CudaSlice<u16>), from: usize, t: usize, lin: usize) -> R {
         let Mixer::Linear { qkv, z, ab, conv_w, a_log, dt_bias, norm_w, out } = m else { return Err("not a DeltaNet layer".into()) };
         let c = self;
-        let saves: Vec<(usize, usize)> = keep.at.iter().filter(|k| k.0 > from && k.0 <= from + t).map(|&(at, i)| (at - from, i)).collect();
         let (cd, lh) = (c.cfg.conv_dim(), c.cfg.lin_heads);
         if qkv.quantized() && (t == 1 || c.use_tc) {
             c.same_x_q("lin.in", x, [qkv, z, ab], [&mut b.qkv, &mut b.z, &mut b.ab], t)?;
@@ -905,33 +1084,49 @@ impl Core {
         let (hi, hki) = (lh as i32, c.cfg.lin_k_heads as i32);
         let sbytes = (lh * LIN_DK * LIN_DK * 8) as u64;
         let chunked = t > 1 && c.use_chunked;
-        let ti = t as i32;
-        if chunked {
-            // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
-            c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &b.qkv, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
-            c.conv_state(&b.qkv.slice(0..t * cd), conv, t)?;
-            // a saved conv state: the last inputs in front of it
-            for &(at, i) in &saves { c.conv_state(&b.qkv.slice(0..at * cd), &mut keep.saved[i].st[keep.lin].0, at)?; }
-            let nch = div_ceil(t, 64);
-            let (tf, hf) = (t * lh * LIN_DK, lh);
-            c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
-            if let Some(&(at0, i0)) = saves.first() {
-                // every slicing gives the same bits, so the one kernel that keeps states stands in for the tuned one
-                let &(at1, i1) = saves.get(1).unwrap_or(&(0, i0));
-                let (k0, c0, k1, c1) = (&keep.saved[i0].st[keep.lin].1, (at0 / CHUNK_STEP) as i32 - 1, &keep.saved[i1].st[keep.lin].1, (at1 / CHUNK_STEP) as i32 - 1);
-                let (_, ns, thr) = SCAN_VARIANTS[0];
-                c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.dn_scan_keep, (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi, k0, &c0, k1, &c1))?;
+        let all = t;
+        // each prompt's rows of this piece; one kernel after the other uses the buffers in between
+        for o in of.iter_mut() {
+            let (row, end) = (o.row.max(from), (o.row + o.t).min(from + all));
+            if row >= end { continue; }
+            // of its part: the tokens in front of these rows
+            let (t, before) = (end - row, row - o.row);
+            let row = row - from;
+            let saves: Vec<(usize, usize)> = o.at.iter().filter(|k| k.0 > before && k.0 <= before + t).map(|&(at, i)| (at - before, i)).collect();
+            let LState::Lin { conv, s } = &mut *o.st else { return Err("layer kind / state mismatch".into()) };
+            let ti = t as i32;
+            // SAFETY: both are gone before `b`
+            let (qkv, mut dn) = unsafe { (Lent(lend(&b.qkv, row * cd..(row + t) * cd)), Lent(lend(&b.dn, row * lh * LIN_DK..(row + t) * lh * LIN_DK))) };
+            let (av, bv) = (av.slice(row * lh..(row + t) * lh), bv.slice(row * lh..(row + t) * lh));
+            if chunked {
+                // conv + SiLU + l2norm + gates in one kernel (reads the conv state before it is rolled)
+                c.prof.timed(&c.gpu, "lin.dn_conv_prep", (t * cd * 6 + t * lh * 12) as u64, (t * cd * 8) as u64, || launch!(c.gpu, c.k.dn_conv_prep, (t, lh), 128, 0; &qkv.0, &*conv, conv_w, &av, &bv, a_log, dt_bias, &mut b.dq, &mut b.dk, &mut b.dv, &mut b.dg, &mut b.dbeta, &ti, &hi, &hki))?;
+                c.conv_state(&qkv.0.slice(0..t * cd), conv, t)?;
+                let mut to = saves.iter().enumerate().map(|(j, k)| c.save_to(&o.saved[k.1], lin, j)).collect::<R<Vec<_>>>()?;
+                // a saved conv state: the last inputs in front of it
+                for (to, k) in to.iter_mut().zip(&saves) { c.conv_state(&qkv.0.slice(0..k.0 * cd), &mut to.0.0, k.0)?; }
+                let nch = div_ceil(t, 64);
+                let (tf, hf) = (t * lh * LIN_DK, lh);
+                c.prof.timed(&c.gpu, "lin.dn_chunk", (tf * 20 + hf * nch * 64 * 64 * 4) as u64, (hf * nch * (4 * 64 * 64 * LIN_DK + 4 * 32 * 64 * LIN_DK)) as u64, || launch!(c.gpu, c.k.dn_chunk, (lh, nch), 128, 0; &b.dq, &b.dk, &b.dv, &b.dg, &b.dbeta, &mut b.du, &mut b.dw, &mut b.daq, &mut b.dcum, &mut b.dcl, &ti, &hi))?;
+                if let Some(&(at0, _)) = saves.first() {
+                    // every slicing gives the same bits, so the one kernel that keeps states stands in for the tuned one
+                    let at1 = saves.get(1).map_or(0, |k| k.0);
+                    let (k0, c0, k1, c1) = (&to[0].1.0, (at0 / CHUNK_STEP) as i32 - 1, &to[to.len() - 1].1.0, (at1 / CHUNK_STEP) as i32 - 1);
+                    let (_, ns, thr) = SCAN_VARIANTS[0];
+                    c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.dn_scan_keep, (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut dn.0, &ti, &hi, k0, &c0, k1, &c1))?;
+                    for (j, k) in saves.iter().enumerate() { c.stow(&mut o.saved[k.1], lin, j)?; }
+                } else {
+                    let vi = c.scan_pick.get(&scan_bucket(t.min(c.cap))).copied().unwrap_or(0);
+                    let (_, ns, thr) = SCAN_VARIANTS[vi];
+                    c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut dn.0, &ti, &hi))?;
+                }
+            } else if t == 1 {
+                c.conv_roll(&qkv.0, conv, conv_w, &mut b.conv, t)?;
+                c.prof.timed(&c.gpu, "lin.deltanet", dn_token_bytes(lh), (lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet_1, (lh, 1), 128, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut dn.0, &hi, &hki))?;
             } else {
-                let vi = c.scan_pick.get(&scan_bucket(t.min(c.cap))).copied().unwrap_or(0);
-                let (_, ns, thr) = SCAN_VARIANTS[vi];
-                c.prof.timed(&c.gpu, "lin.dn_scan", (tf * 16 + hf * nch * 64 * 64 * 4) as u64 + sbytes, (lh * nch * 4 * 917_504 * 2) as u64, || launch!(c.gpu, c.k.scan[vi], (lh, ns), thr, 0; &b.dq, &b.dk, &b.du, &b.dw, &b.daq, &b.dcum, &b.dcl, &mut *s, &mut b.dn, &ti, &hi))?;
+                c.conv_roll(&qkv.0, conv, conv_w, &mut b.conv, t)?;
+                c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut dn.0, &ti, &hi, &hki))?;
             }
-        } else if t == 1 {
-            c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
-            c.prof.timed(&c.gpu, "lin.deltanet", dn_token_bytes(lh), (lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet_1, (lh, 1), 128, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &hi, &hki))?;
-        } else {
-            c.conv_roll(&b.qkv, conv, conv_w, &mut b.conv, t)?;
-            c.prof.timed(&c.gpu, "lin.deltanet", sbytes + (t * cd * 2) as u64, (t * lh * LIN_DK * LIN_DK * 8) as u64, || launch!(c.gpu, c.k.deltanet, (lh, LIN_DK / 32), 32, 0; &b.conv, &av, &bv, a_log, dt_bias, &mut *s, &mut b.dn, &ti, &hi, &hki))?;
         }
         let rows = (t * lh) as i64;
         let eps = c.cfg.eps;
@@ -939,24 +1134,23 @@ impl Core {
         c.gemm("lin.out_proj", c.whole(Part::Heads, &b.gn, &mut b.all, t)?, out, y, t)
     }
 
-    /// One decoder layer of `t` tokens at positions pos0..: `xn` holds the normed input. Adds the mixer to `h` and leaves the MLP output in `tmp`,
-    /// which the caller adds (Core::whole). Without `full` a full-attention layer stops after storing its K and V.
-    fn layer(&self, l: &Layer, ls: &mut LState, b: &mut Bufs, t: usize, pos0: usize, full: bool, keep: &mut Keep) -> R {
+    /// One decoder layer of `t` tokens, those of the prompts `of`: `xn` holds the normed input. Adds the mixer to `h` and leaves the MLP output in `tmp`,
+    /// which the caller adds (Core::whole). Without `full` a full-attention layer stops after storing its K and V. `lin` as in `linear`.
+    fn layer(&self, l: &Layer, of: &mut [Of], b: &mut Bufs, t: usize, full: bool, lin: usize) -> R {
         let (c, hd) = (self, self.cfg.hidden);
-        match (&l.mixer, ls) {
-            (Mixer::Linear { .. }, LState::Lin { conv, s }) => {
+        match &l.mixer {
+            Mixer::Linear { .. } => {
                 let mut from = 0;
                 while from < t {
                     // a single token runs other kernels, so none may be left over
                     let n = match t - from { left if left <= c.tdn => left, left if left - c.tdn < CHUNK_STEP => c.tdn - CHUNK_STEP, _ => c.tdn };
                     // SAFETY: both are gone before `b`
                     let (x, mut y) = unsafe { (Lent(lend(&b.xn, from * hd..(from + n) * hd)), Lent(lend(&b.tmp, from * hd..(from + n) * hd))) };
-                    c.linear(&l.mixer, (&mut *conv, &mut *s), b, (&x.0, &mut y.0), from, n, keep)?;
+                    c.linear(&l.mixer, of, b, (&x.0, &mut y.0), from, n, lin)?;
                     from += n;
                 }
-                keep.lin += 1;
             }
-            (Mixer::Attn { q, k, v, o, q_norm, k_norm, index }, LState::Attn { k: kc, v: vc }) => {
+            Mixer::Attn { q, k, v, o, q_norm, k_norm, index } => {
                 let (nh, kvh) = (c.cfg.heads, c.cfg.kv_heads);
                 // the three quantized matrices run in one launch, without `full` too: K and V must come out of the same kernel either way
                 if q.quantized() && (t == 1 || c.use_tc) {
@@ -969,33 +1163,40 @@ impl Core {
                 if full { c.rmsnorm("attn.q_norm", &b.qg, D_HEAD * 2, &mut b.q, D_HEAD, q_norm, t * nh, D_HEAD)?; }
                 // k_norm in place: input and output are the same buffer, so go through qg-free scratch `att2`
                 c.rmsnorm("attn.k_norm", &b.kp, D_HEAD, &mut b.att2, D_HEAD, k_norm, t * kvh, D_HEAD)?;
-                let (p0, rot, mc) = (pos0 as i32, c.cfg.rot_dim as i32, c.max_ctx as i32);
+                let (rot, mc) = (c.cfg.rot_dim as i32, c.max_ctx as i32);
                 let (nhi, kvhi) = (nh as i32, kvh as i32);
-                if full { c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut b.q, &nhi, &p0, &c.inv_freq, &rot))?; }
-                c.prof.timed(&c.gpu, "attn.rope_k", (t * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * kvh, 1), 32, 0; &mut b.att2, &kvhi, &p0, &c.inv_freq, &rot))?;
-                c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &b.att2, &b.vp, &mut *kc, &mut *vc, &p0, &mc, &kvhi))?;
-                let picks = match index { Some(ix) => c.index_rows(ix, b, kc, t, pos0, full)?, None => false };
-                if !full { return Ok(()); } // the output, the MLP and the add after it would not be read
-                let ctxlen = pos0 + t;
-                // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
-                let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
-                // the simple kernel holds one score per key in shared memory, so next to the flash kernel it only gets short contexts (#31)
-                if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > DEC_SPLIT_KEYS)) {
-                    c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * nh * D_HEAD * (t * pos0 + t * (t + 1) / 2)) as u64, || if picks { c.attn_picks(b, kc, vc, pos0, t) } else { c.attn_flash(&b.q, kc, vc, &mut b.att, pos0, c.max_ctx, t) })?;
-                } else if c.use_fa && t == 1 && ctxlen > DEC_SPLIT_KEYS {
-                    // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
-                    let splits = dec_splits(ctxlen) as i32;
-                    let (ctxi, (groups, per)) = (ctxlen as i32, c.cfg.head_groups());
-                    let mut part = c.dec_partials.borrow_mut();
-                    c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, groups), 256, 0; &b.q, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &ATTN_SCALE, &per))?;
-                    c.prof.timed(&c.gpu, "attn.dec_merge", (nh * splits as usize * DEC_PART * 4) as u64, 0, || launch!(c.gpu, c.k.attn_dec_merge, (nh, 1), 256, 0; &*part, &mut b.att, &splits))?;
-                } else {
-                    c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &b.q, &*kc, &*vc, &mut b.att, &p0, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
+                if let Some(ix) = index { c.index_in(ix, b, t, full && of.iter().any(|o| o.pos0 + o.t > qwen4::ALL_KEYS))?; }
+                for o in of.iter_mut() {
+                    let (t, pos0, row, p0) = (o.t, o.pos0, o.row, o.pos0 as i32);
+                    let LState::Attn { k: kc, v: vc } = &mut *o.st else { return Err("layer kind / state mismatch".into()) };
+                    // its rows of the call. SAFETY: all are gone before `b`
+                    let (mut bq, mut bk, bv, mut att) = unsafe { (Lent(lend(&b.q, row * nh * D_HEAD..(row + t) * nh * D_HEAD)), Lent(lend(&b.att2, row * kvh * D_HEAD..(row + t) * kvh * D_HEAD)), Lent(lend(&b.vp, row * kvh * D_HEAD..(row + t) * kvh * D_HEAD)), Lent(lend(&b.att, row * nh * D_HEAD..(row + t) * nh * D_HEAD))) };
+                    if full { c.prof.timed(&c.gpu, "attn.rope_q", (t * nh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * nh, 1), 32, 0; &mut bq.0, &nhi, &p0, &c.inv_freq, &rot))?; }
+                    c.prof.timed(&c.gpu, "attn.rope_k", (t * kvh * rot as usize * 4) as u64, 0, || launch!(c.gpu, c.k.rope, (t * kvh, 1), 32, 0; &mut bk.0, &kvhi, &p0, &c.inv_freq, &rot))?;
+                    c.prof.timed(&c.gpu, "attn.kv_store", (t * kvh * D_HEAD * 8) as u64, 0, || launch!(c.gpu, c.k.kv_store, (t, kvh), 256, 0; &bk.0, &bv.0, &mut *kc, &mut *vc, &p0, &mc, &kvhi))?;
+                    let picks = match index { Some(ix) => c.index_rows(ix, b, kc, row, t, pos0, full)?, None => false };
+                    if !full { continue; } // the output, the MLP and the add after it would not be read
+                    let ctxlen = pos0 + t;
+                    // unique bytes only: K and V once per kv head, q in, out (re-reads across the 4 q heads hit L2)
+                    let kv_bytes = (kvh * ctxlen * D_HEAD * 4 + t * nh * D_HEAD * 4) as u64;
+                    // the simple kernel holds one score per key in shared memory, so next to the flash kernel it only gets short contexts (#31)
+                    if c.use_tc && c.use_fa && (t >= 16 || (t > 1 && ctxlen > DEC_SPLIT_KEYS)) {
+                        c.prof.timed(&c.gpu, "attn.fa", kv_bytes, (4 * nh * D_HEAD * (t * pos0 + t * (t + 1) / 2)) as u64, || if picks { c.attn_picks(&bq.0, &b.dk, kc, vc, &mut att.0, pos0, t) } else { c.attn_flash(&bq.0, kc, vc, &mut att.0, pos0, c.max_ctx, t) })?;
+                    } else if c.use_fa && t == 1 && ctxlen > DEC_SPLIT_KEYS {
+                        // split-KV decode (#31), past one split (ctx > 256): at one split it is 2 blocks and slower than attn
+                        let splits = dec_splits(ctxlen) as i32;
+                        let (ctxi, (groups, per)) = (ctxlen as i32, c.cfg.head_groups());
+                        let mut part = c.dec_partials.borrow_mut();
+                        c.prof.timed(&c.gpu, "attn.dec_part", kv_bytes, (4 * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn_dec_part, (splits, groups), 256, 0; &bq.0, &*kc, &*vc, &mut *part, &ctxi, &mc, &splits, &ATTN_SCALE, &per))?;
+                        c.prof.timed(&c.gpu, "attn.dec_merge", (nh * splits as usize * DEC_PART * 4) as u64, 0, || launch!(c.gpu, c.k.attn_dec_merge, (nh, 1), 256, 0; &*part, &mut att.0, &splits))?;
+                    } else {
+                        c.prof.timed(&c.gpu, "attn.core", kv_bytes, (4 * t * nh * ctxlen * D_HEAD) as u64, || launch!(c.gpu, c.k.attn, (t, nh), 256, ctxlen * 4; &bq.0, &*kc, &*vc, &mut att.0, &p0, &mc, &nhi, &kvhi, &ATTN_SCALE))?;
+                    }
                 }
+                if !full { return Ok(()); }
                 c.prof.timed(&c.gpu, "attn.gate", (t * nh * D_HEAD * 6) as u64, 0, || launch!(c.gpu, c.k.sigmoid_gate, (t, 1), 256, 0; &b.att, &b.qg, &mut b.att2, &nhi))?;
                 c.gemm("attn.o_proj", c.whole(Part::Attn, &b.att2, &mut b.all, t)?, o, &mut b.tmp, t)?;
             }
-            _ => return Err("layer kind / state mismatch".into()),
         }
         if c.q4.is_some() { c.hyper_mid(b, l, t, false)?; }
         else { c.add_rms("add.mixer+norm.post", &mut b.h, c.whole(Part::Hidden, &b.tmp, &mut b.all, t)?, &mut b.xn, &l.post_norm, t, hd)?; }
@@ -1373,7 +1574,7 @@ impl Engine {
         // the sizes of the model
         let (hd, it, lh) = (wh.hidden, wh.inter, wh.lin_heads);
         if cfg.q4.is_some() && !in_ram { return Err(format!("{table}: Qwen4 takes IQ4_NL or Q8_0 only").into()); }
-        let words = if in_ram { let (dtype, bytes) = raw(&table, wh.vocab, hd)?; Some(embed::Embed::new(bytes.into_owned(), dtype, hd)) } else { None };
+        let words = if in_ram { let (dtype, bytes) = raw(&table, wh.vocab, hd)?; let at = st.place(&table).ok_or("no place for the embedding table")?; Some(embed::Embed::new(InRam::of(&bytes, at, |_| {})?, dtype, hd)) } else { None };
         let embed = if in_ram { W { buf: s.null()?, n: wh.vocab, k: hd, dtype: Dtype::F32, half: None, lent: false } } else { w(&table, wh.vocab, hd)? };
         // a hyper-connection of Qwen4; `down` has `rows` rows in the file and gets rows of zeros up to a number that the quantized kernels take
         let hyper = |down: &str, rows: usize, up: &str| -> R<qwen4::Hc> {
@@ -1511,22 +1712,31 @@ impl Engine {
         let (outs, mids) = cfg.moe.as_ref().map_or((0, 0), |m| (moe::USED_MAX / 4 * hd, moe::USED_MAX * m.inter / 2));
         // with experts memory matters most: what the attention needs for `tmax` tokens fits into buffers that it does not use otherwise
         let shared = experts && 2 * outs >= 2 * hv && 2 * mids >= hv;
-        let apart = |n: usize| if shared { Ok(s.null::<u16>()?) } else { z(n) };
-        let bufs = |tmax: usize| -> R<Bufs> { let tdn = tdn(tmax); let mut b = Bufs {
-            tok: s.alloc_zeros::<i32>((tmax * if cfg.q4.is_some() { 1 + qwen4::WORDS } else { 1 }).max(if in_ram { BATCH_MAX * (4 + qwen4::WORDS + hd) } else { 0 }))?, h: s.alloc_zeros::<f32>(tmax * cfg.width())?, xn: z(tmax * hd)?, tmp: z(tmax * hd)?,
+        // `from`: a Space, and the first byte of it that is free; `other`: a set whose logits these are too
+        let bufs = |tmax: usize, from: Option<(u64, &Cell<usize>)>, other: Option<&Bufs>| -> R<Bufs> {
+            let tdn = tdn(tmax);
+            let (z, f, apart) = (|n: usize| zeros::<u16>(&s, from, n), |n: usize| zeros::<f32>(&s, from, n), |n: usize| if shared { Ok(s.null::<u16>()?) } else { zeros::<u16>(&s, from, n) });
+            // the scores of the index for a step's tokens, in a set for steps only
+            let scores = if cfg.q4.is_some() { BATCH_MAX * cfg.max_pos.div_ceil(4) } else { 0 };
+            let mut b = Bufs {
+            tok: zeros::<i32>(&s, from, (tmax * if cfg.q4.is_some() { 1 + qwen4::WORDS } else { 1 }).max(if in_ram { BATCH_MAX * (4 + qwen4::WORDS + hd) } else { 0 }))?, h: f(tmax * cfg.width())?, xn: z(tmax * hd)?, tmp: z(tmax * hd)?,
             qkv: z((tdn * cd).max(tmax * streams))?, conv: z((tdn * cd).max(tmax * streams))?, z: z(tdn * lh * LIN_DK)?, a: z(tdn * lh)?, bb: z(tdn * lh)?, ab: z(tdn * 2 * wh.lin_heads)?,
             dn: z(tdn * lh * LIN_DK)?, gn: z(tdn * lh * LIN_DK)?,
             qg: apart(tmax * hv * 2)?, q: apart(tmax * hv)?, kp: z(tmax * cfg.kv_heads * D_HEAD)?, vp: z(tmax * cfg.kv_heads * D_HEAD)?,
             att: apart(tmax * hv)?, att2: apart(tmax * hv)?,
             mg: z(tmax * it)?, mu: z(tmax * it)?, ma: z(tmax * it)?,
-            dq: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dk: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dv: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?,
-            du: s.alloc_zeros::<f32>((lh * tdn * LIN_DK).max(tmax * outs))?, dw: s.alloc_zeros::<f32>(lh * tdn * LIN_DK)?,
-            dg: s.alloc_zeros::<f32>(lh * tdn)?, dbeta: s.alloc_zeros::<f32>(lh * tdn)?, dcum: s.alloc_zeros::<f32>(lh * tdn)?,
-            daq: s.alloc_zeros::<f32>((lh * tdn * 64).max(tmax * mids))?, dcl: s.alloc_zeros::<f32>(lh * (tdn / 64))?,
-            last: z(hd)?, last_n: z(hd)?, logits: s.alloc_zeros::<f32>(cfg.vocab)?, next: s.alloc_zeros::<i32>(1)?,
+            dq: f((lh * tdn * LIN_DK).max(tmax * outs).max(scores))?, dk: f((lh * tdn * LIN_DK).max(tmax * outs))?, dv: f((lh * tdn * LIN_DK).max(tmax * outs))?,
+            du: f((lh * tdn * LIN_DK).max(tmax * outs))?, dw: f(lh * tdn * LIN_DK)?,
+            dg: f(lh * tdn)?, dbeta: f(lh * tdn)?, dcum: f(lh * tdn)?,
+            daq: f((lh * tdn * 64).max(tmax * mids))?, dcl: f(lh * tdn.div_ceil(64))?,
+            last: z(hd)?, last_n: z(hd)?,
+            // SAFETY: a set lives as long as the others (Engine)
+            logits: match other { Some(o) => unsafe { lend(&o.logits, 0..o.logits.len()) }, None => f(cfg.vocab)? }, next: match other { Some(o) => unsafe { lend(&o.next, 0..1) }, None => zeros::<i32>(&s, from, 1)? },
             all: z((tmax * all).max(1))?,
             lo: z(if cfg.q4.is_some() { tmax * qwen4::LOW } else { 1 })?,
             shared: false,
+            guest: other.is_some(),
+            placed: from.is_some(),
         };
             if shared {
                 let n = tmax * hv;
@@ -1547,17 +1757,29 @@ impl Engine {
         // The size asked for with --ctx does not count here, so that one model has one tune table on a card.
         // With experts long calls matter most: each call copies the experts that are not on the card once, whatever its length.
         let mut cap = if lender.is_some() { CHUNK_STEP } else if let Beside::Decoder = beside { TMAX } else if use_tc && cfg.moe.is_some() { TMAX_CAP } else if use_tc { call_cap(gpu.info.sms as usize) } else { TMAX }; // without tensor cores nothing is timed and calls stay at CHUNK_REF
-        // The full context of a model with experts does not fit beside them, so there it is the one that it gets without --ctx.
-        // shortcut: not with slots, where the calls stay at TMAX: eight of them leave an 8 GB card no room for larger buffers (#113)
-        let full = if cfg.moe.is_some() && nslots == 1 { MOE_CTX.min(cfg.max_pos) } else { cfg.max_pos };
-        let (b, tmax) = loop {
+        // With experts and slots only the buffers for steps and for short prompts stay: the experts have the memory of the others until a long prompt comes.
+        let (mut sets, mut big) = (Vec::new(), None);
+        let (b, tmax) = if experts && nslots > 1 {
+            let first = bufs(SETS[0], None, None)?;
+            let space = Space::new(&gpu, 8 << 30)?;
+            sets.push(Set { rows: SETS[0], b: None, bytes: 0 });
+            for (i, rows) in SETS.into_iter().enumerate().skip(1) {
+                let end = Cell::new(0);
+                let b = bufs(rows, (i >= BIG).then_some((space.at(), &end)), Some(&first))?;
+                sets.push(Set { rows, b: Some(b), bytes: end.get() });
+            }
+            big = Some(space);
+            (first, SETS[SETS.len() - 1])
+        } else { loop {
             let tmax = cap.max(chunk.unwrap_or(0).next_multiple_of(TMAX));
-            let b = bufs(tmax);
-            if cap <= TMAX || (b.is_ok() && pick_ctx(None, full, kv_bytes, gpu.vram_free()?, usize::MAX)? == full) { break (b?, tmax); }
+            let b = bufs(tmax, None, None);
+            // with experts the longest calls matter more than the context, whose memory comes from the experts
+            if cap <= TMAX || (b.is_ok() && (experts || pick_ctx(None, cfg.max_pos, kv_bytes, gpu.vram_free()?, usize::MAX)? == cfg.max_pos)) { break (b?, tmax); }
             drop(b);
             s.synchronize()?; // freed memory leaves the pool only here; else the smaller buffers would land in the big blocks and keep all of them
             cap /= 2;
-        };
+        } };
+        let stage = if experts { Some(s.alloc_zeros::<u8>(2 * cfg.state_most())?) } else { None };
         let batch = if nslots > 1 || cfg.q4.is_some() {
             // the batched decode is the flash-attention path's: split-KV attention
             if !use_fa || wh.hidden % 256 != 0 || wh.inter % 256 != 0 { return Err(format!("--slots {nslots}: this model and these settings run with one slot only").into()); }
@@ -1574,19 +1796,21 @@ impl Engine {
             None
         };
         let mut saved = Some(saved);
-        let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false }).collect();
+        let slots = (0..nslots).map(|_| Slot { st: Vec::new(), graphs: [None, None], held: Vec::new(), log: Vec::new(), saved: saved.take().unwrap_or_default(), ahead: false, given: 0, live: false, kv: None, backed: 0, idle: None, away: None }).collect();
         let mtp = mtp.map(|(layer, fc, norm, pre_emb, pre_hid)| -> R<mtp::Mtp> { Ok(mtp::Mtp { layer, st: LState::Attn { k: s.null()?, v: s.null()? }, fc, norm, pre_emb, pre_hid }) }).transpose()?;
-        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses)).transpose()?;
+        // with experts the saved states of all slots go to RAM, once there are some
+        let aside = if cfg.moe.is_some() { nslots * SAVED_STATES * cfg.state_at(cfg.states()) } else { 0 };
+        let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses, use_path(st, &(cfg.from..cfg.from + cfg.layers)), aside)).transpose()?;
         // the table of Qwen4 takes RAM that the experts left
-        let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, top, ngram, guesses)?), _ => None };
+        let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, (top, ngram), guesses, aside)?), _ => None };
         let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
         let cfg_moe = cfg.moe.is_some();
-        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
+        let core = Core { gpu, k, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), stage, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
             // the time of a call depends on the experts it finds on the card: nothing to tune, and a long call copies the fewest
             pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width())).transpose()?;
-        Ok(Self { core, b, slots, batch, mtp, draft, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, mtp, draft, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), _watch: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -1629,40 +1853,70 @@ impl Engine {
         let (kv, st) = decoder.map_or((0, 0), |d| (d.kv_token(), d.state_bytes(0)));
         // live and saved states of one slot, and what the sampler takes per row
         let state = self.state_bytes(SAVED_STATES) + st + c.cfg.vocab * 8;
-        // With experts the prefill buffers are small, but the checks at load need the context that every other model has at least. Without --ctx most of the
-        // memory goes to the experts: most texts are short.
-        let want = if c.moe.is_some() { Some(want.unwrap_or((MOE_CTX / self.slots.len()).max(MOE_CTX / 4).min(c.cfg.max_pos)).max(TMAX)) } else { want };
+        // the KV cache takes its memory from the experts when a text needs it, and `open` sees how much that can be
+        if c.moe.is_some() { return if want.is_some_and(|n| n > c.cfg.max_pos) { pick_ctx(want, c.cfg.max_pos, 1, usize::MAX, usize::MAX).map_err(Into::into) } else { Ok(want.unwrap_or(0)) }; }
         // the tuner prefills prompts of one of the longest calls, so the context must hold one
         Ok(slot_ctx(want, c.cfg.max_pos, self.kv_token() + kv, c.gpu.vram_free()?.saturating_sub(st), smem_keys, self.slots.len(), state, c.tmax)?)
     }
 
     /// The second step of loading: the slots, with `max_ctx` tokens of context each. `lender` as in `begin`: its slots have the KV cache of its layers.
+    /// With experts `max_ctx` is what the user asks for, 0: as many as fit.
     fn open(&mut self, max_ctx: usize, lender: Option<&Engine>) -> R {
-        let Engine { core: c, slots, batch, mtp, draft, diff, .. } = self;
+        let (kv_token, fulls) = (self.kv_token(), self.fulls());
+        let Engine { core: c, slots, batch, mtp, draft, diff, sets, .. } = self;
         let (gpu, cfg) = (&c.gpu, &c.cfg);
         let s = gpu.stream.clone();
         let z = |n: usize| -> R<CudaSlice<u16>> { Ok(s.alloc_zeros::<u16>(n)?) };
-        let (cd, lh, keys) = (cfg.conv_dim(), cfg.lin_heads, max_ctx * D_HEAD);
+        let (cd, lh) = (cfg.conv_dim(), cfg.lin_heads);
+        c.ws = RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?);
+        c.dec_partials = RefCell::new(s.alloc_zeros::<f32>(dec_part_len(cfg.heads))?);
+        *diff = s.alloc_zeros::<i32>(1)?;
+        // where steps have guesses, the states keep what lets them take a wrong one back
+        let (tail, lost) = if draft.is_some() { (draft::TAIL, draft::GUESSES) } else { (DN_TAIL, 0) };
+        // first what every slot always has: the rest of the card is for the experts and for texts
+        let mut states = slots.iter().map(|_| -> R<_> {
+            let mut all = cfg.linear.iter().filter(|x| **x).map(|_| -> R<_> { Ok(LState::Lin { conv: z(cd * (3 + lost))?, s: s.alloc_zeros::<f32>(lh * (LIN_DK * LIN_DK + tail))? }) }).collect::<R<Vec<_>>>()?;
+            if cfg.q4.is_some() { all.push(LState::Lin { conv: z((qwen4::PAST + lost) * cfg.width())?, s: s.alloc_zeros::<f32>(2)? }); }
+            Ok(all.into_iter())
+        }).collect::<R<Vec<_>>>()?;
+        let mut max_ctx = max_ctx;
+        if let Some(m) = &mut c.moe {
+            s.synchronize()?;
+            m.open(c.tmax, VRAM_RESERVE, kv_token)?;
+            // every slot can have all of its context at the same time, and a long prompt its buffers; the pieces of a K, a V and an index begin where they like
+            let room = m.memory().saturating_sub(sets.iter().map(|s| s.bytes.next_multiple_of(PIECE)).max().unwrap_or(0)) / slots.len();
+            let fit = room.saturating_sub(fulls * if cfg.q4.is_some() { 5 } else { 2 } * PIECE) / kv_token / KV_STEP * KV_STEP;
+            if max_ctx.max(c.tmax) > fit { return Err(format!("a context of {} tokens for each of {} slots does not fit: {fit} do", max_ctx.max(c.tmax), slots.len()).into()); }
+            max_ctx = if max_ctx == 0 { fit.min(cfg.max_pos) } else { max_ctx.max(c.tmax) };
+        }
+        let keys = max_ctx * D_HEAD;
         c.max_ctx = max_ctx;
         if !(c.use_tc && c.use_fa) && 4 * max_ctx + ATTN_STATIC_SMEM > 48 * 1024 { // past the default limit the simple kernel must opt in
             c.k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 4 * max_ctx as i32)?;
         }
-        // where steps have guesses, the states keep what lets them take a wrong one back
-        let (tail, lost) = if draft.is_some() { (draft::TAIL, draft::GUESSES) } else { (DN_TAIL, 0) };
         for (i, slot) in slots.iter_mut().enumerate() {
+            if c.moe.is_some() { slot.kv = Some(Space::new(gpu, cfg.kv_at(max_ctx, fulls))?); }
+            // the `n`-th K and V of the slot, in its Space
+            let theirs_at = |n: usize| -> LState {
+                let (at, [k, v]) = (slot.kv.as_ref().unwrap().at() + cfg.kv_at(max_ctx, n) as u64, cfg.kv_len(max_ctx));
+                // SAFETY: reserved; Engine::back_kv gets memory for the tokens that a launch reads or writes, and Drop for Engine does not free these
+                unsafe { LState::Attn { k: s.upgrade_device_ptr(at, k), v: s.upgrade_device_ptr(at + (k * 2).next_multiple_of(PIECE) as u64, v) } }
+            };
+            let mut full = 0;
             for li in 0..cfg.layers {
                 let theirs = lender.and_then(|l| l.slots[i].st.get((cfg.from + li).checked_sub(l.core.cfg.from)?));
                 slot.st.push(match theirs {
-                    _ if cfg.linear[li] => LState::Lin { conv: z(cd * (3 + lost))?, s: s.alloc_zeros::<f32>(lh * (LIN_DK * LIN_DK + tail))? },
+                    _ if cfg.linear[li] => states[i].next().ok_or("no state for a recurrent layer")?,
+                    _ if slot.kv.is_some() => { full += 1; theirs_at(full - 1) }
                     // SAFETY: the engine that decodes for another one is dropped with it (multi::Decoder), and does not free these (Drop for Engine)
                     Some(LState::Attn { k, v }) => { let r = cfg.first_kv() * keys..(cfg.first_kv() + cfg.kv_heads) * keys; unsafe { LState::Attn { k: lend(k, r.clone()), v: lend(v, r) } } }
                     _ => LState::Attn { k: z(cfg.kv_heads * keys + if cfg.q4.is_some() { qwen4::index_len(max_ctx) } else { 0 })?, v: z(cfg.kv_heads * keys)? },
                 });
             }
-            if cfg.q4.is_some() { slot.st.push(LState::Lin { conv: z((qwen4::PAST + lost) * cfg.width())?, s: s.alloc_zeros::<f32>(2)? }); }
+            if let (Some(d), 0) = (&mut *draft, i) { d.st = theirs_at(full); }
+            slot.st.extend(&mut states[i]);
             if i > 0 && lender.is_none() { slot.saved = saves(gpu, cfg)?; }
         }
-        if let Some(d) = draft { d.st = LState::Attn { k: z(cfg.kv_heads * keys + qwen4::index_len(max_ctx))?, v: z(cfg.kv_heads * keys)? }; }
         if let Some(bt) = batch {
             for li in 0..slots[0].st.len() + usize::from(draft.is_some()) {
                 let (a, b): (Vec<u64>, Vec<u64>) = slots.iter().map(|sl| match sl.st.get(li).unwrap_or_else(|| &draft.as_ref().unwrap().st) {
@@ -1673,15 +1927,84 @@ impl Engine {
             }
         }
         if let Some(m) = mtp { m.st = LState::Attn { k: z(cfg.kv_heads * keys)?, v: z(cfg.kv_heads * keys)? }; }
-        s.synchronize()?;
-        c.ws = RefCell::new(s.alloc_zeros::<f32>(SPLITK_WS_FLOATS)?);
-        c.dec_partials = RefCell::new(s.alloc_zeros::<f32>(dec_part_len(cfg.heads))?);
-        *diff = s.alloc_zeros::<i32>(1)?;
-        if let Some(m) = &mut c.moe {
-            s.synchronize()?;
-            m.open(c.tmax, VRAM_RESERVE)?;
-        }
+        Ok(s.synchronize()?)
+    }
+
+    /// Pairs of K and V in a slot, with that of the layer that guesses.
+    fn fulls(&self) -> usize { self.core.cfg.linear.iter().filter(|x| !**x).count() + usize::from(self.draft.is_some()) }
+
+    /// With experts: have memory for the first `n` tokens of the KV cache of slot `slot`, and some behind them.
+    fn back_kv(&mut self, slot: usize, n: usize) -> R {
+        let full = self.fulls();
+        let (c, sl) = (&self.core, &mut self.slots[slot]);
+        sl.idle = None;
+        // read_begin has brought it back if it is wanted
+        if sl.away.take().is_some() { sl.cut(0); }
+        let (Some(m), Some(kv)) = (&c.moe, &mut sl.kv) else { return Ok(()) };
+        if (n + KV_SPARE).min(c.max_ctx) <= sl.backed { return Ok(()); }
+        let n = c.cfg.kv_step(n, c.max_ctx);
+        m.back(kv, &c.cfg.kv_parts(c.max_ctx, full, n))?;
+        sl.backed = n;
         Ok(())
+    }
+
+    /// Slot `slot` holds no more than `n` tokens from now on: the experts can have the memory behind them.
+    fn trim(&mut self, slot: usize, n: usize) -> R {
+        let full = self.fulls();
+        let (c, sl) = (&self.core, &mut self.slots[slot]);
+        let (Some(m), Some(kv)) = (&c.moe, &mut sl.kv) else { return Ok(()) };
+        let n = if n == 0 { 0 } else { c.cfg.kv_step(n, c.max_ctx) };
+        if n >= sl.backed { return Ok(()); }
+        m.keep(kv, &c.cfg.kv_parts(c.max_ctx, full, n))?;
+        (sl.backed, self.loose, self.calm) = (n, true, 0);
+        Ok(())
+    }
+
+    /// The experts get what texts and prompt calls left: `now`, or once CALM steps went by without either.
+    fn tidy(&mut self, now: bool) -> R {
+        if self.core.moe.is_none() || !self.loose && self.resting().is_none() { return Ok(()); }
+        self.calm += 1;
+        if !now && self.calm < CALM || self.open.iter().any(|c| c.set >= BIG) { return Ok(()); }
+        if let Some(slot) = self.resting() {
+            self.send_away(slot)?;
+            self.calm = CALM; // the next one in the next step
+            return Ok(());
+        }
+        let Some(m) = &self.core.moe else { return Ok(()) };
+        if let Some(big) = &mut self.big { m.keep(big, &[])?; }
+        self.loose = false;
+        m.fill()
+    }
+
+    /// The buffers for `t` rows, 1: those of the steps. They are Engine::b from now on.
+    fn take_set(&mut self, t: usize) -> R<usize> {
+        if self.sets.is_empty() { return Ok(0); }
+        let i = if t == 1 { 0 } else { self.free_set(t).ok_or_else(|| format!("no buffers for a prompt call of {t} tokens"))? };
+        if i >= BIG {
+            let (m, big) = (self.core.moe.as_ref().ok_or("no experts")?, self.big.as_mut().ok_or("no memory for long calls")?);
+            m.back(big, std::slice::from_ref(&(0..self.sets[i].bytes)))?;
+            (self.loose, self.calm) = (true, 0);
+        }
+        self.use_set(i);
+        Ok(i)
+    }
+
+    /// The smallest buffers for a prompt call of `t` tokens that no call has which stopped on its way.
+    fn free_set(&self, t: usize) -> Option<usize> { (1..self.sets.len()).find(|&i| self.sets[i].rows >= t && !self.open.iter().any(|c| c.set == i || c.set >= BIG && i >= BIG)) }
+
+    fn use_set(&mut self, i: usize) {
+        if self.sets.is_empty() || i == self.set { return; }
+        let Some(b) = self.sets[i].b.take() else { return };
+        self.sets[self.set].b = Some(std::mem::replace(&mut self.b, b));
+        self.set = i;
+    }
+
+    /// Before a decode step of a token at `pos` in each of `lanes` (slot, pos).
+    fn before_step(&mut self, lanes: impl Iterator<Item = (usize, usize)>) -> R {
+        if self.core.moe.is_none() { return Ok(()); }
+        for (slot, pos) in lanes { self.back_kv(slot, pos + 1)?; }
+        self.tidy(false)?;
+        self.take_set(1).map(|_| ())
     }
 
     /// The last step of loading.
@@ -1692,6 +2015,12 @@ impl Engine {
             self.core.qt = Some([self.core.gpu.func("qt_gemv")?, self.core.gpu.func("qt_gemv3")?, self.core.gpu.func("qt_swiglu")?]);
             self.slots[0].graphs = [None, None];
             if let Some(bt) = &mut self.batch { bt.graphs = Default::default(); }
+        }
+        if let Some(m) = &self.core.moe {
+            let mut all = vec![m.kept()];
+            if let Some(w) = &self.core.words { all.push(w.ram.clone()); }
+            if let Some(t) = self.core.q4.as_ref().and_then(qwen4::Parts::in_ram) { all.push(t); }
+            self._watch = Some(Watch::over(all)?);
         }
         self.warm()
     }
@@ -1705,7 +2034,17 @@ impl Engine {
         let t = std::time::Instant::now();
         self.forward(0, &toks[..CHUNK_STEP], 0, false, None)?;
         self.core.time_call(CHUNK_STEP, t.elapsed());
-        self.reset(0)
+        self.reset(0)?;
+        // the next prompt goes here and needs a step at least
+        self.trim(0, 1)?;
+        self.loose = true;
+        self.tidy(true)?;
+        if let Some(m) = &self.core.moe {
+            let t = std::time::Instant::now();
+            m.recall()?;
+            eprintln!("ferrix: the experts that texts use most are on the card, in {:.1} s", t.elapsed().as_secs_f64());
+        }
+        Ok(())
     }
 
     /// Tuning at load: replay a table (FERRIX_TUNE_FILE, or the per-GPU cache when its fingerprint matches), or time everything and
@@ -1738,6 +2077,7 @@ impl Engine {
             self.clear_tuning();
         }
         eprintln!("ferrix: timing the kernels for this model and card; this takes a while on the first launch");
+        self.take_set(self.core.cap)?;
         self.autotune()?;
         self.autotune_dual()?;
         if self.core.use_chunked { self.autotune_scan()?; }
@@ -2106,7 +2446,7 @@ impl Engine {
     /// The calls are those of a prompt of the tokens left to read, whatever is saved. Returns the number of tokens taken from the slot.
     pub fn prefill_session(&mut self, slot: usize, toks: &[u32]) -> R<usize> {
         let mut r = self.read_begin(slot, toks, &[])?;
-        while !self.read_call(slot, toks, &mut r, None)? {}
+        while !r.done() { self.read_call(&mut [Prompt { slot, toks, r: &mut r }], None)?; }
         Ok(r.reused)
     }
 
@@ -2117,16 +2457,22 @@ impl Engine {
         let mut ends = shared.to_vec();
         ends.push(toks.len());
         if self.reuse() {
+            self.park(slot, toks)?;
+            self.unpark(slot, toks)?;
+            self.slots[slot].idle = None;
             ends.extend((0..self.slots.len()).map(|s| self.held(s, toks).0).max());
             self.copy_start(slot, toks)?;
         }
-        let pos = self.resume(slot, toks);
+        let pos = loop {
+            let pos = self.resume(slot, toks);
+            let Some(i) = self.slots[slot].saved.iter().position(|s| pos > 0 && s.pos == pos) else { self.reset(slot)?; break 0 };
+            if self.restore(slot, i)? { break pos; }
+            // RAM has lost it: the next one, or the whole prompt
+            self.slots[slot].saved[i].pos = 0;
+        };
         let mut saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();
-        match saved.iter().position(|&p| pos > 0 && p == pos) {
-            Some(i) => self.restore(slot, i)?,
-            None => self.reset(slot)?,
-        }
         self.slots[slot].cut(pos);
+        self.trim(slot, toks.len())?;
         self.slots[slot].log = toks[..pos].to_vec();
         // which saved state each save point of this prompt takes
         saved.iter_mut().for_each(|p| if *p > pos { *p = 0 });
@@ -2157,12 +2503,15 @@ impl Engine {
     }
 
     /// Tokens of the prompt `toks` that no slot need read again.
-    pub fn known(&self, toks: &[u32]) -> usize { (0..self.slots.len()).map(|s| self.resume(s, toks)).max().unwrap_or(0) }
+    pub fn known(&self, toks: &[u32]) -> usize { self.in_slots(toks).max(if self.reuse() { self.park.find(toks).map_or(0, |x| x.0) } else { 0 }) }
+
+    /// Those of them that a slot has.
+    fn in_slots(&self, toks: &[u32]) -> usize { (0..self.slots.len()).map(|s| self.resume(s, toks)).max().unwrap_or(0) }
 
     /// Give slot `slot` the longest start of `toks` that any slot can resume from: the KV entries and the saved state, checked on the card. The other slot may
     /// be answering or still reading: what it holds of its prompt does not change.
     fn copy_start(&mut self, slot: usize, toks: &[u32]) -> R {
-        let pos = self.known(toks);
+        let pos = self.in_slots(toks);
         if pos == self.resume(slot, toks) { return Ok(()); }
         let from = (0..self.slots.len()).find(|&s| self.resume(s, toks) == pos).ok_or("no slot to copy from")?;
         let own = self.held(slot, toks).0;
@@ -2170,6 +2519,11 @@ impl Engine {
         let saved: Vec<usize> = self.slots[slot].saved.iter().map(|s| s.pos).collect();
         let (own, to) = (own.min(pos), save_over(&saved, pos).unwrap_or(0));
         self.slots[slot].saved[to].pos = 0;
+        if self.slots[from].away.is_some() {
+            self.come_back(from)?;
+            self.rest(from);
+        }
+        self.back_kv(slot, pos)?;
         let i = self.slots[from].saved.iter().position(|s| s.pos == pos).ok_or("the state to copy is gone")?;
         self.copy_slot([from, slot], own..pos, [i, to])?;
         let s = &mut self.slots[slot];
@@ -2183,6 +2537,15 @@ impl Engine {
     fn copy_slot(&mut self, [from, slot]: [usize; 2], keys: std::ops::Range<usize>, [i, to]: [usize; 2]) -> R {
         if let Some(n) = &mut self.next { n.e.copy_slot([from, slot], keys.clone(), [i, to])?; }
         let (own, pos) = (keys.start, keys.end);
+        if self.core.stage.is_some() {
+            // the sums go along, so whoever takes the state from the copy sees whether it is whole
+            self.core.gpu.stream.synchronize()?;
+            let [a, b] = self.slots.get_disjoint_mut([from, slot])?;
+            let (Some(a), b) = (&a.saved[i].ram, &mut b.saved[to].ram) else { return Err("the state to copy is gone".into()) };
+            if b.is_none() { *b = Some(HostMem::raw(&self.core.gpu, a.len())?); }
+            // SAFETY: two allocations of one length, and the card is idle
+            unsafe { std::ptr::copy_nonoverlapping(a.at() as *const u8, b.as_ref().unwrap().at() as *mut u8, a.len()); }
+        }
         for attempt in 1..=UPLOAD_TRIES {
             self.core.gpu.stream.clone().memset_zeros(&mut self.diff)?;
             let [a, b] = self.slots.get_disjoint_mut([from, slot])?;
@@ -2212,39 +2575,94 @@ impl Engine {
         Err(format!("the start copied from slot {from} differs from its source {UPLOAD_TRIES} times").into())
     }
 
-    /// The next prefill call of the prompt `toks` that `read_begin` started; with `within`, one or more that take about that many milliseconds at most. True:
-    /// that was the last, and the logits are there.
-    pub fn read_call(&mut self, slot: usize, toks: &[u32], r: &mut Reading, within: Option<f64>) -> R<bool> {
-        let Some((calls, n, _)) = within.and_then(|ms| self.window(ms, r.at)) else { return self.read_one(slot, toks, r, None) };
-        for _ in 0..calls { if self.read_one(slot, toks, r, Some(n))? { return Ok(true); } }
-        Ok(false)
+    /// The next prefill call of the prompts in `parts`, which `read_begin` started: one of any length, or several that end in this call (`together`). With
+    /// `within` it takes about that many milliseconds at most: it reads fewer tokens, or with `cuts` it stops between two layers and goes on when it is asked
+    /// for the same prompts again. True: it is over, and those that it ended have their logits (`last_of`).
+    pub fn read_call(&mut self, parts: &mut [Prompt], within: Option<f64>) -> R<bool> {
+        self.row_ends.clear();
+        if let ([p], false) = (&mut *parts, self.cuts()) {
+            let Some((calls, n, _)) = within.and_then(|ms| self.window(ms, p.r.at)) else { return self.read_one(p, None).map(|_| true) };
+            for _ in 0..calls { if self.read_one(p, Some(n))? { break; } }
+            return Ok(true);
+        }
+        let ends: Vec<usize> = parts.iter().map(|p| if parts.len() == 1 { p.r.next_end(None) } else { p.toks.len() }).collect();
+        if let ([p], [end]) = (&mut *parts, &ends[..]) && end - p.r.at == 1 { return self.read_one(p, None).map(|_| true); }
+        let t = Instant::now();
+        let mut call = match self.open.iter().position(|c| c.segs.iter().map(|g| g.slot).eq(parts.iter().map(|p| p.slot))) {
+            Some(i) => self.open.swap_remove(i),
+            None => {
+                let new: Vec<_> = parts.iter().zip(&ends).map(|(p, &end)| (p.slot, &p.toks[p.r.at..end], p.r.at, &p.r.snaps[..])).collect();
+                self.begin_call(&new, parts.iter().zip(&ends).all(|(p, &end)| end == p.toks.len()))?
+            }
+        };
+        self.use_set(call.set);
+        let over = self.forward_launches(&mut call, None, within.filter(|_| self.cuts()))?;
+        call.took += t.elapsed();
+        if !over { self.open.push(call); return Ok(false); }
+        if self.core.moe.is_some() { self.core.time_call(call.t, call.took); }
+        if parts.len() > 1 { self.row_ends = call.segs.iter().map(|g| g.row + g.t).collect(); }
+        for (p, end) in parts.iter_mut().zip(ends) { self.has_read(p, end); }
+        Ok(true)
     }
 
-    /// The next prefill call, of at most `most` tokens.
-    fn read_one(&mut self, slot: usize, toks: &[u32], r: &mut Reading, most: Option<usize>) -> R<bool> {
-        let Some(planned) = r.ends.pop_front() else { return Ok(true) };
-        let mut end = most.map_or(planned, |n| chunk_end(r.at, planned, n));
-        // a call saves two states at most
-        let inside: Vec<usize> = r.saves().filter(|&p| p <= end).collect();
-        if inside.len() > 2 { end = inside[1]; }
-        if end < planned { r.ends.push_front(planned); }
+    /// Calls can stop between two layers.
+    pub fn cuts(&self) -> bool { !self.sets.is_empty() }
+
+    /// How many tokens one call can take of several prompts.
+    pub fn together(&self) -> usize {
+        let c = &self.core;
+        if c.use_tc && c.use_fa && c.use_chunked && self.next.is_none() && self.decoder.is_none() && self.mtp.is_none() && self.draft.is_none() { c.tdn.min(c.tmax) } else { 0 }
+    }
+
+    /// The slots of the calls that have stopped.
+    pub fn stopped(&self) -> impl Iterator<Item = Vec<usize>> + '_ { self.open.iter().map(|c| c.segs.iter().map(|g| g.slot).collect()) }
+
+    /// Whether there are buffers for a call of `t` tokens beside the calls that have stopped.
+    pub fn takes(&self, t: usize) -> bool { !self.cuts() || self.free_set(t.min(self.core.tmax)).is_some() }
+
+    /// Most tokens of a call that is read beside a long one.
+    pub fn short(&self) -> usize { self.sets.get(BIG - 1).map_or(0, |s| s.rows) }
+
+    /// The calls of slot `slot` that have stopped do not go on. The slot must read its prompt from the start, or from a saved state.
+    pub fn give_up(&mut self, slot: usize) { self.open.retain(|c| c.segs.iter().all(|g| g.slot != slot)); }
+
+    /// The logits and the most likely token of the `i`-th prompt of the last call are those of `read_token` and `read_logits` from now on.
+    pub fn last_of(&mut self, i: usize) -> R {
+        let Some(&end) = self.row_ends.get(i) else { return Ok(()) };
+        self.core.head(&mut self.b, end)
+    }
+
+    /// The next prefill call of one prompt, of at most `most` tokens. True: it was the last.
+    fn read_one(&mut self, p: &mut Prompt, most: Option<usize>) -> R<bool> {
+        if p.r.done() { return Ok(true); }
+        let (at, end) = (p.r.at, p.r.next_end(most));
         let t = std::time::Instant::now();
-        if let Some(d) = &mut self.draft { d.coming = toks.get(end).copied(); }
-        self.forward_saving(slot, &toks[r.at..end], r.at, end == toks.len(), None, &r.snaps)?;
-        if self.core.moe.is_some() { self.core.time_call(end - r.at, t.elapsed()); }
-        let s = &mut self.slots[slot];
-        s.held.extend_from_slice(&toks[s.held.len()..end]);
-        for &(p, i) in &r.snaps { if p > r.at && p <= end { s.saved[i].pos = p; } }
-        r.at = end;
-        Ok(r.ends.is_empty())
+        if let Some(d) = &mut self.draft { d.coming = p.toks.get(end).copied(); }
+        self.forward_saving(p.slot, &p.toks[at..end], at, end == p.toks.len(), None, &p.r.snaps)?;
+        if self.core.moe.is_some() { self.core.time_call(end - at, t.elapsed()); }
+        self.has_read(p, end);
+        Ok(p.r.done())
+    }
+
+    /// The slot has the tokens of the prompt up to `end`.
+    fn has_read(&mut self, p: &mut Prompt, end: usize) {
+        let s = &mut self.slots[p.slot];
+        s.held.extend_from_slice(&p.toks[s.held.len()..end]);
+        for &(at, i) in &p.r.snaps { if at > p.r.at && at <= end { s.saved[i].pos = at; } }
+        p.r.at = end;
+        while p.r.ends.front().is_some_and(|&e| e <= end) { p.r.ends.pop_front(); }
     }
 
     /// Drop everything the slot holds: after a request that failed, its states may be what made it fail.
-    pub fn forget(&mut self, slot: usize) { self.slots[slot].cut(0); }
+    pub fn forget(&mut self, slot: usize) {
+        self.slots[slot].cut(0);
+        self.rest(slot);
+    }
 
-    /// Copy saved state `i` into the slot's live DeltaNet and conv states, and check the copy on the card.
-    fn restore(&mut self, slot: usize, i: usize) -> R {
+    /// Copy saved state `i` into the slot's live DeltaNet and conv states, and check the copy on the card. False: RAM no longer has what the card gave it.
+    fn restore(&mut self, slot: usize, i: usize) -> R<bool> {
         if let Some(n) = &mut self.next { n.e.restore(slot, i)?; }
+        if self.core.stage.is_some() { return self.fetch_state(slot, i); }
         for attempt in 1..=UPLOAD_TRIES {
             self.core.gpu.stream.clone().memset_zeros(&mut self.diff)?;
             let Slot { st, saved, ahead, live: given, .. } = &mut self.slots[slot];
@@ -2256,10 +2674,44 @@ impl Engine {
                 self.core.copy_counted(&ss.as_view(), &mut s.slice_mut(..ss.len()), &mut self.diff)?;
                 self.core.gpu.stream.memset_zeros(&mut s.slice_mut(ss.len()..))?;
             }
-            if self.core.gpu.read_verified("restored state check", &self.diff)?[0] == 0 { return Ok(()); }
+            if self.core.gpu.read_verified("restored state check", &self.diff)?[0] == 0 { return Ok(true); }
             eprintln!("ferrix: restored state differs from the saved one (try {attempt} of {UPLOAD_TRIES})");
         }
         Err(format!("restored state differs from the saved one {UPLOAD_TRIES} times").into())
+    }
+
+    /// `restore` from RAM.
+    fn fetch_state(&mut self, slot: usize, i: usize) -> R<bool> {
+        let Engine { core: c, slots, draft, diff, .. } = self;
+        let Slot { st, saved, ahead, live, .. } = &mut slots[slot];
+        (*ahead, *live) = (false, false);
+        if let Some(d) = draft { d.forget(); }
+        let (Some(ram), Some(stage), s) = (&saved[i].ram, &c.stage, &c.gpu.stream) else { return Ok(false) };
+        let (at, sums) = (stage.device_ptr(s).0, s.alloc_zeros::<u64>(c.cfg.states())?);
+        for attempt in 1..=UPLOAD_TRIES {
+            s.clone().memset_zeros(diff)?;
+            s.clone().memset_zeros(&mut { unsafe { Lent(lend(&sums, 0..sums.len())) } }.0)?;
+            let to = st.iter_mut().filter_map(|l| if let LState::Lin { conv, s } = l { Some((conv, s)) } else { None });
+            for (lin, (conv, st)) in to.enumerate() {
+                let [nc, ns] = c.cfg.state_len(lin);
+                let bytes = nc * 2 + ns * 4;
+                // SAFETY: the block of this layer in `ram`, which lives until the stream was waited for below; the first block of `stage`
+                let (from, a, b) = unsafe {
+                    result::memcpy_htod_async(at, std::slice::from_raw_parts((ram.at() as *const u8).add(c.cfg.state_at(lin)), bytes), s.cu_stream())?;
+                    (sums.device_ptr(s).0 + lin as u64 * 8, Lent(s.upgrade_device_ptr::<u16>(at, nc)), Lent(s.upgrade_device_ptr::<f32>(at + nc as u64 * 2, ns)))
+                };
+                let words = (bytes / 4) as i64;
+                launch!(c.gpu, c.k.word_sum, (div_ceil(bytes / 4, 256).min(4096), 1), 256, 0; &at, &words, &from)?;
+                c.copy_counted(&a.0.as_view(), &mut conv.slice_mut(..nc), diff)?;
+                c.copy_counted(&b.0.as_view(), &mut st.slice_mut(..ns), diff)?;
+                if st.len() > ns { s.memset_zeros(&mut st.slice_mut(ns..))?; }
+            }
+            let (got, wrong) = (c.gpu.read_verified("sums of a state", &sums)?, c.gpu.read_verified("restored state check", diff)?[0]);
+            let want = |lin: usize| { let [a, b] = c.cfg.state_len(lin); let at = (c.cfg.state_at(lin) + a * 2 + b * 4) / 4; u64::from(ram.word(at)) | u64::from(ram.word(at + 1)) << 32 };
+            if wrong == 0 && got.iter().enumerate().all(|(lin, &x)| x == want(lin)) { return Ok(true); }
+            eprintln!("ferrix: a saved state from RAM is not what the card sent there (try {attempt} of {UPLOAD_TRIES})");
+        }
+        Ok(false)
     }
 
     /// Milliseconds to restore the slot's first saved state, check included (for cache-test).
@@ -2579,31 +3031,45 @@ impl Engine {
             let mut other = cap.is_some().then(Vec::new); // both cards must run the same layers
             return self.both(|e| e.forward_saving(slot, toks, pos0, logits, cap, snaps), |e| e.forward_saving(slot, toks, pos0, logits, other.as_mut(), snaps));
         }
-        if toks.is_empty() || toks.len() > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
-            return Err(format!("forward: t={} pos0={pos0} out of range (tmax {}, max_ctx {})", toks.len(), self.core.tmax, self.core.max_ctx).into());
-        }
-        let mut ids: Vec<i32> = toks.iter().map(|&x| x as i32).collect();
-        self.slots[slot].cut(pos0);
         if self.core.q4.is_some() && toks.len() == 1 {
             if cap.is_some() { return Err("no capture of one token of Qwen4".into()); }
-            ids.extend([pos0 as i32, slot as i32]);
-            return self.decode_rows(&ids, 1, false);
+            self.slots[slot].cut(pos0);
+            return self.decode_rows(&[toks[0] as i32, pos0 as i32, slot as i32], 1, false);
         }
-        self.look_up(slot, toks, pos0, &mut ids);
-        let own = ids[..toks.len()].to_vec();
-        if toks.len() == 1 { self.core.add_rows(&own, &mut ids)?; } else { self.core.send_rows(&mut self.b, &own)?; }
-        self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
-        if let Some(m) = &self.core.moe { if toks.len() == 1 { m.step()?; } else { m.wake(); } }
-        let whole = cap.is_none();
-        self.launch_all(slot, toks.len(), pos0, logits, cap, snaps)?;
+        let (call, whole) = (self.begin_call(&[(slot, toks, pos0, snaps)], logits)?, cap.is_none());
+        self.launch_all(&call, cap)?;
         if whole { self.draft_prompt(toks, pos0)?; }
         Ok(())
     }
 
+    /// Have buffers and memory for a prompt call of these parts (slot, tokens, their place in the text, states to save), and send the tokens. It is then to be
+    /// launched. `logits`: all of them end their prompts.
+    fn begin_call(&mut self, parts: &[(usize, &[u32], usize, &[(usize, usize)])], logits: bool) -> R<Call> {
+        let t: usize = parts.iter().map(|p| p.1.len()).sum();
+        let (mut segs, mut ids) = (Vec::new(), Vec::new());
+        for &(slot, toks, pos0, snaps) in parts {
+            if toks.is_empty() || t > self.core.tmax || pos0 + toks.len() > self.core.max_ctx {
+                return Err(format!("forward: t={t} pos0={pos0} out of range (tmax {}, max_ctx {})", self.core.tmax, self.core.max_ctx).into());
+            }
+            self.slots[slot].cut(pos0);
+            self.back_kv(slot, pos0 + toks.len())?;
+            let at = snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + toks.len()).map(|&(p, i)| (p - pos0, i)).collect();
+            segs.push(Seg { slot, row: ids.len(), t: toks.len(), pos0, at });
+            ids.extend(toks.iter().map(|&x| x as i32));
+        }
+        let set = self.take_set(t)?;
+        let own = ids.clone();
+        for &(slot, toks, pos0, _) in parts { self.look_up(slot, toks, pos0, &mut ids); }
+        if t == 1 { self.core.add_rows(&own, &mut ids)?; } else { self.core.send_rows(&mut self.b, &own)?; }
+        self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
+        if let Some(m) = &self.core.moe { if t == 1 { m.step()?; } else { m.wake(); } }
+        Ok(Call { segs, t, logits, layer: 0, lin: 0, set, took: Default::default() })
+    }
+
     /// `forward_launches` here and, on two cards, for the layers behind them.
-    fn launch_all(&mut self, slot: usize, t: usize, pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
-        self.forward_launches(slot, t, pos0, logits, cap.as_deref_mut(), snaps)?;
-        self.pass_on(t, t > 1, |e| e.launch_all(slot, t, pos0, logits, cap, snaps))
+    fn launch_all(&mut self, call: &Call, mut cap: Option<&mut Vec<Vec<f32>>>) -> R {
+        self.forward_launches(&mut call.clone(), cap.as_deref_mut(), None)?;
+        self.pass_on(call.t, call.t > 1, |e| e.launch_all(call, cap))
     }
 
     /// One decode token (greedy, with logits). Replays a CUDA graph of the token's launches when it can, else runs `forward`.
@@ -2616,6 +3082,7 @@ impl Engine {
         if self.core.q4.is_some() { return self.decode_rows(&[tok as i32, pos as i32, slot as i32], 1, true); }
         let mut ids = vec![tok as i32];
         self.core.add_rows(&[tok as i32], &mut ids)?;
+        self.before_step(std::iter::once((slot, pos)))?;
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         self.replay(slot, pos)
     }
@@ -2630,7 +3097,8 @@ impl Engine {
             let al = self.core.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
             let g = DecodeGraph::capture(&stream, &kernels, al, long, || {
                 let before = self.core.prof.launches.get();
-                self.forward_launches(slot, 1, pos, true, None, &[])?;
+                let one = Seg { slot, row: 0, t: 1, pos0: pos, at: Vec::new() };
+                self.forward_launches(&mut Call { segs: vec![one], t: 1, logits: true, layer: 0, lin: 0, set: 0, took: Default::default() }, None, None)?;
                 Ok(self.core.prof.launches.get() - before)
             })?;
             self.slots[slot].graphs[long as usize] = Some(g);
@@ -2712,6 +3180,7 @@ impl Engine {
     /// One decode step of `n` rows, two at least except in Qwen4; `ids`: their tokens, then positions, then slots.
     fn decode_rows(&mut self, ids: &[i32], n: usize, graph: bool) -> R {
         if self.by_rows() { return self.both(|e| e.decode_rows(ids, n, graph), |e| e.decode_rows(ids, n, graph)); }
+        self.before_step((0..n).map(|i| (ids[2 * n + i] as usize, ids[n + i] as usize)))?;
         let mut all = Cow::from(ids);
         if let Some(d) = &mut self.draft {
             all.to_mut().push(d.wrong());
@@ -2778,55 +3247,50 @@ impl Engine {
         c.greedy(&bt.logits, &mut bt.next, n)
     }
 
-    /// The launches of `forward` for the layers of this card, with the ids of the `t` tokens or the rows of `h` already there and `t` already range-checked.
-    fn forward_launches(&mut self, slot: usize, t: usize, pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
+    /// The launches of a call for the layers of this card, from the one on where it stands, with the ids of its tokens or the rows of `h` already there and
+    /// everything range-checked. With `within` it stops between two layers when the next one would end later than that many milliseconds from now. True: it is
+    /// through. If one prompt ends in it, its logits are there; for several, see `last_of`.
+    fn forward_launches(&mut self, call: &mut Call, mut cap: Option<&mut Vec<Vec<f32>>>, within: Option<f64>) -> R<bool> {
         let Engine { core: c, b, slots, mtp, fed, next, .. } = self;
-        let Slot { st, saved, ahead, .. } = &mut slots[slot];
-        if t > 1 && *ahead { return Err("a prompt can only be read after a reset or a restored state, not after decoded tokens".into()); }
-        *ahead = t == 1;
-        let mut keep = Keep { at: snaps.iter().filter(|s| s.0 > pos0 && s.0 <= pos0 + t).map(|&(p, i)| (p - pos0, i)).collect(), saved, lin: 0 };
-        let hd = c.cfg.hidden;
-        if !*fed { c.embed_rows(b, t, (t == 1).then_some(1))?; }
-        if c.q4.is_some() {
-            let (st, past) = st.split_at_mut(c.cfg.layers);
-            let Some(LState::Lin { conv: past, .. }) = past.first_mut() else { return Err("no state for the n-gram layer".into()) };
-            for (li, (l, ls)) in c.layers.iter().zip(st).enumerate() {
-                c.enter(b, li, li > 0 && cap.is_none(), t, qwen4::Past::Call(past, &mut keep))?;
-                let full = logits || cap.is_some() || li + 1 < c.cfg.layers; // as below
-                c.layer(l, ls, b, t, pos0, full, &mut keep)?;
-                if !full { return Ok(()); }
-                if let Some(cap) = cap.as_deref_mut() {
-                    c.hyper_add(b, t)?;
-                    c.gpu.stream.synchronize()?;
-                    cap.push(c.gpu.stream.clone_dtoh(&b.h.slice(..t * c.cfg.width()))?);
-                }
+        let (t, logits, hd, first, start) = (call.t, call.logits, c.cfg.hidden, call.layer, Instant::now());
+        if first == 0 {
+            for g in &call.segs {
+                let ahead = &mut slots[g.slot].ahead;
+                if t > 1 && *ahead { return Err("a prompt can only be read after a reset or a restored state, not after decoded tokens".into()); }
+                *ahead = t == 1;
             }
-            if cap.is_none() { c.hyper_add(b, t)?; }
-            return if logits { c.head(b, t) } else { Ok(()) };
-        }
-        for (li, (l, ls)) in c.layers.iter().zip(st.iter_mut()).enumerate() {
+            if !*fed { c.embed_rows(b, t, (t == 1).then_some(1))?; }
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
-            if li == 0 { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &l.in_norm, t, hd)?; }
+            if c.q4.is_none() { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &c.layers[0].in_norm, t, hd)?; }
+        }
+        for (li, l) in c.layers.iter().enumerate().skip(first) {
+            if let Some(ms) = within.filter(|_| li > first) {
+                c.gpu.stream.synchronize()?;
+                let took = start.elapsed().as_secs_f64() * 1e3;
+                if took + took / (li - first) as f64 > ms { return Ok(false); }
+            }
+            if c.q4.is_some() { c.enter(b, li, li > 0 && cap.is_none(), t, qwen4::Past::Call(&mut call.parts(slots, c.cfg.layers)))?; }
             // Without logits nothing reads the last layer's output (the next call's embed overwrites h): a full-attention last layer only stores its K
             // and V. A capture and the MTP layer want every layer's output.
             let full = logits || cap.is_some() || mtp.is_some() || c.cfg.from + li + 1 < c.cfg.of;
-            c.layer(l, ls, b, t, pos0, full, &mut keep)?;
-            if !full { break; } // the final add would not be read
-            let out = c.whole(Part::Hidden, &b.tmp, &mut b.all, t)?;
-            if li + 1 < c.cfg.layers {
-                c.add_rms("add.mlp+norm.input", &mut b.h, out, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;
-            } else {
-                c.add("add.mlp", &mut b.h, out, t * hd)?;
-            }
+            c.layer(l, &mut call.parts(slots, li), b, t, full, call.lin)?;
+            (call.layer, call.lin) = (li + 1, call.lin + usize::from(c.cfg.linear[li]));
+            if !full { return Ok(true); } // the final add would not be read
+            if c.q4.is_none() {
+                let out = c.whole(Part::Hidden, &b.tmp, &mut b.all, t)?;
+                if li + 1 < c.cfg.layers {
+                    c.add_rms("add.mlp+norm.input", &mut b.h, out, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;
+                } else {
+                    c.add("add.mlp", &mut b.h, out, t * hd)?;
+                }
+            } else if cap.is_some() || li + 1 == c.cfg.layers { c.hyper_add(b, t)?; }
             if let Some(cap) = cap.as_deref_mut() {
                 c.gpu.stream.synchronize()?;
-                let all = c.gpu.stream.clone_dtoh(&b.h)?;
-                cap.push(all[..t * hd].to_vec());
-                let _ = li;
+                cap.push(c.gpu.stream.clone_dtoh(&b.h.slice(..t * c.cfg.width()))?);
             }
         }
-        if logits && next.is_none() { c.head(b, t)?; }
-        Ok(())
+        if logits && next.is_none() && call.segs.len() == 1 { c.head(b, t)?; }
+        Ok(true)
     }
 }
 

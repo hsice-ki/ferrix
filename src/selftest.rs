@@ -2,7 +2,7 @@
 //! gemm-test: fp32 CUDA-core GEMM and tensor-core GEMM vs an f64 host reference on sampled outputs,
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
-use crate::model::{Engine, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
+use crate::model::{Engine, Prompt, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
 use crate::sched::{Request, Sched};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
@@ -1226,23 +1226,26 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[Ask]) -> R<(Vec
     Ok((replies, most, mixed, reused))
 }
 
-/// Total decode tokens per second of `b` requests with prompts of `len` tokens, after WARM steps: STEPS steps timed. With `profile`, then the GPU time of
-/// each kernel in PROFILED more steps.
-fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool) -> R<f64> {
+/// Decode steps until the experts of new texts are on the card.
+const LATER: usize = 200;
+
+/// Total decode tokens per second of `b` requests with prompts of `len` tokens, after WARM steps: STEPS steps timed. With experts also after LATER more steps,
+/// when those of these texts are on the card. With `profile`, then the GPU time of each kernel in PROFILED more steps.
+fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool) -> R<(f64, f64)> {
     const WARM: usize = 8;
     const STEPS: usize = 64;
     const PROFILED: usize = 8;
-    for s in 0..e.slots() { e.forget(s); }
+    e.forget_all();
     let mut sched: Sched<()> = Sched::new(false);
     let mut on_tok = |_: &mut (), _: u32| true;
     for i in 0..b {
         // each request its own text, so that no two read the same cache lines of the KV cache
         let prompt: Vec<u32> = (0..len).map(|j| text[(i * 37 + j) % text.len()]).collect();
-        let r = Request { job: (), prompt, n: 1 + WARM + STEPS + PROFILED, stops: Vec::new(), sampling: None };
+        let r = Request { job: (), prompt, n: 1 + WARM + 2 * STEPS + LATER + PROFILED, stops: Vec::new(), sampling: None };
         sched.admit(i, r);
     }
     while sched.reading() > 0 {
-        if let Some((_, r)) = sched.read(e, &mut on_tok, None) { r?; return Err("batch-test: a speed request ended at its first token".into()); }
+        if let Some((_, r)) = sched.read(e, &mut on_tok, None).pop() { r?; return Err("batch-test: a speed request ended at its first token".into()); }
     }
     let mut run = |e: &mut Engine, sched: &mut Sched<()>, steps: usize| -> R {
         for _ in 0..steps {
@@ -1251,10 +1254,17 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
         Ok(())
     };
     run(e, &mut sched, WARM)?;
-    e.sync()?;
-    let t = std::time::Instant::now();
-    run(e, &mut sched, STEPS)?;
-    let tps = (b * STEPS) as f64 / t.elapsed().as_secs_f64();
+    let mut timed = |e: &mut Engine, sched: &mut Sched<()>| -> R<f64> {
+        e.sync()?;
+        let t = std::time::Instant::now();
+        run(e, sched, STEPS)?;
+        Ok((b * STEPS) as f64 / t.elapsed().as_secs_f64())
+    };
+    let first = timed(e, &mut sched)?;
+    let later = if e.core.experts().is_none() { first } else {
+        for _ in 0..LATER { for (_, r) in sched.step(e, &mut |_, _| true, None) { r?; } }
+        timed(e, &mut sched)?
+    };
     if profile {
         e.profile(true);
         run(e, &mut sched, PROFILED)?;
@@ -1263,7 +1273,38 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
         println!("-- {b} requests, {PROFILED} steps: {:.3} ms of kernels a step --", ms / PROFILED as f64);
         crate::metrics::print_prof(&table);
     }
-    Ok(tps)
+    Ok((first, later))
+}
+
+/// Milliseconds until all of several short prompts have their first token: one prompt after the other, and in one call.
+fn prompts_at_once(e: &mut Engine, text: &[u32]) -> R {
+    let n = e.slots().min(4);
+    let mut said = Vec::new();
+    for len in [32usize, 128, 512] {
+        if n * len > e.together() { continue; }
+        let mut ms = [Vec::new(), Vec::new()];
+        for round in 0..6 {
+            for (how, ms) in ms.iter_mut().enumerate() {
+                for s in 0..n { e.forget(s); }
+                // other texts every time, the same for both ways
+                let prompts: Vec<Vec<u32>> = (0..n).map(|s| (0..len).map(|j| text[(round * 977 + s * 131 + j) % text.len()]).collect()).collect();
+                e.sync()?;
+                let t = std::time::Instant::now();
+                let mut all = prompts.iter().enumerate().map(|(s, p)| Ok((s, e.read_begin(s, p, &[])?))).collect::<R<Vec<_>>>()?;
+                for group in all.chunks_mut(if how == 0 { 1 } else { n }) {
+                    let mut call: Vec<Prompt> = group.iter_mut().map(|(slot, r)| Prompt { slot: *slot, toks: &prompts[*slot], r }).collect();
+                    while call.iter().any(|p| !p.r.done()) { e.read_call(&mut call, None)?; }
+                    for i in 0..call.len() { e.last_of(i)?; e.read_token()?; }
+                }
+                if round > 0 { ms.push(t.elapsed().as_secs_f64() * 1e3); }
+            }
+        }
+        let [one, all] = ms.map(mid);
+        said.push(format!("{len} tokens: {one:.1} and {all:.1}"));
+    }
+    println!("FEATURE batch-test ms until {n} prompts have their first tokens, one after the other and in one call: {}", said.join(", "));
+    for s in 0..n { e.forget(s); }
+    Ok(())
 }
 
 /// The share of `b` times the speed of one request that `b` requests together must reach: every model and quantization, every card.
@@ -1271,15 +1312,23 @@ const LEAST_SHARE: f64 = 0.70;
 
 /// Total decode speed by the number of requests. An error if the most requests (up to 8) reach less than LEAST_SHARE.
 fn batch_speeds(e: &mut Engine, most_slots: usize, text: &[u32]) -> R {
+    if e.together() > 0 { prompts_at_once(e, text)?; }
     let counts: Vec<usize> = [1, 2, 4, 8].into_iter().filter(|&b| b <= most_slots).collect();
     let most = *counts.last().unwrap();
     let mut low = Vec::new();
     for len in [128usize, 1024] {
-        let mut speeds = Vec::new();
-        for &b in &counts { speeds.push((b, batch_speed(e, b, text, len, len == 128 && (b == 1 || b == most))?)); }
+        let (mut speeds, mut one) = (Vec::new(), 0.0);
+        let mut later = Vec::new();
+        for &b in &counts {
+            let (first, then) = batch_speed(e, b, text, len, len == 128 && (b == 1 || b == most))?;
+            speeds.push((b, first));
+            later.push(format!("{b}: {then:.1} ({:.0}%)", 100.0 * then / (b as f64 * later.first().map_or(then, |_: &String| one))));
+            if b == 1 { one = then; }
+        }
         let share = |&(b, tps): &(usize, f64)| tps / (b as f64 * speeds[0].1);
         let line: Vec<String> = speeds.iter().map(|s| format!("{}: {:.1} ({:.0}%)", s.0, s.1, 100.0 * share(s))).collect();
         println!("FEATURE batch-test decode tok/s in total at {len} tokens of context, by requests (share of as many times one request): {}", line.join(", "));
+        if e.core.experts().is_some() { println!("FEATURE batch-test the same {LATER} steps later: {}", later.join(", ")); }
         let s = share(speeds.last().unwrap());
         // shortcut: experts that no two requests share take their time from the RAM of the host, which no batch makes faster; a goal for them comes with #113
         if s < LEAST_SHARE && e.core.experts().is_none() { low.push(format!("{:.0}% at {len} tokens", 100.0 * s)); }
@@ -1349,6 +1398,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     let mut runs: Vec<(usize, usize)> = [(2, 2), (4, 4), (8, 8), (9, 9)].into_iter().filter(|r| r.0 <= most_slots).collect();
     if runs.last().is_some_and(|r| r.0 < most_slots) { runs.push((most_slots, most_slots)); }
     for (slots, start) in runs {
+        e.forget_all(); // the run before had the same prompts
         let (got, most, mixed, _) = batch_run(&mut e, slots, start, &reqs)?;
         let (steps, words, toks) = differ(&alone, &got);
         let ok = words == 0 && toks == 0 && most == slots.min(reqs.len()) && mixed > 0;
@@ -1372,6 +1422,32 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
         let ok = words == 0 && toks == 0 && reused >= (same.len() - if start > 1 { 1 } else { 2 }) * (SHARED - 2 * crate::model::CHUNK_STEP);
         failed += usize::from(!ok);
         println!("FEATURE batch-test {slots} slots: {} prompts with the same first {SHARED} tokens, {reused} tokens copied and not read, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", same.len(), if ok { "" } else { " FAIL" });
+    }
+
+    // more chats than slots, two turns each: the second turn finds the first one in RAM
+    const TURN: usize = 1500;
+    let chats: Vec<Ask> = (0..2).flat_map(|turn| (0..5).map(move |i| (i, turn))).map(|(i, turn)| ((0..TURN + 200 * turn).map(|j| text[(i * 101 + j * 3) % text.len()]).collect(), 6, None)).collect();
+    let alone = alone_run(&mut e, &chats)?;
+    let (got, _, _, reused) = batch_run(&mut e, 2, 1, &chats)?;
+    let (steps, words, toks) = differ(&alone, &got);
+    let ok = words == 0 && toks == 0 && reused >= 5 * (TURN - 2 * crate::model::CHUNK_STEP);
+    failed += usize::from(!ok);
+    println!("FEATURE batch-test 2 slots: 5 chats of two turns, {} of them wait in RAM, {reused} tokens not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", e.parked()[0], if ok { "" } else { " FAIL" });
+
+    if e.core.experts().is_some() {
+        // a chat rests while another request runs: its KV cache makes room for experts, and is back for the second turn
+        let three = [chats[0].clone(), (reqs[0].0.clone(), 40, None), chats[5].clone()];
+        let alone = alone_run(&mut e, &three)?;
+        let mut got = batch_run(&mut e, 2, 1, &three[..1])?.0;
+        e.age();
+        got.extend(batch_run(&mut e, 2, 1, &three[1..2])?.0);
+        let away = e.parked()[1];
+        let (last, _, _, reused) = batch_run(&mut e, 2, 1, &three[2..])?;
+        got.extend(last);
+        let (steps, words, toks) = differ(&alone, &got);
+        let ok = words == 0 && toks == 0 && away > 0 && reused >= TURN - 2 * crate::model::CHUNK_STEP;
+        failed += usize::from(!ok);
+        println!("FEATURE batch-test the KV caches of {away} chats that rest are in RAM, {reused} tokens of the next turn not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", if ok { "" } else { " FAIL" });
     }
 
     let speed = batch_speeds(&mut e, most_slots, &reqs[8].0);
@@ -1399,7 +1475,7 @@ fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
         decode.push(format!("{:.1} at {len}", 1e3 / mid(ms.split_off(8))));
     }
     let (mut many, slots) = (Vec::new(), e.slots());
-    for b in [2, 4, 8].into_iter().filter(|&b| b <= slots) { many.push(format!("{b}: {:.0}", batch_speed(e, b, text, 128, false)?)); }
+    for b in [2, 4, 8].into_iter().filter(|&b| b <= slots) { many.push(format!("{b}: {:.0}", batch_speed(e, b, text, 128, false)?.0)); }
     println!("PAIR speed {what}: first token {} | decode tok/s {} | requests at once, tok/s of all {}", first.join(", "), decode.join(", "), many.join(", "));
     Ok(())
 }
@@ -1551,8 +1627,26 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         bad += differ + usize::from(!error);
         println!("a second card that stays away is an error: {}; {differ} of {N} tokens differ in the next answer", if error { "yes" } else { "no" });
     }
+    // a bit that changed in RAM: a copy to the card notices, and the bytes are read again; so does the check that runs beside the answers
+    for seen in ["a copy to the card", "the check"] {
+        let read = |e: &mut Engine| -> R<Vec<u32>> { e.reset(0)?; e.prefill(0, &text[..600], None)?; Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect()) };
+        let want = read(&mut e)?;
+        let m = e.core.experts().unwrap();
+        let id = m.flip(0);
+        let fixed = seen == "the check" && m.kept().check(id)?;
+        m.seat(0)?;
+        let differ = read(&mut e)?.iter().zip(&want).filter(|(a, b)| a != b).count();
+        let left = e.core.experts().unwrap().kept().check(id)?;
+        let good = differ == 0 && !left && fixed == (seen == "the check");
+        bad += usize::from(!good);
+        println!("a bit of expert {id} of layer 0 changed in RAM, and {seen} finds it: {differ} logits differ, {}", if good { "repaired" } else { "NOT repaired" });
+    }
+    // other texts than those below, as the runs before this one
+    e.core.experts().unwrap().forget_use();
+    for (prompt, ..) in asks()?.iter().take(8) { e.reset(0)?; e.prefill(0, prompt, None)?; }
+    e.core.experts().unwrap().note();
     for n in [64, 512, 4096] {
-        let mut read = |e: &mut Engine, i: usize| -> R<f64> {
+        let read = |e: &mut Engine, i: usize| -> R<f64> {
             e.reset(0)?;
             e.core.gpu.stream.synchronize()?;
             let t = std::time::Instant::now();
@@ -1560,9 +1654,10 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             e.read_token()?;
             Ok(n as f64 / t.elapsed().as_secs_f64())
         };
-        e.core.experts().unwrap().seat(all)?;
+        // no limit: with one, a place more or less for the KV cache would empty all of them
+        e.core.experts().unwrap().seat(usize::MAX)?;
         let mut speeds = vec![read(&mut e, 0)?];
-        e.core.experts().unwrap().seat(all)?;
+        e.core.experts().unwrap().seat(usize::MAX)?;
         e.warm()?;
         for i in 0..4 { speeds.push(read(&mut e, i)?); }
         println!("prompt of {n} tokens: {:.0} tok/s with no expert on the card, {:.0} tok/s as the first one after a load, then {:.0}, {:.0} and {:.0} tok/s for the next parts of the text", speeds[0], speeds[1], speeds[2], speeds[3], speeds[4]);
@@ -1573,6 +1668,20 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
         println!("kernels of a prompt of {n} tokens, {total:.1} ms:");
         metrics::print_prof(&table);
     }
+    // the first answer after a start, and the same one again
+    e.core.experts().unwrap().seat(usize::MAX)?;
+    e.warm()?;
+    let mut speeds = Vec::new();
+    for _ in 0..2 {
+        e.reset(0)?;
+        e.prefill(0, &prompt, None)?;
+        let mut tok = e.read_token()?;
+        e.core.experts().unwrap().counts();
+        let t = std::time::Instant::now();
+        for i in 0..N { e.forward_decode(0, tok, prompt.len() + i)?; tok = e.read_token()?; }
+        speeds.push((N as f64 / t.elapsed().as_secs_f64(), e.core.experts().unwrap().counts()[4]));
+    }
+    println!("first answer after a load: {:.1} tok/s with {} reads of the file, the same one again {:.1} tok/s with {}", speeds[0].0, speeds[0].1, speeds[1].0, speeds[1].1);
     e.reset(0)?;
     e.prefill(0, &prompt, None)?;
     for i in 0..N - 40 { e.forward_decode(0, answer[i], prompt.len() + i)?; }

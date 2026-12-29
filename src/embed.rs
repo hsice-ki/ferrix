@@ -1,22 +1,24 @@
 //! The embedding table of a model with experts stays in RAM. The CPU looks up the rows of the tokens at hand and sends them along with the ids, so on the card
 //! there is room for 4 to 7 more experts per layer.
 use super::*;
+use crate::watch::InRam;
 
-pub struct Embed { bytes: Vec<u8>, dtype: Dtype, k: usize }
+pub struct Embed { pub ram: std::sync::Arc<InRam>, dtype: Dtype, k: usize }
 
 impl Embed {
     /// Whether embed_value (ferrix.cu) reads the type. shortcut: the others stay on the card; add them when a file with experts has one.
     pub fn takes(dtype: Dtype) -> bool { matches!(dtype, Dtype::Q8_0 | Dtype::Iq4Nl) }
 
     /// A table with rows of `k` values.
-    pub fn new(bytes: Vec<u8>, dtype: Dtype, k: usize) -> Self { Self { bytes, dtype, k } }
+    pub fn new(ram: InRam, dtype: Dtype, k: usize) -> Self { Self { ram: ram.into(), dtype, k } }
 
     /// The rows of the tokens as the file has them: a fourth to a seventh of the bytes of fp32, which matters in a call of 4,096 tokens.
-    pub fn rows(&self, toks: &[i32]) -> R<Vec<u8>> {
+    pub fn rows(&self, toks: &[i32]) -> R<Vec<i32>> {
         let len = self.dtype.bytes(self.k);
-        let mut to = Vec::with_capacity(toks.len() * len);
+        let mut to = Vec::with_capacity(toks.len() * len / 4);
         for &t in toks {
-            to.extend_from_slice(usize::try_from(t).ok().and_then(|t| self.bytes.get(t * len..(t + 1) * len)).ok_or_else(|| format!("token {t} is not in the embedding table"))?);
+            let at = usize::try_from(t).ok().map(|t| t * len).filter(|at| at + len <= self.ram.len()).ok_or_else(|| format!("token {t} is not in the embedding table"))?;
+            to.extend(self.ram.from(at, len / 4).map(|x| x as i32));
         }
         Ok(to)
     }
@@ -27,16 +29,16 @@ impl Core {
     pub(super) fn send_rows(&self, b: &mut Bufs, toks: &[i32]) -> R {
         let Some(e) = &self.words else { return Ok(()) };
         let rows = e.rows(toks)?;
-        if rows.len() > b.dq.len() * 4 { return Err("no room for the embeddings of a prompt call".into()); }
+        if rows.len() > b.dq.len() { return Err("no room for the embeddings of a prompt call".into()); }
         // SAFETY: inside `dq`, which outlives it
-        let mut to = Lent(unsafe { self.gpu.stream.upgrade_device_ptr::<u8>(b.dq.device_ptr(&self.gpu.stream).0, rows.len()) });
+        let mut to = Lent(unsafe { self.gpu.stream.upgrade_device_ptr::<i32>(b.dq.device_ptr(&self.gpu.stream).0, rows.len()) });
         self.gpu.put_verified("embeddings", &rows, &mut to.0)
     }
 
     /// The rows of the tokens of a step go to the card behind its `ids`.
     pub(super) fn add_rows(&self, toks: &[i32], ids: &mut Vec<i32>) -> R {
         let Some(e) = &self.words else { return Ok(()) };
-        ids.extend(e.rows(toks)?.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        ids.extend(e.rows(toks)?);
         Ok(())
     }
 

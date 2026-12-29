@@ -2,10 +2,12 @@
 //! decode token per step, and it leaves at its stop id, its token limit, the end of the context or when its caller wants no more. The caller runs one
 //! `read` and one `step` in turn, and `read` leaves the answers their share of the time (ANSWER_SHARE), so a long prompt slows them down only a little.
 //! A prompt that starts like one another slot holds copies that start (Engine::read_begin), and one that starts like a prompt being read waits for it.
+//! Short prompts share a call. With experts, whose calls take long, a call stops between two layers: the answers take steps there, and a short prompt is read
+//! beside a long one (Engine::read_call).
 //! No preemption: a request that found no slot waits. What a request gets is what it gets alone (Engine::step); the prefill and the rules of when it
 //! ends are those of `run`.
 use crate::gpu::R;
-use crate::model::{Engine, Lane, Reading, CHUNK_STEP};
+use crate::model::{Engine, Lane, Prompt, Reading, BATCH_MAX, CHUNK_STEP};
 use crate::sample::Sampling;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -14,6 +16,10 @@ use std::time::Instant;
 const CALL_MS: f64 = 50.0;
 /// A prompt with no more than this left to read, in milliseconds, is read at once: its answer starts without delay, and the others hardly notice.
 const SHORT_MS: f64 = 150.0;
+/// The same with experts, where the answers take a step after every CALL_MS of it.
+const SHORT_CUT_MS: f64 = 500.0;
+/// Most tokens of a call for several prompts without experts. Above, a prompt more takes as long as a call of its own, and the first ones would only wait.
+const TOGETHER: usize = 512;
 /// The share of the time that the answers keep while a longer prompt is read. The rest is the prompt's: it takes 1 / (1 - share) as long as alone.
 const ANSWER_SHARE: f64 = 0.7;
 
@@ -49,13 +55,15 @@ pub struct Sched<J> {
     running: Vec<Running<J>>,
     /// milliseconds of decode steps that the answers have to come before a long prompt is read on
     owed: f64,
+    /// the last call that stopped was one of short prompts: a long one is next
+    short: bool,
 }
 
 /// Length of the common start.
 fn common(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(a, b)| a == b).count() }
 
 impl<J> Sched<J> {
-    pub fn new(live: bool) -> Self { Self { live, reading: VecDeque::new(), running: Vec::new(), owed: 0.0 } }
+    pub fn new(live: bool) -> Self { Self { live, reading: VecDeque::new(), running: Vec::new(), owed: 0.0, short: false } }
 
     pub fn running(&self) -> usize { self.running.len() }
 
@@ -85,82 +93,161 @@ impl<J> Sched<J> {
             .any(|(same, at)| at.saves().any(|p| p > known && p <= same && p + CHUNK_STEP <= r.prompt.len()))
     }
 
-    /// Whose prompt gets the next prefill call, as a position in `reading`, and whether the answers get their share for it. None: nobody's yet.
-    fn turn(&self, e: &Engine) -> Option<(usize, bool)> {
+    /// Tokens of the `i`-th prompt that are still to be read.
+    fn left(&self, e: &Engine, i: usize) -> usize {
+        let (_, r, at) = &self.reading[i];
+        r.prompt.len() - at.as_ref().map_or_else(|| e.known(&r.prompt), Reading::at)
+    }
+
+    /// The `i`-th prompt, and those of `ready` that can end in the same call with it, if that takes at most `most` tokens.
+    fn with(&self, e: &Engine, i: usize, ready: &[usize], most: usize) -> Vec<usize> {
+        let (mut all, own) = (vec![i], self.left(e, i));
+        // a single token runs other kernels
+        let Some(mut room) = most.min(e.together()).checked_sub(own).filter(|_| own > 1) else { return all };
+        for &j in ready {
+            let left = self.left(e, j);
+            if all.contains(&j) || left < 2 || left > room || all.len() == BATCH_MAX { continue; }
+            // one that can copy a start from another when that is read does not read it too
+            let (r, known) = (&self.reading[j].1, self.reading[j].1.prompt.len() - left);
+            if all.iter().any(|&k| common(&self.reading[k].1.prompt, &r.prompt).saturating_sub(CHUNK_STEP) / CHUNK_STEP * CHUNK_STEP > known) { continue; }
+            room -= left;
+            all.push(j);
+        }
+        all
+    }
+
+    /// Whose prompts get the next prefill call, as positions in `reading`, and whether the answers get their share for it. None: nobody's yet.
+    fn turn(&self, e: &Engine) -> Option<(Vec<usize>, bool)> {
         // one that waits does so for one that was begun, so somebody is always ready
-        let mut ready = (0..self.reading.len()).filter(|&i| !self.waits(e, i)).peekable();
-        let first = *ready.peek()?;
-        if !self.live || self.running.is_empty() { return Some((first, false)); }
-        let left = |i: usize| {
-            let (_, r, at) = &self.reading[i];
-            let from = at.as_ref().map_or_else(|| e.known(&r.prompt), Reading::at);
-            e.read_ms(from, r.prompt.len() - from, CALL_MS)
-        };
-        let short = ready.map(|i| (left(i), i)).filter(|x| x.0 <= SHORT_MS).min_by(|a, b| a.0.total_cmp(&b.0));
+        let mut ready: Vec<usize> = (0..self.reading.len()).filter(|&i| !self.waits(e, i)).collect();
+        if e.cuts() && self.live { return self.turn_cut(e, ready); }
+        let &first = ready.first()?;
+        let most = if e.cuts() { usize::MAX } else { TOGETHER };
+        if !self.live || self.running.is_empty() { return Some((self.with(e, first, &ready, most), false)); }
+        let ms = |i: usize| { let n = self.left(e, i); e.read_ms(self.reading[i].1.prompt.len() - n, n, CALL_MS) };
+        let short = ready.iter().map(|&i| (ms(i), i)).filter(|x| x.0 <= SHORT_MS).min_by(|a, b| a.0.total_cmp(&b.0));
+        let most = most.min(e.within(CALL_MS));
         match short {
             // however many short ones come, a long one is read on after some time
-            Some((_, i)) if self.owed > -10.0 * CALL_MS => Some((i, false)),
-            _ => (self.owed <= 0.0).then_some((first, true)),
+            Some((_, i)) if self.owed > -10.0 * CALL_MS => { ready.retain(|&i| ms(i) <= SHORT_MS); Some((self.with(e, i, &ready, most), false)) }
+            _ => (self.owed <= 0.0).then(|| (self.with(e, first, &ready, most), true)),
         }
     }
 
-    /// Requests whose prompt is still being read and that `gone` names leave their slot. What was read of them stays there for a later prompt.
-    pub fn drop_reading(&mut self, gone: impl Fn(&J) -> bool) -> Vec<J> {
-        let (left, stay): (VecDeque<_>, _) = std::mem::take(&mut self.reading).into_iter().partition(|(_, r, _)| gone(&r.job));
-        self.reading = stay;
-        left.into_iter().map(|(_, r, _)| r.job).collect()
+    /// `turn` where calls can stop: one of short prompts and one of a long prompt are on their way at the same time, and take turns.
+    fn turn_cut(&self, e: &Engine, ready: Vec<usize>) -> Option<(Vec<usize>, bool)> {
+        let stopped: Vec<Vec<usize>> = e.stopped().map(|slots| slots.iter().filter_map(|s| self.reading.iter().position(|r| r.0 == *s)).collect()).collect();
+        let size = |who: &[usize]| who.iter().map(|&i| self.left(e, i)).sum::<usize>();
+        let fresh: Vec<usize> = ready.into_iter().filter(|i| !stopped.iter().flatten().any(|s| s == i)).collect();
+        let mut short = stopped.iter().find(|w| size(w) <= e.short()).cloned();
+        let mut long = stopped.iter().find(|w| size(w) > e.short()).cloned();
+        if short.is_none() && let Some(&i) = fresh.iter().filter(|&&i| self.left(e, i) <= e.short()).min_by_key(|&&i| self.left(e, i)) {
+            // in the larger buffers too, while no long prompt has them
+            short = [e.together(), e.short()].into_iter().filter(|&n| long.is_none() || n <= e.short()).map(|n| self.with(e, i, &fresh, n)).find(|w| e.takes(size(w)));
+        }
+        if long.is_none() { long = fresh.iter().find(|&&i| self.left(e, i) > e.short() && e.takes(self.left(e, i))).map(|&i| self.with(e, i, &fresh, usize::MAX)); }
+        if let Some(who) = &short && !self.running.is_empty() && self.owed > -10.0 * CALL_MS && e.read_ms(0, size(who), CALL_MS) <= SHORT_CUT_MS { return Some((who.clone(), false)); }
+        if !self.running.is_empty() && self.owed > 0.0 { return None; }
+        let who = if self.short { long.or(short) } else { short.or(long) }?;
+        Some((who, !self.running.is_empty()))
     }
 
-    /// One prefill call for the request whose turn it is, or none if it is the turn of the answers. After its last one the first token goes to `on_tok`,
-    /// which returns false to end the reply. A request that ends here is returned.
-    pub fn read(&mut self, e: &mut Engine, on_tok: &mut impl FnMut(&mut J, u32) -> bool, logits: FirstLogits<J>) -> Option<Ended<J>> {
-        let (i, shares) = self.turn(e)?;
-        let (slot, r, reading) = self.reading.remove(i)?;
+    /// Requests whose prompt is still being read and that `gone` names leave their slot. What was read of them stays there for a later prompt.
+    pub fn drop_reading(&mut self, e: &mut Engine, gone: impl Fn(&J) -> bool) -> Vec<J> {
+        // one that shares a call that has stopped stays until that is over
+        let shared: Vec<usize> = e.stopped().filter(|s| s.len() > 1).flatten().collect();
+        let (left, stay): (VecDeque<_>, _) = std::mem::take(&mut self.reading).into_iter().partition(|(slot, r, _)| gone(&r.job) && !shared.contains(slot));
+        self.reading = stay;
+        left.into_iter().map(|(slot, r, _)| { e.give_up(slot); e.rest(slot); r.job }).collect()
+    }
+
+    /// One prefill call, or a part of one, for the requests whose turn it is, or none if it is the turn of the answers. When a prompt is read, the first token
+    /// goes to `on_tok`, which returns false to end the reply. The requests that end here are returned.
+    pub fn read(&mut self, e: &mut Engine, on_tok: &mut impl FnMut(&mut J, u32) -> bool, mut logits: FirstLogits<J>) -> Vec<Ended<J>> {
+        let mut ended = Vec::new();
+        let Some((who, shares)) = self.turn(e) else { return ended };
         let started = Instant::now();
-        let mut reading = match reading.map_or_else(|| {
-            // the first message of a chat, often the system prompt of many, and what the prompts that wait here have in common with this one
-            let first = r.prompt.iter().position(|t| r.stops.contains(t)).map_or(0, |i| i + 1);
-            let queued = self.reading.iter().map(|o| common(&o.1.prompt, &r.prompt)).max().unwrap_or(0);
-            e.read_begin(slot, &r.prompt, &[first, queued])
-        }, Ok) {
-            Ok(reading) => reading,
-            Err(error) => {
-                e.forget(slot);
-                return Some((r.job, Err(error.to_string())));
+        let mut all: Vec<_> = self.reading.drain(..).map(Some).collect();
+        let mut taken: Vec<_> = who.iter().filter_map(|&i| all[i].take()).collect();
+        self.reading = all.into_iter().flatten().collect();
+        let mut calls: Vec<(usize, Request<J>, Reading)> = Vec::new();
+        while !taken.is_empty() {
+            // to begin takes 10 to 200 ms with experts, and the answers wait: the others in the next call
+            if self.live && !self.running.is_empty() && !calls.is_empty() && taken[0].2.is_none() && started.elapsed().as_secs_f64() * 1e3 > SHORT_MS {
+                while let Some(waits) = taken.pop() { self.reading.push_front(waits); }
+                break;
             }
-        };
-        let within = (self.live && !self.running.is_empty()).then_some(CALL_MS);
-        let first = (|| -> R<Option<u32>> {
-            if !e.read_call(slot, &r.prompt, &mut reading, within)? {
-                if shares {
-                    e.sync()?;
-                    self.owed = started.elapsed().as_secs_f64() * 1e3 * ANSWER_SHARE / (1.0 - ANSWER_SHARE);
+            let (slot, r, reading) = taken.remove(0);
+            let reading = match reading.map_or_else(|| {
+                // the first message of a chat, often the system prompt of many, and what the prompts that wait here have in common with this one
+                let first = r.prompt.iter().position(|t| r.stops.contains(t)).map_or(0, |i| i + 1);
+                let others = self.reading.iter().chain(&taken).map(|o| &o.1).chain(calls.iter().map(|o| &o.1));
+                let queued = others.map(|o| common(&o.prompt, &r.prompt)).max().unwrap_or(0);
+                e.read_begin(slot, &r.prompt, &[first, queued])
+            }, Ok) {
+                Ok(reading) => reading,
+                Err(error) => {
+                    e.forget(slot);
+                    ended.push((r.job, Err(error.to_string())));
+                    continue;
                 }
-                return Ok(None);
+            };
+            // several only if each can end in this call, which is known now; those of a call that has stopped stay together
+            let going = e.stopped().any(|s| s.contains(&slot));
+            let ends = |r: &Request<J>, at: &Reading| at.saves().count() < 3 && r.prompt.len() - at.at() > 1;
+            let size = calls.iter().map(|c| c.1.prompt.len() - c.2.at()).sum::<usize>() + r.prompt.len() - reading.at();
+            if going || calls.is_empty() || ends(&calls[0].1, &calls[0].2) && ends(&r, &reading) && size <= e.together() && (!e.cuts() || size <= e.short() || e.takes(size)) { calls.push((slot, r, reading)); }
+            else { self.reading.push_front((slot, r, Some(reading))); }
+        }
+        if calls.is_empty() { return ended; }
+        let within = (self.live && (e.cuts() || !self.running.is_empty())).then_some(CALL_MS);
+        self.short = calls.iter().map(|c| c.1.prompt.len() - c.2.at()).sum::<usize>() <= e.short();
+        let over = {
+            let mut parts: Vec<Prompt> = calls.iter_mut().map(|(slot, r, reading)| Prompt { slot: *slot, toks: &r.prompt, r: reading }).collect();
+            e.read_call(&mut parts, within)
+        };
+        let over = over.and_then(|over| {
+            if shares && !(over && calls.iter().any(|c| c.2.done())) {
+                e.sync()?;
+                self.owed = started.elapsed().as_secs_f64() * 1e3 * ANSWER_SHARE / (1.0 - ANSWER_SHARE);
             }
-            if let Some(s) = &r.sampling { e.sample(s, 0)?; }
-            let tok = e.read_token()?;
-            if let Some(f) = logits { f(&r.job, e.read_logits()?); }
-            Ok(Some(tok))
-        })();
-        let tok = match first {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                self.reading.push_back((slot, r, Some(reading)));
-                return None;
-            }
+            Ok(over)
+        });
+        let over = match over {
+            Ok(over) => over,
             Err(error) => {
-                e.forget(slot);
-                return Some((r.job, Err(error.to_string())));
+                for (slot, r, _) in calls {
+                    e.give_up(slot);
+                    e.forget(slot);
+                    ended.push((r.job, Err(error.to_string())));
+                }
+                return ended;
             }
         };
-        let Request { mut job, prompt, n, stops, sampling } = r;
-        let wanted = on_tok(&mut job, tok);
-        let pos = prompt.len();
-        let reused = reading.reused;
-        if !crate::more(wanted, tok, &stops, 1, n, pos, e.core.max_ctx) { return Some((job, Ok(reused))); }
-        self.running.push(Running { job, lane: Lane { slot, tok, pos, sampling: sampling.map(|s| (s, 1)) }, made: 1, n, stops, reused });
-        None
+        for (i, (slot, r, reading)) in calls.into_iter().enumerate() {
+            if !over || !reading.done() { self.reading.push_back((slot, r, Some(reading))); continue; }
+            let first = (|| -> R<u32> {
+                e.last_of(i)?;
+                if let Some(s) = &r.sampling { e.sample(s, 0)?; }
+                let tok = e.read_token()?;
+                if let Some(f) = &mut logits { f(&r.job, e.read_logits()?); }
+                Ok(tok)
+            })();
+            let tok = match first {
+                Ok(tok) => tok,
+                Err(error) => {
+                    e.forget(slot);
+                    ended.push((r.job, Err(error.to_string())));
+                    continue;
+                }
+            };
+            let Request { mut job, prompt, n, stops, sampling } = r;
+            let wanted = on_tok(&mut job, tok);
+            let (pos, reused) = (prompt.len(), reading.reused);
+            if !crate::more(wanted, tok, &stops, 1, n, pos, e.core.max_ctx) { e.rest(slot); ended.push((job, Ok(reused))); continue; }
+            self.running.push(Running { job, lane: Lane { slot, tok, pos, sampling: sampling.map(|s| (s, 1)) }, made: 1, n, stops, reused });
+        }
+        ended
     }
 
     /// One decode token for every running request. Returns those that ended. `logits` takes one row per request that ran, with its job.
@@ -196,7 +283,7 @@ impl<J> Sched<J> {
             r.made += 1;
             if let Some((_, at)) = &mut r.lane.sampling { *at = r.made as u64; }
             let wanted = on_tok(&mut r.job, tok);
-            if crate::more(wanted, tok, &r.stops, r.made, r.n, r.lane.pos, e.core.max_ctx) { kept.push(r); } else { ended.push((r.job, Ok(r.reused))); }
+            if crate::more(wanted, tok, &r.stops, r.made, r.n, r.lane.pos, e.core.max_ctx) { kept.push(r); } else { e.rest(r.lane.slot); ended.push((r.job, Ok(r.reused))); }
         }
         self.running = kept;
         self.owed -= started.elapsed().as_secs_f64() * 1e3;
