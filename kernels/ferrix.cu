@@ -478,7 +478,6 @@ FD float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : 
 #define FA_ROWS 32
 #define FA_BK 32
 #define FA_LD 264
-#define FA_TILE (FA_BK * FA_LD)
 // PICK: row t attends to the groups of four keys whose bits are set in `picks` [T][stride], a byte per key tile (qsa_mask). A tile that no row of the block picked
 // adds nothing to a sum, so it is not read. A bit for each picked tile stands in the columns behind the 256 that a row of a tile has.
 // HD: values per head. ALL: every row attends to all T keys, and a block has 128 rows of one head, which has a K and a V of its own; the first OD values of a
