@@ -8,11 +8,11 @@ env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
 p = subprocess.Popen([server, "-m", gguf, "-ngl", "0", "--port", "18099", "--no-webui"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     for _ in range(120):
-        try: urllib.request.urlopen("http://HOST_IP:18099/health"); break
+        try: urllib.request.urlopen("http://127.0.0.1:18099/health"); break
         except Exception: time.sleep(1)
     bad = 0
     for c in cases:
-        req = urllib.request.Request("http://HOST_IP:18099/tokenize", json.dumps({"content": c, "add_special": False, "parse_special": True}).encode(), {"Content-Type": "application/json"})
+        req = urllib.request.Request("http://127.0.0.1:18099/tokenize", json.dumps({"content": c, "add_special": False, "parse_special": True}).encode(), {"Content-Type": "application/json"})
         ref = json.load(urllib.request.urlopen(req))["tokens"]
         out = subprocess.run(["scripts/run.sh", "tokenize", model_hf, c], capture_output=True, text=True, check=True).stdout
         first, _, rest = out.partition("\n")
