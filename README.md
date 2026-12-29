@@ -105,7 +105,7 @@ Decode, tokens per second of all requests together at 128 tokens of context, RTX
 | 2B Q4_K_M | 206 / 139 | 399 / 269 | 754 / 512 | 1,331 / 927 |
 | 4B | 39 / does not fit | 76 / - | 148 / - | not measured |
 | 4B Q8_0 | 69 / 45 | 134 / 87 | 255 / 167 | 464 / does not fit |
-| 35B-A3B Q4_K_XL | 70 / 47 | 105 / 76 | 165 / 99 | 209 / 112 |
+| 35B-A3B Q4_K_XL | 70 / 49 | 105 / 76 | 165 / 99 | 209 / 115 |
 | Qwen4-35B-A3B Q4_K_XL | 70 / 48 | 116 / 78 | 170 / 108 | 217 / 128 |
 
 `scripts/run.sh` does the same `cargo run --release --` call and puts cargo and CUDA on PATH for that call. `FERRIX_GPU=<index or UUID>` picks the GPU on a multi-GPU machine, `FERRIX_GPU=0,1` two of them.
@@ -130,9 +130,10 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
   |---|---|---|---|---|---|
   | RTX 3060 | 79 | 76 | 60 | 32 | 20 |
   | RTX 3050 | 51 | 49 | 39 | 20 | 14 (224,980 tokens) |
+  | both | 89 | 85 | 64 | 36 | 22 |
 
 - A bit that changes in RAM does not stay: every expert, the embedding table and the n-gram table have checksums, a background check goes through all of them every few minutes, and wrong bytes are read from the file again, with a line in the log.
-- Ferrix remembers which experts your texts use (in `~/.cache/ferrix/experts`, counts only) and puts those on the card at the next start.
+- Ferrix remembers which experts your texts use (in `~/.cache/ferrix/experts`, counts only) and puts those on the card at the next start. The first answer then runs at 78 tokens per second on the RTX 3060, and at 56 with 8 GiB of RAM for the experts.
 - The mean logit error against the exact result of the file is 0.030 on the nine suite prompts, 0.068 for llama.cpp and 0.060 for Hugging Face in bf16. It is higher than for the other models because close calls between experts tip over with the smallest rounding error, also in Hugging Face's fp32 model ([FINDINGS F52](docs/FINDINGS.md)).
 - Prompts, tokens per second. Ferrix: the first one after a load; later ones are faster, because their experts are on the card by then. llama.cpp: the best placement for each length.
 
@@ -142,9 +143,9 @@ cargo run --release -- generate /path/to/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf --promp
   | RTX 3050: Ferrix / llama.cpp | 194 / 65 | 412 / 257 | 1,395 / 622 |
 
 - `--slots N` works, and each request gets the bits it gets alone. A slot costs nothing until a request uses it, so a request that runs alone in a server with 8 slots is as fast as with one. Without `--ctx` every slot gets an equal share of what the memory of the card can hold.
-- Several requests gain less than with the other models: 8 together get 209 tokens per second on the RTX 3060 and 112 on the RTX 3050, which is about a third of eight times one request, where the other models get 70% and more. llama.cpp gets 70 on the RTX 3060. Eight different texts need about 53 different experts per layer in every step, and the CPU runs those that are not on the card. Making this faster is [issue #113](https://github.com/hsice-ki/ferrix/issues/113).
-- A long prompt does not hold up the answers beside it: while `serve` reads 7,000 tokens, three answers keep 68% of their speed or more and pause for up to 0.1 s on the RTX 3060 and 0.2 s on the RTX 3050. The prompt takes about 3.6 times as long as alone: 9 s and 15 s.
-- A second card holds more experts and runs them in answers: with an RTX 3050 beside the RTX 3060, 214 of the 256 experts of each layer are on a card, and decode runs at 84 tokens per second. Several requests gain more: 8 together get 240 tokens per second instead of 142, with 9 slots of 8,192 tokens. Prompts still run on the first card alone. As with other models there is nothing to set.
+- Several requests gain less than with the other models: 8 together get 209 tokens per second on the RTX 3060 and 115 on the RTX 3050, which is about a third of eight times one request, where the other models get 70% and more. llama.cpp gets 70 on the RTX 3060. Eight different texts need about 53 different experts per layer in every step, and the CPU runs those that are not on the card. Making this faster is [issue #113](https://github.com/hsice-ki/ferrix/issues/113).
+- A long prompt does not hold up the answers beside it: while `serve` reads 7,000 tokens, three answers keep 67% of their speed or more and pause for up to 0.1 s on the RTX 3060 and 0.2 s on the RTX 3050. The prompt takes about 3.6 times as long as alone: 9 s and 15 s.
+- A second card holds more experts and runs them in answers: with an RTX 3050 beside the RTX 3060, 214 of the 256 experts of each layer are on a card, and decode runs at 84 to 89 tokens per second. Several requests gain more: 8 together get 282 tokens per second instead of 209, with 9 slots of 8,192 tokens. Prompts still run on the first card alone. As with other models there is nothing to set.
 
 Decode on an RTX 3060 by the RAM for experts, with the file on a Samsung 970 EVO:
 
@@ -164,7 +165,7 @@ cargo run --release -- generate /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002
 Give the first of the two files; the second one must be next to it. All of the above holds for this model too. What is new:
 
 - **The n-gram table.** The model looks up every pair and every triple of tokens in a table of 160 million rows. Ferrix keeps the whole table in RAM (10.7 GiB) if that fits beside the experts (20 GiB). If not, the experts get the RAM, and the rows are read from the file: 16 short reads per token, done before the card needs them. The output has the same bits, and answers are about 4% slower. There is nothing to set.
-- **Sparse attention.** Above 2,048 tokens the model itself picks which 2,048 earlier tokens a new one looks at.
+- **Sparse attention.** Above 2,048 tokens the model itself picks which 2,048 earlier tokens a new one looks at, so long texts slow its answers down less: 53 tokens per second behind 30,000 tokens and 35 behind 240,000 on the RTX 3060. The context is 262,144 tokens on 12 GB and 172,032 on 8 GB.
 - **Guesses.** The file has a layer that guesses its next token. Ferrix checks one or two guesses in the same step as the token in front of them, and takes the wrong ones back. If the last 12 tokens stand in the text already, what followed them there is the guess. The output has the same bits as without guesses, also with a temperature. This works with one slot (the default).
 - Decode, tokens per second. The question decides how many guesses are right. llama.cpp is its best placement, without guesses.
 

@@ -558,7 +558,7 @@ impl HostMem {
         Ok(Self { ptr, bytes, own: Some(own) })
     }
 
-    /// `huge` that four threads clear: about 2 ms for 16 MiB, where `raw` takes 9 to 14. For memory that is needed while somebody waits.
+    /// `huge` that four threads clear: about 3 ms for 16 MiB, where `raw` takes 9 to 14. For memory that is needed while somebody waits.
     pub fn quick(gpu: &Gpu, bytes: usize) -> R<Self> {
         let part = bytes.max(1).next_multiple_of(HUGE).div_ceil(4);
         Self::huge(gpu, bytes, |at| std::thread::scope(|s| {

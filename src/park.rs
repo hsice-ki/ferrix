@@ -32,7 +32,7 @@ impl Park {
         Some(self.free.split_off(self.free.len() - bytes.div_ceil(BLOCK)))
     }
 
-    /// One step of `room`: true when `free` has enough. A block takes about 2 ms.
+    /// One step of `room`: true when `free` has enough. A block takes about 3 ms.
     fn grow(&mut self, gpu: &Gpu, bytes: usize, away: usize) -> Option<bool> {
         let need = bytes.div_ceil(BLOCK);
         if self.free.len() >= need { return Some(true); }
