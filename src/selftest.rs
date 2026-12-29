@@ -1431,6 +1431,19 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
         println!("FEATURE batch-test {slots} slots: {} prompts with the same first {SHARED} tokens, {reused} tokens copied and not read, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", same.len(), if ok { "" } else { " FAIL" });
     }
 
+    // other kernels read a prompt of under 16 tokens: a longer one that begins like it, in the same slot, must not keep its K and V
+    let long: Vec<u32> = text.iter().cycle().take(1000).copied().collect();
+    let alone = alone_run(&mut e, &[(long.clone(), 1, None)])?;
+    e.prefill_session(0, &long)?;
+    for n in [1, 9] {
+        e.prefill_session(1, &long[..n])?;
+        let reused = e.prefill_session(1, &long)?;
+        let words = alone[0].logits[0].iter().zip(&e.read_logits()?).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+        let ok = words == 0 && reused > 0;
+        failed += usize::from(!ok);
+        println!("FEATURE batch-test a prompt of {n} tokens, then in its slot one that begins with it, {reused} tokens copied from another slot: {words} differing words{}", if ok { "" } else { " FAIL" });
+    }
+
     // more chats than slots, two turns each: the second turn finds the first one in RAM
     const TURN: usize = 1500;
     let chats: Vec<Ask> = (0..2).flat_map(|turn| (0..5).map(move |i| (i, turn))).map(|(i, turn)| ((0..TURN + 200 * turn).map(|j| text[(i * 101 + j * 3) % text.len()]).collect(), 6, None)).collect();

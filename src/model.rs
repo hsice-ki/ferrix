@@ -2651,7 +2651,8 @@ impl Engine {
     /// The slot has the tokens of the prompt up to `end`.
     fn has_read(&mut self, p: &mut Prompt, end: usize) {
         let s = &mut self.slots[p.slot];
-        s.held.extend_from_slice(&p.toks[s.held.len()..end]);
+        // K and V of a prompt of under 16 tokens come from other kernels, and nothing goes on from under CHUNK_STEP tokens
+        if end >= CHUNK_STEP { s.held.extend_from_slice(&p.toks[s.held.len()..end]); }
         for &(at, i) in &p.r.snaps { if at > p.r.at && at <= end { s.saved[i].pos = at; } }
         p.r.at = end;
         while p.r.ends.front().is_some_and(|&e| e <= end) { p.r.ends.pop_front(); }

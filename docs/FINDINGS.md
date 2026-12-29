@@ -1,6 +1,6 @@
 # Findings
 
-What we tried and what it taught us, so that nobody has to learn it twice. Search here before you start on a kernel or a measurement. The numbers (F1 to F75) are fixed, because code and issues cite them; new entries go to the end of their section with the next number.
+What we tried and what it taught us, so that nobody has to learn it twice. Search here before you start on a kernel or a measurement. The numbers (F1 to F76) are fixed, because code and issues cite them; new entries go to the end of their section with the next number.
 
 Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long version of every entry, with tables, is in the history: [docs at `36428dd`](https://github.com/hsice-ki/ferrix/tree/36428dd/docs).
 
@@ -73,6 +73,7 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 - **F41.** Rounding where torch's bf16 model rounds only adds error. Without it the mean error fell from 0.0100 to 0.0016 (2B).
 - **F53.** Compare tables that may hold NaN as integers. As floats, no copy of a NaN is equal to the original.
 - **F59.** The reference needs a test of its own. Our first unpacking of IQ4_NL had 85% of the values wrong, and nothing in the result said so.
+- **F76.** What is kept for later must come from the kernels that would write it later. Other kernels read a prompt of under 16 tokens, so its K and V have other bits. A longer prompt that began like it, in the same slot, kept them and copied only the rest from another slot. The words were the same and the logits were not. Our test for shared starts had no short prompt in it, and found this only when a test ran with three slots instead of four.
 
 ## Models with experts
 
