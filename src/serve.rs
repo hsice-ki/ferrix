@@ -505,7 +505,7 @@ impl Queue {
     fn put(&self, jobs: Vec<Job>) -> Result<(), Refusal> {
         let mut waiting = self.lock();
         waiting.retain(|j| !j.left.load(Ordering::Relaxed));
-        if waiting.len() + jobs.len() > self.most { return Err(refusal(503, format!("{} of {} places in the queue are taken: try again later", waiting.len(), self.most))); }
+        if waiting.len() + jobs.len() > self.most { return Err(refusal(503, format!("{} requests are already waiting, {} may: try again later", waiting.len(), self.most))); }
         waiting.extend(jobs);
         self.came.notify_one();
         Ok(())

@@ -3,7 +3,7 @@
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
 use crate::model::{Engine, Prompt, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
-use crate::rules::Known;
+use crate::rules::{Editor, Edits, Known, TOP};
 use crate::sched::{Request, Sched};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
@@ -1042,6 +1042,35 @@ pub fn sample_test(dir: &std::path::Path, dump: Option<&std::path::Path>) -> R {
         g.stream.synchronize()?;
         Ok(g.read_verified("sampled tokens", out)?[..reqs.len()].to_vec())
     };
+
+    // 0. what rules do to rows (rules.rs): changed logits and masks to the bit, log probabilities against f64
+    let whole: Vec<usize> = (0..nan).collect();
+    let mut wrong = 0;
+    for batch in whole.chunks(ROWS) {
+        let mut lg = upload(batch)?;
+        let edits: Vec<Edits> = batch.iter().map(|&r| {
+            let add = (0..[0, 1, 700][r % 3]).map(|_| (rng.below(v) as u32, rng.f() * 100.0)).collect();
+            let mut allow = llguidance::toktrie::SimpleVob::alloc(v - r % 40); // a tokenizer may have fewer tokens than a row has logits
+            for t in 0..allow.len() { if rng.below(3) == 0 { allow.allow_token(t as u32); } }
+            Edits::new(add, (r % 4 != 1).then_some(allow))
+        }).collect();
+        let tops = Editor::new(g, v, ROWS)?.run(g, &e.core.prof, &mut lg, &edits, Some(TOP))?;
+        g.stream.synchronize()?;
+        let got = g.read_verified("edited logits", &lg)?;
+        for (i, &r) in batch.iter().enumerate() {
+            let x = &rows[r].1;
+            wrong += (0..v).filter(|&t| { let want = if edits[i].allows(t as u32) { x[t] + edits[i].added(t as u32) } else { f32::NEG_INFINITY }; got[i * v + t].to_bits() != want.to_bits() }).count();
+            let mut order: Vec<usize> = (0..v).filter(|&t| x[t] > f32::NEG_INFINITY).collect();
+            if order.is_empty() { continue; }
+            order.sort_by(|&a, &b| x[b].total_cmp(&x[a]).then(a.cmp(&b)));
+            let sum = x[order[0]] as f64 + order.iter().map(|&t| (x[t] as f64 - x[order[0]] as f64).exp()).sum::<f64>().ln();
+            let known = tops.known(i, order[0] as u32, TOP, &edits[i], || Err("the highest logit is not in the list".into()))?;
+            let good = known.top.iter().map(|p| p.0 as usize).eq(order.iter().copied().take(TOP)) && known.top.iter().all(|p| (p.1 as f64 - (x[p.0 as usize] as f64 - sum)).abs() < 1e-5) && known.logprob == known.top[0].1;
+            if !good { return Err(format!("sample-test: the log probabilities of row {} are wrong: {:?}", rows[r].0, known).into()); }
+        }
+    }
+    if wrong > 0 { return Err(format!("sample-test: {wrong} edited logits are wrong").into()); }
+    println!("FEATURE sample-test: {nan} rows with changed logits and masks are right to the bit, their log probabilities within 1e-5");
 
     // 1. every row under every setting; a batch mixes rows and settings
     let pairs: Vec<(usize, usize)> = (0..rows.len()).flat_map(|r| (0..settings.len()).map(move |s| (r, s))).collect();

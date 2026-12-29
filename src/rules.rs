@@ -40,6 +40,8 @@ pub struct Edits {
 }
 
 impl Edits {
+    pub fn new(add: BTreeMap<u32, f32>, allow: Option<SimpleVob>) -> Self { Self { add, allow, force: None } }
+
     /// Whether `tok` can come next.
     pub fn allows(&self, tok: u32) -> bool {
         self.force.is_none_or(|t| t == tok) && self.allow.as_ref().is_none_or(|a| (tok as usize) < a.len() && a.is_allowed(tok))
