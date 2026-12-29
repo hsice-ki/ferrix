@@ -611,7 +611,7 @@ pub fn argmax_test() -> R {
 }
 
 /// gemv-var: check every decode GEMV variant against the reference `gemv`, bit for bit, on every decode shape of Qwen3.5-0.8B
-/// (N x K, from results/autotune.jsonl gemv_choices). Each variant runs `reps` times. Any bit difference from `gemv`, or more
+/// (N x K). Each variant runs `reps` times. Any bit difference from `gemv`, or more
 /// than one output hash across reps, fails the test (issue #52).
 pub fn gemv_var_test(reps: usize) -> R {
     use std::hash::Hasher;

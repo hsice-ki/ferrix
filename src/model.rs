@@ -2095,7 +2095,7 @@ impl Engine {
             std::fs::write(&tmp, format!("{row}\n"))?;
             if let Err(e) = std::fs::rename(&tmp, &p) { let _ = std::fs::remove_file(&tmp); return Err(e.into()); }
         }
-        eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/AUTOTUNE.md)", self.core.tune_detail.len(), self.core.tune_detail.iter().map(|r| (&r.launch, r.n, r.k)).collect::<std::collections::HashSet<_>>().len(), self.core.tune_ms);
+        eprintln!("ferrix: GEMM autotune picked {} tile choices for {} shapes in {:.0} ms (see docs/ARCHITECTURE.md)", self.core.tune_detail.len(), self.core.tune_detail.iter().map(|r| (&r.launch, r.n, r.k)).collect::<std::collections::HashSet<_>>().len(), self.core.tune_ms);
         Ok(())
     }
 

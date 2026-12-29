@@ -1,5 +1,5 @@
 //! Result rows. Every run appends one JSON line to results/*.jsonl, keyed by label and git state,
-//! so changes can be compared (and regressions bisected) later. See docs/MEASUREMENTS.md.
+//! so changes can be compared (and regressions bisected) later. See docs/TESTING.md.
 use crate::gpu::{Agg, GpuInfo, R};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Write, path::Path, process::Command};

@@ -1,4 +1,5 @@
 target/
 eval/ref/
+/results/
 __pycache__/
 .venv/
