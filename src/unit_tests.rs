@@ -278,9 +278,11 @@ fn the_best_layout_for_two_cards() {
     assert!(matches!(best(&large, cards, link, 1, Some(4096), Some("pipe")).0, Layout::Pipe(_)));
     assert!(best(&large, cards, link, 4, Some(16_640), None).1 >= 16_640);
     assert!(plans(&tensors(&large), &large, cards, link, 1, None, Some("columns"), None).is_empty());
-    // a layer that guesses, on one card only: it alone makes up for the second card
+    // a layer that guesses makes one answer faster on one card and on two, and takes room on each
     let all = plans(&tensors(&large), &large, cards, link, 1, None, None, Some(400 << 20));
-    assert!(matches!(all[0].layout, Layout::One(0)) && all[0].ctx < alone(&large), "{}", all[0].layout);
+    assert!(!matches!(all[0].layout, Layout::One(_)) && all[0].ms < best(&large, cards, link, 1, None, None).2[0].ms, "{}", all[0].layout);
+    assert!(all.iter().find(|p| p.layout == Layout::One(0)).unwrap().ctx < alone(&large));
+    assert_eq!(plans(&tensors(&large), &large, cards, link, 4, None, Some("one:0"), Some(400 << 20))[0].ms, best(&large, cards, link, 4, None, Some("one:0")).2[0].ms);
 }
 
 #[test]

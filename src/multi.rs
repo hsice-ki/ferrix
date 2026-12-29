@@ -407,14 +407,14 @@ pub fn rival(plans: &[Plan]) -> Option<Plan> {
 
 /// Every way to run a model on two cards, the best first. That is the fastest of those with `want` tokens of context in each of `slots`; without a wish, with as
 /// much as the better card holds alone, so that a second card takes nothing away, or when neither holds the model, with the most there is. `only`: FERRIX_PAR.
-/// `ahead`: what the layer that guesses takes on a card, if one card alone is to use it.
+/// `ahead`: what the layer that guesses takes on a card, if there is one. It makes a single answer faster, and those of several requests hardly.
 #[allow(clippy::too_many_arguments)]
 pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, cards: [Card; 2], trades: Trades, slots: usize, want: Option<usize>, only: Option<&str>, ahead: Option<usize>) -> Vec<Plan> {
     let q8 = cfg.precision == "Q8_0";
     let auto = ((cards[0].gbs / (cards[0].gbs + cards[1].gbs) * 32.0).round() as usize).clamp(1, 31);
     // a share of 32nds is only tried when it was asked for
     let shares: Vec<usize> = if only.is_some_and(|o| o.contains(':')) { (1..32).collect() } else { vec![auto] };
-    // shortcut: two cards run without the layer that guesses, which is behind the others; issue #7
+    // without the layer that guesses, which is behind the others
     let named: Vec<(&str, &crate::weights::TensorInfo, usize)> = tensors.iter().filter(|(n, _)| layer_of(n).is_none_or(|i| i < cfg.layers)).filter_map(|(n, t)| Some((n.strip_prefix("model.language_model.")?, t, card_bytes(n, t.dtype, &t.shape, true, q8)))).collect();
     let (mut whole, mut flops, mut table) = (vec![0usize; cfg.layers], vec![0f64; cfg.layers], 0);
     for &(n, t, b) in &named { match layer_of(&format!(".{n}")) { Some(i) => { whole[i] += b; flops[i] += 2.0 * t.numel() as f64; } None => table += b } }
@@ -432,9 +432,10 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
     let mut out = Vec::new();
     let sum = |v: &[usize]| v.iter().sum::<usize>();
     let total = |prompt: f64, token: f64| prompt + ANSWER as f64 * token;
+    let guessed = if ahead.is_some() && slots == 1 { GUESSED } else { 1.0 };
     for c in 0..2 {
         let token = (sum(&whole) + table) as f64 / gbs[c] + layers_ms;
-        let ms = total(flops.iter().sum::<f64>() / speed[c], if ahead.is_some() { token / GUESSED } else { token });
+        let ms = total(flops.iter().sum::<f64>() / speed[c], token / guessed);
         out.push(Plan { layout: Layout::One(c), ctx: ctx(c, cfg, &all, sum(&whole) + ahead.unwrap_or(0), None), fits: false, ms });
     }
     // each card needs layers of both kinds, for its tuning
@@ -465,12 +466,13 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
         };
         let parts = [part(&split[0]), part(&split[1])];
         let token = (0..2).map(|c| (sum(&parts[c].0) + parts[c].2 .0) as f64 / gbs[c]).fold(0.0, f64::max) + layers_ms + trades.token;
+        let token = token / guessed;
         let prompt = (0..2).map(|c| sum(&parts[c].0) as f64 / sum(&whole) as f64 * flops.iter().sum::<f64>() / speed[c]).fold(0.0, f64::max) + ASK as f64 * trades.prompt;
-        let room = (0..2).map(|c| ctx(c, &split[c], &all, sum(&parts[c].0) + parts[c].2 .1, None)).min().unwrap();
+        let room = (0..2).map(|c| ctx(c, &split[c], &all, sum(&parts[c].0) + parts[c].2 .1 + ahead.unwrap_or(0), None)).min().unwrap();
         out.push(Plan { layout: Layout::Rows(n), ctx: room, fits: false, ms: total(prompt, token) * TWO_CARDS });
         for &k in &cuts {
             let room = [0..k, k..cfg.layers].into_iter().enumerate().map(|(c, r)| {
-                let more = (0..cfg.layers).map(|i| if r.contains(&i) { parts[c].1[i] } else { parts[c].0[i] }).sum::<usize>() + parts[c].2 .1;
+                let more = (0..cfg.layers).map(|i| if r.contains(&i) { parts[c].1[i] } else { parts[c].0[i] }).sum::<usize>() + parts[c].2 .1 + ahead.unwrap_or(0);
                 ctx(c, cfg, &r, sum(&whole[r.clone()]), Some((&split[c], more)))
             }).min().unwrap();
             out.push(Plan { layout: Layout::Both(k, n), ctx: room, fits: false, ms: total(read(k), token) * TWO_CARDS });
@@ -528,8 +530,7 @@ impl Engine {
         let mut cards = [Card { free: 0, gbs: 0.0, tflops: 0.0 }; 2];
         for (c, g) in cards.iter_mut().zip(&gpus) { *c = Card { free: g.vram_free()?, gbs: g.info.peak_bw_gbs, tflops: g.info.peak_fp32_tflops }; }
         let trades = match cfg.split(cards[0].gbs / (cards[0].gbs + cards[1].gbs)) { Some(s) => time_trades(&gpus, &s)?, None => Trades { token: 0.0, prompt: 0.0 } };
-        // for several requests at once the second card brings as much as guesses, which more than four do not get
-        let ahead = draft::Names::of(st, cfg).filter(|_| nslots == 1).map(|n| n.bytes(st, cfg.precision == "Q8_0"));
+        let ahead = draft::Names::of(st, cfg).map(|n| n.bytes(st, cfg.precision == "Q8_0"));
         let plans = plans(&st.tensors, cfg, cards, trades, nslots, max_ctx, only, ahead);
         if plans.is_empty() { return Err(format!("FERRIX_PAR={}: expected one, pipe, rows or both, or one of them with numbers, as pipe:<layers of the first card>, rows:<32nds of the rows on the first card>, both:<layers>:<32nds>", only.unwrap_or("")).into()); }
         let names = [gpus[0].info.name.as_str(), &gpus[1].info.name];
@@ -548,7 +549,7 @@ impl Engine {
             let file = tune_cache_path(&gpus[0].info, cfg, nslots).map(|p| p.with_extension(format!("with-{}.json", names[1].replace(|c: char| !c.is_ascii_alphanumeric(), "_"))));
             // the numbers of a layout can move by one from launch to launch, with the measured exchange
             let kind = |p: &Plan| p.layout.to_string().split(':').next().unwrap_or("").to_string();
-            let pair = format!("{} or {}, {max_ctx:?}{}", kind(&order[0]).min(kind(&other)), kind(&order[0]).max(kind(&other)), if ahead.is_some() { ", guesses" } else { "" });
+            let pair = format!("{} or {}, {max_ctx:?}{}", kind(&order[0]).min(kind(&other)), kind(&order[0]).max(kind(&other)), if ahead.is_some() { ", guesses on both" } else { "" });
             let kept = file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v["between"] == pair.as_str());
             let better = match kept {
                 Some(v) => v["best"] == kind(&other).as_str(),
@@ -677,9 +678,9 @@ impl Engine {
                     Ok(if max_ctx.is_some() { mine.max(other) } else { mine.min(other) })
                 };
                 let one = || -> R<(Engine, Option<Engine>)> {
-                    let Some(rows) = decode else { return Ok((Self::load_part(st, cfg, gpu, None, max_ctx, chunk, false, nslots, &agree)?, None)) };
+                    let Some(rows) = decode else { return Ok((Self::load_part(st, cfg, gpu, None, max_ctx, chunk, layers.is_none(), nslots, &agree)?, None)) };
                     let mut e = Self::begin(st, cfg, gpu.clone(), chunk, false, nslots, Beside::Decoder)?;
-                    let mut d = Self::begin(st, rows, gpu, None, false, nslots, Beside::Reader(&e))?;
+                    let mut d = Self::begin(st, rows, gpu, None, true, nslots, Beside::Reader(&e))?;
                     let ctx = agree(e.room(max_ctx, Some(&d))?)?;
                     e.open(ctx, None)?;
                     d.open(ctx, Some(&e))?;
@@ -720,6 +721,7 @@ impl Engine {
         for e in [a, b] {
             e.core.tmax = rows;
             for s in &mut e.slots { s.graphs = [None, None]; }
+            if let Some(d) = &mut e.draft { d.graphs_gone(); }
             if let Some(bt) = &mut e.batch { bt.graphs = Default::default(); }
         }
         rows
@@ -732,7 +734,7 @@ impl Engine {
         let (most, inter) = (PARTS.iter().map(|&p| { let (r, w) = s.span(p); r.len().max(w - r.len()) / 2 }).max().unwrap(), s.span(Part::Inter).1);
         let step = |c: &Cfg, linear: bool| (if linear { s.span(Part::Heads).1 } else { s.span(Part::Attn).1 }) + 2 * c.hidden + inter;
         let traded: usize = s.whole.linear.iter().map(|&l| step(&s.whole, l)).sum(); // values per token in all layers
-        let cap = (rows * most).max(a.slots.len().min(BATCH_MAX) * s.whole.vocab);
+        let cap = (rows * most).max(a.step_rows() * s.whole.vocab);
         let side = cap + TRADE_HEAD;
         let host = HostMem::new(&a.core.gpu, 4 * side * 4)?;
         let at = [host.at(), host.at() + 2 * side as u64 * 4];
@@ -852,9 +854,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Most rows of a decode step.
+    fn step_rows(&self) -> usize { self.batch.as_ref().map_or(1, |b| b.next.len()) }
+
     /// On two cards that share the rows: `n` rows of logits of both, in `all_logits` of the first.
     pub(super) fn gather_logits(&mut self, n: usize) -> R {
-        if self.all_logits.is_none() { self.all_logits = Some(self.core.gpu.stream.alloc_zeros(self.slots.len().min(BATCH_MAX) * self.core.cfg.whole().vocab)?); }
+        if self.all_logits.is_none() { self.all_logits = Some(self.core.gpu.stream.alloc_zeros(self.step_rows() * self.core.cfg.whole().vocab)?); }
         let f = |e: &mut Engine| -> R {
             let Engine { core: c, b, batch, all_logits, .. } = e;
             let own = match batch { Some(bt) if n > 1 => &bt.logits, _ => &b.logits };
@@ -900,7 +905,9 @@ impl Engine {
                             let (all, own, head, tail) = (from.core.cfg.lin_heads, c.lin_heads, LIN_DK * LIN_DK * 4, DN_TAIL * 4);
                             let (a, b) = (st.device_ptr(fs).0, ts.device_ptr(s).0);
                             out.push(Piece { from: a + (c.first_head() * head) as u64, to: b, len: own * head });
-                            out.push(Piece { from: a + (all * head + c.first_head() * tail) as u64, to: b + (own * head) as u64, len: own * tail });
+                            // a state that takes guesses back keeps more updates of each head
+                            let room = (ts.len() / own - LIN_DK * LIN_DK) * 4;
+                            out.extend((0..own).map(|h| Piece { from: a + (all * head + (c.first_head() + h) * tail) as u64, to: b + (own * head + h * room) as u64, len: tail }));
                         }
                         (LState::Attn { k, v }, LState::Attn { k: tk, v: tv }) if x != y => {
                             for (a, b) in [(k, tk), (v, tv)] {
@@ -927,6 +934,8 @@ impl Engine {
         let (a, b) = (carry(w0, &pieces[0])?, carry(w1, &pieces[1])?);
         let flips = &self.next.as_ref().unwrap().flips;
         flips.set(flips.get() + (a + b) as u64);
+        // shortcut: the layer that guesses starts at the first answer token; give it the end of the prompt when guesses on two cards are right less often
+        if let Some(x) = &mut d.e.draft { x.forget(slot); }
         (self.slots[slot].given, self.slots[slot].live) = (pos, true);
         Ok(())
     }

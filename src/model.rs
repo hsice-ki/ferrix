@@ -1809,7 +1809,7 @@ impl Engine {
         let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses, use_path(st, &(cfg.from..cfg.from + cfg.layers)), aside)).transpose()?;
         // the table of Qwen4 takes RAM that the experts left
         let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, (top, ngram), aside)?), _ => None };
-        let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
+        let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, batch.as_ref().map_or(1, |b| b.next.len()))?) } else { None };
         let cfg_moe = cfg.moe.is_some();
         let drafts = if guesses { Some(draft::Kernels::new(&gpu, cfg.q4.is_some())?) } else { None };
         let core = Core { gpu, k, drafts, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), stage, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
@@ -1823,7 +1823,8 @@ impl Engine {
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
     fn matrix(&self, name: &str) -> Option<&W> {
-        let part = name.split('.').rev().find(|p| *p != "weight")?;
+        // the layer that guesses is not among them, whatever its number
+        let part = name.strip_prefix("model.language_model.")?.split('.').rev().find(|p| *p != "weight")?;
         if part == "embed_tokens" { return Some(&self.core.embed); }
         let l = self.core.layers.get(layer_of(name)?.checked_sub(self.core.cfg.from)?)?;
         match (part, &l.mixer) {
@@ -3077,6 +3078,8 @@ impl Engine {
         if let Some(d) = &mut self.decoder { d.last = false; }
         self.slots[slot].live = false;
         if self.by_rows() {
+            self.read_ends()?;
+            self.tell();
             let mut other = cap.is_some().then(Vec::new); // both cards must run the same layers
             return self.both(|e| e.forward_saving(slot, toks, pos0, logits, cap, snaps), |e| e.forward_saving(slot, toks, pos0, logits, other.as_mut(), snaps));
         }
@@ -3125,7 +3128,8 @@ impl Engine {
     /// One decode token (greedy, with logits). Replays a CUDA graph of the token's launches when it can, else runs `forward`.
     pub fn forward_decode(&mut self, slot: usize, tok: u32, pos: usize) -> R {
         if self.decoder.is_some() { return self.hand_over(slot, pos)?.forward_decode(slot, tok, pos); }
-        if self.by_rows() { return self.both(|e| e.forward_decode(slot, tok, pos), |e| e.forward_decode(slot, tok, pos)); }
+        // with guesses the first card decides what a step has
+        if self.by_rows() && self.draft.is_none() { return self.both(|e| e.forward_decode(slot, tok, pos), |e| e.forward_decode(slot, tok, pos)); }
         if !self.use_graph || !self.core.graph_ok() || pos + 1 > self.core.max_ctx { return self.forward(slot, &[tok], pos, true, None); }
         self.slots[slot].cut(pos);
         if self.draft.is_some() { return self.decode_ahead(slot, tok, pos); }
@@ -3269,7 +3273,10 @@ impl Engine {
 
     /// One decode step of `n` rows, two at least except in Qwen4 and where steps have guesses; `ids`: their tokens, then positions, then slots.
     fn decode_rows(&mut self, ids: &[i32], n: usize, graph: bool) -> R {
-        if self.by_rows() { return self.both(|e| e.decode_rows(ids, n, graph), |e| e.decode_rows(ids, n, graph)); }
+        if self.by_rows() {
+            self.tell();
+            return self.both(|e| e.decode_rows(ids, n, graph), |e| e.decode_rows(ids, n, graph));
+        }
         self.before_step((0..n).map(|i| (ids[2 * n + i] as usize, ids[n + i] as usize)))?;
         let mut all = Cow::from(ids);
         if let Some(d) = &mut self.draft { all.to_mut().extend(d.begin(&ids[2 * n..])); }

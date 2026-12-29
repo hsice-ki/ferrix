@@ -1514,7 +1514,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
 
 /// Milliseconds to the first token of prompts of some lengths, and decode tok/s behind the first and the last of them.
 fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
-    e.guesses(false); // two cards have none yet
+    e.guesses(false); // the text repeats itself, so all of them would be right; guess-test has their speed
     let (mut first, mut decode) = (Vec::new(), Vec::new());
     for len in [64usize, 512, 2048, 4096, 16_384] {
         let prompt: Vec<u32> = text.iter().cycle().take(len).copied().collect();

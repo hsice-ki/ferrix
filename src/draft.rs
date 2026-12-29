@@ -52,7 +52,7 @@ impl Names {
         let own = |part: &str| format!("{layer}nextn.{part}.weight");
         let gguf = Self { both: own("eh_proj"), norms: ["enorm", "hnorm", if cfg.q4.is_some() { "hc_head_norm" } else { "shared_head_norm" }].map(own), layer: layer.clone() };
         let hf = Self { layer: "mtp.layers.0.".into(), both: "mtp.fc.weight".into(), norms: ["pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"].map(|n| format!("mtp.{n}.weight")) };
-        if cfg.hidden % 256 != 0 || cfg.hidden > 4096 || cfg.inter % 256 != 0 { return None; }
+        if cfg.hidden % 256 != 0 || cfg.hidden > 4096 || cfg.whole().inter % 256 != 0 { return None; }
         [gguf, hf].into_iter().find(|n| n.norms.iter().chain([&n.both, &format!("{}self_attn.q_proj.weight", n.layer)]).all(|t| st.tensors.contains_key(t)))
     }
 
@@ -117,7 +117,7 @@ pub(super) struct Draft {
     ends: (Vec<Seg>, usize),
     /// the slot that was alone in the last step: its rows of logits are still there
     alone: Option<usize>,
-    /// for each row, the guess and how likely it is
+    /// for each row, the guess, how likely it is, and its logit
     best: CudaSlice<i32>,
     /// guesses made, and those that were right
     made: u64, right: u64,
@@ -131,7 +131,7 @@ pub(super) fn slot_bytes(cfg: &Cfg) -> usize { cfg.kv_heads * CELLS * D_HEAD * 4
 impl Draft {
     pub(super) fn new(gpu: &Gpu, layer: Layer, parts: Parts, width: usize, slots: usize) -> R<Self> {
         let (s, by) = (&gpu.stream, if parts.top.is_some() { QWEN4 } else if layer.route.is_some() { EXPERTS } else { DENSE });
-        Ok(Self { by, layer, parts, st: Vec::new(), kept: s.alloc_zeros(slots * (ROWS + 1) * width)?, graphs: std::array::from_fn(|_| None), texts: vec![Text::default(); slots], ends: Default::default(), alone: None, best: s.alloc_zeros(2 * BATCH_MAX)?, made: 0, right: 0, on: true })
+        Ok(Self { by, layer, parts, st: Vec::new(), kept: s.alloc_zeros(slots * (ROWS + 1) * width)?, graphs: std::array::from_fn(|_| None), texts: vec![Text::default(); slots], ends: Default::default(), alone: None, best: s.alloc_zeros(3 * BATCH_MAX)?, made: 0, right: 0, on: true })
     }
 
     pub(super) fn open(&mut self, gpu: &Gpu, cfg: &Cfg, slots: usize) -> R {
@@ -141,6 +141,9 @@ impl Draft {
     }
 
     pub(super) fn kept(&self) -> &CudaSlice<f32> { &self.kept }
+
+    /// The graphs are of a card alone: from now on it shares the rows with another one.
+    pub(super) fn graphs_gone(&mut self) { self.graphs = std::array::from_fn(|_| None); }
 
     /// Nothing is known of the last token: after a reset or a restored state.
     pub(super) fn forget(&mut self, slot: usize) {
@@ -184,24 +187,59 @@ pub fn seen(log: &[u32], most: usize) -> (&[u32], usize) {
     (if best.0 == 0 { &[] } else { &log[best.1..n.min(best.1 + most)] }, best.0)
 }
 
+/// The guess and how likely it is by what two cards found in their parts of the vocabulary: (token, how likely in its part, its logit).
+fn better(a: (i32, f32, f32), b: (i32, f32, f32)) -> (i32, f32) {
+    if b.0 < 0 { return (a.0, a.1); }
+    if a.0 < 0 { return (b.0, b.1); }
+    let (best, other) = if a.2 >= b.2 { (a, b) } else { (b, a) };
+    // 1 / how likely is the sum over a part, in units of its best token
+    (best.0, 1.0 / (1.0 / best.1 + (other.2 - best.2).exp() / other.1))
+}
+
 impl Engine {
+    /// The engine whose steps have the guesses.
+    fn guesser(&self) -> &Engine { self.decoder.as_ref().map_or(self, |d| &d.e) }
+
     /// For tests: with or without guesses from now on. Gives the guesses checked since the last call, and how many of them were right.
     pub fn guesses(&mut self, on: bool) -> [u64; 2] {
+        if let Some(d) = &mut self.decoder { return d.e.guesses(on); }
         let Some(d) = &mut self.draft else { return [0; 2] };
         d.on = on;
         [std::mem::take(&mut d.made), std::mem::take(&mut d.right)]
     }
 
     /// Guesses checked so far, and those that were right.
-    pub fn guessed(&self) -> [u64; 2] { self.draft.as_ref().map_or([0; 2], |d| [d.made, d.right]) }
+    pub fn guessed(&self) -> [u64; 2] { self.guesser().draft.as_ref().map_or([0; 2], |d| [d.made, d.right]) }
 
-    pub fn can_guess(&self) -> bool { self.draft.is_some() }
+    pub fn can_guess(&self) -> bool { self.guesser().draft.is_some() }
+
+    /// On two cards that share the rows the first one decides, and the second one knows the same of the texts.
+    pub(super) fn tell(&mut self) {
+        let (Some(d), Some(n)) = (&self.draft, &mut self.next) else { return };
+        if let Some(theirs) = &mut n.e.draft { theirs.texts.clone_from(&d.texts); }
+    }
+
+    /// The guesses of the last `run_cells` for `n` cells.
+    fn picked(&self, n: usize) -> R<Vec<(i32, f32)>> {
+        let read = |e: &Engine| -> R<Vec<(i32, f32, f32)>> {
+            let (s, d) = (&e.core.gpu.stream, e.draft.as_ref().ok_or("no layer that guesses")?);
+            let best = s.clone_dtoh(&d.best)?;
+            s.synchronize()?;
+            let at = e.core.cfg.share.as_ref().map_or(0, |s| s.vocab.start as i32);
+            Ok(best.chunks_exact(3).take(n).map(|b| (if b[0] < 0 { -1 } else { b[0] + at }, f32::from_bits(b[1] as u32), f32::from_bits(b[2] as u32))).collect())
+        };
+        let ours = read(self)?;
+        let theirs = match &self.next { Some(n) => read(&n.e)?, None => vec![(-1, 0.0, 0.0); n] };
+        Ok(ours.into_iter().zip(theirs).map(|(a, b)| better(a, b)).collect())
+    }
 
     /// The first rows of the lm_head get the kernel that is the fastest for all of them.
     pub(super) fn tune_draft(&mut self) {
         let c = &mut self.core;
         let (n, k) = { let w = c.head_rows(); (w.n, w.k) };
-        if let Some(&vi) = c.gemv_pick.get(&(n, k)) { c.gemv_pick.insert((FIRST.min(n), k), vi); }
+        // the first ones of a card with some of the rows are as many or fewer: that is another entry
+        let first = FIRST.saturating_sub(c.cfg.share.as_ref().map_or(0, |s| s.vocab.start)).min(n);
+        if let Some(&vi) = c.gemv_pick.get(&(n, k)) { c.gemv_pick.insert((first, k), vi); }
     }
 
     /// `forward_decode` with guesses. If `tok` is the next guess of the last step, all is there.
@@ -227,6 +265,7 @@ impl Engine {
 
     /// The logits and the token of row `row` of the last step become those of the last call.
     fn take_row(&mut self, row: usize) -> R {
+        if let Some(n) = &mut self.next { n.e.take_row(row)?; }
         let Engine { core: c, b, batch, .. } = self;
         let (bt, s, v) = (batch.as_ref().ok_or("no rows")?, &c.gpu.stream, c.cfg.vocab);
         s.memcpy_dtod(&bt.logits.slice(row * v..(row + 1) * v), &mut b.logits)?;
@@ -264,11 +303,9 @@ impl Engine {
             let cells: Vec<Cell> = ask.iter().map(|a| a.1).collect();
             self.run_cells(&cells, Some(rare || by.all))?;
             // a bit that flips on the way costs a guess, nothing else
-            let (s, d) = (&self.core.gpu.stream, self.draft.as_ref().unwrap());
-            let best = s.clone_dtoh(&d.best)?;
-            s.synchronize()?;
+            let best = self.picked(cells.len())?;
             let of = |(at, (i, c, sure)): (usize, (usize, Cell, f32))| {
-                let (tok, sure) = (u32::try_from(best[2 * at]).ok()?, sure * f32::from_bits(best[2 * at + 1] as u32));
+                let (tok, sure) = (u32::try_from(best[at].0).ok()?, sure * best[at].1);
                 if sure >= by.sure { found.push((i, tok, sure)); }
                 // the hidden state of a guess is what the layer itself gives
                 (sure >= by.more && n < by.most.min(rooms[i])).then_some((i, Cell { tok, at: c.at + 1, row: ROWS, ..c }, sure))
@@ -283,6 +320,10 @@ impl Engine {
 
     /// Run the layer for some cells: their K and V, and with `ask` a guess for each, from all tokens or from the first ones only.
     fn run_cells(&mut self, cells: &[Cell], ask: Option<bool>) -> R {
+        if self.by_rows() {
+            self.tell();
+            return self.both(|e| e.run_cells(cells, ask), |e| e.run_cells(cells, ask));
+        }
         let (n, d) = (cells.len(), self.draft.as_mut().unwrap());
         let mut place = [Vec::new(), Vec::new(), Vec::new()];
         for c in cells {
@@ -326,7 +367,8 @@ impl Engine {
             c.keep(&b.h, &d.kept, None, Some((&b.tok.slice(2 * n..3 * n), true)), n)?;
             c.hyper(b, false, Some((&p.top_norm, top)), 0, n, true, false)?;
         } else {
-            c.add("add.mlp", &mut b.h, &b.tmp, n * hd)?;
+            let out = c.whole(Part::Hidden, &b.tmp, &mut b.all, n)?;
+            c.add("add.mlp", &mut b.h, out, n * hd)?;
             c.keep(&b.h, &d.kept, Some(&p.top_norm), Some((&b.tok.slice(2 * n..3 * n), true)), n)?;
             c.rmsnorm_f("draft.top", &b.h.slice(0..n * hd), &mut bt.last_n, &p.top_norm, n, hd)?;
         }
@@ -342,6 +384,7 @@ impl Engine {
 
     /// The layer's K and V for the ends of the prompts of the last call.
     pub(super) fn read_ends(&mut self) -> R {
+        if let Some(d) = self.next.as_mut().and_then(|n| n.e.draft.as_mut()) { d.ends = Default::default(); }
         let Some(d) = &mut self.draft else { return Ok(()) };
         let (ends, set) = std::mem::take(&mut d.ends);
         if ends.is_empty() || !d.on { return Ok(()); }
@@ -349,7 +392,7 @@ impl Engine {
         self.use_set(set);
         for g in ends {
             let toks = self.slots[g.slot].log[g.pos0..g.pos0 + g.t].to_vec();
-            self.read_end(&g, &toks)?;
+            if self.by_rows() { self.both(|e| e.read_end(&g, &toks), |e| e.read_end(&g, &toks))?; } else { self.read_end(&g, &toks)?; }
         }
         self.use_set(now);
         Ok(())
@@ -426,13 +469,34 @@ impl Core {
 
     /// Logits of `n` rows of `x` into Batch::logits: of `all` tokens, or of the first ones. Gives how many tokens those are, and how far apart the rows are.
     fn first_logits(&self, bt: &Batch, n: usize, x: &CudaSlice<u16>, all: bool) -> R<[usize; 2]> {
-        let w = self.head_rows();
-        let first = if all { w.n } else { FIRST.min(w.n) };
+        let (w, at) = (self.head_rows(), self.cfg.share.as_ref().map_or(0, |s| s.vocab.start));
+        let first = if all { w.n } else { FIRST.saturating_sub(at).min(w.n) };
+        if first == 0 { return Ok([0, 1]); }
         if let Some(part) = w.rows(0..first) { return self.gemv_batch("draft.lm_head", bt, n, true, x, &part, &bt.logits).map(|_| [first, first]); }
         // the quantized kernels share the rows out among their blocks: the first blocks alone
         let vi = if w.as_q8() { Some(self.q_pick.get(&q_label(&[w], false)).copied().unwrap_or(q_variants(w)[0])) } else { None };
         let mut got = 0;
         self.prof.timed(&self.gpu, "draft.lm_head", (w.bytes() / w.n * first) as u64, (2 * n * first * w.k) as u64, || { got = self.launch_q(vi, false, x, &[w], &[&bt.logits], 0, n, Some(first))?; Ok(()) })?;
         Ok([got, w.n])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_cards_find_the_guess_of_one() {
+        let z = [1.0f32, 3.5, -2.0, 0.5, 3.0, 3.25, -1.0, 2.0];
+        let of = |r: std::ops::Range<usize>| {
+            let i = r.clone().max_by(|&a, &b| z[a].total_cmp(&z[b])).unwrap();
+            (i as i32, 1.0 / z[r].iter().map(|x| (x - z[i]).exp()).sum::<f32>(), z[i])
+        };
+        let (tok, sure, _) = of(0..8);
+        for cut in 1..8 {
+            let (t, s) = better(of(0..cut), of(cut..8));
+            assert!(t == tok && (s - sure).abs() < 1e-6, "cut at {cut}: {t} {s}, not {tok} {sure}");
+        }
+        assert_eq!((better((5, 0.5, 1.0), (-1, 0.0, 0.0)), better((-1, 0.0, 0.0), (5, 0.5, 1.0))), ((5, 0.5), (5, 0.5)));
     }
 }

@@ -4345,12 +4345,12 @@ extern "C" __global__ void draft_sum(float* h, const half* a, const half* b, int
     const size_t t = blockIdx.x, at = (t * gridDim.y + blockIdx.y) * D;
     for (int i = threadIdx.x; i < D; i += blockDim.x) h[at + i] = h2f(a[t * D + i]) + h2f(b[at + i]);
 }
-// For each row of logits, `ld` apart: the most likely of the first n tokens and how likely it is among them (its bits), -1 if there is none. grid (rows)
+// For each row of logits, `ld` apart: the most likely of the first n tokens (-1 if there is none), how likely it is among them, and its logit (their bits). grid (rows)
 extern "C" __global__ void __launch_bounds__(1024) draft_best(const float* z, int n, int ld, int* out) {
     __shared__ float sh[32], top[32];
     __shared__ int at[32];
     z += (size_t)blockIdx.x * ld;
-    out += blockIdx.x * 2;
+    out += blockIdx.x * 3;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float m = -INFINITY, s = 0.f;
     int mi = 0x7fffffff;
@@ -4367,5 +4367,5 @@ extern "C" __global__ void __launch_bounds__(1024) draft_best(const float* z, in
     for (int w = 1; w < 32; w++) if (top[w] > m || (top[w] == m && at[w] < mi)) { m = top[w]; mi = at[w]; }
     for (int i = threadIdx.x; i < n; i += 1024) s += expf(z[i] - m);
     s = block_sum(s, sh);
-    if (threadIdx.x == 0) { out[0] = mi == 0x7fffffff ? -1 : mi; out[1] = __float_as_int(1.f / s); }
+    if (threadIdx.x == 0) { out[0] = mi == 0x7fffffff ? -1 : mi; out[1] = __float_as_int(1.f / s); out[2] = __float_as_int(m); }
 }
