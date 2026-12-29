@@ -335,14 +335,15 @@ impl Gpu {
         let arch = (cc.0 * 10 + cc.1) as u32;
         let (ptx, module_kind) = match CUBINS.iter().find(|(a, _)| *a == arch) {
             Some((a, bytes)) => (Ptx::from_binary(bytes.to_vec()), format!("cubin sm_{a}")),
-            None => (Ptx::from_src(PTX), "ptx compute_60 (JIT)".to_string()),
+            None if arch < PTX_ARCH => return Err(format!("{} is older than this build supports (compute capability {}.{}): it was made with CUDA 13, which has dropped Pascal and Volta. Build Ferrix with CUDA 12.9", info.name, cc.0, cc.1).into()),
+            None => (Ptx::from_src(PTX), format!("ptx compute_{PTX_ARCH} (JIT)")),
         };
         let module = ctx.load_module(ptx)?;
         let stream = ctx.new_stream()?; // not the default stream: CUDA cannot capture a graph on it (decode graph, graph.rs)
         Ok(Self { ctx, stream, module, info, module_kind })
     }
 
-    /// The mma kernel only exists in sm_80+ cubins; the compute_60 PTX (JIT) contains an empty stub.
+    /// The mma kernel only exists in sm_80+ cubins; the PTX (JIT) contains an empty stub.
     pub fn tc_capable(&self) -> bool {
         self.info.cc.0 >= 8 && self.module_kind.starts_with("cubin")
     }
