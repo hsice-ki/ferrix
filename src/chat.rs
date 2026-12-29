@@ -29,10 +29,19 @@ pub fn message(role: &str, content: &str) -> J {
     J::Obj(vec![("role".into(), J::Str(role.into())), ("content".into(), J::Str(content.into()))])
 }
 
+/// A message of the user with `pictures` pictures in front of its text.
+pub fn message_with(pictures: usize, text: &str) -> J {
+    let part = |kind: &str, more: Option<(String, J)>| J::Obj([("type".into(), J::Str(kind.into()))].into_iter().chain(more).collect());
+    let parts = (0..pictures).map(|_| part("image_url", None)).chain([part("text", Some(("text".into(), J::Str(text.into()))))]).collect();
+    J::Obj(vec![("role".into(), J::Str("user".into())), ("content".into(), J::Arr(parts))])
+}
+
 /// What the templates write for a picture; `picture::put_in` puts its tokens in the place of the middle one.
 const PICTURE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 /// Whether a part of a message is a picture.
 fn is_picture(p: &J) -> bool { matches!(p.get("type").and_then(J::str), Some("image" | "image_url")) || p.get("image").is_some() || p.get("image_url").is_some() }
+
+pub fn has_picture(m: &J) -> bool { matches!(m.get("content"), Some(J::Arr(parts)) if parts.iter().any(is_picture)) }
 
 /// The text of a message's `content`: a string, a list of texts and pictures, or nothing.
 fn text_of(m: &J) -> Result<String, String> {
@@ -229,7 +238,7 @@ fn in_call_order(messages: &[J]) -> Vec<&J> {
         let role = m.and_then(|m| m.get("role")).and_then(J::str);
         if let (Some(m), Some("tool")) = (m, role) {
             // a run with a picture stays in the order it has
-            let text = match m.get("content") { None | Some(J::Null | J::Str(_)) => true, Some(J::Arr(parts)) => !parts.iter().any(is_picture), _ => false };
+            let text = match m.get("content") { None | Some(J::Null | J::Str(_)) => true, Some(J::Arr(_)) => !has_picture(m), _ => false };
             let at = id(m.get("tool_call_id")).and_then(|id| ids.iter().position(|i| *i == id));
             run.push((at.filter(|_| text), m));
             continue;

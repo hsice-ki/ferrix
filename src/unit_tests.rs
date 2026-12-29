@@ -516,6 +516,12 @@ fn template_writes_qwen35_turns() {
     let off = Template { thinks_by_default: false, skips_other_arguments: false, qwen4: false };
     let one = [message("user", "  hi\n\n")];
     let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    let seen = [crate::chat::message_with(2, "hi")];
+    let marks = "<|vision_start|><|image_pad|><|vision_end|>".repeat(2);
+    assert_eq!(off.render(&seen, &[], None).unwrap(), format!("<|im_start|>user\n{marks}hi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    let four = Template { thinks_by_default: true, skips_other_arguments: false, qwen4: true }.render(&seen, &[], None).unwrap();
+    assert!(four.contains(&format!("<|im_start|>user\n{marks}hi<|im_end|>\n")), "{four}");
+    assert!(off.render(&msgs(r#"[{"role":"system","content":[{"type":"image_url"}]},{"role":"user","content":"a"}]"#), &[], None).is_err());
     assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
     assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
     assert_eq!(Template { thinks_by_default: true, skips_other_arguments: false, qwen4: false }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
