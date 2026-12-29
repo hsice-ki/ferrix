@@ -3,6 +3,7 @@
 //! over the model's real shapes plus awkward ones (M not a multiple of the tile, N = 16), with timing.
 use crate::gpu::{Gpu, R};
 use crate::model::{Engine, Prompt, CHUNK_REF, CHUNK_STEP, TMAX, TMAX_CAP};
+use crate::rules::Known;
 use crate::sched::{Request, Sched};
 /// Most keys the simple attention kernel can score on sm_86: 4 bytes per key and its static part fill the 99 KB of shared memory a block may use.
 const SIMPLE_KEYS: usize = 25_056;
@@ -1194,7 +1195,7 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[Ask]) -> R<(Vec
     let mut queue = reqs.iter().enumerate();
     let mut sched: Sched<(usize, Vec<u32>)> = Sched::new(false);
     let (mut most, mut mixed, mut done, mut reused) = (0, 0, 0, 0);
-    let mut on_tok = |job: &mut (usize, Vec<u32>), t: u32| {
+    let mut on_tok = |job: &mut (usize, Vec<u32>), t: u32, _: Option<Known>| {
         job.1.push(t);
         true
     };
@@ -1205,7 +1206,7 @@ fn batch_run(e: &mut Engine, slots: usize, start: usize, reqs: &[Ask]) -> R<(Vec
             if sched.busy() >= slots { break; }
             let Some((i, (prompt, n, sampling))) = queue.next() else { break };
             let slot = sched.free_slot(e, slots, prompt).ok_or("batch-test: no free slot")?;
-            let r = Request { job: (i, Vec::new()), prompt: prompt.clone(), n: *n, stops: Vec::new(), sampling: *sampling };
+            let r = Request { job: (i, Vec::new()), prompt: prompt.clone(), n: *n, stops: Vec::new(), sampling: *sampling, rules: None };
             sched.admit(slot, r);
         }
         loop {
@@ -1238,11 +1239,11 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
     e.forget_all();
     let mut sched: Sched<()> = Sched::new(false);
     let made = std::cell::Cell::new(0);
-    let mut on_tok = |_: &mut (), _: u32| { made.set(made.get() + 1); true };
+    let mut on_tok = |_: &mut (), _: u32, _: Option<Known>| { made.set(made.get() + 1); true };
     for i in 0..b {
         // each request its own text, so that no two read the same cache lines of the KV cache
         let prompt: Vec<u32> = (0..len).map(|j| text[(i * 37 + j) % text.len()]).collect();
-        let r = Request { job: (), prompt, n: 1 + (WARM + 2 * STEPS + LATER + PROFILED) * (1 + crate::model::draft::GUESSES), stops: Vec::new(), sampling: None };
+        let r = Request { job: (), prompt, n: 1 + (WARM + 2 * STEPS + LATER + PROFILED) * (1 + crate::model::draft::GUESSES), stops: Vec::new(), sampling: None, rules: None };
         sched.admit(i, r);
     }
     while sched.reading() > 0 {
@@ -1263,7 +1264,7 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
     };
     let first = timed(e, &mut sched)?;
     let later = if e.core.experts().is_none() { first } else {
-        for _ in 0..LATER { for (_, r) in sched.step(e, &mut |_, _| true, None) { r?; } }
+        for _ in 0..LATER { for (_, r) in sched.step(e, &mut |_, _, _| true, None) { r?; } }
         timed(e, &mut sched)?
     };
     if profile {
@@ -1745,7 +1746,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             let mut out = vec![answer[0]];
             for i in 0..100 {
                 let lane = crate::model::Lane { slot: 0, tok: out[i], pos: prompt.len() + i, sampling: Some((Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 7 }, i as u64)) };
-                out.push(e.step(&[lane], None)?[0].as_ref().ok_or("a broken row")?[0]);
+                out.push(e.step(&[lane], &mut [], None)?[0].as_ref().ok_or("a broken row")?[0]);
             }
             drawn.push(out);
         }
@@ -1827,8 +1828,8 @@ pub fn guess_test(dir: &std::path::Path, n: usize, slots: usize) -> R {
             e.guesses(guess);
             let mut sched: Sched<(usize, Vec<u32>)> = Sched::new(false);
             let mut hashes: Vec<_> = some.iter().map(|_| std::collections::hash_map::DefaultHasher::new()).collect();
-            let mut on_tok = |job: &mut (usize, Vec<u32>), t: u32| { job.1.push(t); true };
-            for (i, p) in some.iter().take(b).enumerate() { sched.admit(i, Request { job: (i, Vec::new()), prompt: p.to_vec(), n, stops: stops.clone(), sampling: sampling(i) }); }
+            let mut on_tok = |job: &mut (usize, Vec<u32>), t: u32, _: Option<Known>| { job.1.push(t); true };
+            for (i, p) in some.iter().take(b).enumerate() { sched.admit(i, Request { job: (i, Vec::new()), prompt: p.to_vec(), n, stops: stops.clone(), sampling: sampling(i), rules: None }); }
             let (mut ended, mut t) = (Vec::new(), None);
             while sched.busy() > 0 {
                 let mut keep = |job: &(usize, Vec<u32>), row: Vec<f32>| for x in row { hashes[job.0].write_u32(x.to_bits()); };

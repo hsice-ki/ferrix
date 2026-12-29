@@ -1279,6 +1279,59 @@ FD unsigned long long smp_block_sum(unsigned long long v, unsigned long long* sh
     return v;
 }
 
+// What a request asks of its logits (src/rules.rs). For each row the logarithm of the sum of e^x as a double, then the N highest logits as {token, logit}, the
+// lowest token first at a tie; a token past the vocabulary where fewer are above -inf.
+#define TOP_WORDS 42
+__global__ void logit_top(const float* x, int V, int N, unsigned* out) {  // grid x: rows, block 1024
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    __shared__ double part[32];
+    const int tid = threadIdx.x;
+    x += (size_t)blockIdx.x * V;
+    out += blockIdx.x * TOP_WORDS;
+    float last = INFINITY, top = 0.f;
+    int at = -1;
+    for (int k = 0; k < N; k++) {
+        // the best one behind the last one
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        for (int i = tid; i < V; i += 1024) {
+            const float v = x[i];
+            if (v > bv && (v < last || (v == last && i > at))) { bv = v; bi = i; }
+        }
+        sv[tid] = bv; si[tid] = bi;
+        __syncthreads();
+        for (int s = 512; s > 0; s >>= 1) {
+            if (tid < s && (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid]))) { sv[tid] = sv[tid + s]; si[tid] = si[tid + s]; }
+            __syncthreads();
+        }
+        last = sv[0]; at = si[0];
+        if (!k) top = last;
+        __syncthreads();
+        if (!tid) { out[2 + 2 * k] = at; out[3 + 2 * k] = __float_as_uint(last); }
+    }
+    float sum = 0.f;
+    for (int i = tid; i < V; i += 1024) sum += expf(x[i] - top);
+    double all = sum;
+    for (int o = 16; o > 0; o >>= 1) all += __shfl_down_sync(0xffffffffu, all, o);
+    if (!(tid & 31)) part[tid >> 5] = all;
+    __syncthreads();
+    if (tid) return;
+    all = 0;
+    for (int i = 0; i < 32; i++) all += part[i];
+    *(double*)out = top + log(all);
+}
+__global__ void logit_add(float* x, int V, const int* recs, int n) {  // recs: {row, token, amount}, each token of a row once
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[(size_t)recs[3 * i] * V + recs[3 * i + 1]] += __int_as_float(recs[3 * i + 2]);
+}
+__global__ void logit_mask(float* x, int V, const int* rows, const unsigned* allow) {  // grid y: masks of a bit per token, and the row of each
+    x += (size_t)rows[blockIdx.y] * V;
+    allow += (size_t)blockIdx.y * ((V + 31) / 32);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x)
+        if (!(allow[i >> 5] >> (i & 31) & 1)) x[i] = -INFINITY;
+}
+
 __global__ void smp_max(const float* x, int V, SmpState* st) {
     int row = blockIdx.y;
     unsigned int m = 0;

@@ -486,6 +486,15 @@ impl Gpu {
         Err(format!("{name}: three reads of one device buffer all differ").into())
     }
 
+    /// Value `i` of a buffer, read as `read_verified` reads.
+    pub fn read_one(&self, name: &str, dev: &cudarc::driver::CudaSlice<f32>, i: usize) -> R<f32> {
+        let read = || -> R<u32> { Ok(self.stream.clone_dtoh(&dev.slice(i..i + 1))?[0].to_bits()) };
+        let (a, b) = (read()?, read()?);
+        if a == b { return Ok(f32::from_bits(a)); }
+        let c = read()?;
+        if c == a || c == b { Ok(f32::from_bits(c)) } else { Err(format!("{name}: three reads of one device buffer all differ").into()) }
+    }
+
     /// Copy token ids, and what goes with them, to the device and check the copy by reading it back. A host-to-device copy can flip one bit (issue #64),
     /// so a mismatch is copied again, up to UPLOAD_TRIES times.
     pub fn ids_upload_verified(&self, host: &[i32], dev: &mut cudarc::driver::CudaSlice<i32>) -> R { self.put_verified("token ids", host, dev) }

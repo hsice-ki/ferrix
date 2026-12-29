@@ -49,6 +49,9 @@ fn text_of(m: &J) -> Result<String, String> {
     }
 }
 
+/// How the turns of the assistant look that a model has learned from: what ends the thinking, what follows it in front of the answer, and what is between two calls.
+pub struct Shape { pub close: &'static str, pub lead: &'static str, pub between: &'static str }
+
 #[derive(Debug)]
 pub struct Template {
     pub thinks_by_default: bool,
@@ -75,6 +78,11 @@ impl Template {
             Err(e) => return Err(format!("chat_template.jinja: {e}")),
         };
         Self::ported(&text)
+    }
+
+    /// What stands between the parts of a reply.
+    pub fn shape(&self) -> Shape {
+        if self.qwen4 { Shape { close: "</think>", lead: "", between: "" } } else { Shape { close: "\n</think>", lead: "\n\n", between: "\n" } }
     }
 
     fn ported(text: &str) -> Result<Self, String> {
@@ -379,6 +387,9 @@ impl Conversation {
         // with thinking on, the prompt ends inside the think block
         (self.open, self.thought, self.answer) = (self.thinking, Stream::default(), Stream::default());
     }
+
+    /// Whether the reply in progress is inside its thinking.
+    pub fn thinks(&self) -> bool { self.open }
 
     /// Takes one generated id and returns the text it completes, if any.
     pub fn push(&mut self, id: u32, decode: &impl Fn(&[u32]) -> String) -> Option<(Part, String)> {

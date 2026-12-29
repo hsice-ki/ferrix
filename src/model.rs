@@ -2,6 +2,7 @@
 use crate::gpu::{Agg, Gpu, HostMem, Prof, QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS, Q_TILES, Q_VARIANTS, R, SCAN_VARIANTS, SPLITK_WS_FLOATS, TC_VARIANTS, UPLOAD_TRIES};
 use crate::graph::{DecodeGraph, Kernels};
 use crate::pages::{Space, PIECE};
+use crate::rules::{Editor, Edits, Rules};
 use crate::sample::{Sampler, Sampling};
 use crate::watch::{InRam, Watch};
 use crate::weights::{f16_bits, Dtype, Weights};
@@ -919,6 +920,7 @@ pub struct Engine {
     use_graph: bool,
     /// built at the first sampled token: greedy allocates and launches nothing for it
     sampler: Option<Sampler>,
+    editor: Option<Editor>,
     /// the layers before these run on another card, which leaves their output in `b.h`
     fed: bool,
     /// the card with the layers after these, or with the other rows of the same ones
@@ -1389,9 +1391,14 @@ impl Core {
 
     /// The most likely token of `n` rows of logits.
     fn greedy(&self, logits: &CudaSlice<f32>, next: &mut CudaSlice<i32>, n: usize) -> R {
-        let nv = self.cfg.vocab as i32;
-        self.prof.timed(&self.gpu, "argmax", (n * self.cfg.vocab * 4) as u64, 0, || launch!(self.gpu, self.k.argmax, (n, 1), 1024, 0; logits, &nv, &mut *next))?;
+        self.argmax(logits, next, n, self.cfg.vocab)?;
         self.best(logits, next, n)
+    }
+
+    /// The highest of each of `n` rows of `vocab` logits.
+    fn argmax(&self, logits: &CudaSlice<f32>, next: &mut CudaSlice<i32>, n: usize, vocab: usize) -> R {
+        let nv = vocab as i32;
+        self.prof.timed(&self.gpu, "argmax", (n * vocab * 4) as u64, 0, || launch!(self.gpu, self.k.argmax, (n, 1), 1024, 0; logits, &nv, &mut *next))
     }
 
     /// The experts of a mixture of experts.
@@ -1811,7 +1818,7 @@ impl Engine {
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width(), nslots)).transpose()?;
         if draft.is_some() { eprintln!("ferrix: this model guesses its next tokens, and checks them in the same step"); }
-        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), _watch: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), _watch: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -2976,9 +2983,46 @@ impl Engine {
     pub fn sample(&mut self, s: &Sampling, pos: u64) -> R {
         if let Some(d) = self.decoder.as_mut().filter(|d| d.last) { return d.e.sample(s, pos); }
         if self.by_rows() { self.gather_logits(1)?; }
+        self.sample_last(s, pos)
+    }
+
+    fn sample_last(&mut self, s: &Sampling, pos: u64) -> R {
         let Engine { core: c, b, sampler, batch, all_logits, .. } = self.end_mut();
         if sampler.is_none() { *sampler = Some(Sampler::new(&c.gpu, c.cfg.whole().vocab, batch.as_ref().map_or(1, |b| b.next.len()))?); }
         sampler.as_mut().unwrap().run(&c.gpu, &c.prof, all_logits.as_ref().unwrap_or(&b.logits), &[(*s, pos)], &mut b.next)
+    }
+
+    /// The token behind the last logits: the most likely one, or with `sampling` the drawn one (see `sample`), as far as `rules` allow it. They are told of it.
+    pub fn pick(&mut self, sampling: Option<(Sampling, u64)>, rules: Option<&mut Rules>) -> R<u32> {
+        let Some(rules) = rules else {
+            if let Some((s, pos)) = &sampling { self.sample(s, *pos)?; }
+            return self.read_token();
+        };
+        if let Some(d) = self.decoder.as_mut().filter(|d| d.last) { return d.e.pick(sampling, Some(rules)); }
+        if self.by_rows() { self.gather_logits(1)?; }
+        let edits = rules.rows(&[]);
+        let tops = {
+            let Engine { core: c, b, batch, editor, all_logits, .. } = self.end_mut();
+            let (v, rows) = (c.cfg.whole().vocab, batch.as_ref().map_or(1, |b| b.next.len()));
+            if editor.is_none() { *editor = Some(Editor::new(&c.gpu, v, rows)?); }
+            let logits = all_logits.as_mut().unwrap_or(&mut b.logits);
+            let tops = editor.as_mut().unwrap().run(&c.gpu, &c.prof, logits, &edits, rules.top)?;
+            c.argmax(logits, &mut b.next, 1, v)?;
+            tops
+        };
+        if let Some((s, pos)) = &sampling { self.sample_last(s, *pos)?; }
+        let tok = match edits[0].force { Some(t) => t, None => self.read_token()? };
+        let known = match rules.top {
+            None => None,
+            Some(most) => {
+                let e = self.end();
+                e.settle()?;
+                let logits = e.all_logits.as_ref().unwrap_or(&e.b.logits);
+                Some(tops.known(0, tok, most, &edits[0], || e.core.gpu.read_one("a logit", logits, tok as usize))?)
+            }
+        };
+        rules.took(tok, known);
+        Ok(tok)
     }
 
     // The host copy must wait for the GPU: forward() only enqueues work (issue #51).
@@ -3128,22 +3172,28 @@ impl Engine {
 
     /// The next tokens of each lane, in lane order: one, and more where guesses were right. None where a row is broken (see read_token). Lanes share one read of
     /// the weights, BATCH_MAX at a time; a lane alone runs `forward_decode`. Every lane gets the bits of `forward_decode`, whatever runs next to it. `logits`
-    /// takes the logits of all these tokens in turn.
-    pub fn step(&mut self, lanes: &[Lane], mut logits: Option<&mut Vec<Vec<f32>>>) -> R<Vec<Option<Vec<u32>>>> {
+    /// takes the logits of all these tokens in turn. `rules`: those of each lane, or nothing at all; they are told of the tokens.
+    pub fn step(&mut self, lanes: &[Lane], rules: &mut [Option<&mut Rules>], mut logits: Option<&mut Vec<Vec<f32>>>) -> R<Vec<Option<Vec<u32>>>> {
         let mut seen = std::collections::HashSet::new();
         if let Some(l) = lanes.iter().find(|l| l.slot >= self.slots.len() || l.pos >= self.core.max_ctx || !seen.insert(l.slot)) {
             return Err(format!("step: slot {} at position {} (of {} slots, context {})", l.slot, l.pos, self.slots.len(), self.core.max_ctx).into());
         }
         if self.decoder.is_some() {
             for l in lanes { self.hand_over(l.slot, l.pos)?; }
-            return self.decoder.as_mut().unwrap().e.step(lanes, logits);
+            return self.decoder.as_mut().unwrap().e.step(lanes, rules, logits);
         }
         let vocab = self.core.cfg.whole().vocab;
         let token = |t: i32| (t >= 0 && (t as usize) < vocab).then_some(t as u32);
         let mut out = Vec::with_capacity(lanes.len());
-        for group in lanes.chunks(BATCH_MAX) {
+        for (g, group) in lanes.chunks(BATCH_MAX).enumerate() {
+            let rules = rules.get_mut(g * BATCH_MAX..).unwrap_or_default();
             if let [l] = group {
                 self.forward_decode(l.slot, l.tok, l.pos)?;
+                if let Some(Some(r)) = rules.first_mut() {
+                    out.push(Some(vec![self.pick(l.sampling, Some(r))?]));
+                    if let Some(all) = logits.as_deref_mut() { all.push(self.read_logits()?); }
+                    continue;
+                }
                 if let Some((s, at)) = &l.sampling { self.sample(s, *at)?; }
                 let end = self.end();
                 end.settle()?;
@@ -3162,17 +3212,36 @@ impl Engine {
             let ids: Vec<i32> = rows.iter().map(|r| r.2 as i32).chain(rows.iter().map(|r| (r.0.pos + r.1) as i32)).chain(rows.iter().map(|r| r.0.slot as i32)).collect();
             self.decode_rows(&ids, n, true)?;
             let reqs: Vec<(Sampling, u64)> = rows.iter().filter_map(|r| r.0.sampling.map(|(s, at)| (s, at + r.1 as u64))).collect();
-            if self.by_rows() && (logits.is_some() || !reqs.is_empty()) { self.gather_logits(n)?; }
+            // while the cards work: what the rules make of each row
+            let ruled = rules.iter().take(group.len()).any(Option::is_some);
+            let most = rules.iter().flatten().filter_map(|r| r.top).max();
+            let mut edits = Vec::new();
+            if ruled { for (&i, t) in order.iter().zip(&toks) { match &mut rules[i] { Some(r) => edits.extend(r.rows(&t[1..])), None => edits.extend(t.iter().map(|_| Edits::default())) } } }
+            if self.by_rows() && (logits.is_some() || !reqs.is_empty() || ruled) { self.gather_logits(n)?; }
             let end = self.end_mut();
-            let Engine { core: c, batch, sampler, all_logits, .. } = &mut *end;
+            let Engine { core: c, batch, sampler, editor, all_logits, .. } = &mut *end;
             let bt = batch.as_mut().ok_or("step: one slot")?;
-            let lg = all_logits.as_ref().unwrap_or(&bt.logits);
+            let lg = all_logits.as_mut().unwrap_or(&mut bt.logits);
+            let mut tops = None;
+            if ruled {
+                if editor.is_none() { *editor = Some(Editor::new(&c.gpu, vocab, bt.next.len())?); }
+                tops = Some(editor.as_mut().unwrap().run(&c.gpu, &c.prof, lg, &edits, most)?);
+                c.argmax(lg, &mut bt.next, n, vocab)?;
+            }
+            let lg = &*lg;
             if !reqs.is_empty() {
                 if sampler.is_none() { *sampler = Some(Sampler::new(&c.gpu, vocab, bt.next.len())?); }
                 sampler.as_mut().unwrap().run(&c.gpu, &c.prof, lg, &reqs, &mut bt.next)?;
             }
             c.gpu.stream.synchronize()?;
-            let next = c.gpu.read_verified("next tokens", &bt.next)?;
+            let mut next = c.gpu.read_verified("next tokens", &bt.next)?;
+            for (next, e) in next.iter_mut().zip(&edits) { if let Some(t) = e.force { *next = t as i32; } }
+            let mut known = Vec::new();
+            if let (Some(tops), Some(most)) = (&tops, most) {
+                for (row, e) in edits.iter().enumerate() {
+                    known.push(token(next[row]).map(|t| tops.known(row, t, most, e, || c.gpu.read_one("a logit", lg, row * vocab + t as usize))).transpose()?);
+                }
+            }
             let all = match logits { Some(_) => c.gpu.read_verified("logits", lg)?, None => Vec::new() };
             end.settle()?;
             let (mut got, mut first) = (vec![(0, None); group.len()], 0);
@@ -3181,6 +3250,12 @@ impl Engine {
                 // the token of a row counts if the row's own token was the one of the row in front of it
                 for (j, &t) in toks.iter().enumerate() { if j > 0 && own.last() != Some(&t) { break; } let Some(t) = token(next[first + j]) else { break }; own.push(t); }
                 if let Some(d) = &mut self.draft { d.checked(group[i].slot, toks, group[i].pos, own.len()); }
+                if let Some(Some(r)) = rules.get_mut(i) {
+                    for (j, &t) in own.iter().enumerate() {
+                        let k = r.top.and_then(|most| Some(known[first + j].as_ref()?.first(most)));
+                        r.took(t, k);
+                    }
+                }
                 got[i] = (first, (!own.is_empty()).then_some(own));
                 first += toks.len();
             }
