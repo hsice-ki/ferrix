@@ -794,6 +794,15 @@ impl Seats {
         Some((p, loser))
     }
 
+    /// `place_for` among the first `near` places, those of the first card, which alone runs prompts: an expert leaves the second card for one if it is worth it.
+    pub fn place_near(&mut self, id: usize, near: usize) -> Option<(usize, Option<usize>)> {
+        let far = (near..self.held.len()).find(|&p| self.held[p] == Some(id) && !self.busy[p]);
+        if let Some(p) = far { self.held[p] = None; }
+        let got = self.place_for(id, ..near);
+        if let (Some(p), None) = (far, got) { self.held[p] = Some(id); }
+        got
+    }
+
     /// Experts that EARLY of `t` tokens or more will probably pick, from the most used one, without those that have one of `places` or would get one.
     pub fn likely(&self, t: usize, places: std::ops::Range<usize>) -> Vec<usize> {
         let held = &self.held[places];
@@ -1919,8 +1928,8 @@ impl Moe {
             by_use(&mut away, &seats.used);
             for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| (j.id as usize, true)).chain(away.into_iter().map(|id| (id, false))) {
                 if !runs {
-                    if let Some((p, loser)) = seats.place_for(id, ..near) {
-                        if let Some(loser) = loser { self.shared.place(layer, loser, c).store(-1, SeqCst); }
+                    if let Some((p, loser)) = seats.place_near(id, near) {
+                        for id in loser.into_iter().chain([id]) { self.shared.place(layer, id, c).store(-1, SeqCst); }
                         stay.push((id, p as u16, at + (p * pool.each) as u64));
                         continue;
                     }

@@ -384,6 +384,18 @@ fn experts_come_early_if_a_token_will_pick_them() {
 }
 
 #[test]
+fn a_prompt_brings_an_expert_over_from_the_second_card() {
+    let mut s = crate::model::moe::Seats::new(6, 4); // two places on each card
+    for id in 0..4 { let (p, _) = s.place_for(id, ..).unwrap(); s.settle(p, true); }
+    s.count_rows(&[10, 0, 0, 200, 0, 90], 256);
+    assert_eq!(s.place_near(2, 2), None); // in no more use than those on the first card
+    assert_eq!(s.place_near(3, 2), Some((1, Some(1))));
+    assert_eq!(s.place_near(3, 2), None); // on its way
+    assert_eq!(s.place_near(5, 2), Some((0, Some(0)))); // one that no card has takes a place as before
+    assert_eq!(s.place_for(1, 2..), Some((3, None))); // the place that 3 left is free
+}
+
+#[test]
 fn the_tuner_knows_its_kernels() {
     use crate::gpu::{CUBINS, DUAL_VARIANTS, GEMV_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
     // sm_80 and later have all of them
