@@ -1,6 +1,7 @@
-//! The scheduler of `--slots`: a waiting request is admitted into a free slot, its prompt is read one prefill call at a time, every running one takes one
-//! decode token per step, and it leaves at its stop id, its token limit, the end of the context or when its caller wants no more. The caller runs one
-//! `read` and one `step` in turn, and `read` leaves the answers their share of the time (ANSWER_SHARE), so a long prompt slows them down only a little.
+//! The scheduler of `--slots`: a waiting request is admitted into a free slot, its prompt is read one prefill call at a time, every running one takes
+//! part in every decode step, which gives it a token, or more where guesses were right, and it leaves at its stop id, its token limit, the end of the
+//! context or when its caller wants no more. The caller runs one `read` and one `step` in turn, and `read` leaves the answers their share of
+//! the time (ANSWER_SHARE), so a long prompt slows them down only a little.
 //! A prompt that starts like one another slot holds copies that start (Engine::read_begin), and one that starts like a prompt being read waits for it.
 //! Short prompts share a call. With experts, whose calls take long, a call stops between two layers: the answers take steps there, and a short prompt is read
 //! beside a long one (Engine::read_call).
@@ -250,7 +251,7 @@ impl<J> Sched<J> {
         ended
     }
 
-    /// One decode token for every running request. Returns those that ended. `logits` takes one row per request that ran, with its job.
+    /// One decode step for every running request. Returns those that ended. `logits` takes one row per token, with its job.
     pub fn step(&mut self, e: &mut Engine, on_tok: &mut impl FnMut(&mut J, u32) -> bool, mut logits: Option<&mut dyn FnMut(&J, Vec<f32>)>) -> Vec<Ended<J>> {
         let mut ended = Vec::new();
         if self.running.is_empty() { return ended; }
@@ -268,22 +269,25 @@ impl<J> Sched<J> {
                 return ended;
             }
         };
-        if let Some(f) = logits.as_deref_mut() {
-            for (r, row) in self.running.iter().zip(rows) { f(&r.job, row); }
-        }
-        let mut kept = Vec::with_capacity(self.running.len());
-        for (mut r, tok) in self.running.drain(..).zip(next) {
-            let Some(tok) = tok else {
+        let (mut kept, mut rows) = (Vec::with_capacity(self.running.len()), rows.into_iter());
+        for (mut r, toks) in self.running.drain(..).zip(next) {
+            let mut rows = rows.by_ref().take(toks.as_ref().map_or(1, Vec::len)).collect::<Vec<_>>().into_iter();
+            let Some(toks) = toks else {
                 e.forget(r.lane.slot);
                 ended.push((r.job, Err("no next token: a logit is NaN or +infinity, or all are -infinity (most likely an activation is larger than fp16 can hold, 65504)".into())));
                 continue;
             };
-            r.lane.tok = tok;
-            r.lane.pos += 1;
-            r.made += 1;
-            if let Some((_, at)) = &mut r.lane.sampling { *at = r.made as u64; }
-            let wanted = on_tok(&mut r.job, tok);
-            if crate::more(wanted, tok, &r.stops, r.made, r.n, r.lane.pos, e.core.max_ctx) { kept.push(r); } else { e.rest(r.lane.slot); ended.push((r.job, Ok(r.reused))); }
+            // what was guessed behind the last token of a reply is not part of it
+            let goes_on = toks.into_iter().all(|tok| {
+                r.lane.tok = tok;
+                r.lane.pos += 1;
+                r.made += 1;
+                if let Some((_, at)) = &mut r.lane.sampling { *at = r.made as u64; }
+                if let (Some(f), Some(row)) = (logits.as_deref_mut(), rows.next()) { f(&r.job, row); }
+                let wanted = on_tok(&mut r.job, tok);
+                crate::more(wanted, tok, &r.stops, r.made, r.n, r.lane.pos, e.core.max_ctx)
+            });
+            if goes_on { kept.push(r); } else { e.rest(r.lane.slot); ended.push((r.job, Ok(r.reused))); }
         }
         self.running = kept;
         self.owed -= started.elapsed().as_secs_f64() * 1e3;

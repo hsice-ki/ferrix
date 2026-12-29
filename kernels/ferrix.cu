@@ -868,11 +868,14 @@ __global__ void deltanet(const half* qkv, const half* a, const half* bt, const f
 #define DN_TAIL (32 + DN_HOLD * 2 * DK)
 // DRAFTS: rows r, a and bt are B tokens in a row of the request, and all but the first are guesses. A guess leaves its update in the tail, which has room for
 // DN_GUESS more here, and never writes the states. So `drop` guesses that were wrong are taken back by leaving out the last updates of the tail.
+// ROOMY: the tail has that room. A token without guesses takes the short way with it (DRAFTS = false), unless more updates wait than that has room for: false.
 #define DN_GUESS 3
 }  // extern "C"
-template <bool DRAFTS> FD void delta_token(const half* r, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S, half* out, int H, int Hk, int h,
+// In a step with guesses (kernels *_d) the rows of a request stand together, its token and then the guesses behind it, and the block of the first row does the
+// work for all. run[b] >> 8: how many there are if row b is the first, else 0. run[b] & 255: how many guesses of the last step were wrong (Draft::begin).
+template <bool DRAFTS, bool ROOMY = DRAFTS> FD bool delta_token(const half* r, const half* a, const half* bt, const float* A_log, const float* dt_bias, float* S, half* out, int H, int Hk, int h,
                                            int B = 1, int drop = 0, int ld = 0) {
-    constexpr int ROOM = DN_HOLD + (DRAFTS ? DN_GUESS : 0), TAIL = DN_TAIL + (ROOM - DN_HOLD) * 2 * DK;
+    constexpr int ROOM = DN_HOLD + (DRAFTS ? DN_GUESS : 0), TAIL = DN_TAIL + (ROOMY ? DN_GUESS : 0) * 2 * DK;
     const int d = threadIdx.x, lane = d & 31, warp = d >> 5, kh = h / (H / Hk);
     __shared__ float qs[DK], ks[DK], old[ROOM][DK];
     float s[DK], delta_old[ROOM];
@@ -883,6 +886,7 @@ template <bool DRAFTS> FD void delta_token(const half* r, const half* a, const h
     for (int i = 0; i < DK; i++) s[i] = __ldcs(&Sg[(size_t)i * DK + d]);
     const float head = __ldcs(&tail[lane]);
     int held = __shfl_sync(0xffffffffu, __float_as_int(head), 0) - drop;
+    if (ROOMY && !DRAFTS && held > ROOM) return false;
 #pragma unroll
     for (int e = 0; e < ROOM; e++) if (e < held) {
         const float* u = tail + 32 + e * 2 * DK;
@@ -935,6 +939,7 @@ template <bool DRAFTS> FD void delta_token(const half* r, const half* a, const h
     if (DRAFTS) __syncthreads();  // qs and ks are free for the next row
     }
     if (d == 0) tail[0] = __int_as_float(held);
+    return true;
 }
 extern "C" {
 // grid (H, 1)
@@ -2223,27 +2228,32 @@ extern "C" __global__ void conv_step_s(const half* x, half* const* st, const flo
     conv_one(x + (size_t)b * C, st[slot[b]], w, out + (size_t)b * C, C);
 }
 
-// conv_one for B tokens in a row of a request, all but the first of them guesses. Behind the state are the DN_GUESS values in front of it, the newest first: `drop`
-// guesses that were wrong are taken back with them. grid (C / 256)
-extern "C" __global__ void conv_step_d(const half* x, half* const* states, const float* w, half* out, const int* slot, const int* drop, int B, int C) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    half* st = states[slot[0]];
-    half v[2 * DN_GUESS + 7];  // oldest first, the state from DN_GUESS on, then the tokens
-    half* lost = st + (size_t)C * 3;
-#pragma unroll
-    for (int i = 0; i < 3; i++) { v[DN_GUESS + i] = st[c * 3 + i]; v[DN_GUESS - 1 - i] = lost[(size_t)i * C + c]; }
-    int n = DN_GUESS + 3 - *drop;
+// conv_one for the rows of a step with guesses. Behind the state are the values in front of it, the newest first, one for each guess of the last step: `drop`
+// guesses that were wrong are taken back with them. grid (C / 256, rows)
+extern "C" __global__ void conv_step_d(const half* x, half* const* states, const float* w, half* out, const int* slot, const int* run, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, first = blockIdx.y, word = run[first], s = slot[first], B = word >> 8, drop = word & 255;
+    if (c >= C || !B) return;
+    x += (size_t)first * C;
+    out += (size_t)first * C;
+    half* st = states[s];
+    half* lost = st + (size_t)C * 3 + c;
+    // no array: with an index that changes it would lie in slow memory. `o`: what the tokens push out
+    half s0 = st[c * 3], s1 = st[c * 3 + 1], s2 = st[c * 3 + 2], o0 = s0, o1 = s0, o2 = s0;
+    for (int i = 0; i < drop; i++) { s2 = s1; s1 = s0; s0 = lost[(size_t)i * C]; }
     for (int b = 0; b < B; b++) {
-        v[n++] = x[(size_t)b * C + c];
+        const half xv = x[(size_t)b * C + c];
         float acc = 0.f;
-#pragma unroll
-        for (int i = 0; i < 4; i++) acc += w[c * 4 + i] * h2f(v[n - 4 + i]);
+        acc += w[c * 4] * h2f(s0);
+        acc += w[c * 4 + 1] * h2f(s1);
+        acc += w[c * 4 + 2] * h2f(s2);
+        acc += w[c * 4 + 3] * h2f(xv);
         out[(size_t)b * C + c] = f2h(silu(acc));
+        o2 = o1; o1 = o0; o0 = s0; s0 = s1; s1 = s2; s2 = xv;
     }
-#pragma unroll
-    for (int i = 0; i < 3; i++) st[c * 3 + i] = v[n - 3 + i];
-    for (int i = 0; i < DN_GUESS && n - 4 - i >= 0; i++) lost[(size_t)i * C + c] = v[n - 4 - i];
+    st[c * 3] = s0; st[c * 3 + 1] = s1; st[c * 3 + 2] = s2;
+    if (B > 1) lost[0] = o0;
+    if (B > 2) lost[C] = o1;
+    if (B > 3) lost[(size_t)2 * C] = o2;
 }
 
 // deltanet_1 per row; ab: rows of `ld` values, a in the first half of a row and b in the second; S[s]: this layer's state of slot s. grid (H, B)
@@ -2253,10 +2263,17 @@ extern "C" __global__ void __launch_bounds__(128) deltanet_s(const half* qkv, co
     delta_token<false>(qkv + (size_t)b * (2 * Hk + H) * DK, ab + (size_t)b * ld, ab + (size_t)b * ld + ld / 2, A_log, dt_bias, S[slot[b]],
                        out + (size_t)b * H * DK, H, Hk, blockIdx.x);
 }
-// For the B tokens of a step with guesses. grid (H)
+// For the rows of a step with guesses. grid (H, rows)
 extern "C" __global__ void __launch_bounds__(128) deltanet_d(const half* qkv, const half* ab, const float* A_log, const float* dt_bias, float* const* S, half* out,
-                                                             const int* slot, const int* drop, int B, int H, int Hk, int ld) {
-    delta_token<true>(qkv, ab, ab + ld / 2, A_log, dt_bias, S[slot[0]], out, H, Hk, blockIdx.x, B, *drop, ld);
+                                                             const int* slot, const int* run, int H, int Hk, int ld) {
+    const int b = blockIdx.y, word = run[b], s = slot[b], B = word >> 8, drop = word & 255;
+    if (!B) return;
+    float* st = S[s];
+    qkv += (size_t)b * (2 * Hk + H) * DK;
+    ab += (size_t)b * ld;
+    out += (size_t)b * H * DK;
+    if (B == 1 && delta_token<false, true>(qkv, ab, ab + ld / 2, A_log, dt_bias, st, out, H, Hk, blockIdx.x, 1, drop)) return;
+    delta_token<true>(qkv, ab, ab + ld / 2, A_log, dt_bias, st, out, H, Hk, blockIdx.x, B, drop, ld);
 }
 
 // Any K % 256 == 0, read at runtime (KC = K / 256). Same element-to-lane mapping and the same per-lane accumulation order as `gemv`
@@ -3385,22 +3402,40 @@ FD uint4 moe_ints(uint4 v, float& p, float& z) {
 // The column where half h (0 to 7) of a block of 256 begins.
 template <int H> FD int moe_col(int h) { return H == 2 ? h / 4 * 128 + h / 2 % 2 * 32 + h % 2 * 64 : h * 32; }
 
-// One block of 256 columns of rows r0 to r0 + 15 of P matrices [N, K], the first at m, and T tokens. acc[i][4 n + 2 a + j] is for matrix i, row
-// r0 + lane / 4 + 8 a and token 8 n + lane % 4 * 2 + j. x: the integers of token lane / 4 by half; pz: p and z by half and token.
-template <int H, int K, int T, int P> FD void moe_panels(const char* m, int N, int r0, int b, int lane, const uint4* x, const float2* pz, float (*acc)[(T + 7) / 8 * 4]) {
-    const int G = (T + 7) / 8, g = lane >> 2, t = lane & 3;
+// What a lane has of a block of 256 columns of 16 rows of P matrices [N, K]: the scales and mins, and its values of the four quarters of the block.
+template <int P> struct MoeBlock { uint4 hd[P][2]; half d[P][2]; uint2 w[4][P][2], hi[4][P][2]; };
+// Read block b of rows r0 to r0 + 15 of the matrices, the first at m.
+template <int H, int K, int P> FD void moe_read(MoeBlock<P>& to, const char* m, int N, int r0, int b, int lane) {
     const size_t rest = (size_t)N * (K / 2), heads = rest + (size_t)N * (K / 8 * H), next = heads + (size_t)N * (K / 16);
-    uint4 hd[P][2];
+    const int t = lane & 3;
+#pragma unroll
+    for (int j = 0; j < P * 2; j++) {
+        const size_t r = r0 + (lane >> 2) + j % 2 * 8;
+        const char* at = m + j / 2 * next;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            uint2& hi = to.hi[c][j / 2][j % 2];
+            to.w[c][j / 2][j % 2] = *(const uint2*)(at + r * (K / 2) + b * 128 + c * 32 + t * 8);
+            if (H == 1 && K == 2048) hi = *(const uint2*)(at + rest + r * 256 + b * 32 + c * 8);
+            else if (H == 1) hi.x = *(const uint16_t*)(at + rest + r * 64 + (b * 16 + c * 4 + t) * 2);
+            else if (H == 2) hi.x = *(const uint*)(at + rest + r * 128 + (b * 16 + c * 4 + t) * 4);
+        }
+        to.hd[j / 2][j % 2] = *(const uint4*)(at + heads + r * (K / 16) + b * 16);
+        if (H == 2) to.d[j / 2][j % 2] = ((const half*)(at + heads + (size_t)N * (K / 16)))[r * (K / 256) + b];
+    }
+}
+// Such a block times T tokens. acc[i][4 n + 2 a + j] is for matrix i, row r0 + lane / 4 + 8 a and token 8 n + lane % 4 * 2 + j. x: the integers of token lane / 4
+// by half; pz: p and z by half and token.
+template <int H, int K, int T, int P> FD void moe_panels(const MoeBlock<P>& of, int lane, const uint4* x, const float2* pz, float (*acc)[(T + 7) / 8 * 4]) {
+    const int G = (T + 7) / 8, t = lane & 3;
     float d[P][2], dm[P][2], dn[P][2], dmn[P][2];
     uint six[P][2][4];
 #pragma unroll
     for (int j = 0; j < P; j++) {
 #pragma unroll
         for (int i = 0; i < 2; i++) {
-            const int r = r0 + g + 8 * i;
-            hd[j][i] = *(const uint4*)(m + j * next + heads + (size_t)r * (K / 16) + b * 16);
-            if (H == 2) d[j][i] = h2f(((const half*)(m + j * next + heads + (size_t)N * (K / 16)))[r * (K / 256) + b]);
-            else { const float2 f = __half22float2(*(const half2*)&hd[j][i].x); d[j][i] = f.x; dm[j][i] = -f.y; moe_six(hd[j][i], six[j][i]); }
+            if (H == 2) d[j][i] = h2f(of.d[j][i]);
+            else { const float2 f = __half22float2(*(const half2*)&of.hd[j][i].x); d[j][i] = f.x; dm[j][i] = -f.y; moe_six(of.hd[j][i], six[j][i]); }
             dn[j][i] = d[j][i] * -8388608.f; dmn[j][i] = dm[j][i] * -8388608.f;
         }
 #pragma unroll
@@ -3408,20 +3443,19 @@ template <int H, int K, int T, int P> FD void moe_panels(const char* m, int N, i
     }
 #pragma unroll
     for (int c = 0; c < 4; c++) {
-        uint2 w[P][2];
+        const uint2 (&w)[P][2] = of.w[c];
         uint hi[P][2][2];
         float a[P][2][2][2], mn[P][2][2];  // [panel][row][half][16 columns of Q6_K]
 #pragma unroll
         for (int j = 0; j < P; j++)
 #pragma unroll
             for (int i = 0; i < 2; i++) {
-                const int r = r0 + g + 8 * i;
-                w[j][i] = *(const uint2*)(m + j * next + (size_t)r * (K / 2) + b * 128 + c * 32 + t * 8);
-                if (H == 1 && K == 2048) { const uint2 u = *(const uint2*)(m + j * next + rest + (size_t)r * 256 + b * 32 + c * 8); hi[j][i][0] = u.x >> (8 * t); hi[j][i][1] = u.y >> (8 * t); }
-                else if (H == 1) { const uint u = *(const uint16_t*)(m + j * next + rest + (size_t)r * 64 + (b * 16 + c * 4 + t) * 2); hi[j][i][0] = u; hi[j][i][1] = u >> 8; }
-                else if (H == 2) { const uint u = *(const uint*)(m + j * next + rest + (size_t)r * 128 + (b * 16 + c * 4 + t) * 4); hi[j][i][0] = u; hi[j][i][1] = u >> 16; }
+                const uint2 u = of.hi[c][j][i];
+                if (H == 1 && K == 2048) { hi[j][i][0] = u.x >> (8 * t); hi[j][i][1] = u.y >> (8 * t); }
+                else if (H == 1) { hi[j][i][0] = u.x; hi[j][i][1] = u.x >> 8; }
+                else if (H == 2) { hi[j][i][0] = u.x; hi[j][i][1] = u.x >> 16; }
                 if (H == 2) {
-                    const signed char* sc = (const signed char*)&hd[j][i] + c / 2 * 8 + c % 2 * 2;
+                    const signed char* sc = (const signed char*)&of.hd[j][i] + c / 2 * 8 + c % 2 * 2;
 #pragma unroll
                     for (int s = 0; s < 2; s++) { a[j][i][s][0] = d[j][i] * (float)sc[4 * s]; a[j][i][s][1] = d[j][i] * (float)sc[4 * s + 1]; }
                 } else {
@@ -3471,29 +3505,39 @@ template <int H, int K, int T, int P> FD void moe_panels(const char* m, int N, i
         }
     }
 }
-// The rows of MATS matrices [N, K] times the tokens of each of `tiles` tiles, up to T of them (1, 8 or 16). A block takes B rows for a tile, a warp 16 of them at a time.
-// tile(i): the tile. row(i), out(i): the row of x and of the result for entry i. put(to, y): the result from the products with one row of each matrix.
-template <int H, int K, int MATS, int T, int B, class Tile, class Row, class Out, class Put> FD void moe_tiles(int tiles, int N, Tile tile, Row row, Out out, Put put) {
+// The integers of the tokens of a tile, for all warps of a block: sx by block of 256 columns, token group, half and lane, and spz their p and z. row(i): the row of
+// x for entry i. A barrier is needed before they are read.
+template <int H, int SL, int G, class Row> FD void moe_tokens(uint4 (*sx)[G * 8 * 32], float2 (*spz)[G * 8 * MOE_C], const MoeTile& q, Row row) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    uint4 v[SL * G];  // one half of every block of columns, all on their way before the first is used
+#pragma unroll
+    for (int i = 0; i < SL * G; i++) {
+        const int c = i / SL * 8 + g;
+        v[i] = c < (int)q.n ? *(const uint4*)(row(q.from + c) + i % SL * 256 + moe_col<H>(warp) + t * 8) : make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < SL * G; i++) {
+        const int at = i / SL * 8 + warp;
+        float p, z;
+        sx[i % SL][at * 32 + lane] = moe_ints(v[i], p, z);
+        if (t == 0) spz[i % SL][at * MOE_C + g] = make_float2(p, z);
+    }
+}
+// The result from the products with one row of gate and up, where that of gate is rounded to fp16, because the CPU has silu only for those values (moe_silu), or
+// with one of down.
+FD void moe_put(half& to, float gate, float up) { to = f2h(silu(rh(gate)) * up); }
+FD void moe_put(float& to, float down, float) { to = down; }
+// The rows of MATS matrices [N, K] times the tokens of each of `tiles` tiles, up to T of them (1, 8 or 16). A block takes B rows for a tile, a warp 16 of them at a
+// time. tile(i): the tile. row(i), out(i): the row of x and of the result for entry i.
+template <int H, int K, int MATS, int T, int B, class Tile, class Row, class Out> FD void moe_tiles(int tiles, int N, Tile tile, Row row, Out out) {
     const int SL = K / 256, G = (T + 7) / 8;
     __shared__ uint4 sx[SL][G * 8 * 32];
     __shared__ float2 spz[SL][G * 8 * MOE_C];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     for (int u = blockIdx.x; u < tiles * (N / B); u += gridDim.x) {
         const MoeTile q = tile(u / (N / B));
-        uint4 v[SL * G];  // one half of every block of columns, all on their way before the first is used
-#pragma unroll
-        for (int i = 0; i < SL * G; i++) {
-            const int c = i / SL * 8 + g;
-            v[i] = c < (int)q.n ? *(const uint4*)(row(q.from + c) + i % SL * 256 + moe_col<H>(warp) + t * 8) : make_uint4(0, 0, 0, 0);
-        }
-        __syncthreads();
-#pragma unroll
-        for (int i = 0; i < SL * G; i++) {
-            const int at = i / SL * 8 + warp;
-            float p, z;
-            sx[i % SL][at * 32 + lane] = moe_ints(v[i], p, z);
-            if (t == 0) spz[i % SL][at * MOE_C + g] = make_float2(p, z);
-        }
+        moe_tokens<H, SL, G>(sx, spz, q, row);
         __syncthreads();
         decltype(out(0u)) to[2 * G];
 #pragma unroll
@@ -3504,34 +3548,55 @@ template <int H, int K, int MATS, int T, int B, class Tile, class Row, class Out
             for (int k = 0; k < MATS * 4 * G; k++) sum[k / (4 * G)][k % (4 * G)] = 0.f;
 #pragma unroll (SL == 2 ? 2 : 1)
             for (int b = 0; b < SL; b++) {
+                MoeBlock<MATS> of;
                 float acc[MATS][4 * G];
-                moe_panels<H, K, T, MATS>(q.m, N, r, b, lane, sx[b], spz[b], acc);
+                moe_read<H, K>(of, q.m, N, r, b, lane);
+                moe_panels<H, K, T, MATS>(of, lane, sx[b], spz[b], acc);
 #pragma unroll
                 for (int k = 0; k < MATS * 4 * G; k++) sum[k / (4 * G)][k % (4 * G)] += acc[k / (4 * G)][k % (4 * G)];
             }
 #pragma unroll
-            for (int k = 0; k < 4 * G; k++) {
-                const auto p = to[(k >> 2) * 2 + (k & 1)];
-                float y[MATS];
-#pragma unroll
-                for (int j = 0; j < MATS; j++) y[j] = sum[j][k];
-                if (p) put(p[r + g + 8 * (k >> 1 & 1)], y);
-            }
+            for (int k = 0; k < 4 * G; k++) if (const auto p = to[(k >> 2) * 2 + (k & 1)]) moe_put(p[r + g + 8 * (k >> 1 & 1)], sum[0][k], sum[MATS - 1][k]);
         }
     }
 }
-// What gate and up give: silu(gate x) * (up x). gate x is rounded to fp16, because the CPU has silu only for those values (moe_silu).
-FD void moe_gated(half& to, const float* y) { to = f2h(silu(rh(y[0])) * y[1]); }
-FD void moe_plain(float& to, const float* y) { to = y[0]; }
-// mid[e][512] for the e-th choice that is on the card: a tile of one token.
+// mid[e][512] = silu(gate x) * (up x), gate and up [512][2048], for the e-th choice that is on the card. The 8 warps of a block take the 8 blocks of 256 columns of
+// 16 rows side by side: the memory is up to a quarter faster when neighbours are read at the same time. Then a lane adds what they found for its row, in the order
+// of the columns. The next 16 rows are read before the products of these, which only pays with one block on an SM. The tokens of a prompt share weights, and are
+// as fast or faster with `moe_tiles`.
 template <int H> FD void moe_gate_up(const half* x, const char* pool, long each, half* mid, const MoePick* pick) {
-    moe_tiles<H, 2048, 2, 1, 128>(pick->n, 512, [=](int e) { return MoeTile{pool + (size_t)pick->at[pick->rank[e]] * each, (uint)e, 1}; },
-        [=](uint e) { return x + (pick->rank[e] >> 3) * 2048; }, [=](uint e) { return mid + e * 512; }, moe_gated);
+    const int N = 512, K = 2048, SL = K / 256, B = 32;
+    __shared__ uint4 sx[SL][8 * 32];
+    __shared__ float2 spz[SL][8 * MOE_C];
+    __shared__ float part[B / 16][SL][2][16];
+    const int lane = threadIdx.x & 31, b = threadIdx.x >> 5, r = threadIdx.x;
+    for (int u = blockIdx.x; u < pick->n * (N / B); u += gridDim.x) {
+        const int e = u / (N / B), rank = pick->rank[e], r0 = u % (N / B) * B;
+        const char* m = pool + (size_t)pick->at[rank] * each;
+        MoeBlock<2> of[B / 16];
+        moe_read<H, K>(of[0], m, N, r0, b, lane);
+        moe_tokens<H, SL, 1>(sx, spz, MoeTile{m, (uint)e, 1}, [=](uint) { return x + (rank >> 3) * 2048; });
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < B / 16; i++) {
+            if (i + 1 < B / 16) moe_read<H, K>(of[i + 1], m, N, r0 + (i + 1) * 16, b, lane);
+            float acc[2][4];
+            moe_panels<H, K, 1, 2>(of[i], lane, sx[b], spz[b], acc);
+#pragma unroll
+            for (int k = 0; k < 4; k++) if (lane % 4 == 0) part[i][b][k / 2][lane / 4 + k % 2 * 8] = acc[k / 2][k % 2 * 2];
+            __syncthreads();
+            if (r >= 16) continue;
+            float y[2] = {0.f, 0.f};
+#pragma unroll
+            for (int k = 0; k < 2 * SL; k++) y[k % 2] += part[i][k / 2][k % 2][r];
+            moe_put(mid[e * 512 + r0 + i * 16 + r], y[0], y[1]);
+        }
+    }
 }
 // y[row * 8 + rank][2048] = down mid, for the same choices. `down`: where that matrix is in a place.
 template <int H> FD void moe_down(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) {
     moe_tiles<H, 512, 1, 1, 128>(pick->n, 2048, [=](int e) { return MoeTile{pool + (size_t)pick->at[pick->rank[e]] * each + down, (uint)e, 1}; },
-        [=](uint e) { return mid + e * 512; }, [=](uint e) { return y + (size_t)pick->rank[e] * 2048; }, moe_plain);
+        [=](uint e) { return mid + e * 512; }, [=](uint e) { return y + (size_t)pick->rank[e] * 2048; });
 }
 extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q4(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<0>(x, pool, each, mid, pick); }
 extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q5(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<1>(x, pool, each, mid, pick); }
@@ -3722,12 +3787,12 @@ template <int T> FD MoeTile moe_tile(const MoeJobs& J, int q, const char* pool, 
 // mid[i][512] for entry i of the list.
 template <int H> FD void moe_rows_gate_up(const half* x, const char* pool, long each, const char* guests, long guest, half* mid, const uint* list, const uint* off, const MoeJobs& J) {
     moe_tiles<H, 2048, 2, 8, 128>(J.tiles, 512, [&](int q) { return moe_tile<8>(J, q, pool, each, guests, guest, 0, off); },
-        [=](uint i) { return x + (size_t)(list[i] >> 3) * 2048; }, [=](uint i) { return mid + (size_t)i * 512; }, moe_gated);
+        [=](uint i) { return x + (size_t)(list[i] >> 3) * 2048; }, [=](uint i) { return mid + (size_t)i * 512; });
 }
 // The output row of every entry of the list, in the place of its token and rank. `down`: as in moe_down.
 template <int H> FD void moe_rows_down(const half* mid, const char* pool, long each, const char* guests, long guest, long down, const MoeRows& y, const uint* list, const uint* off, const MoeJobs& J) {
     moe_tiles<H, 512, 1, 16, 512>(J.tiles, 2048, [&](int q) { return moe_tile<16>(J, q, pool, each, guests, guest, down, off); }, [=](uint i) { return mid + (size_t)i * 512; },
-        [=](uint i) { const uint to = list[i]; return y.of[to >> 1 & 3] + ((size_t)(to >> 3) * 2 + (to & 1)) * 2048; }, moe_plain);
+        [=](uint i) { const uint to = list[i]; return y.of[to >> 1 & 3] + ((size_t)(to >> 3) * 2 + (to & 1)) * 2048; });
 }
 #define MOE_ROWS_GATE_UP(name, H) extern "C" __global__ void __launch_bounds__(256) name(const half* x, const char* pool, long each, const char* guests, long guest, half* mid, const uint* list, const uint* off, const MoeJobs J) { moe_rows_gate_up<H>(x, pool, each, guests, guest, mid, list, off, J); }
 #define MOE_ROWS_DOWN(name, H) extern "C" __global__ void __launch_bounds__(256, 2) name(const half* mid, const char* pool, long each, const char* guests, long guest, long down, const MoeRows y, const uint* list, const uint* off, const MoeJobs J) { moe_rows_down<H>(mid, pool, each, guests, guest, down, y, list, off, J); }
@@ -3957,23 +4022,25 @@ extern "C" __global__ void ngram_step(float* h, const half* y, half* const* past
     for (int r = 0; r < NG_PAST; r++) p[(size_t)r * NG_C] = v[r + 1];
 }
 
-// The same for B tokens in a row of a request, all but the first of them guesses (see conv_step_d). grid (NG_C / blockDim)
-extern "C" __global__ void ngram_step_d(float* h, const half* y, half* const* states, const float* w, const int* slot, const int* drop, int B) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    half* past = states[slot[0]];
+// The same for the rows of a step with guesses (see conv_step_d). grid (NG_C / blockDim, rows)
+extern "C" __global__ void ngram_step_d(float* h, const half* y, half* const* states, const float* w, const int* slot, const int* run) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, first = blockIdx.y, B = run[first] >> 8, drop = run[first] & 255;
+    if (!B) return;
+    h += (size_t)first * NG_C;
+    y += (size_t)first * NG_C;
+    half* past = states[slot[first]];
     half v[2 * DN_GUESS + NG_PAST + 1];
 #pragma unroll
     for (int i = 0; i < NG_PAST; i++) v[DN_GUESS + i] = past[(size_t)i * NG_C + c];
-#pragma unroll
-    for (int i = 0; i < DN_GUESS; i++) v[DN_GUESS - 1 - i] = past[(size_t)(NG_PAST + i) * NG_C + c];
-    int n = DN_GUESS + NG_PAST - *drop;
+    for (int i = 0; i < drop; i++) v[DN_GUESS - 1 - i] = past[(size_t)(NG_PAST + i) * NG_C + c];
+    int n = DN_GUESS + NG_PAST - drop;
     for (int b = 0; b < B; b++) {
         v[n++] = y[(size_t)b * NG_C + c];
         h[(size_t)b * NG_C + c] += ngram_sum(w + c * 4, h2f(v[n - 10]), h2f(v[n - 7]), h2f(v[n - 4]), h2f(v[n - 1]));
     }
 #pragma unroll
     for (int i = 0; i < NG_PAST; i++) past[(size_t)i * NG_C + c] = v[n - NG_PAST + i];
-    for (int i = 0; i < DN_GUESS && n - NG_PAST - 1 - i >= 0; i++) past[(size_t)(NG_PAST + i) * NG_C + c] = v[n - NG_PAST - 1 - i];
+    for (int i = 0; i < B - 1; i++) past[(size_t)(NG_PAST + i) * NG_C + c] = v[n - NG_PAST - 1 - i];
 }
 
 // Sparse attention. Four small query heads per token score one key for every whole group of four tokens; the token attends to the QSA_KEEP groups with the
@@ -4031,13 +4098,13 @@ extern "C" __global__ void __launch_bounds__(QSA_D) qsa_pool_s(const half* raw, 
     v[i] = (((h2f(r[0]) + h2f(r[QSA_D])) + h2f(r[2 * QSA_D])) + h2f(x)) * .25f;
     qsa_finish(v, keys + (size_t)(p / 4) * QSA_D, w, p - 3, inv_freq, rot, eps);
 }
-// The same for B tokens in a row of a request. grid (1)
+// The same for the rows of a step with guesses. grid (rows)
 extern "C" __global__ void __launch_bounds__(QSA_D) qsa_pool_d(const half* raw, half* const* kc, int maxlen, int kvheads, const float* w, const int* pos, const int* slot,
-                                                               const float* inv_freq, int rot, float eps, int B) {
+                                                               const int* run, const float* inv_freq, int rot, float eps) {
     __shared__ float v[QSA_D];
-    const int i = threadIdx.x;
-    half* keys = qsa_keys(kc[slot[0]], maxlen, kvheads);
-    for (int b = 0; b < B; b++) {
+    const int i = threadIdx.x, first = blockIdx.x, B = run[first] >> 8;
+    half* keys = qsa_keys(kc[slot[first]], maxlen, kvheads);
+    for (int b = first; b < first + B; b++) {
         const int p = pos[b];
         half* r = keys + ((size_t)(maxlen / 4) + p / 4 % 2 * 4) * QSA_D + i;
         const half x = raw[(size_t)b * QSA_D + i];
@@ -4153,26 +4220,57 @@ extern "C" __global__ void __launch_bounds__(256) qsa_dec_merge_s(const float* p
     if (L > 256) dec_merge_head(part + (size_t)b * len, out + (size_t)b * heads * 256, h, (qsa_len(L) + 255) / 256);
 }
 
-// ---- The layer of Qwen4 that guesses the next token (src/draft.rs) ----
-// y = the RMSNorm of the tokens' embeddings. grid (T)
-extern "C" __global__ void __launch_bounds__(256) draft_embed(const uint8_t* rows, half* y, const float* w, float eps, int type) {
+// ---- The layer that guesses the next token (src/draft.rs) ----
+// A hidden state is a row of S streams of D values, a multiple of 256: four in Qwen4, else one.
+// y = v * (1 + w) / its RMS, for one stream
+template <class V, class Y> FD void draft_rms(V value, Y* y, const float* w, int D, float eps) {
     __shared__ float sh[32];
-    float v[HC_D / 256], s = 0.f;
-#pragma unroll
-    for (int j = 0; j < HC_D / 256; j++) { v[j] = embed_value(rows, type, blockIdx.x, HC_D, threadIdx.x + j * 256); s += v[j] * v[j]; }
-    s = 1.f / sqrtf(block_sum(s, sh) / (float)HC_D + eps);
-#pragma unroll
-    for (int j = 0; j < HC_D / 256; j++) y[(size_t)blockIdx.x * HC_D + threadIdx.x + j * 256] = f2h(v[j] * s * (1.f + w[threadIdx.x + j * 256]));
+    float v[16], s = 0.f;  // D is 4,096 at most
+    for (int j = 0; j < D / 256; j++) { v[j] = value(threadIdx.x + j * 256); s += v[j] * v[j]; }
+    s = 1.f / sqrtf(block_sum(s, sh) / (float)D + eps);
+    for (int j = 0; j < D / 256; j++) {
+        const int i = threadIdx.x + j * 256;
+        const float x = v[j] * s * (1.f + w[i]);
+        if constexpr (sizeof(Y) == 2) y[i] = f2h(x); else y[i] = x;
+    }
 }
-// The streams of the layer: h [T][4][HC_D] = a [T][HC_D] for each of them + b [T][4][HC_D]. grid (T, 4)
-extern "C" __global__ void draft_sum(float* h, const half* a, const half* b) {
-    const size_t t = blockIdx.x, at = (t * 4 + blockIdx.y) * HC_D;
-    for (int i = threadIdx.x; i < HC_D; i += blockDim.x) h[at + i] = h2f(a[t * HC_D + i]) + h2f(b[at + i]);
+// y = the RMSNorm of the tokens' embeddings, from rows of the table. grid (T)
+extern "C" __global__ void __launch_bounds__(256) draft_embed(const uint8_t* rows, half* y, const float* w, float eps, int type, int D) {
+    const int t = blockIdx.x;
+    draft_rms([&](int i) { return embed_value(rows, type, t, D, i); }, y + (size_t)t * D, w, D, eps);
 }
-// The most likely token of the logits z[n] and how likely it is (its bits), -1 if there is none. One block.
-extern "C" __global__ void __launch_bounds__(1024) draft_best(const float* z, int n, int* out) {
+// Keep the hidden states h of the rows of a step: row r of a request in to[slot][r], and what the layer itself gives (`own`) behind those of a step. With w
+// their RMSNorm, which is what the layer reads. Without `slot` row b goes to to[b]. grid (rows, S)
+extern "C" __global__ void __launch_bounds__(256) draft_keep(const float* h, float* to, const float* w, const int* slot, int own, int D, float eps) {
+    const int b = blockIdx.x, S = gridDim.y;
+    int at = b;
+    if (slot) {
+        at = own ? DN_GUESS + 1 : 0;
+        for (int r = b; !own && r > 0 && slot[r - 1] == slot[b]; r--) at++;
+        at += slot[b] * (DN_GUESS + 2);
+    }
+    h += ((size_t)b * S + blockIdx.y) * D;
+    to += ((size_t)at * S + blockIdx.y) * D;
+    if (w) return draft_rms([&](int i) { return h[i]; }, to, w, D, eps);
+    for (int i = threadIdx.x; i < D; i += 256) to[i] = h[i];
+}
+// y = the RMSNorm of the kept states from[t]. grid (T, S)
+extern "C" __global__ void __launch_bounds__(256) draft_norm(const float* kept, const int* from, half* y, const float* w, float eps, int D) {
+    const int t = blockIdx.x, st = blockIdx.y, S = gridDim.y;
+    const float* x = kept + ((size_t)from[t] * S + st) * D;
+    draft_rms([&](int i) { return x[i]; }, y + ((size_t)t * S + st) * D, w + (size_t)st * D, D, eps);
+}
+// The input of the layer: h [T][S][D] = a [T][D] for each stream + b [T][S][D]. grid (T, S)
+extern "C" __global__ void draft_sum(float* h, const half* a, const half* b, int D) {
+    const size_t t = blockIdx.x, at = (t * gridDim.y + blockIdx.y) * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) h[at + i] = h2f(a[t * D + i]) + h2f(b[at + i]);
+}
+// For each row of logits, `ld` apart: the most likely of the first n tokens and how likely it is among them (its bits), -1 if there is none. grid (rows)
+extern "C" __global__ void __launch_bounds__(1024) draft_best(const float* z, int n, int ld, int* out) {
     __shared__ float sh[32], top[32];
     __shared__ int at[32];
+    z += (size_t)blockIdx.x * ld;
+    out += blockIdx.x * 2;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float m = -INFINITY, s = 0.f;
     int mi = 0x7fffffff;

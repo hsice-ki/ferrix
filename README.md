@@ -17,11 +17,11 @@ Tokens per second on an RTX 3060 12 GB, one request, against the best llama.cpp 
 |---|---|---|
 | Qwen3.5 2B, Q4_K_M | 8,400 (+5%) | 210.5 (+9%) |
 | Qwen3.5 4B, Q8_0 | 3,674 (+2%) | 69.0 (+5%) |
-| Qwen3.5 4B, bf16 | 3,499 (+33%) | 37.6 (-0.5%) |
-| Qwen3.5-35B-A3B, UD-Q4_K_XL | 2,791 (2.2 times) | 78.8 (1.8 times) |
-| Qwen4-35B-A3B, UD-Q4_K_XL | 2,213 (2.4 times) | 91 to 120 with guesses, 69.1 without (1.9 times) |
+| Qwen3.5 4B, bf16 | 3,499 (+33%) | 81.5 (+27%) |
+| Qwen3.5-35B-A3B, UD-Q4_K_XL | 2,775 (2.2 times) | 82.9 (1.9 times); from a file with the layer for guesses 128 (2.6 times) |
+| Qwen4-35B-A3B, UD-Q4_K_XL | 2,242 (2.4 times) | 75.9 (2.1 times); with guesses 102 |
 
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has every length, the RTX 3050, several requests at once, two cards, the error of the logits, how it was measured, and where Ferrix is not ahead.
+Answers with guesses are the mean of 30 questions, and llama.cpp guesses there too where it can (not for Qwen4). [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has every length, the RTX 3050, several requests at once, two cards, the error of the logits, how it was measured, and where Ferrix is not ahead.
 
 ## What runs
 
@@ -68,7 +68,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -d '{"messages": [{"role": "user"
 - Saved chats: a new turn reads only the new text, and requests with the same system prompt read it once
 - Temperature, top-k, top-p, min-p and a seed
 - Two different cards on one model
-- Guessed tokens for Qwen4, checked in the same step, with the same answer as without them
+- Guessed tokens for every model file with a layer for it, checked in the same step: answers come up to twice as fast and do not change
 
 ## Documentation
 

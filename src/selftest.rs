@@ -1237,11 +1237,12 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
     const PROFILED: usize = 8;
     e.forget_all();
     let mut sched: Sched<()> = Sched::new(false);
-    let mut on_tok = |_: &mut (), _: u32| true;
+    let made = std::cell::Cell::new(0);
+    let mut on_tok = |_: &mut (), _: u32| { made.set(made.get() + 1); true };
     for i in 0..b {
         // each request its own text, so that no two read the same cache lines of the KV cache
         let prompt: Vec<u32> = (0..len).map(|j| text[(i * 37 + j) % text.len()]).collect();
-        let r = Request { job: (), prompt, n: 1 + WARM + 2 * STEPS + LATER + PROFILED, stops: Vec::new(), sampling: None };
+        let r = Request { job: (), prompt, n: 1 + (WARM + 2 * STEPS + LATER + PROFILED) * (1 + crate::model::draft::GUESSES), stops: Vec::new(), sampling: None };
         sched.admit(i, r);
     }
     while sched.reading() > 0 {
@@ -1256,9 +1257,9 @@ fn batch_speed(e: &mut Engine, b: usize, text: &[u32], len: usize, profile: bool
     run(e, &mut sched, WARM)?;
     let mut timed = |e: &mut Engine, sched: &mut Sched<()>| -> R<f64> {
         e.sync()?;
-        let t = std::time::Instant::now();
+        let (t, before) = (std::time::Instant::now(), made.get());
         run(e, sched, STEPS)?;
-        Ok((b * STEPS) as f64 / t.elapsed().as_secs_f64())
+        Ok((made.get() - before) as f64 / t.elapsed().as_secs_f64())
     };
     let first = timed(e, &mut sched)?;
     let later = if e.core.experts().is_none() { first } else {
@@ -1310,8 +1311,9 @@ fn prompts_at_once(e: &mut Engine, text: &[u32]) -> R {
 /// The share of `b` times the speed of one request that `b` requests together must reach: every model and quantization, every card.
 const LEAST_SHARE: f64 = 0.70;
 
-/// Total decode speed by the number of requests. An error if the most requests (up to 8) reach less than LEAST_SHARE.
+/// Total decode speed by the number of requests. An error if the most requests (up to 8) reach less than LEAST_SHARE. Without guesses, then with them.
 fn batch_speeds(e: &mut Engine, most_slots: usize, text: &[u32]) -> R {
+    e.guesses(false);
     if e.together() > 0 { prompts_at_once(e, text)?; }
     let counts: Vec<usize> = [1, 2, 4, 8].into_iter().filter(|&b| b <= most_slots).collect();
     let most = *counts.last().unwrap();
@@ -1332,6 +1334,11 @@ fn batch_speeds(e: &mut Engine, most_slots: usize, text: &[u32]) -> R {
         let s = share(speeds.last().unwrap());
         // shortcut: experts that no two requests share take their time from the RAM of the host, which no batch makes faster; a goal for them comes with #113
         if s < LEAST_SHARE && e.core.experts().is_none() { low.push(format!("{:.0}% at {len} tokens", 100.0 * s)); }
+    }
+    e.guesses(true);
+    if e.can_guess() {
+        let speeds = counts.iter().map(|&b| Ok(format!("{b}: {:.1}", batch_speed(e, b, text, 128, false)?.1))).collect::<R<Vec<_>>>()?;
+        println!("FEATURE batch-test the same with guesses, at 128 tokens of context: {}", speeds.join(", "));
     }
     if low.is_empty() { return Ok(()); }
     println!("FEATURE FAIL batch-test: {most} requests reach {} of {most} times one request, less than {:.0}%", low.join(" and "), 100.0 * LEAST_SHARE);
@@ -1457,6 +1464,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
 
 /// Milliseconds to the first token of prompts of some lengths, and decode tok/s behind the first and the last of them.
 fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
+    e.guesses(false); // two cards have none yet
     let (mut first, mut decode) = (Vec::new(), Vec::new());
     for len in [64usize, 512, 2048, 4096, 16_384] {
         let prompt: Vec<u32> = text.iter().cycle().take(len).copied().collect();
@@ -1491,7 +1499,7 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
         let mut gpus = Gpu::select_all()?;
         if gpus.len() != 2 { return Err("pair-test needs FERRIX_GPU=<card>,<card>".into()); }
         gpus.truncate(cards);
-        Engine::load_on(dir, Some(CTX), None, false, slots, gpus, par)
+        Engine::load_on(dir, Some(CTX), None, slots, gpus, par)
     };
     let (mut e, slots) = most_slots(Some(8), |slots| load(slots, 1, None))?;
     let alone = alone_run(&mut e, &reqs)?;
@@ -1645,7 +1653,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     e.core.experts().unwrap().forget_use();
     for (prompt, ..) in asks()?.iter().take(8) { e.reset(0)?; e.prefill(0, prompt, None)?; }
     e.core.experts().unwrap().note();
-    for n in [64, 512, 4096] {
+    for n in [64, 512, 1024, 4096] {
         let read = |e: &mut Engine, i: usize| -> R<f64> {
             e.reset(0)?;
             e.core.gpu.stream.synchronize()?;
@@ -1723,7 +1731,7 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             let mut out = vec![answer[0]];
             for i in 0..100 {
                 let lane = crate::model::Lane { slot: 0, tok: out[i], pos: prompt.len() + i, sampling: Some((Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 7 }, i as u64)) };
-                out.push(e.step(&[lane], None)?[0].ok_or("a broken row")?);
+                out.push(e.step(&[lane], None)?[0].as_ref().ok_or("a broken row")?[0]);
             }
             drawn.push(out);
         }
@@ -1734,4 +1742,99 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
     }
     println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
     if bad == 0 { Ok(()) } else { Err("expert-test failed".into()) }
+}
+
+/// guess-test <model> [-n N] [--slots N]: answers must have the bits that they have without guesses. The prompts of eval/mtp_prompts.json, first one by one: greedy
+/// answers of at most N tokens without guesses, with them and without again, by kind of text. Then 1, 2, 3, 4, 6 and 8 of those that are N tokens long at once, every
+/// second one sampled.
+pub fn guess_test(dir: &std::path::Path, n: usize, slots: usize) -> R {
+    use std::hash::Hasher;
+    let tk = crate::tok::Tok::load(dir)?;
+    let list: Vec<Value> = serde_json::from_str(include_str!("../eval/mtp_prompts.json"))?;
+    let prompts = list.iter().map(|p| -> R<(String, Vec<u32>)> {
+        let (Some(kind), Some(user)) = (p["kind"].as_str(), p["user"].as_str()) else { return Err("prompts: every entry needs kind and user".into()) };
+        Ok((kind.into(), tk.encode(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))?))
+    }).collect::<R<Vec<_>>>()?;
+    let mut e = Engine::load_slots(dir, Some(4096), None, slots)?;
+    // FERRIX_DRAFT=0: the same runs in an engine without that layer, for A-B-A
+    if !e.can_guess() && std::env::var("FERRIX_DRAFT").map_or(true, |v| v != "0") { return Err("this model has no layer that guesses".into()); }
+    // where a reply ends for a user too
+    let stops = [e.core.cfg.eos.as_slice(), &tk.encode("<|im_end|>")?].concat();
+    // tokens of a reply, what its logits hash to, and the seconds behind its first token
+    let alone = |e: &mut Engine, prompt: &[u32], sampling: Option<Sampling>, guess: bool, logits: bool| -> R<(Vec<u32>, u64, f64)> {
+        let (mut out, mut h) = (Vec::new(), std::collections::hash_map::DefaultHasher::new());
+        e.guesses(guess);
+        e.reset(0)?;
+        e.prefill(0, prompt, None)?;
+        let mut t = std::time::Instant::now();
+        for k in 0..n {
+            if k > 0 { e.forward_decode(0, out[k - 1], prompt.len() + k - 1)?; }
+            if let Some(s) = &sampling { e.sample(s, k as u64)?; }
+            out.push(e.read_token()?);
+            if logits { for x in e.read_logits()? { h.write_u32(x.to_bits()); } }
+            if k == 0 { t = std::time::Instant::now(); }
+            if stops.contains(&out[k]) { break; }
+        }
+        Ok((out, h.finish(), t.elapsed().as_secs_f64()))
+    };
+    let mut bad = 0;
+    // by kind: tokens, seconds without and with guesses, guesses made and right
+    let mut kinds: std::collections::BTreeMap<&str, (usize, f64, f64, u64, u64)> = Default::default();
+    let mut long = Vec::new();
+    for (i, (kind, prompt)) in prompts.iter().enumerate() {
+        let (a, b) = (alone(&mut e, prompt, None, false, false)?, alone(&mut e, prompt, None, true, false)?);
+        let [made, right] = e.guesses(false);
+        // the first run also brought the experts of the text to the card, so its time does not count
+        let c = alone(&mut e, prompt, None, false, false)?;
+        if a.0.len() == n { long.push(prompt); }
+        if i == 0 { continue; } // the graphs were captured
+        bad += usize::from(b.0 != a.0) + usize::from(c.0 != a.0);
+        for k in [kind.as_str(), "all"] {
+            let s = kinds.entry(k).or_default();
+            *s = (s.0 + a.0.len() - 1, s.1 + c.2, s.2 + b.2, s.3 + made, s.4 + right);
+        }
+    }
+    let gpu = e.core.gpu.info.name.clone();
+    for (kind, (count, plain, with, made, right)) in &kinds {
+        let tokens = *count as f64;
+        println!("FEATURE guess-test {gpu} {kind}: {:.1} tok/s, with guesses {:.1} ({:+.0}%); {right} of {made} guesses right ({:.0}%), {:.2} a token", tokens / plain, tokens / with, (plain / with - 1.0) * 100.0, 100.0 * *right as f64 / (*made).max(1) as f64, *made as f64 / tokens);
+    }
+    println!("FEATURE guess-test {bad} of {} replies have other tokens", 2 * (prompts.len() - 1));
+    if e.can_guess() && kinds["all"].4 == 0 { return Err("guess-test: no guess was right, so nothing was tested".into()); }
+    let sampling = |i: usize| (i % 2 == 1).then(|| Sampling { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 100 + i as u64 });
+    let some: Vec<&Vec<u32>> = long.iter().step_by((long.len() / 8).max(1)).copied().take(8).collect();
+    let want = some.iter().enumerate().map(|(i, p)| alone(&mut e, p, sampling(i), false, true)).collect::<R<Vec<_>>>()?;
+    for s in 0..slots { e.forget(s); }
+    for b in [1, 2, 3, 4, 6, 8].into_iter().filter(|&b| b <= slots.min(some.len())) {
+        let (mut speeds, mut count) = (Vec::new(), [0; 2]);
+        // the logits are compared in runs of their own, which reading them slows down
+        for (guess, logits) in [(false, false), (true, false), (false, false), (true, true)] {
+            if speeds.len() == 2 && !guess { count = e.guesses(false); }
+            e.guesses(guess);
+            let mut sched: Sched<(usize, Vec<u32>)> = Sched::new(false);
+            let mut hashes: Vec<_> = some.iter().map(|_| std::collections::hash_map::DefaultHasher::new()).collect();
+            let mut on_tok = |job: &mut (usize, Vec<u32>), t: u32| { job.1.push(t); true };
+            for (i, p) in some.iter().take(b).enumerate() { sched.admit(i, Request { job: (i, Vec::new()), prompt: p.to_vec(), n, stops: stops.clone(), sampling: sampling(i) }); }
+            let (mut ended, mut t) = (Vec::new(), None);
+            while sched.busy() > 0 {
+                let mut keep = |job: &(usize, Vec<u32>), row: Vec<f32>| for x in row { hashes[job.0].write_u32(x.to_bits()); };
+                if sched.reading() > 0 { ended.extend(sched.read(&mut e, &mut on_tok, logits.then_some(&mut keep))); continue; }
+                t.get_or_insert_with(std::time::Instant::now);
+                ended.extend(sched.step(&mut e, &mut on_tok, logits.then_some(&mut keep)));
+            }
+            let took = t.ok_or("no step")?.elapsed().as_secs_f64();
+            let mut tokens = 0;
+            for ((i, toks), r) in ended {
+                r?;
+                tokens += toks.len() - 1;
+                bad += usize::from(toks != want[i].0) + usize::from(logits && hashes[i].finish() != want[i].1);
+            }
+            if !logits { speeds.push(tokens as f64 / took); }
+            for s in 0..slots { e.forget(s); }
+        }
+        let ([made, right], plain) = (count, speeds[2]);
+        println!("FEATURE guess-test {gpu} {b} at once: {plain:.1} tok/s, with guesses {:.1} ({:+.0}%); {right} of {made} right; replies or logits that differ so far: {bad}", speeds[1], (speeds[1] / plain - 1.0) * 100.0);
+    }
+    println!("{}", if bad == 0 { "PASS" } else { "FAIL" });
+    if bad == 0 { Ok(()) } else { Err("guess-test failed".into()) }
 }

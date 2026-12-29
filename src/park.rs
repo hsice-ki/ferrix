@@ -74,7 +74,7 @@ impl Engine {
     /// What slot `slot` has on the card of its first `n` tokens and of its saved state `i`.
     fn parts_of(&self, slot: usize, i: usize, n: usize) -> Vec<(u64, usize)> {
         let (c, sl, s, mut parts) = (&self.core, &self.slots[slot], &self.core.gpu.stream, Vec::new());
-        for l in sl.st.iter().chain(self.draft.as_ref().filter(|_| slot == 0).map(|d| &d.st)) {
+        for l in &sl.st {
             let LState::Attn { k, v } = l else { continue };
             let (k, v, head) = (k.device_ptr(s).0, v.device_ptr(s).0, c.max_ctx * D_HEAD * 2);
             for at in [k, v] { parts.extend((0..c.cfg.kv_heads).map(|h| (at + (h * head) as u64, n * D_HEAD * 2))); }

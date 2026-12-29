@@ -46,10 +46,10 @@ All kernels are in `kernels/ferrix.cu`. `build.rs` compiles them for sm_60, 70, 
 | `serve.rs`, `batch.rs`, `sched.rs` | HTTP server, files of requests, and the scheduler that both use |
 | `park.rs` | chats that wait in RAM |
 | `moe.rs`, `disk.rs`, `watch.rs`, `embed.rs` | experts in RAM and on the card, experts read from the file, checksums, embedding table in RAM |
-| `qwen4.rs`, `draft.rs` | the parts that only Qwen4 has, and its guesses |
+| `qwen4.rs` | the parts that only Qwen4 has |
+| `draft.rs` | guessed tokens |
 | `multi.rs` | two cards |
 | `pages.rs` | memory of the card that changes hands while the engine runs |
-| `mtp.rs` | a measurement of the guessing layer in the Qwen3.5 files; no part of the engine |
 | `metrics.rs`, `selftest.rs`, `unit_tests.rs` | result rows and tests |
 
 `eval/` has the tests in Python and shell, [TESTING.md](TESTING.md) describes them.
@@ -118,11 +118,21 @@ Three things that a tuner gets wrong easily, and this one did: a probe that puni
 
 ## Several requests
 
-`sched.rs` takes a request into a free slot, reads its prompt call by call, and gives every running request one token per step. Between two calls of a prompt, the answers get their share of the time. With experts, where calls are long, a call stops between two layers instead, the answers take a step in buffers of their own, and the call goes on (F65).
+`sched.rs` takes a request into a free slot, reads its prompt call by call, and takes all running requests along in every step. Between two calls of a prompt, the answers get their share of the time. With experts, where calls are long, a call stops between two layers instead, the answers take a step in buffers of their own, and the call goes on (F65).
 
 The step reads the weights once for all rows, which is why several requests are cheap. Up to 8 rows go into one step; more run in groups of 8.
 
 A slot saves its state at a few points. A new prompt that begins like an old one starts from the last point that both share, in its own slot or in a copy from another.
+
+## Guessed tokens
+
+The files of many models have one layer more than the model needs. It takes the hidden state behind a token and the next token, and guesses the one after that. `draft.rs` runs it in front of a step and puts the guesses into the step as rows of their own, behind the token they belong to. The step reads the weights once for all of its rows, so a row more costs little, and a guess that was right is a token for free.
+
+- **The answer stays the same**, bit for bit. A row gives the same logits whatever runs next to it, and a guess only counts if it is the token that the row in front of it gives, drawn tokens included.
+- **A wrong guess is taken back.** Its K and V are written over. The recurrent states keep the updates of guesses apart until the next step says which of them to leave out (`delta_token` and `conv_step_d` in `ferrix.cu`).
+- **Which guesses run.** The layer says how likely each one is. Up to 3 for each request, and 8 rows in a step: the free rows go to the likeliest. With more than 4 requests there are none.
+- **What came before.** If the last 12 tokens stand in the text already, what came after them is the guess, and the layer need not run.
+- **Cheap guesses.** The layer remembers the last 2,048 tokens of each text only, a prompt runs through it only at its end and after the first token is out, and it picks its guess from the first 32,768 tokens of the vocabulary, the frequent ones, unless the text is full of others.
 
 ## Models with experts
 
@@ -138,7 +148,7 @@ In a prompt many tokens share an expert, so there the missing ones are copied to
 
 If RAM is short, the least used experts are read from the file (`disk.rs`). The counts are kept for the next start.
 
-Qwen4 adds four residual streams, a table of 160 million rows for pairs and triples of tokens, which the processor looks up before a call starts, attention that picks 2,048 earlier tokens, and a layer that guesses the next token. A guess is checked in the same step as the token in front of it; if it was wrong, the state goes back.
+Qwen4 adds four residual streams, a table of 160 million rows for pairs and triples of tokens, which the processor looks up before a call starts, and attention that picks 2,048 earlier tokens.
 
 ## Two cards
 
@@ -147,6 +157,7 @@ GeForce cards cannot read each other's memory. They trade through pinned RAM, an
 - Answers: every card has a share of the rows of each matrix, and the cards trade four times per layer.
 - Prompts: the first layers are on one card and the rest on the other, because sharing rows would move gigabytes (F51).
 - Experts: the second card is a place for more of them.
+- Guessed tokens run on one card only, and for a single request they bring more than the second card does. So a model that guesses stays on one card with `--slots 1` if it fits there.
 
 `plans` in `multi.rs` estimates all layouts from the free memory, the speeds and the measured time of an exchange, and the best is loaded. Every transfer carries check words.
 

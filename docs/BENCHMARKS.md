@@ -6,16 +6,17 @@ All speeds are tokens per second. "Prompt" is the time until the first token of 
 2. [Models with experts](#models-with-experts)
 3. [Quantized files](#quantized-files)
 4. [Full bf16 weights](#full-bf16-weights)
-5. [Several requests at once](#several-requests-at-once)
-6. [Two cards](#two-cards)
-7. [Accuracy](#accuracy)
-8. [How it was measured](#how-it-was-measured)
+5. [Guessed tokens](#guessed-tokens)
+6. [Several requests at once](#several-requests-at-once)
+7. [Two cards](#two-cards)
+8. [Accuracy](#accuracy)
+9. [How it was measured](#how-it-was-measured)
 
 ## Where Ferrix is not ahead
 
 | Case | |
 |---|---|
-| 4B in bf16, answers | 0.2 to 0.5% behind llama.cpp |
+| 4B in bf16, answers without guesses | 0.2 to 0.5% behind llama.cpp; with guesses on both sides Ferrix is ahead |
 | 2B in Q4_K_M, prompts of 512 tokens | level |
 | Answers right after a start with little RAM (35B model, 8 GiB for the experts) | in new kinds of text 33 tokens per second until the card has filled up; llama.cpp has 41 |
 | Several requests, any model but Qwen3.5-35B-A3B | not compared |
@@ -29,19 +30,14 @@ UD-Q4_K_XL files, larger than the card. Ferrix / llama.cpp:
 
 | | Prompt of 64 tokens | 512 | 4,096 | Answer |
 |---|---|---|---|---|
-| Qwen3.5-35B-A3B, RTX 3060 | 319 / 139 | 914 / 550 | 2,791 / 1,256 | 78.8 / 42.9 |
-| Qwen3.5-35B-A3B, RTX 3050 | 194 / 65 | 412 / 257 | 1,395 / 622 | 52.4 / 31.6 |
-| Qwen4-35B-A3B, RTX 3060 | 229 / 91 | 774 / 404 | 2,213 / 938 | 69.1 / 36.4 |
-| Qwen4-35B-A3B, RTX 3050 | 151 / 52 | 364 / 250 | 1,170 / 591 | 46.8 / 27.2 |
+| Qwen3.5-35B-A3B, RTX 3060 | 333 / 139 | 946 / 550 | 2,775 / 1,256 | 82.9 / 42.9 |
+| Qwen3.5-35B-A3B, RTX 3050 | 202 / 65 | 406 / 257 | 1,377 / 622 | 53.9 / 31.6 |
+| Qwen4-35B-A3B, RTX 3060 | 221 / 91 | 805 / 404 | 2,242 / 938 | 75.9 / 36.4 |
+| Qwen4-35B-A3B, RTX 3050 | 157 / 52 | 364 / 250 | 1,184 / 591 | 49.6 / 27.2 |
 
 Ferrix's prompts are the first ones after a start. Later ones are faster, because their experts are on the card by then. For llama.cpp each cell is its best placement, so no single setting of it gives a whole row.
 
-Qwen4 also guesses its next tokens. How much that brings depends on the question:
-
-| Answer | without guesses | story | explanation | code | JSON | a given file with one change |
-|---|---|---|---|---|---|---|
-| RTX 3060 | 69.1 | 90.7 | 97.5 | 98.3 | 107.8 | 119.5 |
-| RTX 3050 | 46.8 | 60.0 | 60.4 | 61.4 | 65.3 | 70.5 |
+The answers are without guesses, which make them 20 to 50% faster ([table](#guessed-tokens)).
 
 Qwen3.5-35B-A3B behind longer texts, which take memory from the experts:
 
@@ -109,9 +105,50 @@ Answers:
 | 65,536 | 128.8 (+18.2%) | 83.6 (+11.4%) | 68.8 (+1.5%) | 44.1 (+1.5%) | 30.7 (-0.2%) |
 | 262,016 | 65.1 (+11.0%) | 41.8 (+6.0%) | 45.3 (+2.5%) | 28.9 (llama.cpp does not fit) | does not fit |
 
+## Guessed tokens
+
+Files with a layer for it ([which](USAGE.md#guessed-tokens)) let Ferrix guess the next tokens and check them in the same step. The answers have the same bits as without. 30 questions, six of each kind, answers of up to 128 tokens; the first column is without guesses, the others are with them:
+
+| | without | story or article | chat | code | text with corrections | tool call | all |
+|---|---|---|---|---|---|---|---|
+| 0.8B, RTX 3060 | 192 | 262 | 280 | 337 | 404 | 425 | 327 (+70%) |
+| 0.8B, RTX 3050 | 127 | 174 | 166 | 226 | 270 | 283 | 212 (+67%) |
+| 2B, RTX 3060 | 84.2 | 126 | 139 | 157 | 191 | 219 | 159 (+88%) |
+| 2B, RTX 3050 | 54.1 | 82.2 | 90.8 | 103 | 125 | 143 | 104 (+92%) |
+| 4B, RTX 3060 | 38.6 | 66.3 | 72.9 | 79.1 | 93.9 | 110 | 81.5 (+111%) |
+| Qwen3.5-35B-A3B Q4_K_XL, RTX 3060 | 86.5 | 116 | 125 | 125 | 130 | 153 | 128 (+48%) |
+| Qwen3.5-35B-A3B Q4_K_XL, RTX 3050 | 56.2 | 73.2 | 76.4 | 76.9 | 74.8 | 86.2 | 77.3 (+38%) |
+| Qwen4-35B-A3B Q4_K_XL, RTX 3060 | 75.9 | 94.3 | 95.4 | 97.6 | 111 | 112 | 102 (+34%) |
+| Qwen4-35B-A3B Q4_K_XL, RTX 3050 | 49.6 | 60.5 | 59.9 | 60.4 | 66.7 | 67.2 | 62.8 (+27%) |
+
+Several requests, all together, without / with guesses:
+
+| Requests | 2 | 3 | 4 |
+|---|---|---|---|
+| 0.8B, RTX 3060 | 351 / 396 | 510 / 573 | 640 / 751 |
+| 0.8B, RTX 3050 | 234 / 249 | 336 / 381 | 432 / 505 |
+| 2B, RTX 3060 | 162 / 208 | 239 / 297 | 306 / 381 |
+| 2B, RTX 3050 | 105 / 140 | 155 / 199 | 202 / 260 |
+| 4B, RTX 3060 | 75.0 / 115 | 111 / 167 | 144 / 200 |
+| Qwen3.5-35B-A3B Q4_K_XL, RTX 3060 | 135 / 159 | 144 / 163 | 157 / 171 |
+| Qwen3.5-35B-A3B Q4_K_XL, RTX 3050 | 86.0 / 97.7 | 82.2 / 86.4 | 83.2 / 86.6 |
+| Qwen4-35B-A3B Q4_K_XL, RTX 3060 | 121 / 136 | 138 / 147 | 140 / 148 |
+| Qwen4-35B-A3B Q4_K_XL, RTX 3050 | 78.4 / 84.9 | 77.7 / 79.3 | 74.4 / 76.5 |
+
+A step has 8 rows. With more than four requests it runs without guesses.
+
+llama.cpp can use the same layer (`--spec-type draft-mtp`). The same questions on the RTX 3060, without / with, and its best number of guesses (1 to 3):
+
+| | llama.cpp | Ferrix | replies that llama.cpp changes with guesses |
+|---|---|---|---|
+| 0.8B | 143 / 178 (2 guesses) | 192 / 327 | 10 of 29 |
+| 2B | 78.6 / 106 (2) | 84.2 / 159 | 6 of 29 |
+| 4B | 37.4 / 64.1 (3) | 38.6 / 81.5 | 4 of 29 |
+| Qwen3.5-35B-A3B Q4_K_XL | 39.0 / 49.8 (3) | 86.5 / 128 | 16 of 29 |
+
 ## Several requests at once
 
-Tokens per second of all requests together, behind 128 tokens each, RTX 3060 / RTX 3050:
+Tokens per second of all requests together, without guesses, behind 128 tokens each, RTX 3060 / RTX 3050:
 
 | Requests | 1 | 2 | 4 | 8 |
 |---|---|---|---|---|
@@ -140,7 +177,7 @@ With the smaller models the answers keep about 70% and pause for less than 70 ms
 
 ## Two cards
 
-The RTX 3060 alone / with the RTX 3050 beside it:
+The RTX 3060 alone / with the RTX 3050 beside it, without guesses. Two cards do not guess yet, so with one slot (`--slots 1`) the engine now takes the RTX 3060 alone for the bf16 files, whose answers get more from guesses than from the second card:
 
 | | 0.8B | 2B | 4B | 2B Q4_K_M | 4B Q8_0 |
 |---|---|---|---|---|---|
@@ -153,8 +190,8 @@ The RTX 3060 alone / with the RTX 3050 beside it:
 
 | Models with experts | Answer | 8 requests |
 |---|---|---|
-| Qwen3.5-35B-A3B | 79 / 84 to 89 | 209 / 282 |
-| Qwen4-35B-A3B | 69 / 73, with guesses 91 to 120 / about 103 | 217 / not measured |
+| Qwen3.5-35B-A3B | 81 / 86, with guesses 108 to 126 / 140 | 209 / 282 |
+| Qwen4-35B-A3B | 73 / 76, with guesses 95 to 106 / 114 | 217 / not measured |
 
 Short prompts start a little later on two cards, and eight requests with the 2B in Q4_K_M get 5% fewer tokens.
 
@@ -175,7 +212,7 @@ Why the models with experts have a larger error: in every layer the model takes 
 ## How it was measured
 
 - **Machine:** RTX 3060 12 GB and RTX 3050 8 GB, 12 cores of a Xeon E5-2650 v4 with DDR4-2400, PCIe 3.0, driver 580, CUDA 12.9. Your processor and RAM matter for the models with experts only.
-- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-25 and 26 (quantized files, two cards) and 2026-12-28 (models with experts, several requests).
+- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-25 and 26 (quantized files, two cards) and 2026-12-28 (models with experts, several requests); guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card.
 - **llama.cpp:** b13562, unmodified, flash attention on, the same card, the same file or the same weights as a bf16 GGUF. It gets the best of several settings: ubatch 512 to 4,096; for the models with experts also 22 to 36 layers of experts on the processor, 12 threads, and a file that is read into its own memory instead of mapped. The page cache is dropped before each run.
 - **To repeat it:** `ferrix bench` and the rules in [TESTING.md](TESTING.md#measure-speed).
 

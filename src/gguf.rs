@@ -55,10 +55,11 @@ const LAYER_NAMES: &[(&str, &str)] = &[
     ("ple.norm_query.weight", "ple_norm_query.weight"),
     ("ple.norm_conv.weight", "ple_norm_conv.weight"),
     ("ple.conv1d.weight", "ple_conv1d.weight"),
-    // of its layer that drafts (draft.rs)
+    // of the layer that guesses (draft.rs); the last three are Qwen4's
     ("nextn.eh_proj.weight", "nextn.eh_proj.weight"),
     ("nextn.enorm.weight", "nextn.enorm.weight"),
     ("nextn.hnorm.weight", "nextn.hnorm.weight"),
+    ("nextn.shared_head_norm.weight", "nextn.shared_head_norm.weight"),
     ("nextn.hc_head_norm.weight", "nextn.hc_head_norm.weight"),
     ("nextn.hc_head_down.weight", "nextn.hc_head_down.weight"),
     ("nextn.hc_head_up.weight", "nextn.hc_head_up.weight"),
@@ -141,7 +142,7 @@ pub fn other_parts(first: &Path, meta: &Meta) -> Result<Vec<PathBuf>, Err> {
     Ok((2..=count).map(|i| first.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"))).collect())
 }
 
-/// Layers of the model without the ones that only draft (`nextn_predict_layers`, behind the others).
+/// Layers of the model without the ones that only guess (`nextn_predict_layers`, behind the others).
 pub fn layers(m: &Meta) -> Option<u64> {
     let arch = m.get("general.architecture")?.as_str()?;
     let of = |k: &str| m.get(&format!("{arch}.{k}")).and_then(Value::as_u64);
@@ -163,14 +164,14 @@ pub fn parse(path: &Path, first: Option<&Meta>) -> Result<(Mmap, usize, Vec<(Str
     }
     let mut table = Vec::new();
     let model = first.unwrap_or(&meta);
-    // shortcut: only Qwen4 runs with the layer that drafts; Qwen3.5-35B-A3B has one too
-    let layers = if model.get("general.architecture").is_some_and(|a| a == "qwen4exp") { u64::MAX } else { layers(model).unwrap_or(u64::MAX) };
+    let layers = layers(model).unwrap_or(u64::MAX);
     for _ in 0..tensors {
         let name = c.string()?;
         let dims = (0..c.u32()?).map(|_| Ok(c.u64()? as usize)).collect::<Result<Vec<_>, Err>>()?;
         let (ty, offset) = (c.u32()?, c.u64()? as usize);
         let layer = name.strip_prefix("blk.").and_then(|r| r.split_once('.')).and_then(|(l, rest)| Some((l.parse::<u64>().ok()?, rest)));
-        if layer.is_some_and(|l| l.0 >= layers) { continue; } // it drafts
+        // what this engine does not know of a layer that guesses is no reason to refuse the model
+        if layer.is_some_and(|l| l.0 >= layers) && (hf_name(&name).is_none() || Dtype::from_ggml(ty).is_none()) { continue; }
         let pair = layer.and_then(|(l, rest)| PAIRS.iter().find(|p| p.0 == rest).map(|p| [p.1, p.2].map(|n| format!("model.language_model.layers.{l}.{n}"))));
         let hf = match pair { Some(p) => p.to_vec(), None => vec![hf_name(&name).ok_or_else(|| format!("GGUF: tensor {name} is not part of the supported Qwen3.5 and Qwen4 layouts"))?] };
         let dtype = Dtype::from_ggml(ty).ok_or_else(|| format!("GGUF: {name} has the unsupported ggml type {ty}"))?;
