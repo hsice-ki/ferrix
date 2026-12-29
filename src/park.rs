@@ -1,6 +1,7 @@
 //! Chats that lost their slot to another one wait in RAM: whoever goes on with one reads only what is new, instead of all of it once more. What waits is the KV
 //! cache up to the furthest saved state, and that state. The card makes a sum of every part before it leaves and after it came back; a chat that changed on the way
 //! is read again. All of them take at most half of the RAM that would be free without them, and the one that waited longest goes first.
+//! With two cards each copies what it has of a chat, into blocks of its own.
 //! With experts the KV cache of a chat that rests in its slot goes to RAM too: its memory on the card is worth more to the experts of those that run.
 use super::*;
 
@@ -87,6 +88,14 @@ impl Engine {
     /// Bytes in RAM of the chats that rest.
     fn away(&self) -> usize { self.slots.iter().filter_map(|s| s.away.as_ref()).flat_map(|a| &a.0).map(HostMem::len).sum() }
 
+    /// This card, and the one with the other layers or rows.
+    fn parts(&self) -> impl Iterator<Item = &Engine> { std::iter::once(self).chain(self.next.as_ref().map(|n| &n.e)) }
+
+    /// Bytes in whole blocks for what `parts_of` names, on every card.
+    fn blocks(&self, (slot, i, n): (usize, usize, usize)) -> usize {
+        self.parts().map(|e| e.parts_of(slot, i, n).iter().map(|p| p.1).sum::<usize>().next_multiple_of(BLOCK)).sum()
+    }
+
     fn sums_of(&self, parts: &[(u64, usize)]) -> R<Vec<u64>> {
         let c = &self.core;
         let sums = c.gpu.stream.alloc_zeros::<u64>(parts.len())?;
@@ -99,30 +108,45 @@ impl Engine {
 
     /// Copy what `parts_of` names to RAM, and its sums. None: there is no room.
     fn copy_out(&mut self, (slot, i, n): (usize, usize, usize)) -> R<Option<(Vec<HostMem>, Vec<u64>)>> {
-        let parts = self.parts_of(slot, i, n);
-        let Some(mem) = self.park.room(&self.core.gpu, parts.iter().map(|p| p.1).sum(), self.away()) else { return Ok(None) };
-        let (sums, s) = (self.sums_of(&parts)?, &self.core.gpu.stream);
-        for (b, at, from, bytes) in pieces(&parts) {
-            // SAFETY: inside the block, which nobody else has and which lives until the copies are over (below)
-            unsafe { result::memcpy_dtoh_async(std::slice::from_raw_parts_mut((mem[b].at() as *mut u8).add(at), bytes), from, s.cu_stream())?; }
+        let Some(mem) = self.park.room(&self.core.gpu, self.blocks((slot, i, n)), self.away()) else { return Ok(None) };
+        let (mut sums, mut rest) = (Vec::new(), &mem[..]);
+        for e in self.parts() {
+            let (parts, s) = (e.parts_of(slot, i, n), &e.core.gpu.stream);
+            sums.extend(e.sums_of(&parts)?);
+            e.core.gpu.ctx.bind_to_thread()?;
+            for (b, at, from, bytes) in pieces(&parts) {
+                // SAFETY: inside the block, which nobody else has and which lives until the copies are over (below)
+                unsafe { result::memcpy_dtoh_async(std::slice::from_raw_parts_mut((rest[b].at() as *mut u8).add(at), bytes), from, s.cu_stream())?; }
+            }
+            rest = &rest[parts.iter().map(|p| p.1).sum::<usize>().div_ceil(BLOCK)..];
         }
-        s.synchronize()?;
+        for e in self.parts() { e.core.gpu.stream.synchronize()?; }
+        self.core.gpu.ctx.bind_to_thread()?;
         Ok(Some((mem, sums)))
     }
 
     /// The way back. False: RAM or the way changed it.
     fn copy_in(&mut self, (slot, i, n): (usize, usize, usize), mem: &[HostMem], sums: &[u64]) -> R<bool> {
         self.back_kv(slot, n)?;
-        let parts = self.parts_of(slot, i, n);
-        for attempt in 1..=UPLOAD_TRIES {
-            for (b, at, to, bytes) in pieces(&parts) {
-                // SAFETY: as in `copy_out`: `sums_of` waits for the copies
-                unsafe { result::memcpy_htod_async(to, std::slice::from_raw_parts((mem[b].at() as *const u8).add(at), bytes), self.core.gpu.stream.cu_stream())?; }
-            }
-            if self.sums_of(&parts)? == sums { return Ok(true); }
-            eprintln!("ferrix: a chat of {n} tokens came back from RAM with other bytes (try {attempt} of {UPLOAD_TRIES})");
+        let (mut mem, mut sums, mut good) = (mem, sums, true);
+        for e in self.parts() {
+            let parts = e.parts_of(slot, i, n);
+            e.core.gpu.ctx.bind_to_thread()?;
+            good = good && 'card: {
+                for attempt in 1..=UPLOAD_TRIES {
+                    for (b, at, to, bytes) in pieces(&parts) {
+                        // SAFETY: as in `copy_out`: `sums_of` waits for the copies
+                        unsafe { result::memcpy_htod_async(to, std::slice::from_raw_parts((mem[b].at() as *const u8).add(at), bytes), e.core.gpu.stream.cu_stream())?; }
+                    }
+                    if e.sums_of(&parts)? == sums[..parts.len()] { break 'card true; }
+                    eprintln!("ferrix: a chat of {n} tokens came back from RAM with other bytes (try {attempt} of {UPLOAD_TRIES})");
+                }
+                false
+            };
+            (mem, sums) = (&mem[parts.iter().map(|p| p.1).sum::<usize>().div_ceil(BLOCK)..], &sums[parts.len()..]);
         }
-        Ok(false)
+        self.core.gpu.ctx.bind_to_thread()?;
+        Ok(good)
     }
 
     /// The furthest saved state of a slot: its tokens, and which it is.
@@ -130,8 +154,6 @@ impl Engine {
 
     /// Slot `slot` is about to read the prompt `toks`: keep the chat that it has, if that is another one and nobody else has it.
     pub(super) fn park(&mut self, slot: usize, toks: &[u32]) -> R {
-        // shortcut: chats on two cards are read again; when that matters, let each card keep its layers or rows here
-        if self.next.is_some() || self.decoder.is_some() || !self.lent.is_empty() { return Ok(()); }
         // its KV cache is needed here for what the two have in common
         if self.resume(slot, toks) > 0 { self.come_back(slot)?; }
         let away = self.slots[slot].away.take();
@@ -183,7 +205,7 @@ impl Engine {
         let (n, i) = self.furthest(slot);
         self.slots[slot].cut(n);
         if n > 0 {
-            let bytes = self.parts_of(slot, i, n).iter().map(|p| p.1).sum();
+            let bytes = self.blocks((slot, i, n));
             let away = match self.park.grow(&self.core.gpu, bytes, self.away()) {
                 Some(false) => return Ok(()),
                 Some(true) => self.copy_out((slot, i, n))?,

@@ -1417,6 +1417,13 @@ fn asks() -> R<Vec<Ask>> {
     Ok(reqs)
 }
 
+/// Tokens of a first turn of `five_chats`.
+const TURN: usize = 1500;
+/// More chats than two slots, two turns each: the second turn finds the first one in RAM.
+fn five_chats(text: &[u32]) -> Vec<Ask> {
+    (0..2).flat_map(|turn| (0..5).map(move |i| (i, turn))).map(|(i, turn)| ((0..TURN + 200 * turn).map(|j| text[(i * 101 + j * 3) % text.len()]).collect(), 6, None)).collect()
+}
+
 /// batch-test <model>: what a request gets must not depend on what runs next to it (--slots). The nine suite prompts and one of 7,000 tokens, which takes
 /// several prefill calls with decode steps of the others between them, run alone, then together in 2, 4, 8 and 9 slots (9: a step in two groups), joining
 /// between decode steps and ending at different lengths, every second one sampled: every token and every step's fp32 logits must be those of the run alone, bit for bit.
@@ -1475,8 +1482,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     }
 
     // more chats than slots, two turns each: the second turn finds the first one in RAM
-    const TURN: usize = 1500;
-    let chats: Vec<Ask> = (0..2).flat_map(|turn| (0..5).map(move |i| (i, turn))).map(|(i, turn)| ((0..TURN + 200 * turn).map(|j| text[(i * 101 + j * 3) % text.len()]).collect(), 6, None)).collect();
+    let chats = five_chats(text);
     let alone = alone_run(&mut e, &chats)?;
     let (got, _, _, reused) = batch_run(&mut e, 2, 1, &chats)?;
     let (steps, words, toks) = differ(&alone, &got);
@@ -1547,6 +1553,8 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
     };
     let (mut e, slots) = most_slots(Some(8), |slots| load(slots, 1, None))?;
     let alone = alone_run(&mut e, &reqs)?;
+    let chats = five_chats(&reqs[8].0);
+    let chats_alone = alone_run(&mut e, &chats)?;
     let cards = e.cards();
     pair_speeds(&mut e, &reqs[8].0, &cards)?;
     drop(e);
@@ -1564,11 +1572,15 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
         };
         check("one by one", &alone, &alone_run(&mut e, &reqs)?);
         check(&format!("in {slots} slots"), &alone, &batch_run(&mut e, slots, 2, &reqs)?.0);
-        for s in 0..e.slots() { e.forget(s); }
+        e.forget_all();
+        let (got, _, _, reused) = batch_run(&mut e, 2, 1, &chats)?;
+        let waited = e.parked()[0];
+        check(&format!("5 chats of two turns, {waited} of them wait in RAM, {reused} tokens not read again"), &chats_alone, &got);
+        e.forget_all();
         let before = e.flips();
         e.flip_next()?;
         check("a flipped bit on the way", &alone[9..], &alone_run(&mut e, &reqs[9..])?);
-        let mut found = vec![("the flipped bit was found", e.flips() == before + match kind { "both" => 2, "one" => 0, _ => 1 })];
+        let mut found = vec![("the second turns read little", waited > 0 && reused >= 5 * (TURN - 2 * crate::model::CHUNK_STEP)), ("the flipped bit was found", e.flips() == before + match kind { "both" => 2, "one" => 0, _ => 1 })];
         if kind == "rows" || kind == "both" {
             // the second card does not take part in a step: an error within seconds, and the next request is right again
             let t = std::time::Instant::now();
