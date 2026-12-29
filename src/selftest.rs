@@ -1565,6 +1565,8 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
         // a layout may have room for fewer slots than the first card alone
         let (mut e, slots) = most_slots(Some(slots), |slots| load(slots, 2, par))?;
         let kind = e.layout();
+        // an engine that finds a mistake of its own goes on with another layout
+        if par.is_some_and(|p| p.split(':').next() != Some(kind)) { failed += 1; println!("PAIR {what}: runs as {kind} FAIL"); }
         let mut check = |name: &str, want: &[Reply], got: &[Reply]| {
             let (steps, words, toks) = differ(want, got);
             failed += usize::from(words + toks > 0);

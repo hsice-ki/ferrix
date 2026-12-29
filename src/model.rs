@@ -3062,7 +3062,7 @@ impl Engine {
         let e = self.end();
         e.settle()?;
         let mut all = e.core.gpu.read_verified("logits", &e.b.logits)?;
-        if let Some(n) = &e.next { all.extend(n.e.read_logits()?); }
+        if let Some(n) = e.next.as_ref().filter(|_| e.by_rows()) { all.extend(n.e.read_logits()?); }
         Ok(all)
     }
 
