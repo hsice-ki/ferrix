@@ -25,7 +25,7 @@ Ferrix is developed on an RTX 3060 and an RTX 3050. Everything beyond them needs
 
 Say in the issue that you are working on it. For anything larger than a day, describe your plan there first: many ideas have been tried already, and [docs/FINDINGS.md](docs/FINDINGS.md) lists them with their results.
 
-Not wanted: AMD, Metal or CPU-only support, Python in the engine, and a move to CUDA 13 that drops older cards. [SPEC.md](SPEC.md) explains the limits.
+Not wanted: AMD, Metal or CPU-only support, Python in the engine, and a move to CUDA 13 that drops older cards.
 
 ## Run it on your card
 
@@ -47,7 +47,7 @@ Open an issue with the "Report from a card" form and paste all of the output, al
 
 Use the "Bug" form. What we need most is the exact command, all of its output, and the output of `target/release/ferrix` without arguments. If the text is wrong, run the same command twice and say if both runs give the same text. A result that changes from run to run is often a memory fault of the machine; the [notes on faulty memory](docs/TESTING.md#when-results-change-from-run-to-run) say how to tell.
 
-Security problems: open an issue that says only that you found one, without details. The maintainer then opens a private channel.
+Security problems: do not open an issue. [Report them privately](https://github.com/hsice-ki/ferrix/security/advisories/new); only you and the maintainer can see the report.
 
 ## Set up for a code change
 

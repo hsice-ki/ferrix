@@ -79,7 +79,6 @@ curl http://127.0.0.1:8000/v1/chat/completions -d '{"messages": [{"role": "user"
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | how the engine works and where to find things in the code |
 | [docs/FINDINGS.md](docs/FINDINGS.md) | what was tried, what did not work and why |
 | [docs/TESTING.md](docs/TESTING.md) | how to test a change |
-| [SPEC.md](SPEC.md) | goals and limits of the project |
 
 ## Contributing
 
