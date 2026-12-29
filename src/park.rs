@@ -109,8 +109,8 @@ impl Engine {
     /// Bytes in RAM of the chats that rest.
     fn away(&self) -> usize { self.slots.iter().filter_map(|s| s.away.as_ref()).flat_map(|a| &a.0).map(HostMem::len).sum() }
 
-    /// This card, and the one with the other layers or rows.
-    pub(super) fn parts(&self) -> impl Iterator<Item = &Engine> { std::iter::once(self).chain(self.next.as_ref().map(|n| &n.e)) }
+    /// This card, and the one with the other layers or rows. Of two with the whole model one is enough.
+    pub(super) fn parts(&self) -> impl Iterator<Item = &Engine> { std::iter::once(self).chain(self.next.as_ref().filter(|_| !self.by_turns()).map(|n| &n.e)) }
 
     /// Bytes of what `parts_of` names, on every card.
     pub(super) fn bytes_of(&self, (slot, i, n): (usize, usize, usize)) -> Vec<usize> { self.parts().map(|e| e.parts_of(slot, i, n).iter().map(|p| p.1).sum()).collect() }
@@ -135,6 +135,7 @@ impl Engine {
 
     /// Copy what `parts_of` names to RAM, and its sums. None: there is no room.
     pub(super) fn copy_out(&mut self, (slot, i, n): (usize, usize, usize)) -> R<Option<(Vec<HostMem>, Vec<u64>)>> {
+        self.even()?;
         let Some(mem) = self.blocks_for(self.blocks((slot, i, n))) else { return Ok(None) };
         let (mut sums, mut rest) = (Vec::new(), &mem[..]);
         for e in self.parts() {
@@ -156,7 +157,7 @@ impl Engine {
     fn copy_in(&mut self, (slot, i, n): (usize, usize, usize), mem: &[HostMem], sums: &[u64]) -> R<bool> {
         self.back_kv(slot, n)?;
         let (mut mem, mut sums, mut good) = (mem, sums, true);
-        for e in self.parts() {
+        for e in std::iter::once(&*self).chain(self.next.as_ref().map(|n| &n.e)) {
             let parts = e.parts_of(slot, i, n);
             e.core.gpu.ctx.bind_to_thread()?;
             good = good && 'card: {
@@ -170,6 +171,7 @@ impl Engine {
                 }
                 false
             };
+            if self.by_turns() { continue; } // the other card gets the same
             (mem, sums) = (&mem[parts.iter().map(|p| p.1).sum::<usize>().div_ceil(BLOCK)..], &sums[parts.len()..]);
         }
         self.core.gpu.ctx.bind_to_thread()?;

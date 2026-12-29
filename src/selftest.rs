@@ -1580,8 +1580,8 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
         let before = e.flips();
         e.flip_next()?;
         check("a flipped bit on the way", &alone[9..], &alone_run(&mut e, &reqs[9..])?);
-        let mut found = vec![("the second turns read little", waited > 0 && reused >= 5 * (TURN - 2 * crate::model::CHUNK_STEP)), ("the flipped bit was found", e.flips() == before + match kind { "both" => 2, "one" => 0, _ => 1 })];
-        if kind == "rows" || kind == "both" {
+        let mut found = vec![("the second turns read little", waited > 0 && reused >= 5 * (TURN - 2 * crate::model::CHUNK_STEP)), ("the flipped bit was found", e.flips() == before + match kind { "both" | "turns" => 2, "one" => 0, _ => 1 })];
+        if ["rows", "both", "turns"].contains(&kind) {
             // the second card does not take part in a step: an error within seconds, and the next request is right again
             let t = std::time::Instant::now();
             found.push(("a card that stays away is an error", e.half_step(0, 1, 7100)? && t.elapsed().as_secs() < 15));

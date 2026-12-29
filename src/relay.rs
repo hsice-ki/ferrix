@@ -1,0 +1,313 @@
+//! Two cards that both have the whole model read a prompt in turns. While one is at layer 10 of its call, the other can be at layer 9 of the next: in front of each
+//! layer it gets what the call before left there, the K and V of its tokens or the DeltaNet and conv states. So both work all the time, a short prompt is read by
+//! one card alone, and in the end each card has everything. Copies run beside the launches, and the sums of both cards say whether one arrived (issues #64, #88).
+use super::*;
+use cudarc::driver::{result::{memcpy_dtoh_async, memcpy_htod_async}, CudaEvent, CudaStream};
+use std::sync::Arc;
+
+/// How many calls the cards keep sums of.
+const CALLS: usize = 4096;
+
+/// What a call left on its card, until the other one has it too.
+struct Leg {
+    card: usize,
+    call: usize,
+    slot: usize,
+    pos0: usize,
+    t: usize,
+    /// the saved states that it wrote
+    saved: Vec<usize>,
+    /// when each layer and then each saved state was in the host's memory. Empty: nothing was sent yet
+    sent: Vec<CudaEvent>,
+}
+
+struct Side {
+    out: HostMem,
+    /// for copies and their sums
+    s: Arc<CudaStream>,
+    /// by call: the sum of what was sent, and of what arrived
+    sums: [CudaSlice<u64>; 2],
+}
+
+pub(super) struct Relay {
+    sides: [Side; 2],
+    /// where in `out` each layer and each saved state is
+    at: Vec<usize>,
+    calls: usize,
+    last: Option<Leg>,
+    /// calls (number, card, slot) that the other card has gone on from, and whose sums nobody has compared yet
+    open: Vec<(usize, usize, usize)>,
+    /// the card that begins the next prompt, by `turns`
+    first: Cell<usize>,
+    /// the card with the token and the logits
+    pub(super) end: usize,
+    /// milliseconds for all that a call leaves
+    hop: f64,
+    /// for pair-test: flip a bit of the next copy while it is in the host's memory
+    pub(super) flip: bool,
+    /// the last prompt was read from something wrong, and how many in a row were
+    wrong: bool,
+    tries: usize,
+}
+
+/// What `leg` left at layer `li` of its slot, or behind the layers in a saved state: address and bytes, in the same order on both cards.
+fn parts(e: &Engine, leg: &Leg, li: usize) -> Vec<(u64, usize)> {
+    let (c, s, slot) = (&e.core, &e.core.gpu.stream, &e.slots[leg.slot]);
+    let states = |a: &CudaSlice<u16>, b: &CudaSlice<f32>| [(a.device_ptr(s).0, a.len() * 2), (b.device_ptr(s).0, b.len() * 4)];
+    if li >= slot.st.len() { return slot.saved[li - slot.st.len()].st.iter().flat_map(|(a, b)| states(a, b)).collect(); }
+    match &slot.st[li] {
+        LState::Lin { conv, s } => states(conv, s).to_vec(),
+        LState::Attn { k, v } => [k, v].into_iter().flat_map(|x| (0..c.cfg.kv_heads).map(|h| (x.device_ptr(s).0 + ((h * c.max_ctx + leg.pos0) * D_HEAD * 2) as u64, leg.t * D_HEAD * 2))).collect(),
+    }
+}
+
+impl Side {
+    fn new(e: &Engine, bytes: usize) -> R<Self> {
+        let g = &e.core.gpu;
+        Ok(Self { out: HostMem::quick(g, bytes)?, s: g.ctx.new_stream()?, sums: [g.stream.alloc_zeros(CALLS)?, g.stream.alloc_zeros(CALLS)?] })
+    }
+
+    fn sum_at(&self, which: usize, call: usize) -> u64 { self.sums[which].device_ptr(&self.s).0 + (call % CALLS * 8) as u64 }
+
+    /// Begin the sum `which` of a call.
+    fn clear(&mut self, which: usize, call: usize) -> R { let i = call % CALLS; Ok(self.s.memset_zeros(&mut self.sums[which].slice_mut(i..i + 1))?) }
+
+    /// Add up `bytes` at `at` on this card.
+    fn add(&self, e: &Engine, (at, bytes): (u64, usize), sum: u64) -> R {
+        let words = (bytes / 4) as i64;
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (div_ceil(bytes / 4, 256).clamp(1, 4096) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: the range is that of a buffer of this card
+        unsafe { self.s.launch_builder(&e.core.k.word_sum).arg(&at).arg(&words).arg(&sum).launch(cfg)?; }
+        Ok(())
+    }
+}
+
+impl Relay {
+    /// Send what `leg` left at `li` on its card `e` to the host.
+    fn send(&self, e: &Engine, leg: &mut Leg, li: usize) -> R {
+        let side = &self.sides[leg.card];
+        side.s.wait(&e.core.gpu.stream.record_event(None)?)?;
+        e.core.gpu.ctx.bind_to_thread()?;
+        let mut at = self.at[li];
+        for (from, bytes) in parts(e, leg, li) {
+            side.add(e, (from, bytes), side.sum_at(0, leg.call))?;
+            // SAFETY: this layer's part of `out`; the other card has taken what was there, or nobody wants it
+            unsafe { memcpy_dtoh_async(std::slice::from_raw_parts_mut((side.out.at() as *mut u8).add(at), bytes), from, side.s.cu_stream())?; }
+            at += bytes;
+        }
+        leg.sent.push(side.s.record_event(None)?);
+        Ok(())
+    }
+
+    /// Take that part of `leg`, the `nth` that was sent, on the other card `e`, whose next launches wait for it.
+    fn fetch(&mut self, e: &Engine, leg: &Leg, li: usize, nth: usize) -> R {
+        leg.sent[nth].synchronize()?;
+        let (from, side) = (self.sides[leg.card].out.at() as *mut u8, &self.sides[1 - leg.card]);
+        let mut at = self.at[li];
+        // SAFETY: a word of this layer's part, which the card has written
+        if std::mem::take(&mut self.flip) { unsafe { let w = from.add(at) as *mut u32; w.write(w.read() ^ 1 << 10); } }
+        e.core.gpu.ctx.bind_to_thread()?;
+        for (to, bytes) in parts(e, leg, li) {
+            // SAFETY: that part stays as it is until the call after the next one, which waits for this one
+            unsafe { memcpy_htod_async(to, std::slice::from_raw_parts(from.add(at), bytes), side.s.cu_stream())?; }
+            side.add(e, (to, bytes), side.sum_at(1, leg.call))?;
+            at += bytes;
+        }
+        Ok(e.core.gpu.stream.wait(&side.s.record_event(None)?)?)
+    }
+
+    /// Layers and saved states that `leg` has something of.
+    fn all(&self, leg: &Leg) -> Vec<usize> { let layers = self.at.len() - SAVED_STATES; (0..layers).chain(leg.saved.iter().map(|i| layers + i)).collect() }
+
+    /// Whether what `card` sent of each of these calls is what the other card got.
+    fn arrived(&self, pair: [&Engine; 2], calls: &[(usize, usize, usize)]) -> R<bool> {
+        if calls.is_empty() { return Ok(true); }
+        let read = |x: usize, which: usize| pair[x].core.gpu.read_verified("sums of a call", &self.sides[x].sums[which]);
+        let sums = [[read(0, 0)?, read(0, 1)?], [read(1, 0)?, read(1, 1)?]];
+        Ok(calls.iter().all(|&(call, card, _)| sums[card][0][call % CALLS] == sums[1 - card][1][call % CALLS]))
+    }
+
+    /// A prompt call, on the card whose turn it is.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, pair: [&mut Engine; 2], slot: usize, toks: &[u32], pos0: usize, logits: bool, mut cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
+        let mut before = self.last.take();
+        let x = before.as_ref().map_or(self.first.get(), |l| 1 - l.card);
+        let [a, b] = pair;
+        let (me, other) = if x == 0 { (a, b) } else { (b, a) };
+        let mut call = me.begin_call(&[(slot, toks, pos0, snaps)], logits)?;
+        let mut leg = Leg { card: x, call: self.calls, slot, pos0, t: toks.len(), saved: call.segs[0].at.iter().map(|s| s.1).collect(), sent: Vec::new() };
+        self.calls += 1;
+        self.sides[x].clear(0, leg.call)?;
+        if let Some(l) = &mut before {
+            if l.sent.is_empty() { for li in self.all(l) { self.send(other, l, li)?; } }
+            self.sides[x].clear(1, l.call)?;
+        }
+        let layers = me.core.cfg.layers;
+        for li in 0..layers {
+            if let Some(l) = &before { self.fetch(me, l, li, li)?; }
+            call.stop = li + 1;
+            me.forward_launches(&mut call, cap.as_deref_mut(), None)?;
+            // the first token of the answer does not wait for copies
+            if !logits { self.send(me, &mut leg, li)?; }
+        }
+        if let Some(l) = &before {
+            for (nth, li) in self.all(l).into_iter().enumerate().skip(layers) { self.fetch(me, l, li, nth)?; }
+            self.open.push((l.call, l.card, slot));
+        }
+        if !logits { for li in self.all(&leg).into_iter().skip(layers) { self.send(me, &mut leg, li)?; } }
+        self.last = Some(leg);
+        if logits {
+            self.end = x;
+            let (own, rest) = std::mem::take(&mut self.open).into_iter().partition::<Vec<_>, _>(|c| c.2 == slot);
+            self.open = rest;
+            self.wrong = !self.arrived(if x == 0 { [&*me, &*other] } else { [&*other, &*me] }, &own)?;
+        }
+        Ok(())
+    }
+
+    /// The other card gets what the last call left on its own. Returns the number of tries that failed.
+    fn level(&mut self, pair: [&mut Engine; 2]) -> R<u64> {
+        let Some(mut leg) = self.last.take() else { return Ok(0) };
+        let [a, b] = pair;
+        let (me, other) = if leg.card == 0 { (&*a, &mut *b) } else { (&*b, &mut *a) };
+        for attempt in 0..UPLOAD_TRIES {
+            if leg.sent.is_empty() { for li in self.all(&leg) { self.send(me, &mut leg, li)?; } }
+            self.sides[1 - leg.card].clear(1, leg.call)?;
+            for (nth, li) in self.all(&leg).into_iter().enumerate() { self.fetch(other, &leg, li, nth)?; }
+            other.slots[leg.slot].ahead = me.slots[leg.slot].ahead;
+            let of = (leg.call, leg.card, leg.slot);
+            if self.arrived(if leg.card == 0 { [me, &*other] } else { [&*other, me] }, &[of])? { return Ok(attempt as u64); }
+            eprintln!("ferrix: what one card read arrived wrong on the other (try {} of {UPLOAD_TRIES})", attempt + 1);
+            leg.sent.clear();
+            self.sides[leg.card].clear(0, leg.call)?;
+        }
+        Err(format!("what one card read arrived wrong on the other {UPLOAD_TRIES} times").into())
+    }
+}
+
+impl Engine {
+    /// Two engines with the whole model as one that reads prompts with both.
+    pub(super) fn in_turns(a: Engine, b: Engine) -> R<Self> {
+        let c = &a.core.cfg;
+        let state = |lin: &mut dyn Iterator<Item = &LState>| lin.map(|l| match l { LState::Lin { conv, s } => conv.len() * 2 + s.len() * 4, LState::Attn { .. } => 0 }).sum::<usize>();
+        let keys = 2 * c.kv_heads * a.core.tmax.max(b.core.tmax) * D_HEAD * 2;
+        let (mut at, mut next) = (Vec::new(), 0);
+        for l in &a.slots[0].st { at.push(next); next += state(&mut std::iter::once(l)).max(if matches!(l, LState::Attn { .. }) { keys } else { 0 }); }
+        for _ in 0..SAVED_STATES { at.push(next); next += state(&mut a.slots[0].st.iter()); }
+        let relay = Relay { sides: [Side::new(&a, next)?, Side::new(&b, next)?], at, calls: 0, last: None, open: Vec::new(), first: Cell::new(0), end: 0, hop: 0.0, flip: false, wrong: false, tries: 0 };
+        let mut a = a.beside(b, relay);
+        let t = a.core.tmax.min(a.core.max_ctx);
+        let toks: Vec<u32> = (0..t as u32).collect();
+        let mut hop = f64::INFINITY;
+        for _ in 0..3 {
+            a.reset(0)?;
+            a.forward(0, &toks, 0, true, None)?;
+            a.sync()?;
+            let t = Instant::now();
+            a.even()?;
+            a.sync()?;
+            hop = hop.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        a.reset(0)?;
+        a.relay().unwrap().hop = hop;
+        Ok(a)
+    }
+
+    fn relay(&mut self) -> Option<&mut Relay> { self.next.as_mut()?.relay.as_mut() }
+
+    /// A prompt call of two cards that read in turns.
+    pub(super) fn leg(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
+        if self.relay().and_then(|r| r.last.as_ref()).is_some_and(|l| l.slot != slot) { self.even()?; }
+        self.slots[slot].cut(pos0);
+        let mut n = self.next.take().ok_or("one card only")?;
+        let multi::Next { e, relay, flips, .. } = &mut *n;
+        let r = relay.as_mut().ok_or("no turns")?;
+        let done = r.run([self, e], slot, toks, pos0, logits, cap, snaps);
+        flips.set(flips.get() + u64::from(r.wrong));
+        self.next = Some(n);
+        done
+    }
+
+    /// On two cards that read in turns: from here on both have what the slots hold.
+    pub(super) fn even(&mut self) -> R {
+        let Some(mut n) = self.next.take() else { return Ok(()) };
+        let multi::Next { e, relay, flips, .. } = &mut *n;
+        let done = relay.as_mut().map_or(Ok(0), |r| r.level([self, e]));
+        if let Ok(tries) = done { flips.set(flips.get() + tries); }
+        self.next = Some(n);
+        done.map(|_| ())
+    }
+
+    /// Slot `slot` begins anew: nobody needs what its last call left.
+    pub(super) fn drop_leg(&mut self, slot: usize) {
+        if let Some(r) = self.relay() { r.last.take_if(|l| l.slot == slot); r.open.retain(|c| c.2 != slot); }
+    }
+
+    /// Whether the prompt that just ended was read from something that arrived wrong, and has to be read again.
+    pub(super) fn again(&mut self) -> R<bool> {
+        let Some(r) = self.relay() else { return Ok(false) };
+        if !std::mem::take(&mut r.wrong) { r.tries = 0; return Ok(false); }
+        r.tries += 1;
+        if r.tries >= UPLOAD_TRIES { return Err(format!("what one card read arrived wrong on the other {UPLOAD_TRIES} times").into()); }
+        eprintln!("ferrix: what one card read arrived wrong on the other; the prompt is read again (try {} of {UPLOAD_TRIES})", r.tries);
+        Ok(true)
+    }
+}
+
+impl Relay {
+    /// Ends of the calls of a prompt of `len` tokens, by the calls measured on each card.
+    pub(super) fn ends(&self, len: usize, calls: [&[CallRec]; 2], layers: usize) -> Vec<usize> {
+        let (_, ends, first) = turns(len, calls, layers, self.hop);
+        self.first.set(first);
+        ends
+    }
+
+    /// The first card begins the next prompt.
+    pub(super) fn plain(&self) { self.first.set(0); }
+}
+
+/// How two cards read a prompt of `len` tokens in turns the fastest: the milliseconds, the ends of the calls, and the card that begins. A call can begin when the one before it is a
+/// layer ahead, and `hop` milliseconds are what the copies of all layers take.
+pub fn turns(len: usize, calls: [&[CallRec]; 2], layers: usize, hop: f64) -> (f64, Vec<usize>, usize) {
+    #[derive(Clone, Copy)]
+    struct At { card: usize, pos: usize, free: [f64; 2], begin: f64, layer: f64, end: f64 }
+    let ms = |card: usize, pos: usize, t: usize| { let c = &calls[card][(t.div_ceil(CHUNK_STEP) - 1).min(calls[card].len() - 1)]; c.ms + c.ms_per_ki * pos as f64 / 1024.0 };
+    let step = |a: At, t: usize| {
+        let (ms, lag) = (ms(a.card, a.pos, t), if a.pos == 0 { 0.0 } else { hop / layers as f64 });
+        let begin = a.free[a.card].max(a.begin + a.layer + lag);
+        let end = (begin + ms).max(if a.pos == 0 { 0.0 } else { a.end + ms / layers as f64 + lag });
+        let mut free = a.free;
+        free[a.card] = end;
+        At { card: 1 - a.card, pos: a.pos + t, free, begin, layer: ms / layers as f64, end }
+    };
+    let most = [calls[0].len() * CHUNK_STEP, calls[1].len() * CHUNK_STEP];
+    let mut best = (f64::INFINITY, Vec::new(), 0);
+    for first in 0..2 {
+        let start = At { card: first, pos: 0, free: [0.0; 2], begin: 0.0, layer: 0.0, end: 0.0 };
+        // long prompts repeat a pair of calls that take equally long; the rest is read in one or two calls
+        for i in (1..=calls[first].len()).filter(|i| len <= 4096 || i * CHUNK_STEP * 4 > most[first]) {
+            let (x, want) = (i * CHUNK_STEP, ms(first, 0, i * CHUNK_STEP));
+            let y = (1..=calls[1 - first].len()).map(|j| j * CHUNK_STEP).min_by(|&p, &q| (ms(1 - first, 0, p) - want).abs().total_cmp(&(ms(1 - first, 0, q) - want).abs())).unwrap_or(CHUNK_STEP);
+            let (mut at, mut ends) = (start, Vec::new());
+            loop {
+                let left = len - at.pos;
+                // a prompt does not end in a short call, unless it is one
+                if left < CHUNK_STEP && at.pos > 0 { break; }
+                if left <= most[first] {
+                    let one = step(at, left).end;
+                    if one < best.0 { best = (one, [&ends[..], &[len]].concat(), first); }
+                }
+                if left <= most[0] + most[1] {
+                    for a in (1..=calls[first].len()).map(|j| j * CHUNK_STEP).filter(|&a| a + CHUNK_STEP <= left && left - a <= most[1 - first]) {
+                        let two = step(step(at, a), left - a).end;
+                        if two < best.0 { best = (two, [&ends[..], &[at.pos + a, len]].concat(), first); }
+                    }
+                }
+                if left <= x + y { break; }
+                at = step(step(at, x), y);
+                ends.extend([at.pos - y, at.pos]);
+            }
+        }
+    }
+    best
+}

@@ -137,6 +137,8 @@ pub mod embed;
 pub mod park;
 #[path = "shelf.rs"]
 pub mod shelf;
+#[path = "relay.rs"]
+pub mod relay;
 use multi::Part;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
@@ -825,6 +827,8 @@ struct Call {
     /// the next layer, and how many recurrent ones are in front of it
     layer: usize,
     lin: usize,
+    /// it goes no further than to this layer now
+    stop: usize,
     /// its buffers (SETS)
     set: usize,
     took: std::time::Duration,
@@ -2117,6 +2121,7 @@ impl Engine {
     /// Zero the recurrent and conv state for a new sequence. The KV cache is not cleared: attention never reads past the tokens stored so far,
     /// and clearing a full-context cache would add milliseconds to every prompt.
     pub fn reset(&mut self, slot: usize) -> R {
+        self.drop_leg(slot);
         let s = self.core.gpu.stream.clone();
         (self.slots[slot].ahead, self.slots[slot].live) = (false, false);
         if let Some(d) = &mut self.draft { d.forget(slot); }
@@ -2200,7 +2205,10 @@ impl Engine {
         self.reset(0)?;
         let diff = plain.iter().zip(&graph).filter(|(a, b)| a != b).count();
         eprintln!("decode graph identity: {} tokens across ctx 256, {diff} differ{}", plain.len(), if diff == 0 { "" } else if self.decoder.is_some() { " -> prompts and answers in one layout" } else { " -> graph off" });
-        if diff > 0 && self.decoder.take().is_some() { return self.graph_identity(); }
+        if diff > 0 && self.decoder.take().is_some() {
+            if self.by_turns() { self.next = None; }
+            return self.graph_identity();
+        }
         if diff > 0 { self.graphs_off(); }
         Ok(())
     }
@@ -2448,12 +2456,15 @@ impl Engine {
 
     /// Prefill `toks` from position 0 in calls that end at `ends`. Logits are computed after the last one only.
     pub fn prefill_calls(&mut self, slot: usize, toks: &[u32], ends: &[usize]) -> R {
-        let mut pos = 0;
-        for &end in ends {
-            self.forward(slot, &toks[pos..end], pos, end == toks.len(), None)?;
-            pos = end;
+        loop {
+            let mut pos = 0;
+            for &end in ends {
+                self.forward(slot, &toks[pos..end], pos, end == toks.len(), None)?;
+                pos = end;
+            }
+            if !self.again()? { return Ok(()); }
+            self.reset(slot)?;
         }
-        Ok(())
     }
 
     /// Prefill `toks`, reading only what the slot's held tokens and saved states do not already cover (C02, C03). The logits, the states and the KV entries
@@ -2469,6 +2480,7 @@ impl Engine {
     /// start of the prompt than this one, that is copied from there and not read. `shared`: lengths of starts that other prompts are likely to have too.
     pub fn read_begin(&mut self, slot: usize, toks: &[u32], shared: &[usize]) -> R<Reading> {
         self.fits(toks.len())?;
+        self.even()?;
         let mut ends = shared.to_vec();
         ends.push(toks.len());
         if self.reuse() {
@@ -2655,6 +2667,11 @@ impl Engine {
         let (at, end) = (p.r.at, p.r.next_end(most));
         let t = std::time::Instant::now();
         self.forward_saving(p.slot, &p.toks[at..end], at, end == p.toks.len(), None, &p.r.snaps)?;
+        if end == p.toks.len() && self.again()? {
+            self.forget(p.slot);
+            *p.r = self.read_begin(p.slot, p.toks, &[])?;
+            return Ok(false);
+        }
         if self.core.moe.is_some() { self.core.time_call(end - at, t.elapsed()); }
         self.has_read(p, end);
         Ok(p.r.done())
@@ -2678,6 +2695,7 @@ impl Engine {
 
     /// Copy saved state `i` into the slot's live DeltaNet and conv states, and check the copy on the card. False: RAM no longer has what the card gave it.
     fn restore(&mut self, slot: usize, i: usize) -> R<bool> {
+        self.even()?;
         if let Some(n) = &mut self.next { n.e.restore(slot, i)?; }
         if self.core.stage.is_some() { return self.fetch_state(slot, i); }
         for attempt in 1..=UPLOAD_TRIES {
@@ -3081,6 +3099,7 @@ impl Engine {
     fn forward_saving(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
         if let Some(d) = &mut self.decoder { d.last = false; }
         self.slots[slot].live = false;
+        if self.by_turns() { return self.leg(slot, toks, pos0, logits, cap, snaps); }
         if self.by_rows() {
             self.read_ends()?;
             self.tell();
@@ -3120,7 +3139,7 @@ impl Engine {
         if t == 1 { self.core.add_rows(&own, &mut ids)?; } else { self.core.send_rows(&mut self.b, &own)?; }
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         if let Some(m) = &self.core.moe { if t == 1 { m.step()?; } else { m.wake(); } }
-        Ok(Call { segs, t, logits, layer: 0, lin: 0, set, took: Default::default() })
+        Ok(Call { segs, t, logits, layer: 0, lin: 0, stop: usize::MAX, set, took: Default::default() })
     }
 
     /// `forward_launches` here and, on two cards, for the layers behind them.
@@ -3156,7 +3175,7 @@ impl Engine {
             let g = DecodeGraph::capture(&stream, &kernels, al, long, || {
                 let before = self.core.prof.launches.get();
                 let one = Seg { slot, row: 0, t: 1, pos0: pos, at: Vec::new() };
-                self.forward_launches(&mut Call { segs: vec![one], t: 1, logits: true, layer: 0, lin: 0, set: 0, took: Default::default() }, None, None)?;
+                self.forward_launches(&mut Call { segs: vec![one], t: 1, logits: true, layer: 0, lin: 0, stop: usize::MAX, set: 0, took: Default::default() }, None, None)?;
                 Ok(self.core.prof.launches.get() - before)
             })?;
             self.slots[slot].graphs[long as usize] = Some(g);
@@ -3365,6 +3384,7 @@ impl Engine {
             if c.q4.is_none() { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &c.layers[0].in_norm, t, hd)?; }
         }
         for (li, l) in c.layers.iter().enumerate().skip(first) {
+            if li >= call.stop { return Ok(false); }
             if let Some(ms) = within.filter(|_| li > first) {
                 c.gpu.stream.synchronize()?;
                 let took = start.elapsed().as_secs_f64() * 1e3;
