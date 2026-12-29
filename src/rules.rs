@@ -265,11 +265,19 @@ impl Grammars {
     }
 }
 
+/// What may stand between two parts of a JSON text. With blanks without end a small model at a high temperature can write nothing else until its tokens are used up.
+const BLANKS: &str = r#"{"whitespace_pattern": " |\\n{1,2}[ \\t]{0,40}"}"#;
+
 /// The grammar of a reply: JSON that fits the schema `json`, or calls of `tools`, or either. `many`: more than one call may follow the other. `lead`: what the
 /// chat template has between the thinking and the answer.
 pub fn grammar(lead: &str, json: Option<&J>, tools: &[&J], many: bool, between: &str) -> String {
     let quoted = |s: &str| { let mut out = String::new(); J::Str(s.into()).dump(&mut out); out };
-    let written = |j: &J| { let mut out = String::new(); j.dump(&mut out); out };
+    let written = |j: &J| {
+        let (mut j, mut out) = (j.clone(), String::new());
+        if let J::Obj(o) = &mut j { if o.iter().all(|x| x.0 != "x-guidance") { o.push(("x-guidance".into(), J::parse(BLANKS).unwrap())); } }
+        j.dump(&mut out);
+        out
+    };
     let mut g = String::from("start: ");
     if !lead.is_empty() { g += &format!("({})? ", quoted(lead)); }
     let kinds: Vec<&str> = [json.map(|_| "json"), (!tools.is_empty()).then_some("calls")].into_iter().flatten().collect();

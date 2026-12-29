@@ -1538,7 +1538,8 @@ fn a_grammar_holds_json_and_calls_in_shape() {
     let g = letters();
     let schema = J::parse(r##"{"type":"object","properties":{"z":{"type":"integer"},"a":{"$ref":"#/$defs/x"}},"required":["z","a"],"additionalProperties":false,"$defs":{"x":{"enum":["u","v"]}}}"##).unwrap();
     let json = grammar("\n\n", Some(&schema), &[], true, "\n");
-    for (reply, ok) in [(r#"{"z": 3, "a": "u"}"#, true), ("\n\n{\"z\":3,\"a\":\"v\"}", true), (r#"{"a": "u", "z": 3}"#, false), (r#"{"z": 3}"#, false), (r#"{"z": 3, "a": "w"}"#, false), ("Sure: {}", false)] {
+    for (reply, ok) in [(r#"{"z": 3, "a": "u"}"#, true), ("\n\n{\"z\":3,\"a\":\"v\"}", true), (r#"{"a": "u", "z": 3}"#, false), (r#"{"z": 3}"#, false), (r#"{"z": 3, "a": "w"}"#, false), ("Sure: {}", false),
+        ("{\n\t\"z\": 3,\n\n    \"a\": \"u\"\n}", true), ("{\"z\":  3, \"a\": \"u\"}", false), ("{\n\n\n\"z\": 3, \"a\": \"u\"}", false)] {
         assert_eq!(takes(&g, &json, reply), ok, "{reply}");
     }
     let tool = J::parse(r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string"},"n":{"type":"number"},"e":{"type":"string","enum":["a b","c"]}},"required":["s"]}}}"#).unwrap();
