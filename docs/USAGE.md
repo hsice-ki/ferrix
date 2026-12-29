@@ -12,7 +12,7 @@
 ## Install
 
 - Linux x86_64 and an NVIDIA card with a recent driver.
-- The CUDA toolkit 12.x; we use 12.9. CUDA 13 does not work, because it cannot build for older cards. If the toolkit is not in `/usr/local/cuda`, set `CUDA_PATH`.
+- The CUDA toolkit 12.x or 13.x; we use 12.9. CUDA 13 cannot build for GTX 10 and Volta cards, so those need 12.x. If the toolkit is not in `/usr/local/cuda`, set `CUDA_PATH`.
 - `g++` 12, 13 or 14 for `nvcc`. A newer system compiler may stay installed beside it.
 - Rust from [rustup.rs](https://rustup.rs).
 

@@ -42,7 +42,7 @@ Not supported: AMD, Apple and CPU-only machines, Windows, other model families, 
 
 ## How to run
 
-You need Linux x86_64, a recent NVIDIA driver, the CUDA toolkit 12.x (not 13), `g++` 12, 13 or 14, and [Rust](https://rustup.rs).
+You need Linux x86_64, a recent NVIDIA driver, the CUDA toolkit 12 or 13, `g++` 12, 13 or 14, and [Rust](https://rustup.rs).
 
 ```
 git clone https://github.com/hsice-ki/ferrix && cd ferrix
