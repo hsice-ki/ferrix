@@ -83,7 +83,7 @@ It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
 | `presence_penalty`, `frequency_penalty`, `logit_bias` | as in the API of OpenAI |
 | `priority` | a whole number. Of the requests that wait, the lowest goes first; without it, 0 |
 
-- **A form that must be kept** holds for the answer, not for the thinking in front of it. A reply that is cut off by `max_tokens` is not whole JSON, so give it room.
+- **A form that must be kept** holds for the answer, not for the thinking in front of it. A reply that is cut off by `max_tokens` is not whole JSON, so give it room, and at a high temperature give strings a `maxLength`.
 - **Who may use it.** Only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`. To offer the server to other machines, put a proxy with a certificate in front that sends `Host: 127.0.0.1`.
 - **When it is busy.** Requests wait for a slot, 32 at most (`--queue N`). One more gets the status 503 and is asked to come again after a second, which the usual clients do by themselves.
 

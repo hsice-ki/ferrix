@@ -111,7 +111,8 @@ def chat(body, streamed=False):
 
 
 # ---- replies in a given form ----
-CITY = {"type": "object", "properties": {"name": {"type": "string"}, "people": {"type": "integer"}, "climate": {"enum": ["cold", "mild", "hot"]}, "sights": {"type": "array", "items": {"$ref": "#/$defs/sight"}, "minItems": 1, "maxItems": 3}},
+# with an end for every part: at a high temperature a string without one can go on for ever
+CITY = {"type": "object", "properties": {"name": {"type": "string", "maxLength": 40}, "people": {"type": "integer", "minimum": 0, "maximum": 100000000}, "climate": {"enum": ["cold", "mild", "hot"]}, "sights": {"type": "array", "items": {"$ref": "#/$defs/sight"}, "minItems": 1, "maxItems": 3}},
         "required": ["name", "people", "climate", "sights"], "additionalProperties": False, "$defs": {"sight": {"type": "object", "properties": {"title": {"type": "string", "maxLength": 40}}, "required": ["title"], "additionalProperties": False}}}
 
 
@@ -120,7 +121,7 @@ def is_city(c):
 
 
 in_schema = {"response_format": {"type": "json_schema", "json_schema": {"name": "city", "schema": CITY, "strict": True}}, "max_tokens": 600}
-TOOLS = [{"type": "function", "function": {"name": "weather", "description": "The weather in a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "unit": {"type": "string", "enum": ["C", "F"]}}, "required": ["city", "days"]}}},
+TOOLS = [{"type": "function", "function": {"name": "weather", "description": "The weather in a city", "parameters": {"type": "object", "properties": {"city": {"type": "string", "maxLength": 40}, "days": {"type": "integer", "minimum": 1, "maximum": 14}, "unit": {"type": "string", "enum": ["C", "F"]}}, "required": ["city", "days"]}}},
          {"type": "function", "function": {"name": "stop_all", "parameters": {"type": "object", "properties": {}}}}]
 
 
