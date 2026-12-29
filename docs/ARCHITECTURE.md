@@ -159,9 +159,11 @@ Qwen4 adds four residual streams, a table of 160 million rows for pairs and trip
 GeForce cards cannot read each other's memory. They trade through pinned RAM, and a kernel on each card waits for the other's part: 7 to 10 us for 5 KB (F50).
 
 - Answers: every card has a share of the rows of each matrix, and the cards trade four times per layer.
-- Prompts: the first layers are on one card and the rest on the other, because sharing rows would move gigabytes (F51).
-- Experts: the second card is a place for more of them.
-- Guessed tokens run on one card only, and for a single request they bring more than the second card does. So a model that guesses stays on one card with `--slots 1` if it fits there.
+- Prompts, where each card has room for the whole model: the cards read the text in turns (`relay.rs`). While one is at layer 10 of its part, the other is at layer 9 of the next. In front of each layer it gets what the part before left there: K and V, or the states. In the end each card has everything, and no wrong bit stays: both add up what went over, and if the sums differ the prompt is read again.
+- Prompts of larger models: the first layers are on one card and the rest on the other. Sharing rows would move gigabytes (F51).
+- Experts: the second card is a place for more of them. Each runs where it is, in answers and in prompts, and a prompt leaves those of the second card there (F77).
+- Guessed tokens: both cards have rows of the layer that guesses, and the first one decides which guesses a step gets.
+- More than 8 requests: a step takes 8, so where there is room each card gets a copy of the model and a share of the slots.
 
 `plans` in `multi.rs` estimates all layouts from the free memory, the speeds and the measured time of an exchange, and the best is loaded. Every transfer carries check words.
 

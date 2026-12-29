@@ -86,7 +86,7 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 - **F63.** More experts on the card brought nothing until the copies were counted. A prompt copied experts for single tokens: 150 us, where the processor needs 66.
 - **F64.** Memory of the card can change owners while the engine runs: 80 MiB in 3 to 4 ms, and it is read as fast as any other.
 - **F65.** A long prompt does not need short calls to let answers through. Stopping a long call between two layers keeps its speed. Page-locked memory is slow to get (9 to 14 ms for 16 MiB), so get it in small pieces.
-- **F66.** With two cards, the experts of a prompt must be on the card that reads it. The second and third prompt after a start show this, the first does not.
+- **F66.** With two cards, the experts of a prompt must be on the card that reads it. The second and third prompt after a start show this, the first does not. (Since F77 the second card computes them itself.)
 - **F70.** When the texts at hand need about as many experts as the card has places for, every place counts. Eight texts need about 53 per layer; with 58 places instead of 60, 4% more picks missed the card.
 - **F72.** Read neighbours at the same time. A warp of the expert kernel had 16 rows and went through their columns one after another, so each load took 32 bytes from 16 distant places, and the memory gave 60% of its speed. Now the 8 warps of a block stand side by side over the columns of the same rows: gate and up take 26% less time on the RTX 3060 and 20% less on the RTX 3050, with the same bits. Prompts keep the old order: there it is as fast, and 2.4% faster at 4,096 tokens, where many tokens share the weights of an expert. Loading further ahead in the old order had gained nothing.
 - **F73.** Eight requests on a 35B model are as fast as the RAM lets the processor be. Eight different texts pick 54 experts per layer in a step; on the RTX 3060 14 of them are not on the card and take most of the step. Eight requests about the same text miss only 6.5. Other rules for who stays on the card change the 14 by less than one (simulated on recorded picks).
@@ -99,6 +99,9 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 
 - **F50.** GeForce cards can trade data from inside their kernels through pinned RAM: 7 to 10 us for 5 KB. For large parts the copy engines are faster. Each card needs its own host thread, and the wait needs a limit.
 - **F51.** Split prompts by layers and answers by rows. Prompts by rows would move 2.4 GB per call; answers by layers lose 23 to 26%, by rows they gain 12 to 42%.
+- **F77.** An expert that a prompt needs is computed where it is. Bringing those of the second card to the first took longer than letting the second one compute them. The second card takes as many rows as it can in the time of the first.
+- **F78.** Two cards that each have the whole model can share one prompt by its text: one is a layer ahead of the other. The 2B starts 9 to 24% sooner than with its layers split, at 64 to 16,384 tokens, and never later than on one card. It needs room for all weights on both cards.
+- **F79.** One stream for two directions couples them. Each card sent and fetched on the same side stream, so what it fetched for the next layer waited until the layer before was done and sent: 0.5 to 0.9 ms in every layer, up to a fifth of the time. Events around each layer showed it at once; the total time did not.
 
 ## Measuring
 

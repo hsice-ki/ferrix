@@ -141,10 +141,10 @@ The files of many models have a small extra layer that guesses the next tokens. 
 
 With two cards Ferrix uses both if that is faster or if one has no room, and the answer has the same bits as with one. It picks the layout itself:
 
-- Prompts: the first layers run on one card and the others on the second, on different parts of the prompt at the same time.
+- Prompts: if each card has room for the whole model, they read parts of the text in turns. If not, the first layers run on one card and the others on the second.
 - Answers: each card has a share of the rows of every matrix, by the speed of its memory.
-- Models with experts: the second card holds more experts. Prompts still run on the first.
-- A small model that [guesses tokens](#guessed-tokens) runs on one card if it has one slot and fits there: guesses make a single answer faster than the second card does.
+- Models with experts: the second card holds more experts and computes them, for answers and for prompts.
+- With more than eight slots, each card gets a copy of the model if there is room, and a share of the slots.
 
 An RTX 3050 beside an RTX 3060 gives the 2B 34% and the 4B 42% more tokens per second in answers, and starts them 28 and 26% sooner after a prompt of 4,096 tokens. Prompts of 64 tokens start 2 to 7 ms later than on one card. More in [BENCHMARKS.md](BENCHMARKS.md#two-cards).
 
