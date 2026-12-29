@@ -22,6 +22,13 @@ pub struct Share {
     pub(super) vocab: Range<usize>,
 }
 
+/// `n` slots for two cards, of which the first has the share `first` of the speed: whole steps of BATCH_MAX for it, where there are enough.
+pub fn shares(n: usize, first: f64) -> [usize; 2] {
+    let want = n as f64 * first;
+    let a = if n > BATCH_MAX { ((want / BATCH_MAX as f64).round() as usize).max(1) * BATCH_MAX } else { want.round() as usize }.clamp(1, n - 1);
+    [a, n - a]
+}
+
 /// An activation that two cards make together.
 #[derive(Clone, Copy)]
 pub(super) enum Part { Heads, Attn, Inter, Hidden }
@@ -575,6 +582,52 @@ impl Engine {
             }
         }
         Err(failed.unwrap())
+    }
+
+    /// The engines of a server. A step takes BATCH_MAX requests at most, so with more slots than that two cards do more with a copy of the model on each, where
+    /// both have room for it: the slots are shared out by the speed of their memory. Up to that number, and for models with experts, there is one engine as
+    /// `load_slots` makes it: each copy would read all weights for fewer requests.
+    pub fn load_copies(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize) -> R<Vec<Self>> {
+        let (gpus, par) = (Gpu::select_all()?, std::env::var("FERRIX_PAR").ok()); // FERRIX_PAR=copies: with fewer slots too, for tests
+        let copies = par.as_deref() == Some("copies");
+        if gpus.len() == 2 && nslots > 1 && (copies || par.is_none() && nslots > BATCH_MAX) {
+            let st = Weights::open(dir)?;
+            let cfg = Cfg::load(dir, &st)?;
+            if cfg.moe.is_none() {
+                let slots = shares(nslots, gpus[0].info.peak_bw_gbs / (gpus[0].info.peak_bw_gbs + gpus[1].info.peak_bw_gbs));
+                match Self::two_copies(&st, &cfg, &gpus, max_ctx, chunk, slots) {
+                    Ok(both) => {
+                        eprintln!("ferrix: a copy of the model on each card, with {} and {} slots", slots[0], slots[1]);
+                        return Ok(both);
+                    }
+                    Err(e) => eprintln!("ferrix: no copy of the model on each card: {e}"),
+                }
+            }
+            if copies { return Err("FERRIX_PAR=copies: not possible here".into()); }
+        }
+        Ok(vec![Self::load_on(dir, max_ctx, chunk, nslots, gpus, par.as_deref())?])
+    }
+
+    fn two_copies(st: &Weights, cfg: &Cfg, gpus: &[Gpu], max_ctx: Option<usize>, chunk: Option<usize>, slots: [usize; 2]) -> R<Vec<Self>> {
+        let ((ta, ra), (tb, rb)) = (mpsc::channel(), mpsc::channel());
+        let load = |i: usize, tell: mpsc::Sender<usize>, hear: mpsc::Receiver<usize>| {
+            let gpu = gpus[i].clone();
+            move || {
+                // a request gets the same on both, so the smaller context counts
+                let agree = |mine: usize| -> R<usize> { Ok(mine.min(tell.send(mine).ok().and_then(|_| hear.recv().ok()).ok_or(LEFT)?)) };
+                Self::load_part(st, cfg.clone(), gpu, None, max_ctx, chunk, true, slots[i], &agree).and_then(|mut e| e.graph_identity().map(|_| e)).map_err(|e| e.to_string())
+            }
+        };
+        let (first, second) = (load(0, ta, rb), load(1, tb, ra));
+        let (a, b) = std::thread::scope(|s| {
+            let b = s.spawn(second);
+            (first(), b.join().unwrap_or_else(|_| Err("the second card's loader stopped".into())))
+        });
+        match (a, b) {
+            (Ok(a), Ok(b)) => Ok(vec![a, b]),
+            (Err(e), Err(other)) if e == LEFT => Err(other.into()),
+            (Err(e), _) | (_, Err(e)) => Err(e.into()),
+        }
     }
 
     /// Milliseconds for a prompt of ASK tokens with an answer of ANSWER, and a hash of the last logits.

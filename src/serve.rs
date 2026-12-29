@@ -15,6 +15,7 @@ use crate::tools::{Call, Hold};
 use crate::{messages, responses};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -493,7 +494,44 @@ impl Job {
 }
 
 /// Replies that wait for a slot.
-struct Queue { waiting: Mutex<Vec<Job>>, came: Condvar, most: usize }
+struct Queue { waiting: Mutex<Vec<Job>>, came: Condvar, most: usize, places: Places }
+
+/// With a copy of the model on each card (Engine::load_copies): which of them a reply goes to.
+#[derive(Default)]
+pub struct Places {
+    /// slots of each engine; nothing with one engine
+    slots: OnceLock<[usize; 2]>,
+    /// the prompts that each has read last, in twice as many places as it has slots
+    read: Mutex<[VecDeque<Vec<u32>>; 2]>,
+}
+
+/// Tokens of a common start that are worth a wait for the engine that has them.
+const HOME: usize = 256;
+
+impl Places {
+    /// Whether engine `me` is to take a reply to `prompt` when each engine has `busy` slots taken. An engine that has read the start of the prompt gets it as long as
+    /// it has a free slot; else it goes to the one with the larger part of its slots free, or to the first one.
+    pub fn mine(&self, me: usize, busy: [usize; 2], prompt: &[u32]) -> bool {
+        let Some(slots) = self.slots.get() else { return true };
+        let other = 1 - me;
+        if busy[other] >= slots[other] { return true; }
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        let had = |i: usize| read[i].iter().map(|r| r.iter().zip(prompt).take_while(|(a, b)| a == b).count()).max().unwrap_or(0);
+        let (own, theirs) = (had(me), had(other));
+        if own.abs_diff(theirs) >= HOME { return own > theirs; }
+        let (a, b) = (busy[me] * slots[other], busy[other] * slots[me]);
+        a < b || a == b && me == 0
+    }
+
+    pub fn took(&self, me: usize, prompt: &[u32]) {
+        let Some(slots) = self.slots.get() else { return };
+        let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        read[me].push_back(prompt.to_vec());
+        if read[me].len() > 2 * slots[me] { read[me].pop_front(); }
+    }
+
+    pub fn new(slots: [usize; 2]) -> Self { Self { slots: slots.into(), read: Default::default() } }
+}
 
 /// Where the next one stands: the lowest priority, and of those the first that came.
 pub fn next_of(priorities: impl Iterator<Item = i64>) -> Option<usize> { priorities.enumerate().min_by_key(|&(i, p)| (p, i)).map(|(i, _)| i) }
@@ -511,47 +549,55 @@ impl Queue {
         });
         if waiting.len() + jobs.len() > self.most { return Err(refusal(503, format!("{} requests are already waiting, {} may: try again later", waiting.len(), self.most))); }
         waiting.extend(jobs);
-        self.came.notify_one();
+        self.came.notify_all();
         Ok(())
     }
 
-    /// The next one that has not been given up while it waited. None: nothing waits now; with `block` it comes when something does.
-    fn take(&self, stats: &Stats, block: bool) -> Option<Job> {
+    /// The next one for engine `me` that has not been given up while it waited. None: nothing waits for it now; with `block` it comes when something does.
+    fn take(&self, stats: &Stats, me: usize, block: bool) -> Option<Job> {
         let mut waiting = self.lock();
         loop {
             while let Some(i) = next_of(waiting.iter().map(|j| j.priority)) {
+                let busy = [0, 1].map(|i| stats.engines[i].busy.load(Ordering::Relaxed));
+                let left = waiting[i].left.load(Ordering::Relaxed);
+                if !left && !self.places.mine(me, busy, &waiting[i].ids) { break; }
                 let job = waiting.remove(i);
-                if !job.left.load(Ordering::Relaxed) { return Some(job); }
+                if !left {
+                    self.places.took(me, &job.ids);
+                    return Some(job);
+                }
                 eprintln!("ferrix: request {}: the client left while it waited", job.id);
                 stats.end("cancelled");
             }
             if !block { return None; }
-            waiting = self.came.wait(waiting).unwrap_or_else(|e| e.into_inner());
+            // the other engine is to take what waits; if its last slot goes to something else, this one does
+            let soon = if waiting.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(5) };
+            waiting = self.came.wait_timeout(waiting, soon).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
 
-/// The engine thread: whatever waits takes the free slots, then one prefill call and one decode step in turn.
-fn work(e: &mut Engine, tk: &Tok, queue: &Queue, stats: &Stats) -> ! {
+/// The thread of engine `me`: whatever waits takes the free slots, then one prefill call and one decode step in turn.
+fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats) -> ! {
     let mut sched: Sched<Job> = Sched::new(true);
     let slots = e.slots();
     let mut on_tok = |job: &mut Job, t: u32, known: Option<Known>| job.push(tk, stats, t, known);
     loop {
         while sched.busy() < slots {
             let idle = sched.busy() == 0;
-            if idle { stats.beat(0); }
-            let Some(mut job) = queue.take(stats, idle) else { break };
+            stats.beat(me, sched.busy());
+            let Some(mut job) = queue.take(stats, me, idle) else { break };
             job.begin(stats);
             let prompt = std::mem::take(&mut job.ids);
             let (n, stops, sampling, rules) = (job.n, job.ends.clone(), job.sampling, job.rules.take());
             let slot = sched.free_slot(e, slots, &prompt).expect("a slot is free");
             sched.admit(slot, Request { job, prompt, n, stops, sampling, rules });
         }
-        stats.beat(sched.busy());
+        stats.beat(me, sched.busy());
         for job in sched.drop_reading(e, |j| j.left.load(Ordering::Relaxed)) { job.done(tk, stats, Ok(0)); }
         for (job, r) in sched.read(e, &mut on_tok, None) { job.done(tk, stats, r); }
         for (job, r) in sched.step(e, &mut on_tok, None) { job.done(tk, stats, r); }
-        for (all, n) in stats.guesses.iter().zip(e.guessed()) { all.store(n, Ordering::Relaxed); }
+        for (all, n) in stats.engines[me].guesses.iter().zip(e.guessed()) { all.store(n, Ordering::Relaxed); }
     }
 }
 
@@ -950,7 +996,7 @@ pub fn serve(a: &[String]) -> R {
     let at = listener.local_addr()?;
     let name = std::fs::canonicalize(&dir)?.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
     let sh = Arc::new(Shared {
-        tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue: Queue { waiting: Mutex::default(), came: Condvar::new(), most }, stats: Stats::new(),
+        tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue: Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default() }, stats: Stats::new(),
         requests: AtomicU64::new(0), open: AtomicUsize::new(0),
     });
     // whoever asks while the model loads learns that it does
@@ -980,7 +1026,9 @@ pub fn serve(a: &[String]) -> R {
             if let Err(e) = spawned { accept.open.fetch_sub(1, Ordering::SeqCst); eprintln!("ferrix: no thread for a connection: {e}"); }
         }
     });
-    let mut e = Engine::load_slots(&dir, ctx, chunk, slots)?;
+    let mut engines = Engine::load_copies(&dir, ctx, chunk, slots)?;
+    if let [a, b] = &engines[..] { let _ = sh.queue.places.slots.set([a.slots(), b.slots()]); }
+    let (second, mut e) = (engines.split_off(1).pop(), engines.remove(0));
     let cfg = &e.core.cfg;
     let chat = template.and_then(|t| chat::Model::new(t, |t| sh.tk.id(t), &cfg.eos));
     let _ = sh.loaded.set(Loaded { chat, max_ctx: e.core.max_ctx, vocab: cfg.whole().vocab, eos: cfg.eos.clone(), slots });
@@ -988,5 +1036,13 @@ pub fn serve(a: &[String]) -> R {
     let each = if slots > 1 { format!(" for each of {slots} slots") } else { String::new() };
     let key = if sh.keys.is_empty() { "" } else { "; requests need a key" };
     eprintln!("ferrix: serving {} on http://{at} ({} tokens of context{each}{key})", sh.name, e.core.max_ctx);
-    work(&mut e, &sh.tk, &sh.queue, &sh.stats)
+    if let Some(mut e) = second {
+        let sh = sh.clone();
+        std::thread::spawn(move || {
+            // as with one engine, the server does not live on without it
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut e, 1, &sh.tk, &sh.queue, &sh.stats)));
+            std::process::exit(101);
+        });
+    }
+    work(&mut e, 0, &sh.tk, &sh.queue, &sh.stats)
 }

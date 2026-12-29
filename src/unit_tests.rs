@@ -1510,7 +1510,7 @@ fn health_and_metrics_say_what_happened() {
     assert_eq!(s.health(), (false, "failing"));
     s.end("stop");
     assert_eq!(s.health(), (true, "ok"));
-    s.beat(2);
+    s.beat(0, 2);
     s.first.add(0.03);
     s.first.add(100.0);
     let text = s.text(4, 8);
@@ -1655,4 +1655,22 @@ fn a_reply_comes_as_blocks_and_as_items() {
     let last = &all[19].1["response"];
     assert_eq!((last["status"].as_str(), last["output"][1]["content"][0]["text"].as_str(), last["output"][1]["status"].as_str(), last["output"][2]["arguments"].as_str()), (Some("completed"), Some("ab"), Some("completed"), Some(r#"{"x": 1}"#)));
     assert_eq!((&last["usage"]["output_tokens"], &last["usage"]["output_tokens_details"]["reasoning_tokens"]), (&serde_json::json!(9), &serde_json::json!(2)));
+}
+
+#[test]
+fn two_engines_share_the_requests() {
+    use crate::{model::multi::shares, serve::Places};
+    // an RTX 3060 beside an RTX 3050
+    let first = 360.0 / 584.0;
+    assert_eq!([2, 4, 8, 9, 12, 16, 24, 32].map(|n| shares(n, first)), [[1, 1], [2, 2], [5, 3], [8, 1], [8, 4], [8, 8], [16, 8], [24, 8]]);
+    let (p, prompt) = (Places::new([8, 4]), vec![7; 600]);
+    // the one with the larger part of its slots free, or the first; one that is full takes nothing
+    assert!(p.mine(0, [0, 0], &prompt) && !p.mine(1, [0, 0], &prompt));
+    assert!(p.mine(1, [3, 1], &prompt) && !p.mine(0, [3, 1], &prompt));
+    assert!(p.mine(1, [8, 3], &prompt));
+    // the next turn of a chat goes where the chat is, unless that one is full
+    p.took(1, &prompt);
+    let next = [prompt.clone(), vec![8; 50]].concat();
+    assert!(p.mine(1, [0, 3], &next) && !p.mine(0, [0, 3], &next) && p.mine(0, [0, 4], &next));
+    assert!(Places::default().mine(0, [5, 0], &prompt));
 }
