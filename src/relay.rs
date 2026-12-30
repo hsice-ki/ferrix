@@ -15,12 +15,19 @@ struct Leg {
     slot: usize,
     pos0: usize,
     t: usize,
-    /// the saved states that it wrote
-    saved: Vec<usize>,
     /// the value heads whose states the other card needs, if not all of them
     heads: Option<std::ops::Range<usize>>,
-    /// when each layer and then each saved state was in the host's memory. Empty: nothing was sent yet
+    /// when each layer was in the host's memory. Empty: nothing was sent yet
     sent: Vec<CudaEvent>,
+}
+
+/// A saved state that a call wrote on its card. No call waits for it: it goes to the other card beside the answer.
+struct Owed {
+    card: usize,
+    slot: usize,
+    saved: usize,
+    /// the number of its sums once it is on its way
+    call: Option<usize>,
 }
 
 struct Side {
@@ -37,6 +44,7 @@ pub(super) struct Relay {
     at: Vec<usize>,
     calls: usize,
     last: Option<Leg>,
+    owed: Vec<Owed>,
     /// calls (number, card, slot) that the other card has gone on from, and whose sums nobody has compared yet
     open: Vec<(usize, usize, usize)>,
     /// the card that begins the next prompt, by `turns`
@@ -54,14 +62,17 @@ pub(super) struct Relay {
     tries: usize,
 }
 
-/// What `leg` left at layer `li` of its slot, or behind the layers in a saved state: address and bytes, in the same order on both cards.
+fn states(e: &Engine, a: &CudaSlice<u16>, b: &CudaSlice<f32>) -> [(u64, usize); 2] {
+    let s = &e.core.gpu.stream;
+    [(a.device_ptr(s).0, a.len() * 2), (b.device_ptr(s).0, b.len() * 4)]
+}
+
+/// What `leg` left at layer `li` of its slot: address and bytes, in the same order on both cards.
 fn parts(e: &Engine, leg: &Leg, li: usize) -> Vec<(u64, usize)> {
-    let (c, s, slot) = (&e.core, &e.core.gpu.stream, &e.slots[leg.slot]);
-    let states = |a: &CudaSlice<u16>, b: &CudaSlice<f32>| [(a.device_ptr(s).0, a.len() * 2), (b.device_ptr(s).0, b.len() * 4)];
-    if li >= slot.st.len() { return slot.saved[li - slot.st.len()].st.iter().flat_map(|(a, b)| states(a, b)).collect(); }
-    match &slot.st[li] {
+    let (c, s) = (&e.core, &e.core.gpu.stream);
+    match &e.slots[leg.slot].st[li] {
         LState::Lin { conv, s: st } => {
-            let mut p = states(conv, st);
+            let mut p = states(e, conv, st);
             if let Some(h) = &leg.heads { p[1] = (p[1].0 + (h.start * LIN_DK * LIN_DK * 4) as u64, h.len() * LIN_DK * LIN_DK * 4); }
             p.to_vec()
         }
@@ -96,46 +107,91 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    /// Send what `leg` left at `li` on its card `e` to the host.
-    fn send(&self, e: &Engine, leg: &mut Leg, li: usize) -> R {
-        let side = &self.sides[leg.card];
+    /// Send `parts` of card `card`, whose engine is `e`, to the place `li` of its `out`, summed for `call`. The event: they are there.
+    fn send(&self, e: &Engine, card: usize, call: usize, li: usize, parts: &[(u64, usize)]) -> R<CudaEvent> {
+        let side = &self.sides[card];
         let s = &side.s[0];
         s.wait(&e.core.gpu.stream.record_event(None)?)?;
         e.core.gpu.ctx.bind_to_thread()?;
         let mut at = self.at[li];
-        for (from, bytes) in parts(e, leg, li) {
-            side.add(e, (from, bytes), 0, leg.call)?;
+        for &(from, bytes) in parts {
+            side.add(e, (from, bytes), 0, call)?;
             // SAFETY: this layer's part of `out`; the other card has taken what was there, or nobody wants it
             unsafe { memcpy_dtoh_async(std::slice::from_raw_parts_mut((side.out.at() as *mut u8).add(at), bytes), from, s.cu_stream())?; }
             at += bytes;
         }
-        leg.sent.push(s.record_event(None)?);
+        Ok(s.record_event(None)?)
+    }
+
+    /// Take what card `card` sends to the place `li` as the `parts` of the other card, whose engine is `e`. The event: they have it.
+    fn fetch(&mut self, e: &Engine, card: usize, call: usize, li: usize, parts: &[(u64, usize)], sent: &CudaEvent) -> R<CudaEvent> {
+        let (from, side) = (self.sides[card].out.at() as *mut u8, &self.sides[1 - card]);
+        let mut at = self.at[li];
+        side.s[1].wait(sent)?;
+        if std::mem::take(&mut self.flip) {
+            sent.synchronize()?;
+            // SAFETY: a word of this layer's part, which the card has written
+            unsafe { let w = from.add(at) as *mut u32; w.write(w.read() ^ 1 << 10); }
+        }
+        e.core.gpu.ctx.bind_to_thread()?;
+        for &(to, bytes) in parts {
+            // SAFETY: that part stays as it is until the call after the next one, which waits for this one
+            unsafe { memcpy_htod_async(to, std::slice::from_raw_parts(from.add(at), bytes), side.s[1].cu_stream())?; }
+            side.add(e, (to, bytes), 1, call)?;
+            at += bytes;
+        }
+        Ok(side.s[1].record_event(None)?)
+    }
+
+    /// Send layer `li` of `leg` from its card `e`.
+    fn send_layer(&self, e: &Engine, leg: &mut Leg, li: usize) -> R {
+        leg.sent.push(self.send(e, leg.card, leg.call, li, &parts(e, leg, li))?);
         Ok(())
     }
 
-    /// Take that part of `leg`, the `nth` that was sent, on the other card `e`, whose next launches wait for it.
-    fn fetch(&mut self, e: &Engine, leg: &Leg, li: usize, nth: usize) -> R {
-        leg.sent[nth].synchronize()?;
-        let (from, side) = (self.sides[leg.card].out.at() as *mut u8, &self.sides[1 - leg.card]);
-        let mut at = self.at[li];
-        // SAFETY: a word of this layer's part, which the card has written
-        if std::mem::take(&mut self.flip) { unsafe { let w = from.add(at) as *mut u32; w.write(w.read() ^ 1 << 10); } }
-        e.core.gpu.ctx.bind_to_thread()?;
-        for (to, bytes) in parts(e, leg, li) {
-            // SAFETY: that part stays as it is until the call after the next one, which waits for this one
-            unsafe { memcpy_htod_async(to, std::slice::from_raw_parts(from.add(at), bytes), side.s[1].cu_stream())?; }
-            side.add(e, (to, bytes), 1, leg.call)?;
-            at += bytes;
-        }
-        Ok(e.core.gpu.stream.wait(&side.s[1].record_event(None)?)?)
+    /// Take it on the other card `e`, whose next launches wait for it.
+    fn fetch_layer(&mut self, e: &Engine, leg: &Leg, li: usize) -> R {
+        let there = self.fetch(e, leg.card, leg.call, li, &parts(e, leg, li), &leg.sent[li])?;
+        Ok(e.core.gpu.stream.wait(&there)?)
     }
 
-    /// Layers and saved states that `leg` has something of.
-    fn all(&self, leg: &Leg) -> Vec<usize> { let layers = self.at.len() - SAVED_STATES; (0..layers).chain(leg.saved.iter().map(|i| layers + i)).collect() }
+    /// Bring the saved states that calls left on one card to the other, beside whatever both do. `wait`: until they are there. Returns the number of tries that failed.
+    fn share(&mut self, pair: [&Engine; 2], wait: bool) -> R<u64> {
+        let mut tries = 0;
+        loop {
+            let moving: Vec<_> = self.owed.iter().filter_map(|o| Some((o.call?, o.card, o.slot))).collect();
+            let all = moving.len() == self.owed.len();
+            if moving.is_empty() && all || !wait && all { return Ok(tries); }
+            if !moving.is_empty() {
+                // the others need their places in `out`
+                if self.arrived(pair, &moving)? { self.owed.retain(|o| o.call.is_none()); continue; }
+                tries += 1;
+                eprintln!("ferrix: a saved state arrived wrong on the other card (try {tries} of {UPLOAD_TRIES})");
+                if tries == UPLOAD_TRIES as u64 { return Err(format!("a saved state arrived wrong on the other card {UPLOAD_TRIES} times").into()); }
+                for o in &mut self.owed { o.call = None; }
+            }
+            let mut used = Vec::new();
+            for n in 0..self.owed.len() {
+                let Owed { card, slot, saved, .. } = self.owed[n];
+                if used.contains(&(card, saved)) { continue; } // of two slots: the next round
+                used.push((card, saved));
+                let (call, li) = (self.calls, self.at.len() - SAVED_STATES + saved);
+                self.calls += 1;
+                self.sides[card].clear(0, call)?;
+                self.sides[1 - card].clear(1, call)?;
+                let [from, to] = [card, 1 - card].map(|x| pair[x].slots[slot].saved[saved].st.iter().flat_map(|(a, b)| states(pair[x], a, b)).collect::<Vec<_>>());
+                let sent = self.send(pair[card], card, call, li, &from)?;
+                self.fetch(pair[1 - card], card, call, li, &to, &sent)?;
+                self.owed[n].call = Some(call);
+            }
+            if !wait { return Ok(tries); }
+        }
+    }
 
     /// Whether what `card` sent of each of these calls is what the other card got.
     fn arrived(&self, pair: [&Engine; 2], calls: &[(usize, usize, usize)]) -> R<bool> {
         if calls.is_empty() { return Ok(true); }
+        for s in self.sides.iter().flat_map(|s| &s.s) { s.synchronize()?; }
         let read = |x: usize, which: usize| pair[x].core.gpu.read_verified("sums of a call", &self.sides[x].sums[which]);
         let sums = [[read(0, 0)?, read(0, 1)?], [read(1, 0)?, read(1, 1)?]];
         Ok(calls.iter().all(|&(call, card, _)| sums[card][0][call % CALLS] == sums[1 - card][1][call % CALLS]))
@@ -149,26 +205,23 @@ impl Relay {
         let [a, b] = pair;
         let (me, other) = if x == 0 { (a, b) } else { (b, a) };
         let mut call = me.begin_call(&[(slot, toks, pos0, snaps)], logits)?;
-        let mut leg = Leg { card: x, call: self.calls, slot, pos0, t: toks.len(), saved: call.segs[0].at.iter().map(|s| s.1).collect(), heads: None, sent: Vec::new() };
+        let mut leg = Leg { card: x, call: self.calls, slot, pos0, t: toks.len(), heads: None, sent: Vec::new() };
+        self.owed.extend(call.segs[0].at.iter().map(|s| Owed { card: x, slot, saved: s.1, call: None }));
         self.calls += 1;
         self.sides[x].clear(0, leg.call)?;
+        let layers = me.core.cfg.layers;
         if let Some(l) = &mut before {
-            if l.sent.is_empty() { for li in self.all(l) { self.send(other, l, li)?; } }
+            if l.sent.is_empty() { for li in 0..layers { self.send_layer(other, l, li)?; } }
             self.sides[x].clear(1, l.call)?;
         }
-        let layers = me.core.cfg.layers;
         for li in 0..layers {
-            if let Some(l) = &before { self.fetch(me, l, li, li)?; }
+            if let Some(l) = &before { self.fetch_layer(me, l, li)?; }
             call.stop = li + 1;
             me.forward_launches(&mut call, cap.as_deref_mut(), None)?;
             // the first token of the answer does not wait for copies
-            if !logits { self.send(me, &mut leg, li)?; }
+            if !logits { self.send_layer(me, &mut leg, li)?; }
         }
-        if let Some(l) = &before {
-            for (nth, li) in self.all(l).into_iter().enumerate().skip(layers) { self.fetch(me, l, li, nth)?; }
-            self.open.push((l.call, l.card, slot));
-        }
-        if !logits { for li in self.all(&leg).into_iter().skip(layers) { self.send(me, &mut leg, li)?; } }
+        if let Some(l) = &before { self.open.push((l.call, l.card, slot)); }
         self.last = Some(leg);
         if logits {
             self.end = x;
@@ -186,9 +239,10 @@ impl Relay {
         let (me, other) = if leg.card == 0 { (&*a, &mut *b) } else { (&*b, &mut *a) };
         if let Some((_, heads)) = due.filter(|d| d.0 == leg.slot && leg.sent.is_empty() && !me.slots[leg.slot].ahead) { leg.heads = Some(heads[1 - leg.card].clone()); }
         for attempt in 0..UPLOAD_TRIES {
-            if leg.sent.is_empty() { for li in self.all(&leg) { self.send(me, &mut leg, li)?; } }
+            let layers = me.core.cfg.layers;
+            if leg.sent.is_empty() { for li in 0..layers { self.send_layer(me, &mut leg, li)?; } }
             self.sides[1 - leg.card].clear(1, leg.call)?;
-            for (nth, li) in self.all(&leg).into_iter().enumerate() { self.fetch(other, &leg, li, nth)?; }
+            for li in 0..layers { self.fetch_layer(other, &leg, li)?; }
             other.slots[leg.slot].ahead = me.slots[leg.slot].ahead;
             let of = (leg.call, leg.card, leg.slot);
             if self.arrived(if leg.card == 0 { [me, &*other] } else { [&*other, me] }, &[of])? { return Ok(attempt as u64); }
@@ -210,7 +264,7 @@ impl Engine {
         let (mut at, mut next) = (Vec::new(), 0);
         for l in &a.slots[0].st { at.push(next); next += state(&mut std::iter::once(l)).max(if matches!(l, LState::Attn { .. }) { keys } else { 0 }); }
         for _ in 0..SAVED_STATES { at.push(next); next += state(&mut a.slots[0].st.iter()); }
-        let relay = Relay { sides: [Side::new(&a, next)?, Side::new(&b, next)?], at, calls: 0, last: None, open: Vec::new(), first: Cell::new(0), end: 0, hop: 0.0, tail, flip: false, wrong: false, tries: 0 };
+        let relay = Relay { sides: [Side::new(&a, next)?, Side::new(&b, next)?], at, calls: 0, last: None, owed: Vec::new(), open: Vec::new(), first: Cell::new(0), end: 0, hop: 0.0, tail, flip: false, wrong: false, tries: 0 };
         let mut a = a.beside(b, relay);
         let t = a.core.tmax.min(a.core.max_ctx);
         let toks: Vec<u32> = (0..t as u32).collect();
@@ -250,12 +304,12 @@ impl Engine {
 
     /// A prompt call of two cards that read in turns.
     pub(super) fn leg(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
-        if self.relay().and_then(|r| r.last.as_ref()).is_some_and(|l| l.slot != slot) { self.even()?; }
         self.slots[slot].cut(pos0);
         let mut n = self.next.take().ok_or("one card only")?;
         let multi::Next { e, relay, flips, .. } = &mut *n;
         let r = relay.as_mut().ok_or("no turns")?;
-        let done = r.run([self, e], slot, toks, pos0, logits, cap, snaps);
+        let done = if r.last.as_ref().is_some_and(|l| l.slot != slot) { r.level([self, e], None).map(|t| flips.set(flips.get() + t)) } else { Ok(()) };
+        let done = done.and_then(|_| r.run([self, e], slot, toks, pos0, logits, cap, snaps));
         flips.set(flips.get() + u64::from(r.wrong));
         self.next = Some(n);
         done
@@ -268,7 +322,8 @@ impl Engine {
     pub(super) fn bring(&mut self, due: Option<(usize, [std::ops::Range<usize>; 2])>) -> R {
         let Some(mut n) = self.next.take() else { return Ok(()) };
         let multi::Next { e, relay, flips, .. } = &mut *n;
-        let done = relay.as_mut().map_or(Ok(0), |r| r.level([self, e], due));
+        let wait = due.is_none();
+        let done = relay.as_mut().map_or(Ok(0), |r| { let t = r.level([self, e], due)?; Ok(t + r.share([&*self, &*e], wait)?) });
         if let Ok(tries) = done { flips.set(flips.get() + tries); }
         self.next = Some(n);
         done.map(|_| ())
@@ -276,7 +331,12 @@ impl Engine {
 
     /// Slot `slot` begins anew: nobody needs what its last call left.
     pub(super) fn drop_leg(&mut self, slot: usize) {
-        if let Some(r) = self.relay() { r.last.take_if(|l| l.slot == slot); r.open.retain(|c| c.2 != slot); }
+        let Some(r) = self.relay() else { return };
+        r.last.take_if(|l| l.slot == slot);
+        r.open.retain(|c| c.2 != slot);
+        // one on its way must not land on what the next prompt saves
+        if r.owed.iter().any(|o| o.slot == slot && o.call.is_some()) { for s in r.sides.iter().flat_map(|s| &s.s) { let _ = s.synchronize(); } }
+        r.owed.retain(|o| o.slot != slot);
     }
 
     /// Whether the prompt that just ended was read from something that arrived wrong, and has to be read again.
