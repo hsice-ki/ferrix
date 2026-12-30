@@ -100,8 +100,11 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 - **F50.** GeForce cards can trade data from inside their kernels through pinned RAM: 7 to 10 us for 5 KB. For large parts the copy engines are faster. Each card needs its own host thread, and the wait needs a limit.
 - **F51.** Split prompts by layers and answers by rows. Prompts by rows would move 2.4 GB per call; answers by layers lose 23 to 26%, by rows they gain 12 to 42%.
 - **F77.** An expert that a prompt needs is computed where it is. Bringing those of the second card to the first took longer than letting the second one compute them. The second card takes as many rows as it can in the time of the first.
-- **F78.** Two cards that each have the whole model can share one prompt by its text: one is a layer ahead of the other. The 2B starts 9 to 24% sooner than with its layers split, at 64 to 16,384 tokens, and never later than on one card. It needs room for all weights on both cards.
+- **F78.** Two cards that each have the whole model can share one prompt by its text: one is a layer ahead of the other. The 2B starts 10 to 23% sooner than with its layers split, at 64 to 16,384 tokens, and never later than on one card. It needs room for all weights on both cards.
 - **F79.** One stream for two directions couples them. Each card sent and fetched on the same side stream, so what it fetched for the next layer waited until the layer before was done and sent: 0.5 to 0.9 ms in every layer, up to a fifth of the time. Events around each layer showed it at once; the total time did not.
+- **F80.** The check of a copy can cost more than the copy. The kernel that adds up what went from card to card let every thread add to the same word, one after the other: 0.15 ms for each MB, as long as the copy itself. With one addition per block of 256 threads, prompts that two cards read in turns are 10% faster, and the second token comes after 12 instead of 20 ms.
+- **F81.** The time to the first token hides what comes behind it. Two cards bring the states to where the answer is written after the first token, and no test had timed the second one.
+- **F82.** Work for the second card is not free for the first. A row of an expert goes over in fp16 and comes back in fp32, 12 KB for something that the RTX 3060 computes in 0.4 us. That pays where the first card would wait for a copy of the expert. In a call of 4,096 tokens it has other work meanwhile: the second card saved 59 ms of it and cost 184 ms, and Qwen4 was 5% slower.
 
 ## Measuring
 

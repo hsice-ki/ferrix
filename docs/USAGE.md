@@ -146,7 +146,7 @@ With two cards Ferrix uses both if that is faster or if one has no room, and the
 - Models with experts: the second card holds more experts and computes them, for answers and for prompts.
 - With more than eight slots, each card gets a copy of the model if there is room, and a share of the slots.
 
-An RTX 3050 beside an RTX 3060 gives the 2B 34% and the 4B 42% more tokens per second in answers, and starts them 28 and 26% sooner after a prompt of 4,096 tokens. Prompts of 64 tokens start 2 to 7 ms later than on one card. More in [BENCHMARKS.md](BENCHMARKS.md#two-cards).
+An RTX 3050 beside an RTX 3060 gives the 2B 21% and the 4B 27% more tokens per second in answers with guesses, and starts them 39 and 30% sooner after a prompt of 4,096 tokens. More in [BENCHMARKS.md](BENCHMARKS.md#two-cards).
 
 The second card is used if both have tensor cores and it has at least a quarter of the first one's memory speed. `FERRIX_GPU=0` keeps Ferrix on one card, `FERRIX_GPU=0,1` names two. If a card stops answering, the request ends with an error after about 5 seconds.
 

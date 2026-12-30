@@ -184,23 +184,36 @@ With the smaller models the answers keep about 70% and pause for less than 70 ms
 
 ## Two cards
 
-The RTX 3060 alone / with the RTX 3050 beside it, without guesses. Two cards do not guess yet, so with one slot (`--slots 1`) the engine now takes the RTX 3060 alone for the bf16 files, whose answers get more from guesses than from the second card:
+The RTX 3060 alone / with the RTX 3050 beside it. The 0.8B and both files of the 2B are read in turns, the 4B by layers ([how](ARCHITECTURE.md#two-cards)):
 
 | | 0.8B | 2B | 4B | 2B Q4_K_M | 4B Q8_0 |
 |---|---|---|---|---|---|
-| First token after 64 tokens | 8.4 / 10.5 ms | 16.3 / 20.4 ms | 34.0 / 41.4 ms | 13.3 / 15.5 ms | 24.7 / 28.6 ms |
-| First token after 512 tokens | 31.1 / 32.5 ms | 64.2 / 61.4 ms | 149 / 140 ms | 68.1 / 58.4 ms | 142 / 121 ms |
-| First token after 4,096 tokens | 222 / 172 ms | 451 / 325 ms | 1,154 / 854 ms | 484 / 351 ms | 1,112 / 825 ms |
-| First token after 16,384 tokens | 992 / 680 ms | 1,881 / 1,250 ms | 4,929 / 3,438 ms | 2,020 / 1,407 ms | 4,791 / 3,349 ms |
-| Answer, tokens per second | 196 / 220 | 85 / 114 | 38.8 / 55.1 | 206 / 217 | 68.8 / 89.0 |
-| 4 requests at once, all together | 703 / 782 | 320 / 419 | 148 / 203 | 751 / 744 | 254 / 313 |
+| First token after 64 tokens | 8.5 / 8.5 ms | 16.3 / 16.3 ms | 34.4 / 41.7 ms | 13.3 / 13.3 ms | 24.7 / 28.4 ms |
+| First token after 512 tokens | 31.3 / 24.6 ms | 64.2 / 46.4 ms | 151 / 138 ms | 68.9 / 47.8 ms | 143 / 120 ms |
+| First token after 4,096 tokens | 222 / 141 ms | 450 / 275 ms | 1,166 / 818 ms | 485 / 300 ms | 1,114 / 819 ms |
+| First token after 16,384 tokens | 999 / 612 ms | 1,886 / 1,119 ms | 5,030 / 3,276 ms | 2,031 / 1,261 ms | 4,803 / 3,286 ms |
+| Second token after the first, at 512 tokens | 5 / 12 ms | 12 / 16 ms | 26 / 31 ms | 5 / 12 ms | 15 / 24 ms |
+| Answer, tokens per second | 196 / 220 | 85 / 114 | 38.7 / 55.1 | 207 / 218 | 69.0 / 89.2 |
+| Answer with guesses | 327 / 330 | 159 / 193 | 81.5 / 104 | - | - |
+| 4 requests at once, all together | 700 / 778 | 318 / 418 | no room | 748 / 744 | 254 / 313 |
 
-| Models with experts | Answer | 8 requests |
-|---|---|---|
-| Qwen3.5-35B-A3B | 81 / 86, with guesses 108 to 126 / 140 | 209 / 282 |
-| Qwen4-35B-A3B | 73 / 76, with guesses 95 to 106 / 114 | 217 / not measured |
+The 2B in Q4_K_M and the 4B in Q8_0 are files without the layer that guesses. The 4B in bf16 has room for three slots of 16,640 tokens; two requests at once get 76 / 107 tokens per second.
 
-Short prompts start a little later on two cards, and eight requests with the 2B in Q4_K_M get 5% fewer tokens.
+| Models with experts | Answer | Answer with guesses | Prompt of 512 tokens | Prompt of 4,096 tokens | 8 requests |
+|---|---|---|---|---|---|
+| Qwen3.5-35B-A3B | 86 / 92 | 126 / 140 | 1,250 to 1,380 / 1,620 to 1,950 | 2,790 to 2,880 / the same | 220 / 301 |
+| Qwen4-35B-A3B | 76 / 79 | 106 / 114 | 1,070 to 1,220 / 1,270 to 1,530 | 2,350 to 2,430 / the same | 217 / 247 |
+
+Tokens per second. The second card holds 98 and 90 more of the 256 experts of each layer.
+
+What two cards do not help with:
+
+- Prompts of 64 tokens; those of the 4B start 4 to 7 ms later.
+- The second token after a long prompt that was split by layers: 102 ms after 16,384 tokens with the 4B, 28 on one card.
+- Eight requests with the 2B in Q4_K_M: 1,255 instead of 1,321 tokens per second.
+- Guesses of the 0.8B: 59% are right instead of 71%, because the layer that guesses does not see the prompt.
+
+With more than eight requests and room for the model on both, each card gets a copy: 16 clients of the 0.8B get 1,559 instead of 1,200 tokens per second.
 
 ## Accuracy
 
@@ -219,7 +232,7 @@ Why the models with experts have a larger error: in every layer the model takes 
 ## How it was measured
 
 - **Machine:** RTX 3060 12 GB and RTX 3050 8 GB, 12 cores of a Xeon E5-2650 v4 with DDR4-2400, PCIe 3.0, driver 580, CUDA 12.9. Your processor and RAM matter for the models with experts only.
-- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-25 and 26 (quantized files, two cards) and 2026-12-28 (models with experts, several requests); guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card.
+- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-25 and 26 (quantized files) and 2026-12-28 (models with experts, several requests); two cards and guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card.
 - **llama.cpp:** b13562, unmodified, flash attention on, the same card, the same file or the same weights as a bf16 GGUF. It gets the best of several settings: ubatch 512 to 4,096; for the models with experts also 22 to 36 layers of experts on the processor, 12 threads, and a file that is read into its own memory instead of mapped. The page cache is dropped before each run.
 - **To repeat it:** `ferrix bench` and the rules in [TESTING.md](TESTING.md#measure-speed).
 
