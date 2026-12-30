@@ -471,7 +471,8 @@ FD float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : 
 #define FA_BK 32
 #define FA_LD 264
 #define FA_TILE (FA_BK * FA_LD)
-// PICK: row t attends to the groups of four keys whose bits are set in `picks` [T][stride], a byte per key tile (qsa_mask).
+// PICK: row t attends to the groups of four keys whose bits are set in `picks` [T][stride], a byte per key tile (qsa_mask). A tile that no row of the block picked
+// adds nothing to a sum, so it is not read. A bit for each picked tile stands in the columns behind the 256 that a row of a tile has.
 extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* kc, const half* vc, half* out, int pos0,
                                                     int maxlen, int T, int heads, float scale, int per, const uint8_t* picks = nullptr, int stride = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -481,8 +482,8 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
     int kvh = blockIdx.y / per, h = blockIdx.y * 4 + (warp & 3), q0 = blockIdx.x * FA_ROWS, t0 = q0 + (warp >> 2) * 16;
     int L = pos0 + T;
     int nkt = (pos0 + min(q0 + FA_ROWS, T) - 1) / FA_BK + 1;  // key tiles the block's last row sees
-    auto load_pair = [&](int jt) {
-        half* dst = sm + 2 * (jt % 3) * FA_TILE;
+    auto load_pair = [&](int jt, int i) {  // i: how many tiles came before it
+        half* dst = sm + 2 * (i % 3) * FA_TILE;
         for (int c = tid; c < FA_BK * 32; c += 256) {
             int r = c >> 5, ch = c & 31, j = jt * FA_BK + r;
             bool ok = j < L;
@@ -491,7 +492,31 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
             cp_async16(smem_u32(&dst[FA_TILE + r * FA_LD + ch * 8]), vc + src, ok);
         }
     };
-    load_pair(0);
+    auto used = [&](int w) -> uint32_t& { return *(uint32_t*)(sm + (w >> 2) * FA_LD + 256 + (w & 3) * 2); };
+    if constexpr (PICK) {
+        // All threads look, each at some rows for four tiles: a few that read row after row would keep the others waiting. Of 4,096 keys nearly every tile has
+        // one that somebody picked, so nobody looks there.
+        const bool look = nkt > 4096 / FA_BK;
+        for (int w = tid; w * 32 < nkt; w += 256) used(w) = look ? 0u : ~0u;
+        __syncthreads();
+        for (int i = tid; look && i < FA_ROWS * ((nkt + 3) / 4); i += 256) {
+            const int row = q0 + i % FA_ROWS, jt = i / FA_ROWS * 4;
+            if (row >= T) continue;
+            const uint32_t p = *(const uint32_t*)(picks + (size_t)row * stride + jt);
+            uint32_t u = 0;
+#pragma unroll
+            for (int k = 0; k < 4; k++) if (p >> (k * 8) & 255u) u |= 1u << ((jt + k) & 31);
+            if (u & ~*(volatile uint32_t*)&used(jt >> 5)) atomicOr(&used(jt >> 5), u);
+        }
+        __syncthreads();
+    }
+    auto next = [&](int jt) {  // the first tile from jt on that has a picked key
+        if constexpr (PICK)
+            for (; jt < nkt; jt = (jt | 31) + 1) if (const uint32_t u = used(jt >> 5) >> (jt & 31)) return jt + __ffs(u) - 1;
+        return jt;
+    };
+    int jt = next(0);
+    load_pair(jt, 0);
     cp_commit();
     // the warp's 16 query rows as mma A fragments (rows g and g + 8); rows past T are zero
     uint32_t qa[16][4];
@@ -515,8 +540,8 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
     uint32_t kaddr = (((lane >> 4) & 1) * 8 + (lane & 7)) * FA_LD + ((lane >> 3) & 1) * 8;
     uint32_t vaddr = FA_TILE + (((lane >> 3) & 1) * 8 + (lane & 7)) * FA_LD + (lane >> 4) * 8;
     uint32_t pa[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-    auto add_pv = [&](int jt) {  // O += P V for key tile jt
-        uint32_t V = smem_u32(sm + 2 * (jt % 3) * FA_TILE) + 2 * vaddr;
+    auto add_pv = [&](int i) {  // O += P V for the i-th key tile
+        uint32_t V = smem_u32(sm + 2 * (i % 3) * FA_TILE) + 2 * vaddr;
 #pragma unroll
         for (int dp = 0; dp < 16; dp++)
 #pragma unroll
@@ -532,13 +557,15 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
     // Warps 4 to 7 add P V one tile later than warps 0 to 3. Each SM sub-core runs one warp of either kind, so while one keeps the tensor core
     // busy the other can do its softmax.
     const bool late = warp >= 4;
-    for (int jt = 0; jt < nkt; jt++) {
+    int i = 0;
+    for (int after; jt < nkt; jt = after, i++) {
         cp_wait0();
-        __syncthreads();  // pair jt has landed, and nobody reads pair jt - 2 any more
-        if (jt + 1 < nkt) load_pair(jt + 1);
+        __syncthreads();  // pair i has landed, and nobody reads pair i - 2 any more
+        after = next(jt + 1);
+        if (after < nkt) load_pair(after, i + 1);
         cp_commit();
-        if (late && jt > 0) add_pv(jt - 1);
-        uint32_t K = smem_u32(sm + 2 * (jt % 3) * FA_TILE) + 2 * kaddr;
+        if (late && i > 0) add_pv(i - 1);
+        uint32_t K = smem_u32(sm + 2 * (i % 3) * FA_TILE) + 2 * kaddr;
         float s[4][4];
 #pragma unroll
         for (int i = 0; i < 4; i++) { s[i][0] = 0.f; s[i][1] = 0.f; s[i][2] = 0.f; s[i][3] = 0.f; }
@@ -601,9 +628,9 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
             __half2 u = __floats2half2_rn(s[i >> 1][(i & 1) * 2], s[i >> 1][(i & 1) * 2 + 1]);
             pa[i >> 2][i & 3] = *(uint32_t*)&u;
         }
-        if (!late) add_pv(jt);
+        if (!late) add_pv(i);
     }
-    if (late) add_pv(nkt - 1);
+    if (late) add_pv(i - 1);
 #pragma unroll
     for (int r = 0; r < 2; r++) {
         int row = t0 + g + r * 8;

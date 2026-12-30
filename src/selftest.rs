@@ -1455,8 +1455,9 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     println!("FEATURE batch-test 2 slots: 5 chats of two turns, {} of them wait in RAM, {reused} tokens not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", e.parked()[0], if ok { "" } else { " FAIL" });
 
     if e.core.experts().is_some() {
-        // a chat rests while another request runs: its KV cache makes room for experts, and is back for the second turn
-        let three = [chats[0].clone(), (reqs[0].0.clone(), 40, None), chats[5].clone()];
+        // a chat rests while another request runs: its KV cache makes room for experts, and is back for the second turn. It leaves a part per step, and with guesses
+        // an answer has half as many steps as tokens
+        let three = [chats[0].clone(), (reqs[0].0.clone(), 160, None), chats[5].clone()];
         let alone = alone_run(&mut e, &three)?;
         let mut got = batch_run(&mut e, 2, 1, &three[..1])?.0;
         e.age();

@@ -18,10 +18,10 @@ All speeds are tokens per second. "Prompt" is the time until the first token of 
 |---|---|
 | 4B in bf16, answers without guesses | 0.2 to 0.5% behind llama.cpp; with guesses on both sides Ferrix is ahead |
 | 2B in Q4_K_M, prompts of 512 tokens | level |
-| Answers right after a start with little RAM (35B model, 8 GiB for the experts) | in new kinds of text 33 tokens per second until the card has filled up; llama.cpp has 41 |
+| New kinds of text with little RAM (Qwen3.5-35B-A3B, 8 GiB for the experts) | level: 41 tokens per second at first; 54 in the first answer after a start, 83 in a text that goes on |
 | Several requests, any model but Qwen3.5-35B-A3B | not compared |
 | Two cards | not compared |
-| 35B models behind more than 4,096 tokens | not compared |
+| Answers of the 35B models behind more than 4,096 tokens | not compared |
 | Other engines (vLLM, SGLang, TensorRT-LLM) | not compared |
 
 ## Models with experts
@@ -47,14 +47,21 @@ Qwen3.5-35B-A3B behind longer texts, which take memory from the experts:
 | RTX 3050 | 51 | 49 | 39 | 20 | 14 (at 224,980) |
 | both cards | 89 | 85 | 64 | 36 | 22 |
 
-Qwen4 looks at 2,048 earlier tokens only and slows down less: 53 behind 30,000 tokens and 35 behind 240,000 on the RTX 3060.
+Qwen4 looks at 2,048 earlier tokens only and slows down less: 54 behind 30,000 tokens and 34 behind 240,000 on the RTX 3060. Its long prompts, tokens per second, Ferrix / llama.cpp:
+
+| Qwen4-35B-A3B | 16,384 | 30,053 | 32,768 | 120,054 | 240,053 |
+|---|---|---|---|---|---|
+| RTX 3060 | 2,343 / 932 | 1,971 | 2,130 / 899 | 1,395 | 992 |
+| RTX 3050 | 1,609 / 586 | 1,080 | 1,487 / 537 | 800 | does not fit |
+
+Those of 30,053, 120,054 and 240,053 tokens are the first ones after a start.
 
 The same model with less RAM for the experts, on the RTX 3060 with the file on a Samsung 970 EVO:
 
 | `--expert-ram` | all (18.2 GiB) | 12 | 8 | 4 |
 |---|---|---|---|---|
-| Answer in a text that goes on | 83 | 81 | 77 | 60 |
-| The first 160 tokens with nothing on the card yet | 79 | 54 | 33 | 29 |
+| Answer in a text that goes on | 87 | 85 | 83 | 61 |
+| First answer after a start | 78 | 69 | 54 | 35 |
 | Prompt of 4,096 tokens in a text that goes on | 2,857 | 2,648 | 2,538 | 1,413 |
 
 ## Quantized files
@@ -159,7 +166,7 @@ Tokens per second of all requests together, without guesses, behind 128 tokens e
 | 2B Q4_K_M | 206 / 139 | 399 / 269 | 754 / 512 | 1,331 / 927 |
 | 4B | 39 / does not fit | 76 / - | 148 / - | not measured |
 | 4B Q8_0 | 69 / 45 | 134 / 87 | 255 / 167 | 464 / does not fit |
-| 35B-A3B Q4_K_XL | 70 / 49 | 105 / 76 | 165 / 99 | 209 / 115 |
+| 35B-A3B Q4_K_XL | 76 / 49 | 124 / 76 | 177 / 99 | 220 / 115 |
 | Qwen4-35B-A3B Q4_K_XL | 70 / 48 | 116 / 78 | 170 / 108 | 217 / 128 |
 
 A 35B model keeps about a third of eight times one request, the others 77 to 90%. Eight different texts need about 53 different experts per layer in every step, and the processor computes those that are not on the card ([#113](https://github.com/hsice-ki/ferrix/issues/113)). llama.cpp gets 35, 50, 64 and 70 with Qwen3.5-35B-A3B on the RTX 3060 (`llama-batched-bench`, a similar test but not the same).
