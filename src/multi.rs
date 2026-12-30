@@ -896,18 +896,22 @@ impl Engine {
 
     /// Give the decoder what slot `slot` holds of a text of `pos` tokens, as far as it does not have it: the DeltaNet and conv states, and the KV entries.
     pub(super) fn hand_over(&mut self, slot: usize, pos: usize) -> R<&mut Engine> {
-        self.even()?;
         let mut d = self.decoder.take().ok_or("no decoder")?;
+        let heads = |e: &Engine| { let c = &e.core.cfg; c.first_head()..c.first_head() + c.lin_heads };
+        let due = d.e.next.as_ref().map(|n| (slot, [heads(&d.e), heads(&n.e)]));
         self.slots[slot].cut(pos);
-        self.slots[slot].ahead = true;
         d.last = true;
-        let done = if self.slots[slot].live { Ok(()) } else { self.give(&mut d, slot, pos) };
+        let done = self.level(due).and_then(|_| {
+            let tails = std::mem::replace(&mut self.slots[slot].ahead, true);
+            if self.slots[slot].live { Ok(()) } else { self.give(&mut d, slot, pos, tails) }
+        });
         let d = self.decoder.insert(d);
         done?;
         Ok(&mut d.e)
     }
 
-    fn give(&mut self, d: &mut Decoder, slot: usize, pos: usize) -> R {
+    /// `tails`: the last call of the prompt was one token, whose updates are behind the states.
+    fn give(&mut self, d: &mut Decoder, slot: usize, pos: usize, tails: bool) -> R {
         let keys = self.slots[slot].given..pos;
         let read = [&*self, &self.next.as_ref().ok_or("one card only")?.e];
         let decode = [&d.e, &d.e.next.as_ref().ok_or("one card only")?.e];
@@ -932,6 +936,13 @@ impl Engine {
                             out.push(Piece { from: a + (c.first_head() * head) as u64, to: b, len: own * head });
                             // a state that takes guesses back keeps more updates of each head
                             let room = (ts.len() / own - LIN_DK * LIN_DK) * 4;
+                            if !tails {
+                                // the cards that read have no updates there, and a copy for each head would take longer than all states
+                                to.core.gpu.ctx.bind_to_thread()?;
+                                // SAFETY: what is behind the states in the buffer of the decoder
+                                unsafe { cudarc::driver::result::memset_d8_async(b + (own * head) as u64, 0, own * room, s.cu_stream())?; }
+                                continue;
+                            }
                             out.extend((0..own).map(|h| Piece { from: a + (all * head + (c.first_head() + h) * tail) as u64, to: b + (own * head + h * room) as u64, len: tail }));
                         }
                         (LState::Attn { k, v }, LState::Attn { k: tk, v: tv }) if x != y => {

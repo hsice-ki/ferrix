@@ -17,6 +17,8 @@ struct Leg {
     t: usize,
     /// the saved states that it wrote
     saved: Vec<usize>,
+    /// the value heads whose states the other card needs, if not all of them
+    heads: Option<std::ops::Range<usize>>,
     /// when each layer and then each saved state was in the host's memory. Empty: nothing was sent yet
     sent: Vec<CudaEvent>,
 }
@@ -58,7 +60,11 @@ fn parts(e: &Engine, leg: &Leg, li: usize) -> Vec<(u64, usize)> {
     let states = |a: &CudaSlice<u16>, b: &CudaSlice<f32>| [(a.device_ptr(s).0, a.len() * 2), (b.device_ptr(s).0, b.len() * 4)];
     if li >= slot.st.len() { return slot.saved[li - slot.st.len()].st.iter().flat_map(|(a, b)| states(a, b)).collect(); }
     match &slot.st[li] {
-        LState::Lin { conv, s } => states(conv, s).to_vec(),
+        LState::Lin { conv, s: st } => {
+            let mut p = states(conv, st);
+            if let Some(h) = &leg.heads { p[1] = (p[1].0 + (h.start * LIN_DK * LIN_DK * 4) as u64, h.len() * LIN_DK * LIN_DK * 4); }
+            p.to_vec()
+        }
         LState::Attn { k, v } => [k, v].into_iter().flat_map(|x| (0..c.cfg.kv_heads).map(|h| (x.device_ptr(s).0 + ((h * c.max_ctx + leg.pos0) * D_HEAD * 2) as u64, leg.t * D_HEAD * 2))).collect(),
     }
 }
@@ -143,7 +149,7 @@ impl Relay {
         let [a, b] = pair;
         let (me, other) = if x == 0 { (a, b) } else { (b, a) };
         let mut call = me.begin_call(&[(slot, toks, pos0, snaps)], logits)?;
-        let mut leg = Leg { card: x, call: self.calls, slot, pos0, t: toks.len(), saved: call.segs[0].at.iter().map(|s| s.1).collect(), sent: Vec::new() };
+        let mut leg = Leg { card: x, call: self.calls, slot, pos0, t: toks.len(), saved: call.segs[0].at.iter().map(|s| s.1).collect(), heads: None, sent: Vec::new() };
         self.calls += 1;
         self.sides[x].clear(0, leg.call)?;
         if let Some(l) = &mut before {
@@ -173,11 +179,12 @@ impl Relay {
         Ok(())
     }
 
-    /// The other card gets what the last call left on its own. Returns the number of tries that failed.
-    fn level(&mut self, pair: [&mut Engine; 2]) -> R<u64> {
+    /// The other card gets what the last call left on its own. Returns the number of tries that failed. `due` as in Engine::level.
+    fn level(&mut self, pair: [&mut Engine; 2], due: Option<(usize, [std::ops::Range<usize>; 2])>) -> R<u64> {
         let Some(mut leg) = self.last.take() else { return Ok(0) };
         let [a, b] = pair;
         let (me, other) = if leg.card == 0 { (&*a, &mut *b) } else { (&*b, &mut *a) };
+        if let Some((_, heads)) = due.filter(|d| d.0 == leg.slot && leg.sent.is_empty() && !me.slots[leg.slot].ahead) { leg.heads = Some(heads[1 - leg.card].clone()); }
         for attempt in 0..UPLOAD_TRIES {
             if leg.sent.is_empty() { for li in self.all(&leg) { self.send(me, &mut leg, li)?; } }
             self.sides[1 - leg.card].clear(1, leg.call)?;
@@ -255,10 +262,13 @@ impl Engine {
     }
 
     /// On two cards that read in turns: from here on both have what the slots hold.
-    pub fn even(&mut self) -> R {
+    pub fn even(&mut self) -> R { self.level(None) }
+
+    /// `even`. `due`: this slot now writes its answer, with these value heads on each card, so no card needs the others at the end of the prompt.
+    pub(super) fn level(&mut self, due: Option<(usize, [std::ops::Range<usize>; 2])>) -> R {
         let Some(mut n) = self.next.take() else { return Ok(()) };
         let multi::Next { e, relay, flips, .. } = &mut *n;
-        let done = relay.as_mut().map_or(Ok(0), |r| r.level([self, e]));
+        let done = relay.as_mut().map_or(Ok(0), |r| r.level([self, e], due));
         if let Ok(tries) = done { flips.set(flips.get() + tries); }
         self.next = Some(n);
         done.map(|_| ())
