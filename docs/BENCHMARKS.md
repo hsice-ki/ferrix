@@ -224,12 +224,14 @@ Milliseconds from the decoded picture to the rows that the model reads, for pict
 | | 80 tokens | 704 tokens | 2,419 tokens |
 |---|---|---|---|
 | 0.8B, RTX 3050 | 8 | 73 | 381 |
-| 2B, RTX 3060 | 16 | 152 | 745 |
+| 2B, RTX 3060 | 16 | 152 | 749 |
+| 4B, RTX 3060 | 16 | 151 | 758 |
+| Qwen4-35B-A3B Q4_K_XL, RTX 3060 | 203 | 376 | 1,128 |
 | Qwen3.5-35B-A3B Q4_K_XL, RTX 3060 | 236 | 422 | 1,170 |
 | the same in llama.cpp | 28 | 238 | 1,283 |
 | Until the first token of the answer, Ferrix / llama.cpp | 449 / 1,437 | 1,103 / 2,529 | 2,564 / 5,728 |
 
-The last two rows are the 35B model on the RTX 3060. A model whose experts fill the card brings its picture part anew for each picture (0.9 GB), so small ones are seen later than in llama.cpp, which keeps that part on the card and has fewer experts there.
+The last two rows are Qwen3.5-35B-A3B on the RTX 3060. The first large picture after a start takes up to 0.6 s longer. A model whose experts fill the card brings its picture part anew for each picture (0.9 GB), so small ones are seen later than in llama.cpp, which keeps that part on the card and has fewer experts there.
 
 Error against Hugging Face's code in fp32, which bf16 brings there in brackets:
 
