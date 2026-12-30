@@ -527,6 +527,8 @@ pub const HUGE: usize = 2 << 20;
 pub struct HostMem { ptr: *mut u8, bytes: usize, own: Option<std::alloc::Layout> }
 // SAFETY: the allocation belongs to the driver, not to a thread, and only this struct points to it
 unsafe impl Send for HostMem {}
+// SAFETY: a shared one gives its address and single words; whoever writes through the address answers for that
+unsafe impl Sync for HostMem {}
 
 impl HostMem {
     pub fn new(gpu: &Gpu, bytes: usize) -> R<Self> {

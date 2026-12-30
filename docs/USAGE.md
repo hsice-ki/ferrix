@@ -87,7 +87,9 @@ It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
 - **Who may use it.** Only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`. To offer the server to other machines, put a proxy with a certificate in front that sends `Host: 127.0.0.1`.
 - **When it is busy.** Requests wait for a slot, 32 at most (`--queue N`). One more gets the status 503 and is asked to come again after a second, which the usual clients do by themselves.
 
-Saved text is used by itself. The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM (with one card), in at most half of the RAM that is free.
+Saved text is used by itself. The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM, in at most half of the RAM that is free.
+
+With `--chats DIR` chats also survive a restart of the server. Ferrix writes them to files in that folder, once the server has had nothing to do for two seconds or when a chat loses its slot, and takes at most half of the space that is free there. The chat that nobody used for longest goes first. A chat of 8,000 tokens takes about 220 MB with Qwen3.5-35B-A3B. The files hold what people wrote, so only you can read them, and without the option nothing is written.
 
 ## Several requests at once
 
@@ -139,12 +141,12 @@ The files of many models have a small extra layer that guesses the next tokens. 
 
 With two cards Ferrix uses both if that is faster or if one has no room, and the answer has the same bits as with one. It picks the layout itself:
 
-- Prompts: the first layers run on one card and the others on the second, on different parts of the prompt at the same time.
+- Prompts: if each card has room for the whole model, they read parts of the text in turns. If not, the first layers run on one card and the others on the second.
 - Answers: each card has a share of the rows of every matrix, by the speed of its memory.
-- Models with experts: the second card holds more experts. Prompts still run on the first.
-- A small model that [guesses tokens](#guessed-tokens) runs on one card if it has one slot and fits there: guesses make a single answer faster than the second card does.
+- Models with experts: the second card holds more experts and computes them, for answers and for prompts.
+- With more than eight slots, each card gets a copy of the model if there is room, and a share of the slots.
 
-An RTX 3050 beside an RTX 3060 gives the 2B 34% and the 4B 42% more tokens per second in answers, and starts them 28 and 26% sooner after a prompt of 4,096 tokens. Prompts of 64 tokens start 2 to 7 ms later than on one card. More in [BENCHMARKS.md](BENCHMARKS.md#two-cards).
+An RTX 3050 beside an RTX 3060 gives the 2B 21% and the 4B 27% more tokens per second in answers with guesses, and starts them 39 and 30% sooner after a prompt of 4,096 tokens. More in [BENCHMARKS.md](BENCHMARKS.md#two-cards).
 
 The second card is used if both have tensor cores and it has at least a quarter of the first one's memory speed. `FERRIX_GPU=0` keeps Ferrix on one card, `FERRIX_GPU=0,1` names two. If a card stops answering, the request ends with an error after about 5 seconds.
 
@@ -157,6 +159,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `--slots N` | `serve`, `batch` | requests at once |
 | `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
 | `--port N` | `serve` | default 8000 |
+| `--chats DIR` | `serve` | keep chats in files there, for the next start |
 | `--expert-ram G` | models with experts | GiB of RAM for the experts |
 | `--chunk N` | all | fixes how many tokens of a prompt are read per call, a multiple of 64; without it the measured best |
 | `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--seed` | `generate`, `chat` | sampling |

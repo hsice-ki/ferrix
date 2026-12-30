@@ -818,6 +818,7 @@ fn decode_16(e: &mut Engine, len: usize) -> R<(Vec<u32>, u64)> {
 
 /// Milliseconds to the first token of `toks`, through the slot (`session`) or read in full from a zero state, and the tokens reused.
 fn first_token_ms(e: &mut Engine, toks: &[u32], session: bool) -> R<(f64, usize)> {
+    e.even()?; // two cards: what the prompt before still has to bring to the other one is not part of this one
     e.sync()?;
     let t = std::time::Instant::now();
     let reused = if session { e.prefill_session(0, toks)? } else { e.reset(0)?; e.prefill(0, toks, None)?; 0 };
@@ -1417,6 +1418,13 @@ fn asks() -> R<Vec<Ask>> {
     Ok(reqs)
 }
 
+/// Tokens of a first turn of `five_chats`.
+const TURN: usize = 1500;
+/// More chats than two slots, two turns each: the second turn finds the first one in RAM.
+fn five_chats(text: &[u32]) -> Vec<Ask> {
+    (0..2).flat_map(|turn| (0..5).map(move |i| (i, turn))).map(|(i, turn)| ((0..TURN + 200 * turn).map(|j| text[(i * 101 + j * 3) % text.len()]).collect(), 6, None)).collect()
+}
+
 /// batch-test <model>: what a request gets must not depend on what runs next to it (--slots). The nine suite prompts and one of 7,000 tokens, which takes
 /// several prefill calls with decode steps of the others between them, run alone, then together in 2, 4, 8 and 9 slots (9: a step in two groups), joining
 /// between decode steps and ending at different lengths, every second one sampled: every token and every step's fp32 logits must be those of the run alone, bit for bit.
@@ -1475,8 +1483,7 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     }
 
     // more chats than slots, two turns each: the second turn finds the first one in RAM
-    const TURN: usize = 1500;
-    let chats: Vec<Ask> = (0..2).flat_map(|turn| (0..5).map(move |i| (i, turn))).map(|(i, turn)| ((0..TURN + 200 * turn).map(|j| text[(i * 101 + j * 3) % text.len()]).collect(), 6, None)).collect();
+    let chats = five_chats(text);
     let alone = alone_run(&mut e, &chats)?;
     let (got, _, _, reused) = batch_run(&mut e, 2, 1, &chats)?;
     let (steps, words, toks) = differ(&alone, &got);
@@ -1508,13 +1515,30 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
 
 /// Milliseconds to the first token of prompts of some lengths, and decode tok/s behind the first and the last of them.
 fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
-    e.guesses(false); // two cards have none yet
-    let (mut first, mut decode) = (Vec::new(), Vec::new());
+    e.guesses(false); // the text repeats itself, so all of them would be right; guess-test has their speed
+    let (mut first, mut second, mut decode) = (Vec::new(), Vec::new(), Vec::new());
     for len in [64usize, 512, 2048, 4096, 16_384] {
         let prompt: Vec<u32> = text.iter().cycle().take(len).copied().collect();
         let mut ms = Vec::new();
         for _ in 0..if len < 4096 { 7 } else { 3 } { ms.push(first_token_ms(e, &prompt, false)?.0); }
         first.push(format!("{len}: {:.1} ms ({:.0} tok/s)", mid(ms.clone()), len as f64 / mid(ms) * 1e3));
+        // as a server does it: with saved states, and up to the second token, in front of which the cards bring the states to where the answer is written
+        let mut both = [Vec::new(), Vec::new()];
+        for rep in 0..if len < 4096 { 7 } else { 3 } {
+            // another text each time, of which no slot and no chat in RAM has the start, in an empty slot
+            let prompt: Vec<u32> = text.iter().cycle().skip(1 + 37 * (first.len() * 7 + rep)).take(len).copied().collect();
+            e.forget(0);
+            e.sync()?;
+            let t = std::time::Instant::now();
+            e.prefill_session(0, &prompt)?;
+            let tok = e.read_token()?;
+            both[0].push(t.elapsed().as_secs_f64() * 1e3);
+            e.forward_decode(0, tok, len)?;
+            e.read_token()?;
+            both[1].push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let [one, two] = both.map(mid);
+        second.push(format!("{len}: {one:.1} and {two:.1} ms"));
         if len != 512 && len != 16_384 { continue; }
         let mut tok = e.read_token()?;
         let mut ms = Vec::new();
@@ -1528,6 +1552,7 @@ fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
     }
     let (mut many, slots) = (Vec::new(), e.slots());
     for b in [2, 4, 8].into_iter().filter(|&b| b <= slots) { many.push(format!("{b}: {:.0}", batch_speed(e, b, text, 128, false)?.0)); }
+    println!("PAIR speed {what}, with saved states, first and second token {}", second.join(", "));
     println!("PAIR speed {what}: first token {} | decode tok/s {} | requests at once, tok/s of all {}", first.join(", "), decode.join(", "), many.join(", "));
     Ok(())
 }
@@ -1547,6 +1572,8 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
     };
     let (mut e, slots) = most_slots(Some(8), |slots| load(slots, 1, None))?;
     let alone = alone_run(&mut e, &reqs)?;
+    let chats = five_chats(&reqs[8].0);
+    let chats_alone = alone_run(&mut e, &chats)?;
     let cards = e.cards();
     pair_speeds(&mut e, &reqs[8].0, &cards)?;
     drop(e);
@@ -1557,6 +1584,8 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
         // a layout may have room for fewer slots than the first card alone
         let (mut e, slots) = most_slots(Some(slots), |slots| load(slots, 2, par))?;
         let kind = e.layout();
+        // an engine that finds a mistake of its own goes on with another layout
+        if par.is_some_and(|p| p.split(':').next() != Some(kind)) { failed += 1; println!("PAIR {what}: runs as {kind} FAIL"); }
         let mut check = |name: &str, want: &[Reply], got: &[Reply]| {
             let (steps, words, toks) = differ(want, got);
             failed += usize::from(words + toks > 0);
@@ -1564,12 +1593,16 @@ pub fn pair_test(dir: &std::path::Path, layouts: &[String]) -> R {
         };
         check("one by one", &alone, &alone_run(&mut e, &reqs)?);
         check(&format!("in {slots} slots"), &alone, &batch_run(&mut e, slots, 2, &reqs)?.0);
-        for s in 0..e.slots() { e.forget(s); }
+        e.forget_all();
+        let (got, _, _, reused) = batch_run(&mut e, 2, 1, &chats)?;
+        let waited = e.parked()[0];
+        check(&format!("5 chats of two turns, {waited} of them wait in RAM, {reused} tokens not read again"), &chats_alone, &got);
+        e.forget_all();
         let before = e.flips();
         e.flip_next()?;
         check("a flipped bit on the way", &alone[9..], &alone_run(&mut e, &reqs[9..])?);
-        let mut found = vec![("the flipped bit was found", e.flips() == before + match kind { "both" => 2, "one" => 0, _ => 1 })];
-        if kind == "rows" || kind == "both" {
+        let mut found = vec![("the second turns read little", waited > 0 && reused >= 5 * (TURN - 2 * crate::model::CHUNK_STEP)), ("the flipped bit was found", e.flips() == before + match kind { "both" | "turns" => 2, "one" => 0, _ => 1 })];
+        if ["rows", "both", "turns"].contains(&kind) {
             // the second card does not take part in a step: an error within seconds, and the next request is right again
             let t = std::time::Instant::now();
             found.push(("a card that stays away is an error", e.half_step(0, 1, 7100)? && t.elapsed().as_secs() < 15));

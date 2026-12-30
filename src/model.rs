@@ -135,6 +135,10 @@ pub mod draft;
 pub mod embed;
 #[path = "park.rs"]
 pub mod park;
+#[path = "shelf.rs"]
+pub mod shelf;
+#[path = "relay.rs"]
+pub mod relay;
 use multi::Part;
 const D_HEAD: usize = 256;
 /// attention score scale, 1 / sqrt(D_HEAD)
@@ -823,6 +827,8 @@ struct Call {
     /// the next layer, and how many recurrent ones are in front of it
     layer: usize,
     lin: usize,
+    /// it goes no further than to this layer now
+    stop: usize,
     /// its buffers (SETS)
     set: usize,
     took: std::time::Duration,
@@ -933,6 +939,8 @@ pub struct Engine {
     decoder: Option<Box<multi::Decoder>>,
     /// chats that lost their slot
     park: park::Park,
+    /// chats in files, if somebody wants that
+    shelf: Option<shelf::Shelf>,
     /// looks after the weights in RAM
     _watch: Option<Watch>,
 }
@@ -1437,6 +1445,9 @@ impl Core {
     }
 }
 
+/// Tokens of a prompt that says nothing, for timing and comparing.
+fn probe(len: usize) -> Vec<u32> { (0..len as u32).map(|i| (i * 7919 + 1) % 4096).collect() }
+
 /// Ends of the prefill calls of `chunk` tokens each for a prompt of `len` tokens.
 fn chunk_ends(len: usize, chunk: usize) -> Vec<usize> {
     let mut ends = Vec::new();
@@ -1809,7 +1820,7 @@ impl Engine {
         let moe = cfg.moe.map(|m| moe::Moe::load(&gpu, st, m, wh.hidden, cfg.from..cfg.from + cfg.layers, guesses, use_path(st, &(cfg.from..cfg.from + cfg.layers)), aside)).transpose()?;
         // the table of Qwen4 takes RAM that the experts left
         let q4 = match (q4, &cfg.q4) { (Some((top, ngram)), Some(c)) => Some(qwen4::Parts::new(&gpu, st, c, (top, ngram), aside)?), _ => None };
-        let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, nslots.min(BATCH_MAX))?) } else { None };
+        let trade = if cfg.share.is_some() { Some(multi::Trade::new(&gpu, batch.as_ref().map_or(1, |b| b.next.len()))?) } else { None };
         let cfg_moe = cfg.moe.is_some();
         let drafts = if guesses { Some(draft::Kernels::new(&gpu, cfg.q4.is_some())?) } else { None };
         let core = Core { gpu, k, drafts, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), stage, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), qt: None, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
@@ -1818,12 +1829,13 @@ impl Engine {
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width(), nslots)).transpose()?;
         if draft.is_some() { eprintln!("ferrix: this model guesses its next tokens, and checks them in the same step"); }
-        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), _watch: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, park: Default::default(), shelf: None, _watch: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
     fn matrix(&self, name: &str) -> Option<&W> {
-        let part = name.split('.').rev().find(|p| *p != "weight")?;
+        // the layer that guesses is not among them, whatever its number
+        let part = name.strip_prefix("model.language_model.")?.split('.').rev().find(|p| *p != "weight")?;
         if part == "embed_tokens" { return Some(&self.core.embed); }
         let l = self.core.layers.get(layer_of(name)?.checked_sub(self.core.cfg.from)?)?;
         match (part, &l.mixer) {
@@ -2112,6 +2124,7 @@ impl Engine {
     /// Zero the recurrent and conv state for a new sequence. The KV cache is not cleared: attention never reads past the tokens stored so far,
     /// and clearing a full-context cache would add milliseconds to every prompt.
     pub fn reset(&mut self, slot: usize) -> R {
+        self.drop_leg(slot);
         let s = self.core.gpu.stream.clone();
         (self.slots[slot].ahead, self.slots[slot].live) = (false, false);
         if let Some(d) = &mut self.draft { d.forget(slot); }
@@ -2195,7 +2208,10 @@ impl Engine {
         self.reset(0)?;
         let diff = plain.iter().zip(&graph).filter(|(a, b)| a != b).count();
         eprintln!("decode graph identity: {} tokens across ctx 256, {diff} differ{}", plain.len(), if diff == 0 { "" } else if self.decoder.is_some() { " -> prompts and answers in one layout" } else { " -> graph off" });
-        if diff > 0 && self.decoder.take().is_some() { return self.graph_identity(); }
+        if diff > 0 && self.decoder.take().is_some() {
+            if self.by_turns() { self.next = None; }
+            return self.graph_identity();
+        }
         if diff > 0 { self.graphs_off(); }
         Ok(())
     }
@@ -2279,7 +2295,8 @@ impl Engine {
             return Err(format!("{path}: prefill_calls must hold every multiple of {CHUNK_STEP} up to {}", self.core.cap).into());
         }
         self.core.calls = calls;
-        Ok(row["gemm_tuning"]["prefill_calls"].is_array())
+        // one card of two that share the rows never finds that out alone
+        Ok(row["gemm_tuning"]["prefill_calls"].is_array() && !(self.core.calls.is_empty() && self.core.cfg.share.is_some()))
     }
 
     /// Time every tile variant on each distinct prefill GEMM shape (real weights, random activations) and keep the fastest.
@@ -2443,12 +2460,15 @@ impl Engine {
 
     /// Prefill `toks` from position 0 in calls that end at `ends`. Logits are computed after the last one only.
     pub fn prefill_calls(&mut self, slot: usize, toks: &[u32], ends: &[usize]) -> R {
-        let mut pos = 0;
-        for &end in ends {
-            self.forward(slot, &toks[pos..end], pos, end == toks.len(), None)?;
-            pos = end;
+        loop {
+            let mut pos = 0;
+            for &end in ends {
+                self.forward(slot, &toks[pos..end], pos, end == toks.len(), None)?;
+                pos = end;
+            }
+            if !self.again()? { return Ok(()); }
+            self.reset(slot)?;
         }
-        Ok(())
     }
 
     /// Prefill `toks`, reading only what the slot's held tokens and saved states do not already cover (C02, C03). The logits, the states and the KV entries
@@ -2464,6 +2484,7 @@ impl Engine {
     /// start of the prompt than this one, that is copied from there and not read. `shared`: lengths of starts that other prompts are likely to have too.
     pub fn read_begin(&mut self, slot: usize, toks: &[u32], shared: &[usize]) -> R<Reading> {
         self.fits(toks.len())?;
+        self.even()?;
         let mut ends = shared.to_vec();
         ends.push(toks.len());
         if self.reuse() {
@@ -2513,7 +2534,7 @@ impl Engine {
     }
 
     /// Tokens of the prompt `toks` that no slot need read again.
-    pub fn known(&self, toks: &[u32]) -> usize { self.in_slots(toks).max(if self.reuse() { self.park.find(toks).map_or(0, |x| x.0) } else { 0 }) }
+    pub fn known(&self, toks: &[u32]) -> usize { self.in_slots(toks).max(if self.reuse() { self.park.find(toks).max(self.shelf.as_ref().and_then(|s| s.find(toks))).map_or(0, |x| x.0) } else { 0 }) }
 
     /// Those of them that a slot has.
     fn in_slots(&self, toks: &[u32]) -> usize { (0..self.slots.len()).map(|s| self.resume(s, toks)).max().unwrap_or(0) }
@@ -2650,6 +2671,11 @@ impl Engine {
         let (at, end) = (p.r.at, p.r.next_end(most));
         let t = std::time::Instant::now();
         self.forward_saving(p.slot, &p.toks[at..end], at, end == p.toks.len(), None, &p.r.snaps)?;
+        if end == p.toks.len() && self.again()? {
+            self.forget(p.slot);
+            *p.r = self.read_begin(p.slot, p.toks, &[])?;
+            return Ok(false);
+        }
         if self.core.moe.is_some() { self.core.time_call(end - at, t.elapsed()); }
         self.has_read(p, end);
         Ok(p.r.done())
@@ -2673,6 +2699,7 @@ impl Engine {
 
     /// Copy saved state `i` into the slot's live DeltaNet and conv states, and check the copy on the card. False: RAM no longer has what the card gave it.
     fn restore(&mut self, slot: usize, i: usize) -> R<bool> {
+        self.even()?;
         if let Some(n) = &mut self.next { n.e.restore(slot, i)?; }
         if self.core.stage.is_some() { return self.fetch_state(slot, i); }
         for attempt in 1..=UPLOAD_TRIES {
@@ -2734,6 +2761,25 @@ impl Engine {
         Ok(t.elapsed().as_secs_f64() * 1e3)
     }
 
+    /// Whether a prompt of `len` tokens has the logits of one read in CHUNK_REF-token calls when it is cut behind `n` tokens, for each n of `cuts` (0: not cut).
+    pub(super) fn same_cuts(&mut self, len: usize, cuts: impl Iterator<Item = usize>) -> R<bool> {
+        let probe = probe(len);
+        let logits = |e: &mut Self, ends: &[usize]| -> R<Vec<u32>> {
+            e.reset(0)?;
+            e.prefill_calls(0, &probe, ends)?;
+            Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
+        };
+        let ends = self.core.prefill_ends(len, Some(CHUNK_REF));
+        let reference = logits(self, &ends)?;
+        for n in cuts {
+            if logits(self, &[n, len][usize::from(n == 0)..])? != reference {
+                eprintln!("autotune: a prompt of {n} + {} tokens has other logits than one of {CHUNK_REF}-token calls; using those", len - n);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Time a prefill call of every size, so that plan_calls can cut any prompt the fastest way (issues #81, #31). Deeper in a prompt only attention
     /// gets slower, so its kernel is timed alone at two depths. If calls of other sizes change a bit of the logits, none is recorded and the chunk
     /// stays CHUNK_REF.
@@ -2742,21 +2788,9 @@ impl Engine {
         let s = self.core.gpu.stream.clone();
         let cap = self.core.cap;
         let sizes: Vec<usize> = (1..=cap / CHUNK_STEP).map(|i| i * CHUNK_STEP).collect();
-        let probe: Vec<u32> = (0..cap as u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        let logits = |e: &mut Self, ends: &[usize]| -> R<Vec<u32>> {
-            e.reset(0)?;
-            e.prefill_calls(0, &probe, ends)?;
-            Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
-        };
-        // one prompt, cut as n | cap - n and as one call, runs every size
-        let ends = self.core.prefill_ends(cap, Some(CHUNK_REF));
-        let reference = logits(self, &ends)?;
-        for n in (0..=cap / 2).step_by(CHUNK_STEP) {
-            if logits(self, &[n, cap][usize::from(n == 0)..])? != reference {
-                eprintln!("autotune: a prompt of {n} + {} tokens has other logits than one of {CHUNK_REF}-token calls; using those", cap - n);
-                return Ok(());
-            }
-        }
+        let probe = probe(cap);
+        // one prompt, cut as n | cap - n and as one call, runs every size. With some of the rows of the matrices a card has no logits to compare (Engine::join_rows)
+        if self.core.cfg.share.is_none() && !self.same_cuts(cap, (0..=cap / 2).step_by(CHUNK_STEP))? { return Ok(()); }
         // interleaved: each round times every size once, after a warm-up round. Sizes above TMAX take long enough for 3 rounds to be exact. A call waits for the one before it (the token upload is checked),
         // so its wall time is what it adds to a prompt.
         let mut times: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
@@ -3039,7 +3073,7 @@ impl Engine {
         let e = self.end();
         e.settle()?;
         let mut all = e.core.gpu.read_verified("logits", &e.b.logits)?;
-        if let Some(n) = &e.next { all.extend(n.e.read_logits()?); }
+        if let Some(n) = e.next.as_ref().filter(|_| e.by_rows()) { all.extend(n.e.read_logits()?); }
         Ok(all)
     }
 
@@ -3076,7 +3110,10 @@ impl Engine {
     fn forward_saving(&mut self, slot: usize, toks: &[u32], pos0: usize, logits: bool, cap: Option<&mut Vec<Vec<f32>>>, snaps: &[(usize, usize)]) -> R {
         if let Some(d) = &mut self.decoder { d.last = false; }
         self.slots[slot].live = false;
+        if self.by_turns() { return self.leg(slot, toks, pos0, logits, cap, snaps); }
         if self.by_rows() {
+            self.read_ends()?;
+            self.tell();
             let mut other = cap.is_some().then(Vec::new); // both cards must run the same layers
             return self.both(|e| e.forward_saving(slot, toks, pos0, logits, cap, snaps), |e| e.forward_saving(slot, toks, pos0, logits, other.as_mut(), snaps));
         }
@@ -3113,7 +3150,7 @@ impl Engine {
         if t == 1 { self.core.add_rows(&own, &mut ids)?; } else { self.core.send_rows(&mut self.b, &own)?; }
         self.core.gpu.ids_upload_verified(&ids, &mut self.b.tok)?;
         if let Some(m) = &self.core.moe { if t == 1 { m.step()?; } else { m.wake(); } }
-        Ok(Call { segs, t, logits, layer: 0, lin: 0, set, took: Default::default() })
+        Ok(Call { segs, t, logits, layer: 0, lin: 0, stop: usize::MAX, set, took: Default::default() })
     }
 
     /// `forward_launches` here and, on two cards, for the layers behind them.
@@ -3125,7 +3162,8 @@ impl Engine {
     /// One decode token (greedy, with logits). Replays a CUDA graph of the token's launches when it can, else runs `forward`.
     pub fn forward_decode(&mut self, slot: usize, tok: u32, pos: usize) -> R {
         if self.decoder.is_some() { return self.hand_over(slot, pos)?.forward_decode(slot, tok, pos); }
-        if self.by_rows() { return self.both(|e| e.forward_decode(slot, tok, pos), |e| e.forward_decode(slot, tok, pos)); }
+        // with guesses the first card decides what a step has
+        if self.by_rows() && self.draft.is_none() { return self.both(|e| e.forward_decode(slot, tok, pos), |e| e.forward_decode(slot, tok, pos)); }
         if !self.use_graph || !self.core.graph_ok() || pos + 1 > self.core.max_ctx { return self.forward(slot, &[tok], pos, true, None); }
         self.slots[slot].cut(pos);
         if self.draft.is_some() { return self.decode_ahead(slot, tok, pos); }
@@ -3148,7 +3186,7 @@ impl Engine {
             let g = DecodeGraph::capture(&stream, &kernels, al, long, || {
                 let before = self.core.prof.launches.get();
                 let one = Seg { slot, row: 0, t: 1, pos0: pos, at: Vec::new() };
-                self.forward_launches(&mut Call { segs: vec![one], t: 1, logits: true, layer: 0, lin: 0, set: 0, took: Default::default() }, None, None)?;
+                self.forward_launches(&mut Call { segs: vec![one], t: 1, logits: true, layer: 0, lin: 0, stop: usize::MAX, set: 0, took: Default::default() }, None, None)?;
                 Ok(self.core.prof.launches.get() - before)
             })?;
             self.slots[slot].graphs[long as usize] = Some(g);
@@ -3269,7 +3307,10 @@ impl Engine {
 
     /// One decode step of `n` rows, two at least except in Qwen4 and where steps have guesses; `ids`: their tokens, then positions, then slots.
     fn decode_rows(&mut self, ids: &[i32], n: usize, graph: bool) -> R {
-        if self.by_rows() { return self.both(|e| e.decode_rows(ids, n, graph), |e| e.decode_rows(ids, n, graph)); }
+        if self.by_rows() {
+            self.tell();
+            return self.both(|e| e.decode_rows(ids, n, graph), |e| e.decode_rows(ids, n, graph));
+        }
         self.before_step((0..n).map(|i| (ids[2 * n + i] as usize, ids[n + i] as usize)))?;
         let mut all = Cow::from(ids);
         if let Some(d) = &mut self.draft { all.to_mut().extend(d.begin(&ids[2 * n..])); }
@@ -3354,6 +3395,7 @@ impl Engine {
             if c.q4.is_none() { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &c.layers[0].in_norm, t, hd)?; }
         }
         for (li, l) in c.layers.iter().enumerate().skip(first) {
+            if li >= call.stop { return Ok(false); }
             if let Some(ms) = within.filter(|_| li > first) {
                 c.gpu.stream.synchronize()?;
                 let took = start.elapsed().as_secs_f64() * 1e3;

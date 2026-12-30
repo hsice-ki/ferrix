@@ -192,6 +192,37 @@ fn two_cards_overlap_the_calls_of_a_prompt() {
     }
 }
 
+#[test]
+fn two_cards_read_a_prompt_in_turns() {
+    use crate::model::relay::turns;
+    let fast = calls(|_| 0.0, |_| 0.0);
+    let slow: Vec<CallRec> = fast.iter().map(|c| CallRec { ms: 1.5 * c.ms, ..c.clone() }).collect();
+    let one = |t: usize| fast[t / CHUNK_STEP - 1].ms;
+    // a short prompt: the faster card alone
+    assert_eq!(turns(64, [&fast, &slow], 24, 3.0, [0.0; 2], 0.0), (one(64), vec![64], 0));
+    assert_eq!(turns(64, [&slow, &fast], 24, 3.0, [0.0; 2], 0.0), (one(64), vec![64], 1));
+    // the card that ends it computes the token too
+    assert_eq!(turns(64, [&fast, &slow], 24, 3.0, [100.0, 0.0], 0.0).2, 1);
+    // what one card reads in one call goes faster in two
+    let (ms, ends, _) = turns(1024, [&fast, &slow], 24, 3.0, [0.0; 2], 0.0);
+    assert!(ends.len() == 2 && ms < 0.75 * one(1024), "{ends:?}: {ms} ms");
+    // if the copies take too long, it does not
+    assert_eq!(turns(1024, [&fast, &slow], 24, 3000.0, [0.0; 2], 0.0).1, [1024]);
+    // nor if two calls take longer than expected by more than they win
+    assert_eq!(turns(1024, [&fast, &slow], 24, 3.0, [0.0; 2], one(1024)).1, [1024]);
+    // a long one goes at the speed of both together
+    let both = 16.0 / (1.0 / one(1024) + 1.0 / (1.5 * one(1024)));
+    let ms = turns(16_384, [&fast, &slow], 24, 3.0, [0.0; 2], 0.0).0;
+    assert!((0.99..1.08).contains(&(ms / both)), "{ms} ms, {both} at best");
+    for len in [1, 63, 64, 65, 1000, 1088, 2058, 4097, 32_773, 262_144] {
+        let ends = turns(len, [&fast, &slow], 24, 3.0, [0.0; 2], 0.0).1;
+        assert_eq!(*ends.last().unwrap(), len);
+        let starts: Vec<usize> = std::iter::once(0).chain(ends.iter().copied()).take(ends.len()).collect();
+        assert!(starts.iter().all(|s| s % CHUNK_STEP == 0) && starts.iter().zip(&ends).all(|(s, e)| s < e && e - s <= TMAX), "{len}: {ends:?}");
+        assert!(starts.len() == 1 || len - starts[starts.len() - 1] >= 64, "{len}: a prompt never ends in a short call");
+    }
+}
+
 /// The sizes of the 4B (key heads with two value heads each) and of the 0.8B.
 fn two_models() -> [crate::model::Cfg; 2] {
     [(2560, 9216, 4, 16, 32, 32), (1024, 3584, 2, 16, 16, 24)].map(|(hidden, inter, kv_heads, lin_k_heads, lin_heads, layers)| crate::model::Cfg {
@@ -247,9 +278,9 @@ fn the_best_layout_for_two_cards() {
     let [large, small] = two_models();
     let best = |c: &crate::model::Cfg, cards: [Card; 2], link: Trades, slots: usize, want: Option<usize>, only: Option<&str>| { let p = plans(&tensors(c), c, cards, link, slots, want, only, None); (p[0].layout, p[0].ctx, p) };
     let alone = |c: &crate::model::Cfg| best(c, cards, link, 1, None, Some("one:0")).1;
-    // the small model fits in every way: prompts by layers, answers by rows
+    // the small model fits in every way: prompts in turns, answers by rows
     let (layout, ctx, _) = best(&small, cards, Trades { token: 0.7, prompt: 0.1 }, 1, None, None);
-    assert!(matches!(layout, Layout::Both(_, 20)) && ctx == 262_144, "{layout} {ctx}");
+    assert!(matches!(layout, Layout::Turns(20)) && ctx == 262_144, "{layout} {ctx}");
     // the 4B too, but no layout may hold less context than the RTX 3060 alone
     assert!((90_000..102_000).contains(&alone(&large)), "{}", alone(&large));
     let (layout, ctx, all) = best(&large, cards, link, 1, None, None);
@@ -258,9 +289,9 @@ fn the_best_layout_for_two_cards() {
     // two cards are far ahead with the 4B, and close with the 0.8B: that is timed
     assert!(rival(&all).is_none());
     let all = best(&small, cards, Trades { token: 1.1, prompt: 0.1 }, 1, None, None).2;
-    assert!(matches!(rival(&all).unwrap().layout, Layout::One(0)) && matches!(all[0].layout, Layout::Both(..)));
+    assert!(matches!(rival(&all).unwrap().layout, Layout::One(0)) && matches!(all[0].layout, Layout::Turns(_)));
     let all = best(&small, cards, Trades { token: 1.6, prompt: 0.1 }, 1, None, None).2;
-    assert!(matches!(all[0].layout, Layout::One(0)) && matches!(rival(&all).unwrap().layout, Layout::Both(..)));
+    assert!(matches!(all[0].layout, Layout::One(0)) && matches!(rival(&all).unwrap().layout, Layout::Turns(_)));
     // more context than that costs speed: rows alone, then layers alone
     assert!(matches!(best(&large, cards, link, 1, Some(150_000), None).0, Layout::Rows(20)), "{}", best(&large, cards, link, 1, Some(150_000), None).0);
     assert!(matches!(best(&large, cards, link, 1, Some(262_144), None).0, Layout::Pipe(_)));
@@ -269,7 +300,7 @@ fn the_best_layout_for_two_cards() {
     assert_eq!(best(&large, [cards[0], Card { free: 2 << 30, ..cards[1] }], link, 1, None, None).0, Layout::One(0));
     // the faster card is the second
     assert_eq!(best(&small, [cards[1], cards[0]], Trades { token: 12.0, prompt: 2.0 }, 1, None, None).0, Layout::One(1));
-    assert!(matches!(best(&small, [cards[1], cards[0]], link, 1, None, None).0, Layout::Both(_, 12)));
+    assert!(matches!(best(&small, [cards[1], cards[0]], link, 1, None, None).0, Layout::Turns(12)));
     // no card holds it alone
     let (half, ctx, _) = best(&large, [Card { free: 7 << 30, ..cards[0] }, Card { free: 7 << 30, ..cards[1] }], link, 1, None, None);
     assert!(matches!(half, Layout::Pipe(_)) && ctx > 50_000, "{half} {ctx}");
@@ -278,9 +309,11 @@ fn the_best_layout_for_two_cards() {
     assert!(matches!(best(&large, cards, link, 1, Some(4096), Some("pipe")).0, Layout::Pipe(_)));
     assert!(best(&large, cards, link, 4, Some(16_640), None).1 >= 16_640);
     assert!(plans(&tensors(&large), &large, cards, link, 1, None, Some("columns"), None).is_empty());
-    // a layer that guesses, on one card only: it alone makes up for the second card
+    // a layer that guesses makes one answer faster on one card and on two, and takes room on each
     let all = plans(&tensors(&large), &large, cards, link, 1, None, None, Some(400 << 20));
-    assert!(matches!(all[0].layout, Layout::One(0)) && all[0].ctx < alone(&large), "{}", all[0].layout);
+    assert!(!matches!(all[0].layout, Layout::One(_)) && all[0].ms < best(&large, cards, link, 1, None, None).2[0].ms, "{}", all[0].layout);
+    assert!(all.iter().find(|p| p.layout == Layout::One(0)).unwrap().ctx < alone(&large));
+    assert_eq!(plans(&tensors(&large), &large, cards, link, 4, None, Some("one:0"), Some(400 << 20))[0].ms, best(&large, cards, link, 4, None, Some("one:0")).2[0].ms);
 }
 
 #[test]
@@ -1510,7 +1543,7 @@ fn health_and_metrics_say_what_happened() {
     assert_eq!(s.health(), (false, "failing"));
     s.end("stop");
     assert_eq!(s.health(), (true, "ok"));
-    s.beat(2);
+    s.beat(0, 2);
     s.first.add(0.03);
     s.first.add(100.0);
     let text = s.text(4, 8);
@@ -1655,4 +1688,22 @@ fn a_reply_comes_as_blocks_and_as_items() {
     let last = &all[19].1["response"];
     assert_eq!((last["status"].as_str(), last["output"][1]["content"][0]["text"].as_str(), last["output"][1]["status"].as_str(), last["output"][2]["arguments"].as_str()), (Some("completed"), Some("ab"), Some("completed"), Some(r#"{"x": 1}"#)));
     assert_eq!((&last["usage"]["output_tokens"], &last["usage"]["output_tokens_details"]["reasoning_tokens"]), (&serde_json::json!(9), &serde_json::json!(2)));
+}
+
+#[test]
+fn two_engines_share_the_requests() {
+    use crate::{model::multi::shares, serve::Places};
+    // an RTX 3060 beside an RTX 3050
+    let first = 360.0 / 584.0;
+    assert_eq!([2, 4, 8, 9, 12, 16, 24, 32].map(|n| shares(n, first)), [[1, 1], [2, 2], [5, 3], [8, 1], [8, 4], [8, 8], [16, 8], [24, 8]]);
+    let (p, prompt) = (Places::new([8, 4]), vec![7; 600]);
+    // the one with the larger part of its slots free, or the first; one that is full takes nothing
+    assert!(p.mine(0, [0, 0], &prompt) && !p.mine(1, [0, 0], &prompt));
+    assert!(p.mine(1, [3, 1], &prompt) && !p.mine(0, [3, 1], &prompt));
+    assert!(p.mine(1, [8, 3], &prompt));
+    // the next turn of a chat goes where the chat is, unless that one is full
+    p.took(1, &prompt);
+    let next = [prompt.clone(), vec![8; 50]].concat();
+    assert!(p.mine(1, [0, 3], &next) && !p.mine(0, [0, 3], &next) && p.mine(0, [0, 4], &next));
+    assert!(Places::default().mine(0, [5, 0], &prompt));
 }

@@ -850,6 +850,12 @@ const EARLY: f64 = 4.0;
 const CPU_ROWS: usize = 256;
 /// How far the share of the CPU team in a prompt moves after each layer (Rows::share).
 const STEER: f64 = 1.04;
+/// Most rows of a prompt call and layer that the second card takes, and the fewest that it is held to when the first card waits for it.
+const FAR_ROWS: usize = 2048;
+/// From this many tokens on the first card runs a prompt call alone, and the second one keeps the experts it has: copies are on their way while the first has
+/// other work, and rows that go to the second card and back take longer than the first needs for them.
+const FAR_CALL: usize = 4096;
+const FAR_LEAST: f64 = 64.0;
 /// The slot of a guest (MoeJob in ferrix.cu).
 const GUEST: u16 = 1 << 15;
 
@@ -860,6 +866,17 @@ struct OneJob { id: u16, slot: u16, first: i32 }
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Jobs { n: i32, tiles: i32, job: [OneJob; 256] }
+impl Jobs {
+    /// The experts `jobs` (number, slot), of which expert i has n[i] rows, in tiles of `tile` rows.
+    fn new(jobs: &[(usize, u16)], n: &[i32], tile: usize) -> Self {
+        let mut j = Self { n: jobs.len() as i32, tiles: 0, job: [OneJob::default(); 256] };
+        for (to, &(id, slot)) in j.job.iter_mut().zip(jobs) {
+            *to = OneJob { id: id as u16, slot, first: j.tiles };
+            j.tiles += (n[id] as usize).div_ceil(tile) as i32;
+        }
+        j
+    }
+}
 // SAFETY: plain numbers in the layout of the kernels' struct
 unsafe impl cudarc::driver::DeviceRepr for Jobs {}
 /// Buffers of the engine that a prompt call uses between two mixers (MoeRows in ferrix.cu): fp16 rows of the experts' hidden layer, and fp32 output rows, two
@@ -1368,6 +1385,7 @@ struct Far {
     send: CudaFunction,
     /// the launches of a whole step
     step: RefCell<Option<DecodeGraph>>,
+    rows: FarRows,
 }
 impl Far {
     /// `layers`: those of the next posts.
@@ -1433,8 +1451,76 @@ struct Rows {
     fill: CudaFunction,
     sum: CudaFunction,
     merge: CudaFunction,
+    of: RowKernels,
+}
+
+/// The kernels that run experts for the rows of a prompt call.
+struct RowKernels {
     gate_up: [CudaFunction; 2],
     down: [CudaFunction; 3],
+}
+impl RowKernels {
+    fn new(gpu: &Gpu) -> R<Self> {
+        Ok(Self {
+            gate_up: [gpu.func("moe_rows_gate_up_q4")?, gpu.func("moe_rows_gate_up_q5")?],
+            down: [gpu.func("moe_rows_down_q4")?, gpu.func("moe_rows_down_q5")?, gpu.func("moe_rows_down_q6")?],
+        })
+    }
+}
+
+/// What the second card needs to run its experts for rows of a prompt call. They reach it through the host's memory, as those of the CPU team do.
+struct FarRows {
+    /// FAR_ROWS hidden rows, then as many output rows in fp32, then where the rows of each expert begin
+    host: HostMem,
+    x: CudaSlice<u16>,
+    mid: CudaSlice<u16>,
+    out: CudaSlice<f32>,
+    off: CudaSlice<i32>,
+    /// the lists of moe_rows_gate_up and of moe_rows_down that take the i-th row from and to the i-th place
+    list: [CudaSlice<u32>; 2],
+    of: RowKernels,
+    /// how many rows it takes, by the size of the call: more while it is done before the first card, and fewer when that waits (STEER)
+    most: [Cell<f64>; 16],
+}
+impl FarRows {
+    fn new(g: &Gpu) -> R<Self> {
+        let s = &g.stream;
+        let up = |of: fn(u32) -> u32| -> R<CudaSlice<u32>> { Ok(s.clone_htod(&(0..FAR_ROWS as u32).map(of).collect::<Vec<_>>())?) };
+        Ok(Self {
+            host: HostMem::new(g, FAR_ROWS * WIDE * 6 + 257 * 4)?, x: s.alloc_zeros(FAR_ROWS * WIDE)?, mid: s.alloc_zeros(FAR_ROWS * NARROW)?, out: s.alloc_zeros(FAR_ROWS * WIDE)?, off: s.alloc_zeros(257)?,
+            list: [up(|i| i << 3)?, up(|i| i >> 1 << 3 | i & 1)?], of: RowKernels::new(g)?,
+            most: [const { Cell::new(FAR_ROWS as f64 / 2.0) }; 16],
+        })
+    }
+
+    /// Run `jobs`, experts of a layer whose first place is at `pool`, for the rows that lie in `host`; the event is their end. The rows of the experts lie one behind
+    /// the other by the number of the expert, n[i] of expert i.
+    fn run(&self, g: &Gpu, l: &LayerAt, (pool, each): (u64, usize), jobs: &[(usize, u16)], n: &[i32]) -> R<CudaEvent> {
+        let (s, rows) = (&g.stream, jobs.iter().map(|j| n[j.0] as usize).sum::<usize>());
+        // SAFETY: the card does not read this before the copy below, and nothing else uses it
+        let off = unsafe { std::slice::from_raw_parts_mut((self.host.at() as *mut u8).add(FAR_ROWS * WIDE * 6) as *mut i32, 257) };
+        let mut at = 0;
+        for id in 0..256 {
+            off[id] = at;
+            if jobs.iter().any(|j| j.0 == id) { at += n[id]; }
+        }
+        off[256] = at;
+        let (j, d) = (Jobs::new(jobs, n, TILE), Jobs::new(jobs, n, 2 * TILE));
+        let (each, none, down_at, y) = (each as i64, 0i64, (l.gate.bytes() + l.up.bytes()) as i64, RowsOut { of: [self.out.device_ptr(s).0; USED_MAX / 2] });
+        // SAFETY: the rows are there, and nobody writes to them or reads the output rows before the event
+        unsafe {
+            result::memcpy_htod_async(self.off.device_ptr(s).0, off, s.cu_stream())?;
+            result::memcpy_htod_async(self.x.device_ptr(s).0, std::slice::from_raw_parts(self.host.at() as *const u16, rows * WIDE), s.cu_stream())?;
+        }
+        launch!(g, self.of.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; &self.x, &pool, &each, &none, &none, &self.mid, &self.list[0], &self.off, &j)?;
+        launch!(g, self.of.down[l.down.high()], (d.tiles as usize * 4, 1), 256, 0; &self.mid, &pool, &each, &none, &none, &down_at, &y, &self.list[1], &self.off, &d)?;
+        // SAFETY: as above
+        unsafe { result::memcpy_dtoh_async(std::slice::from_raw_parts_mut(self.back() as *mut f32, rows * WIDE), self.out.device_ptr(s).0, s.cu_stream())?; }
+        Ok(s.record_event(None)?)
+    }
+
+    /// Where the output rows are.
+    fn back(&self) -> u64 { self.host.at() + (FAR_ROWS * WIDE * 2) as u64 }
 }
 
 impl Rows {
@@ -1526,8 +1612,7 @@ impl Moe {
                 z: s.alloc_zeros(tmax * (self.cfg.experts + 1))?, id: s.alloc_zeros(picks)?, p: s.alloc_zeros(tmax * (USED_MAX + 1))?, cnt: s.alloc_zeros(256)?, off: s.alloc_zeros(257)?, next: s.alloc_zeros(256)?,
                 list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
                 sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), fit: Cell::new(1), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, share: std::array::from_fn(|_| Cell::new(1.0)), get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
-                sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, gate_up: [gpu.func("moe_rows_gate_up_q4")?, gpu.func("moe_rows_gate_up_q5")?],
-                down: [gpu.func("moe_rows_down_q4")?, gpu.func("moe_rows_down_q5")?, gpu.func("moe_rows_down_q6")?],
+                sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, of: RowKernels::new(gpu)?,
             });
             s.synchronize()?;
         }
@@ -1538,9 +1623,10 @@ impl Moe {
                 g.ctx.bind_to_thread()?;
                 let s = &g.stream;
                 let (x, pick, seq) = (s.alloc_zeros(BATCH_MAX * WIDE)?, s.alloc_zeros(PICK_WORDS)?, s.alloc_zeros(1)?);
+                let rows = FarRows::new(g)?;
                 let places = Places::new(g, layers, c, reserve)?;
                 places.n.set(places.n.get().min(c.experts - pool.n.get()));
-                Some(Far { places, x, pick, seq, take: g.func("moe_take")?, send: g.func("moe_send")?, step: RefCell::new(None), gpu: g.clone() })
+                Some(Far { places, x, pick, seq, take: g.func("moe_take")?, send: g.func("moe_send")?, step: RefCell::new(None), rows, gpu: g.clone() })
             }
             None => None,
         };
@@ -1911,6 +1997,10 @@ impl Moe {
         let mut held_back = false;
         let (mut here, mut guests, mut stay): (Vec<(usize, u16)>, Vec<Load>, Vec<Load>) = Default::default();
         let mut cpu = Jobs { n: 0, tiles: 0, job: [OneJob::default(); 256] };
+        // number and place of the experts that the second card runs, and whether only its limit keeps it from more
+        let mut apart: Vec<(usize, u16)> = Vec::new();
+        let mut far_full = false;
+        let far = self.far.as_ref().filter(|_| t < FAR_CALL);
         {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
             seats.count_rows(&n, t);
@@ -1919,11 +2009,27 @@ impl Moe {
                 let p = self.shared.place(layer, id, c).load(SeqCst);
                 if (0..FAR).contains(&p) { here.push((id, p as u16)); } else if !early.iter().any(|e| e.0 == id) { away.push(id); }
             }
-            // shortcut: a prompt runs the experts of the second card as guests of the first one; when prompts on two cards matter, let that card run them
             let near = self.shared.near.load(Relaxed).min(seats.held.len());
             // by use: none of them takes the place of one that got it here
             let by_use = |ids: &mut Vec<usize>, used: &[f64]| ids.sort_by(|&a, &b| used[b].total_cmp(&used[a]));
             by_use(&mut away, &seats.used);
+            // The second card runs what it has, those with the fewest tokens first: for them a copy to this card takes the longest. The others come here if they
+            // are in more use than one that is here, or as guests.
+            if let Some(f) = far {
+                let mut left = f.rows.most[t.ilog2().min(15) as usize].get() as i32;
+                let mut theirs: Vec<(usize, i32)> = away.iter().map(|&id| (id, self.shared.place(layer, id, c).load(SeqCst))).filter(|t| t.1 >= FAR).collect();
+                theirs.sort_by_key(|t| n[t.0]);
+                for (id, p) in theirs {
+                    left -= n[id];
+                    far_full = left < 0;
+                    if far_full { break; }
+                    // no copy takes this place meanwhile
+                    seats.busy[near + (p - FAR) as usize] = true;
+                    apart.push((id, (p - FAR) as u16));
+                }
+                apart.sort_unstable();
+                away.retain(|&id| !apart.iter().any(|a| a.0 == id));
+            }
             // Free places are filled. Of the others the CPU takes those with the fewest tokens, as many as it can while the rest are copied: a copy takes as long
             // as about two tokens there, whether the expert then keeps a place or not. Those that are not in RAM yet are read meanwhile.
             let free = seats.held[..near].iter().filter(|h| h.is_none()).count();
@@ -1942,7 +2048,9 @@ impl Moe {
             }
             away.extend(rest.into_iter().chain(late));
             by_use(&mut away, &seats.used);
-            for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| (j.id as usize, true)).chain(away.into_iter().map(|id| (id, false))) {
+            // where the second card helps, those that came early keep a place there too
+            let came_early = early.iter().map(|e| e.0).filter(|&id| far.is_some() && n[id] > 0 && self.shared.place(layer, id, c).load(SeqCst) < 0);
+            for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| j.id as usize).chain(came_early).map(|id| (id, true)).chain(away.into_iter().map(|id| (id, false))) {
                 if !runs {
                     if let Some((p, loser)) = seats.place_near(id, near) {
                         for id in loser.into_iter().chain([id]) { self.shared.place(layer, id, c).store(-1, SeqCst); }
@@ -1967,21 +2075,21 @@ impl Moe {
             launch!(w.aside, w.get, (cpu.tiles, 1), 256, 0; xn, &w.list, &w.off, &get, &cpu)?;
             Some(w.aside.stream.record_event(None)?)
         };
+        let theirs = match far {
+            Some(f) if !apart.is_empty() => {
+                let (j, to) = (Jobs::new(&apart, &n, 1), f.rows.host.at());
+                launch!(w.aside, w.get, (j.tiles, 1), 256, 0; xn, &w.list, &w.off, &to, &j)?;
+                Some((f, j, w.aside.stream.record_event(None)?))
+            }
+            _ => None,
+        };
         let run = |jobs: &[(usize, u16)]| -> R {
             if jobs.is_empty() { return Ok(()); }
-            let tiled = |tile: usize| {
-                let mut j = Jobs { n: jobs.len() as i32, tiles: 0, job: [OneJob::default(); 256] };
-                for (to, &(id, slot)) in j.job.iter_mut().zip(jobs) {
-                    *to = OneJob { id: id as u16, slot, first: j.tiles };
-                    j.tiles += (n[id] as usize).div_ceil(tile) as i32;
-                }
-                j
-            };
-            let (j, d) = (tiled(TILE), tiled(2 * TILE));
+            let (j, d) = (Jobs::new(jobs, &n, TILE), Jobs::new(jobs, &n, 2 * TILE));
             let (each, guest, down_at) = (pool.each as i64, w.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
             let (picks, bytes) = (jobs.iter().map(|j| n[j.0] as u64).sum::<u64>(), |b: usize, j: &Jobs| b as u64 * j.tiles as u64);
-            prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes(), &j), picks * (4 * NARROW * WIDE) as u64, || launch!(g, w.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
-            prof.timed(g, "moe.rows_down", bytes(l.down.bytes(), &d), picks * (2 * NARROW * WIDE) as u64, || launch!(g, w.down[l.down.high()], (d.tiles as usize * 4, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &d))
+            prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes(), &j), picks * (4 * NARROW * WIDE) as u64, || launch!(g, w.of.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
+            prof.timed(g, "moe.rows_down", bytes(l.down.bytes(), &d), picks * (2 * NARROW * WIDE) as u64, || launch!(g, w.of.down[l.down.high()], (d.tiles as usize * 4, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &d))
         };
         // The guests, with an equal part of the experts that are on the card behind each load of them: so the card has work while the next load comes, and the
         // places of the last one are soon free again. Then those that take a place, whose expert was needed until then.
@@ -2001,6 +2109,16 @@ impl Moe {
         let mut sent = came;
         if !guests.is_empty() && send(sent, false)? { sent += 1; }
         run(&part[0])?;
+        let theirs = match theirs {
+            Some((f, j, there)) => {
+                there.synchronize()?;
+                f.gpu.ctx.bind_to_thread()?;
+                let end = f.rows.run(&f.gpu, l, (f.places.at[layer], f.places.each), &apart, &n);
+                g.ctx.bind_to_thread()?;
+                Some((f, j, end?))
+            }
+            None => None,
+        };
         if let Some(e) = &rows {
             e.synchronize()?;
             let tasks = cpu.job[..cpu.n as usize].iter().flat_map(|j| (0..n[j.id as usize]).map(move |i| (j.id as usize, (j.first + i) as usize)))
@@ -2031,6 +2149,18 @@ impl Moe {
             ex.release(layer, cpu.job[..cpu.n as usize].iter().map(|j| j.id as usize));
             prof.timed(g, "moe.put_rows", (cpu.tiles as usize * WIDE * 4) as u64, 0, || launch!(g, w.put, (cpu.tiles, 1), 256, 0; &put, &out, &w.list, &w.off, &cpu))?;
         }
+        if let Some((f, j, end)) = theirs {
+            let (own, early) = (g.stream.record_event(None)?, end.is_complete());
+            end.synchronize()?;
+            let most = &f.rows.most[t.ilog2().min(15) as usize];
+            let steer = match own.is_complete() { true if !early => 1.0 / STEER, false if early && far_full => STEER, _ => 1.0 };
+            most.set((most.get() * steer).clamp(FAR_LEAST, FAR_ROWS as f64));
+            g.ctx.bind_to_thread()?;
+            let (near, from) = (self.shared.near.load(Relaxed), f.rows.back());
+            let seats = &mut self.shared.held.lock().unwrap()[layer];
+            for a in &apart { seats.busy[near + a.1 as usize] = false; }
+            prof.timed(g, "moe.put_rows", (j.tiles as usize * WIDE * 4) as u64, 0, || launch!(g, w.put, (j.tiles, 1), 256, 0; &from, &out, &w.list, &w.off, &j))?;
+        }
         let (hd, used) = (self.hidden, c.used as i32);
         prof.timed(g, "moe.merge_rows", (self.hidden * used * 4) as u64 * t as u64, 0, || launch!(g, w.merge, (t, 1), 256, 0; y, &hd, &used, &w.p, &out))?;
         self.early(w, layer + 1, t, early.len() + guests.len())
@@ -2041,8 +2171,7 @@ impl Moe {
     fn early(&self, w: &Rows, layer: usize, t: usize, most: usize) -> R {
         if w.loads == 2 || layer >= self.steps { return Ok(()); }
         let mut ids = self.shared.held.lock().unwrap()[layer].likely(t, 0..self.shared.near.load(Relaxed).min(self.limit.get()));
-        // one that a prompt has still to bring to the second card comes as before
-        ids.retain(|&id| { let p = self.shared.place(layer, id, &self.cfg).load(SeqCst); p >= FAR || p < 0 && self.far.is_none() });
+        ids.retain(|&id| self.shared.place(layer, id, &self.cfg).load(SeqCst) < 0);
         ids.truncate(most.min(w.fit.get() * GUESTS));
         let loads: Vec<Load> = ids.into_iter().enumerate().map(|(i, id)| { let (slot, at) = w.guest(i); (id, slot, at) }).collect();
         for (i, l) in loads.chunks(GUESTS).enumerate() { self.send(w, layer, (l, true), w.load(i))?; }

@@ -207,7 +207,8 @@ def main():
     firsts = sorted(x[0] - t for x in came)
     done = [(int(a), int(b)) for a, b in re.findall(r"(\d+) prompt tokens, (\d+) reused", log())[-SLOTS:]]
     said = f"{SLOTS} clients at once with the same system prompt: of {done[0][0]} prompt tokens each, {sorted(b for _, b in done)} were not read; first tokens after {firsts[0] * 1e3:.0f} to {firsts[-1] * 1e3:.0f} ms"
-    if sorted(a - b for a, b in done)[-2] > 200:
+    copies = 2 if "a copy of the model on each card" in log() else 1  # each reads it once
+    if sorted(a - b for a, b in done)[-1 - copies] > 200:
         fail("a shared system prompt is read more than once", said)
     print(f"FEATURE storm: {said}")
 

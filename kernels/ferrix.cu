@@ -709,9 +709,18 @@ extern "C" __global__ void count_diff(const unsigned* __restrict__ a, const unsi
 }
 
 // Adds to *sum the n words of `a`, each times its place (an odd number, so that no flipped bit cancels out): what two cards compare after a copy through the host.
+// Blocks of 256 threads. One of each adds to *sum: if all did, one after another on the same word, that would take longer than the copy.
 extern "C" __global__ void word_sum(const unsigned* __restrict__ a, long n, unsigned long long* sum) {
+    __shared__ unsigned long long warps[8];
     unsigned long long s = 0;
     for (long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) s += a[i] * (2ull * i + 1);
+#pragma unroll
+    for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
+    if ((threadIdx.x & 31) == 0) warps[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x) return;
+#pragma unroll
+    for (int w = 1; w < 8; w++) s += warps[w];
     atomicAdd(sum, s);
 }
 
@@ -4345,12 +4354,12 @@ extern "C" __global__ void draft_sum(float* h, const half* a, const half* b, int
     const size_t t = blockIdx.x, at = (t * gridDim.y + blockIdx.y) * D;
     for (int i = threadIdx.x; i < D; i += blockDim.x) h[at + i] = h2f(a[t * D + i]) + h2f(b[at + i]);
 }
-// For each row of logits, `ld` apart: the most likely of the first n tokens and how likely it is among them (its bits), -1 if there is none. grid (rows)
+// For each row of logits, `ld` apart: the most likely of the first n tokens (-1 if there is none), how likely it is among them, and its logit (their bits). grid (rows)
 extern "C" __global__ void __launch_bounds__(1024) draft_best(const float* z, int n, int ld, int* out) {
     __shared__ float sh[32], top[32];
     __shared__ int at[32];
     z += (size_t)blockIdx.x * ld;
-    out += blockIdx.x * 2;
+    out += blockIdx.x * 3;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float m = -INFINITY, s = 0.f;
     int mi = 0x7fffffff;
@@ -4367,5 +4376,5 @@ extern "C" __global__ void __launch_bounds__(1024) draft_best(const float* z, in
     for (int w = 1; w < 32; w++) if (top[w] > m || (top[w] == m && at[w] < mi)) { m = top[w]; mi = at[w]; }
     for (int i = threadIdx.x; i < n; i += 1024) s += expf(z[i] - m);
     s = block_sum(s, sh);
-    if (threadIdx.x == 0) { out[0] = mi == 0x7fffffff ? -1 : mi; out[1] = __float_as_int(1.f / s); }
+    if (threadIdx.x == 0) { out[0] = mi == 0x7fffffff ? -1 : mi; out[1] = __float_as_int(1.f / s); out[2] = __float_as_int(m); }
 }

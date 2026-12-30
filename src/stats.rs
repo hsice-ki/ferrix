@@ -36,21 +36,27 @@ impl Times {
     }
 }
 
-pub struct Stats {
-    began: Instant,
-    /// the model is loaded
-    pub ready: AtomicBool,
+/// One of the engines (Engine::load_copies).
+#[derive(Default)]
+pub struct Work {
     /// slots that are taken
     pub busy: AtomicUsize,
-    /// when the engine last came round, in seconds from `began`
+    /// when it last came round, in seconds from `began`
     beat: AtomicU64,
-    /// errors of the engine since the last request that ended well
+    /// guessed tokens that were checked, and those that were right
+    pub guesses: [AtomicU64; 2],
+}
+
+pub struct Stats {
+    began: Instant,
+    pub engines: [Work; 2],
+    /// the model is loaded
+    pub ready: AtomicBool,
+    /// errors of the engines since the last request that ended well
     errors: AtomicU64,
     pub prompt: AtomicU64,
     pub reused: AtomicU64,
     pub generated: AtomicU64,
-    /// guessed tokens that were checked, and those that were right
-    pub guesses: [AtomicU64; 2],
     ends: [AtomicU64; 5],
     pub waited: Times,
     pub first: Times,
@@ -59,14 +65,14 @@ pub struct Stats {
 
 impl Stats {
     pub fn new() -> Self {
-        Self { began: Instant::now(), ready: false.into(), busy: 0.into(), beat: 0.into(), errors: 0.into(), prompt: 0.into(), reused: 0.into(), generated: 0.into(), guesses: Default::default(), ends: Default::default(),
+        Self { began: Instant::now(), engines: Default::default(), ready: false.into(), errors: 0.into(), prompt: 0.into(), reused: 0.into(), generated: 0.into(), ends: Default::default(),
             waited: Times::new(&WAIT_S), first: Times::new(&WAIT_S), token: Times::new(&TOKEN_S) }
     }
 
-    /// The engine comes round with `busy` slots taken.
-    pub fn beat(&self, busy: usize) {
-        self.busy.store(busy, Relaxed);
-        self.beat.store(self.began.elapsed().as_secs(), Relaxed);
+    /// Engine `i` comes round with `busy` slots taken.
+    pub fn beat(&self, i: usize, busy: usize) {
+        self.engines[i].busy.store(busy, Relaxed);
+        self.engines[i].beat.store(self.began.elapsed().as_secs(), Relaxed);
     }
 
     /// A request ended; `why` is one of ENDS.
@@ -77,9 +83,9 @@ impl Stats {
 
     /// Whether a new request would be served, and the word for the state.
     pub fn health(&self) -> (bool, &'static str) {
-        let still = self.began.elapsed().as_secs().saturating_sub(self.beat.load(Relaxed));
+        let now = self.began.elapsed().as_secs();
         if !self.ready.load(Relaxed) { (false, "loading") }
-        else if self.busy.load(Relaxed) > 0 && still > STUCK_S { (false, "stuck") }
+        else if self.engines.iter().any(|e| e.busy.load(Relaxed) > 0 && now.saturating_sub(e.beat.load(Relaxed)) > STUCK_S) { (false, "stuck") }
         else if self.errors.load(Relaxed) >= FAILING { (false, "failing") }
         else { (true, "ok") }
     }
@@ -87,15 +93,16 @@ impl Stats {
     /// The text of `/metrics`; `waiting` requests are in the queue, `slots` can run at once.
     pub fn text(&self, waiting: usize, slots: usize) -> String {
         let mut out = String::new();
+        let sum = |of: fn(&Work) -> u64| self.engines.iter().map(of).sum::<u64>();
         let mut one = |name: &str, kind: &str, what: &str, n: u64| { let _ = writeln!(out, "# HELP {name} {what}\n# TYPE {name} {kind}\n{name} {n}"); };
-        one("ferrix_requests_running", "gauge", "Requests that have a slot.", self.busy.load(Relaxed) as u64);
+        one("ferrix_requests_running", "gauge", "Requests that have a slot.", sum(|e| e.busy.load(Relaxed) as u64));
         one("ferrix_requests_waiting", "gauge", "Requests that wait for a slot.", waiting as u64);
         one("ferrix_slots", "gauge", "Requests that can run at once.", slots as u64);
         one("ferrix_prompt_tokens_total", "counter", "Tokens of the prompts.", self.prompt.load(Relaxed));
         one("ferrix_prompt_tokens_reused_total", "counter", "Tokens of the prompts that did not have to be read again.", self.reused.load(Relaxed));
         one("ferrix_generated_tokens_total", "counter", "Tokens of the replies.", self.generated.load(Relaxed));
-        one("ferrix_guesses_total", "counter", "Guessed tokens that were checked.", self.guesses[0].load(Relaxed));
-        one("ferrix_guesses_right_total", "counter", "Guessed tokens that were right.", self.guesses[1].load(Relaxed));
+        one("ferrix_guesses_total", "counter", "Guessed tokens that were checked.", sum(|e| e.guesses[0].load(Relaxed)));
+        one("ferrix_guesses_right_total", "counter", "Guessed tokens that were right.", sum(|e| e.guesses[1].load(Relaxed)));
         let _ = writeln!(out, "# HELP ferrix_requests_total Requests that ended.\n# TYPE ferrix_requests_total counter");
         for (end, n) in ENDS.iter().zip(&self.ends) { let _ = writeln!(out, "ferrix_requests_total{{end=\"{end}\"}} {}", n.load(Relaxed)); }
         self.waited.write(&mut out, "ferrix_queue_seconds", "Time from the request to its slot.");

@@ -2,6 +2,7 @@
 //! hands the residual rows to the next. Or each holds some of the rows of every matrix, and after each matrix they trade what they made of the activation. The sums
 //! of a row stay on one card and residual rows cross as fp32, so the bits are those of one card.
 use super::*;
+use relay::Relay;
 use crate::gpu::{HostMem, TradeDims};
 use cudarc::driver::{CudaEvent, CudaStream};
 use std::cell::Cell;
@@ -20,6 +21,14 @@ pub struct Share {
     /// KV heads, with their query heads
     kv: Range<usize>,
     pub(super) vocab: Range<usize>,
+}
+
+/// `n` slots for two cards, of which the first has the share `first` of the speed: whole steps of BATCH_MAX for it, where there are enough.
+pub fn shares(n: usize, first: f64) -> [usize; 2] {
+    // the time of the card that needs longer
+    let time = |a: &usize| (*a as f64 / first).max((n - a) as f64 / (1.0 - first));
+    let a = if n > BATCH_MAX { (1..=(n - 1) / BATCH_MAX).map(|k| k * BATCH_MAX).min_by(|a, b| time(a).total_cmp(&time(b))).unwrap() } else { ((n as f64 * first).round() as usize).clamp(1, n - 1) };
+    [a, n - a]
 }
 
 /// An activation that two cards make together.
@@ -151,13 +160,15 @@ impl Core {
 /// The card with the layers behind those of an engine, or with the other rows of the same ones.
 pub(super) struct Next {
     pub(super) e: Engine,
-    /// None: it has the other rows, which cross in `host`
+    /// None: it has the other rows, which cross in `host`, or the whole model
     pipe: Option<Pipe>,
+    /// both have the whole model
+    pub(super) relay: Option<Relay>,
     host: Option<HostMem>,
     /// what a prefill call costs when nothing overlaps
     calls: Vec<CallRec>,
     /// flipped bits that were found on the way between the cards
-    flips: Cell<u64>,
+    pub(super) flips: Cell<u64>,
 }
 
 impl Drop for Next {
@@ -166,7 +177,7 @@ impl Drop for Next {
 }
 
 /// Two cards that share the rows decode for two that each have some of the layers, which read the prompts: long prompts are read the fastest the one way,
-/// answers written the other way. The matrices are in the memory once where that is possible.
+/// answers written the other way. Where both have room for all layers, each has them all (Relay). The matrices are in the memory once where that is possible.
 pub(super) struct Decoder {
     pub(super) e: Engine,
     /// the last step was one of its
@@ -337,7 +348,8 @@ fn call_bytes(c: &Cfg) -> usize {
     2 * fp16 + 4 * fp32
 }
 
-/// How two cards run a model. In FERRIX_PAR: `one:<card>`, `pipe:<layers>`, `rows:<32nds>`, `both:<layers>:<32nds>`, or a start of that for the best of a kind.
+/// How two cards run a model. In FERRIX_PAR: `one:<card>`, `pipe:<layers>`, `rows:<32nds>`, `both:<layers>:<32nds>`, `turns:<32nds>`, or a start of that for the best
+/// of a kind.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Layout {
     /// all of it on this card
@@ -348,11 +360,13 @@ pub enum Layout {
     Rows(usize),
     /// `Pipe` reads the prompts and `Rows` writes the answers
     Both(usize, usize),
+    /// each card has the whole model and reads some of the calls of a prompt (Relay), and `Rows` writes the answers
+    Turns(usize),
 }
 
 impl std::fmt::Display for Layout {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self { Layout::One(c) => write!(f, "one:{c}"), Layout::Pipe(k) => write!(f, "pipe:{k}"), Layout::Rows(n) => write!(f, "rows:{n}"), Layout::Both(k, n) => write!(f, "both:{k}:{n}") }
+        match self { Layout::One(c) => write!(f, "one:{c}"), Layout::Pipe(k) => write!(f, "pipe:{k}"), Layout::Rows(n) => write!(f, "rows:{n}"), Layout::Both(k, n) => write!(f, "both:{k}:{n}"), Layout::Turns(n) => write!(f, "turns:{n}") }
     }
 }
 
@@ -361,7 +375,7 @@ impl Layout {
         let [a, b] = names;
         let pipe = |k: usize| format!("layers 1 to {k} on the {a}, {} to {layers} on the {b}", k + 1);
         let rows = |n: usize| format!("{n} of 32 rows of every matrix on the {a}, the others on the {b}");
-        match *self { Layout::One(c) => format!("the {} alone", names[c]), Layout::Pipe(k) => pipe(k), Layout::Rows(n) => rows(n), Layout::Both(k, n) => format!("prompts: {}; answers: {}", pipe(k), rows(n)) }
+        match *self { Layout::One(c) => format!("the {} alone", names[c]), Layout::Pipe(k) => pipe(k), Layout::Rows(n) => rows(n), Layout::Both(k, n) => format!("prompts: {}; answers: {}", pipe(k), rows(n)), Layout::Turns(n) => format!("prompts: both read parts of the text in turns; answers: {}", rows(n)) }
     }
     fn is(&self, only: &str) -> bool { let s = self.to_string(); s == only || s.starts_with(&format!("{only}:")) }
 }
@@ -400,14 +414,14 @@ pub fn rival(plans: &[Plan]) -> Option<Plan> {
 
 /// Every way to run a model on two cards, the best first. That is the fastest of those with `want` tokens of context in each of `slots`; without a wish, with as
 /// much as the better card holds alone, so that a second card takes nothing away, or when neither holds the model, with the most there is. `only`: FERRIX_PAR.
-/// `ahead`: what the layer that guesses takes on a card, if one card alone is to use it.
+/// `ahead`: what the layer that guesses takes on a card, if there is one. It makes a single answer faster, and those of several requests hardly.
 #[allow(clippy::too_many_arguments)]
 pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, cards: [Card; 2], trades: Trades, slots: usize, want: Option<usize>, only: Option<&str>, ahead: Option<usize>) -> Vec<Plan> {
     let q8 = cfg.precision == "Q8_0";
     let auto = ((cards[0].gbs / (cards[0].gbs + cards[1].gbs) * 32.0).round() as usize).clamp(1, 31);
     // a share of 32nds is only tried when it was asked for
     let shares: Vec<usize> = if only.is_some_and(|o| o.contains(':')) { (1..32).collect() } else { vec![auto] };
-    // shortcut: two cards run without the layer that guesses, which is behind the others; issue #7
+    // without the layer that guesses, which is behind the others
     let named: Vec<(&str, &crate::weights::TensorInfo, usize)> = tensors.iter().filter(|(n, _)| layer_of(n).is_none_or(|i| i < cfg.layers)).filter_map(|(n, t)| Some((n.strip_prefix("model.language_model.")?, t, card_bytes(n, t.dtype, &t.shape, true, q8)))).collect();
     let (mut whole, mut flops, mut table) = (vec![0usize; cfg.layers], vec![0f64; cfg.layers], 0);
     for &(n, t, b) in &named { match layer_of(&format!(".{n}")) { Some(i) => { whole[i] += b; flops[i] += 2.0 * t.numel() as f64; } None => table += b } }
@@ -425,9 +439,10 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
     let mut out = Vec::new();
     let sum = |v: &[usize]| v.iter().sum::<usize>();
     let total = |prompt: f64, token: f64| prompt + ANSWER as f64 * token;
+    let guessed = if ahead.is_some() && slots == 1 { GUESSED } else { 1.0 };
     for c in 0..2 {
         let token = (sum(&whole) + table) as f64 / gbs[c] + layers_ms;
-        let ms = total(flops.iter().sum::<f64>() / speed[c], if ahead.is_some() { token / GUESSED } else { token });
+        let ms = total(flops.iter().sum::<f64>() / speed[c], token / guessed);
         out.push(Plan { layout: Layout::One(c), ctx: ctx(c, cfg, &all, sum(&whole) + ahead.unwrap_or(0), None), fits: false, ms });
     }
     // each card needs layers of both kinds, for its tuning
@@ -458,12 +473,16 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
         };
         let parts = [part(&split[0]), part(&split[1])];
         let token = (0..2).map(|c| (sum(&parts[c].0) + parts[c].2 .0) as f64 / gbs[c]).fold(0.0, f64::max) + layers_ms + trades.token;
+        let token = token / guessed;
         let prompt = (0..2).map(|c| sum(&parts[c].0) as f64 / sum(&whole) as f64 * flops.iter().sum::<f64>() / speed[c]).fold(0.0, f64::max) + ASK as f64 * trades.prompt;
-        let room = (0..2).map(|c| ctx(c, &split[c], &all, sum(&parts[c].0) + parts[c].2 .1, None)).min().unwrap();
+        let room = (0..2).map(|c| ctx(c, &split[c], &all, sum(&parts[c].0) + parts[c].2 .1 + ahead.unwrap_or(0), None)).min().unwrap();
         out.push(Plan { layout: Layout::Rows(n), ctx: room, fits: false, ms: total(prompt, token) * TWO_CARDS });
+        let room = (0..2).map(|c| ctx(c, cfg, &all, sum(&whole), Some((&split[c], sum(&parts[c].1) + parts[c].2 .1 + ahead.unwrap_or(0))))).min().unwrap();
+        let [a, b] = speed.map(|s| flops.iter().sum::<f64>() / s);
+        out.push(Plan { layout: Layout::Turns(n), ctx: room, fits: false, ms: total(a * b / (a + b), token) * TWO_CARDS });
         for &k in &cuts {
             let room = [0..k, k..cfg.layers].into_iter().enumerate().map(|(c, r)| {
-                let more = (0..cfg.layers).map(|i| if r.contains(&i) { parts[c].1[i] } else { parts[c].0[i] }).sum::<usize>() + parts[c].2 .1;
+                let more = (0..cfg.layers).map(|i| if r.contains(&i) { parts[c].1[i] } else { parts[c].0[i] }).sum::<usize>() + parts[c].2 .1 + ahead.unwrap_or(0);
                 ctx(c, cfg, &r, sum(&whole[r.clone()]), Some((&split[c], more)))
             }).min().unwrap();
             out.push(Plan { layout: Layout::Both(k, n), ctx: room, fits: false, ms: total(read(k), token) * TWO_CARDS });
@@ -521,10 +540,9 @@ impl Engine {
         let mut cards = [Card { free: 0, gbs: 0.0, tflops: 0.0 }; 2];
         for (c, g) in cards.iter_mut().zip(&gpus) { *c = Card { free: g.vram_free()?, gbs: g.info.peak_bw_gbs, tflops: g.info.peak_fp32_tflops }; }
         let trades = match cfg.split(cards[0].gbs / (cards[0].gbs + cards[1].gbs)) { Some(s) => time_trades(&gpus, &s)?, None => Trades { token: 0.0, prompt: 0.0 } };
-        // for several requests at once the second card brings as much as guesses, which more than four do not get
-        let ahead = draft::Names::of(st, cfg).filter(|_| nslots == 1).map(|n| n.bytes(st, cfg.precision == "Q8_0"));
+        let ahead = draft::Names::of(st, cfg).map(|n| n.bytes(st, cfg.precision == "Q8_0"));
         let plans = plans(&st.tensors, cfg, cards, trades, nslots, max_ctx, only, ahead);
-        if plans.is_empty() { return Err(format!("FERRIX_PAR={}: expected one, pipe, rows or both, or one of them with numbers, as pipe:<layers of the first card>, rows:<32nds of the rows on the first card>, both:<layers>:<32nds>", only.unwrap_or("")).into()); }
+        if plans.is_empty() { return Err(format!("FERRIX_PAR={}: expected one, pipe, rows, both or turns, or one of them with numbers, as pipe:<layers of the first card>, rows:<32nds of the rows on the first card>, both:<layers>:<32nds>, turns:<32nds>", only.unwrap_or("")).into()); }
         let names = [gpus[0].info.name.as_str(), &gpus[1].info.name];
         let load = |p: &Plan| -> R<Self> {
             // what an engine before this one freed
@@ -541,7 +559,7 @@ impl Engine {
             let file = tune_cache_path(&gpus[0].info, cfg, nslots).map(|p| p.with_extension(format!("with-{}.json", names[1].replace(|c: char| !c.is_ascii_alphanumeric(), "_"))));
             // the numbers of a layout can move by one from launch to launch, with the measured exchange
             let kind = |p: &Plan| p.layout.to_string().split(':').next().unwrap_or("").to_string();
-            let pair = format!("{} or {}, {max_ctx:?}{}", kind(&order[0]).min(kind(&other)), kind(&order[0]).max(kind(&other)), if ahead.is_some() { ", guesses" } else { "" });
+            let pair = format!("{} or {}, {max_ctx:?}{}", kind(&order[0]).min(kind(&other)), kind(&order[0]).max(kind(&other)), if ahead.is_some() { ", guesses on both" } else { "" });
             let kept = file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v["between"] == pair.as_str());
             let better = match kept {
                 Some(v) => v["best"] == kind(&other).as_str(),
@@ -577,6 +595,52 @@ impl Engine {
         Err(failed.unwrap())
     }
 
+    /// The engines of a server. A step takes BATCH_MAX requests at most, so with more slots than that two cards do more with a copy of the model on each, where
+    /// both have room for it: the slots are shared out by the speed of their memory. Up to that number, and for models with experts, there is one engine as
+    /// `load_slots` makes it: each copy would read all weights for fewer requests.
+    pub fn load_copies(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize) -> R<Vec<Self>> {
+        let (gpus, par) = (Gpu::select_all()?, std::env::var("FERRIX_PAR").ok()); // FERRIX_PAR=copies: with fewer slots too, for tests
+        let copies = par.as_deref() == Some("copies");
+        if gpus.len() == 2 && nslots > 1 && (copies || par.is_none() && nslots > BATCH_MAX) {
+            let st = Weights::open(dir)?;
+            let cfg = Cfg::load(dir, &st)?;
+            if cfg.moe.is_none() {
+                let slots = shares(nslots, gpus[0].info.peak_bw_gbs / (gpus[0].info.peak_bw_gbs + gpus[1].info.peak_bw_gbs));
+                match Self::two_copies(&st, &cfg, &gpus, max_ctx, chunk, slots) {
+                    Ok(both) => {
+                        eprintln!("ferrix: a copy of the model on each card, with {} and {} slots", slots[0], slots[1]);
+                        return Ok(both);
+                    }
+                    Err(e) => eprintln!("ferrix: no copy of the model on each card: {e}"),
+                }
+            }
+            if copies { return Err("FERRIX_PAR=copies: not possible here".into()); }
+        }
+        Ok(vec![Self::load_on(dir, max_ctx, chunk, nslots, gpus, par.as_deref())?])
+    }
+
+    fn two_copies(st: &Weights, cfg: &Cfg, gpus: &[Gpu], max_ctx: Option<usize>, chunk: Option<usize>, slots: [usize; 2]) -> R<Vec<Self>> {
+        let ((ta, ra), (tb, rb)) = (mpsc::channel(), mpsc::channel());
+        let load = |i: usize, tell: mpsc::Sender<usize>, hear: mpsc::Receiver<usize>| {
+            let gpu = gpus[i].clone();
+            move || {
+                // a request gets the same on both, so the smaller context counts
+                let agree = |mine: usize| -> R<usize> { Ok(mine.min(tell.send(mine).ok().and_then(|_| hear.recv().ok()).ok_or(LEFT)?)) };
+                Self::load_part(st, cfg.clone(), gpu, None, max_ctx, chunk, true, slots[i], &agree).and_then(|mut e| e.graph_identity().map(|_| e)).map_err(|e| e.to_string())
+            }
+        };
+        let (first, second) = (load(0, ta, rb), load(1, tb, ra));
+        let (a, b) = std::thread::scope(|s| {
+            let b = s.spawn(second);
+            (first(), b.join().unwrap_or_else(|_| Err("the second card's loader stopped".into())))
+        });
+        match (a, b) {
+            (Ok(a), Ok(b)) => Ok(vec![a, b]),
+            (Err(e), Err(other)) if e == LEFT => Err(other.into()),
+            (Err(e), _) | (_, Err(e)) => Err(e.into()),
+        }
+    }
+
     /// Milliseconds for a prompt of ASK tokens with an answer of ANSWER, and a hash of the last logits.
     fn trial(&mut self) -> R<(f64, u64)> {
         use std::hash::Hasher;
@@ -610,8 +674,9 @@ impl Engine {
 
     /// Load the model on two cards, which do so side by side. The first has the first layers, or the first rows of every matrix.
     fn load_two(st: &Weights, cfg: &Cfg, gpus: [Gpu; 2], max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize, layout: Layout) -> R<Self> {
-        let (layers, rows) = match layout { Layout::Pipe(k) => (Some(k), None), Layout::Rows(n) => (None, Some(n)), Layout::Both(k, n) => (Some(k), Some(n)), Layout::One(_) => return Err("one card only".into()) };
-        let by_layers = layers.map(|n| [cfg.part(0..n), cfg.part(n..cfg.layers)]);
+        let (layers, rows) = match layout { Layout::Pipe(k) => (Some(k), None), Layout::Rows(n) => (None, Some(n)), Layout::Both(k, n) => (Some(k), Some(n)), Layout::Turns(n) => (None, Some(n)), Layout::One(_) => return Err("one card only".into()) };
+        let turns = matches!(layout, Layout::Turns(_));
+        let by_layers = if turns { Some([cfg.clone(), cfg.clone()]) } else { layers.map(|n| [cfg.part(0..n), cfg.part(n..cfg.layers)]) };
         let by_rows = rows.map(|n| cfg.split(n as f64 / 32.0).ok_or("this model has too few heads for two cards")).transpose()?;
         // the engine that reads prompts, and with both layouts the one that decodes
         let (read, decode) = match (by_layers, by_rows) { (Some(l), r) => (l, r), (None, Some(r)) => (r, None), _ => return Err("no layout".into()) };
@@ -624,9 +689,9 @@ impl Engine {
                     Ok(if max_ctx.is_some() { mine.max(other) } else { mine.min(other) })
                 };
                 let one = || -> R<(Engine, Option<Engine>)> {
-                    let Some(rows) = decode else { return Ok((Self::load_part(st, cfg, gpu, None, max_ctx, chunk, false, nslots, &agree)?, None)) };
+                    let Some(rows) = decode else { return Ok((Self::load_part(st, cfg, gpu, None, max_ctx, chunk, layers.is_none(), nslots, &agree)?, None)) };
                     let mut e = Self::begin(st, cfg, gpu.clone(), chunk, false, nslots, Beside::Decoder)?;
-                    let mut d = Self::begin(st, rows, gpu, None, false, nslots, Beside::Reader(&e))?;
+                    let mut d = Self::begin(st, rows, gpu, None, true, nslots, Beside::Reader(&e))?;
                     let ctx = agree(e.room(max_ctx, Some(&d))?)?;
                     e.open(ctx, None)?;
                     d.open(ctx, Some(&e))?;
@@ -646,9 +711,9 @@ impl Engine {
             (first(), b.join().unwrap_or_else(|_| Err("the second card's loader stopped".into())))
         });
         match (a, b) {
-            (Ok((a, None)), Ok((b, None))) if layers.is_none() => Self::join(a, b),
+            (Ok((a, None)), Ok((b, None))) if layers.is_none() => Self::join_rows(a, b),
             (Ok((a, da)), Ok((b, db))) => {
-                let mut e = Self::chain(a, b)?;
+                let mut e = if turns { Self::in_turns(a, b)? } else { Self::chain(a, b)? };
                 if let (Some(a), Some(b)) = (da, db) {
                     let (x, y) = (e.core.gpu.clone(), b.core.gpu.clone());
                     let way = |x: &Gpu, y: &Gpu, from: usize| -> R<Way> { Ok(Way { host: HostMem::new(x, WAY)?, sums: [x.stream.alloc_zeros(1)?, x.stream.alloc_zeros(1)?, y.stream.alloc_zeros(1)?], from }) };
@@ -667,6 +732,7 @@ impl Engine {
         for e in [a, b] {
             e.core.tmax = rows;
             for s in &mut e.slots { s.graphs = [None, None]; }
+            if let Some(d) = &mut e.draft { d.graphs_gone(); }
             if let Some(bt) = &mut e.batch { bt.graphs = Default::default(); }
         }
         rows
@@ -679,7 +745,7 @@ impl Engine {
         let (most, inter) = (PARTS.iter().map(|&p| { let (r, w) = s.span(p); r.len().max(w - r.len()) / 2 }).max().unwrap(), s.span(Part::Inter).1);
         let step = |c: &Cfg, linear: bool| (if linear { s.span(Part::Heads).1 } else { s.span(Part::Attn).1 }) + 2 * c.hidden + inter;
         let traded: usize = s.whole.linear.iter().map(|&l| step(&s.whole, l)).sum(); // values per token in all layers
-        let cap = (rows * most).max(a.slots.len().min(BATCH_MAX) * s.whole.vocab);
+        let cap = (rows * most).max(a.step_rows() * s.whole.vocab);
         let side = cap + TRADE_HEAD;
         let host = HostMem::new(&a.core.gpu, 4 * side * 4)?;
         let at = [host.at(), host.at() + 2 * side as u64 * 4];
@@ -687,7 +753,7 @@ impl Engine {
             let t = e.core.trade.as_mut().ok_or("no rows to share")?;
             (t.out, t.from, t.cap) = (out, from, cap);
         }
-        a.next = Some(Box::new(Next { e: b, pipe: None, host: Some(host), calls: Vec::new(), flips: Cell::new(0) }));
+        a.next = Some(Box::new(Next { e: b, pipe: None, relay: None, host: Some(host), calls: Vec::new(), flips: Cell::new(0) }));
         // each card timed its calls alone, so the exchanges come on top
         let trade = |e: &mut Engine| -> R { let Engine { core: c, b, .. } = e; c.whole(Part::Inter, &b.ma, &mut b.all, rows)?; c.gpu.stream.synchronize()?; Ok(()) };
         let mut ms = f64::INFINITY;
@@ -702,6 +768,24 @@ impl Engine {
         Ok(a)
     }
 
+    /// `join` for two that read prompts too. Only now can they tell whether the cut of a prompt leaves its bits alone.
+    fn join_rows(a: Engine, b: Engine) -> R<Self> {
+        const LEN: usize = 2 * CHUNK_REF;
+        let mut a = Self::join(a, b)?;
+        let n = a.next.as_ref().ok_or("one card only")?;
+        if n.calls.len() * CHUNK_STEP < LEN || a.core.max_ctx < LEN || a.same_cuts(LEN, [0, CHUNK_STEP].into_iter())? { return Ok(a); }
+        a.core.calls.clear();
+        a.next.as_mut().ok_or("one card only")?.calls.clear();
+        Ok(a)
+    }
+
+    /// This engine with another one that has the whole model too.
+    pub(super) fn beside(mut self, e: Engine, relay: Relay) -> Self {
+        let calls = self.core.calls.clone();
+        self.next = Some(Box::new(Next { e, pipe: None, relay: Some(relay), host: None, calls, flips: Cell::new(0) }));
+        self
+    }
+
     /// Two engines with the layers of one model as one.
     fn chain(mut a: Engine, mut b: Engine) -> R<Self> {
         let rows = Self::level(&mut a, &mut b);
@@ -709,7 +793,7 @@ impl Engine {
         b.fed = true;
         let link = Link::new(&a.core.gpu, &b.core.gpu, rows * a.core.cfg.hidden)?;
         let spare = b.core.gpu.stream.alloc_zeros::<f32>(b.b.h.len())?;
-        a.next = Some(Box::new(Next { e: b, pipe: Some(Pipe { link, spare, turned: false, done: [None, None], hop_ms: 0.0 }), host: None, calls: Vec::new(), flips: Cell::new(0) }));
+        a.next = Some(Box::new(Next { e: b, pipe: Some(Pipe { link, spare, turned: false, done: [None, None], hop_ms: 0.0 }), relay: None, host: None, calls: Vec::new(), flips: Cell::new(0) }));
         let mut ms = f64::INFINITY;
         for _ in 0..3 {
             let t = Instant::now();
@@ -746,15 +830,21 @@ impl Engine {
     }
 
     /// The other card has the other rows of the same layers.
-    pub(super) fn by_rows(&self) -> bool { self.next.as_ref().is_some_and(|n| n.pipe.is_none()) }
+    pub(super) fn by_rows(&self) -> bool { self.next.as_ref().is_some_and(|n| n.pipe.is_none() && n.relay.is_none()) }
 
-    /// The engine with the tokens and the logits: the one with the last layer, or the first of two that share the rows.
+    /// Both cards have the whole model and read prompts in turns.
+    pub(super) fn by_turns(&self) -> bool { self.next.as_ref().is_some_and(|n| n.relay.is_some()) }
+
+    /// The token and the logits are on the other card.
+    fn ends_there(&self) -> bool { self.next.as_ref().is_some_and(|n| n.pipe.is_some() || n.relay.as_ref().is_some_and(|r| r.end == 1)) }
+
+    /// The engine with the tokens and the logits: the one with the last layer or the last call, or the first of two that share the rows.
     pub(super) fn end(&self) -> &Engine {
         if let Some(d) = self.decoder.as_ref().filter(|d| d.last) { return d.e.end(); }
-        match &self.next { Some(n) if n.pipe.is_some() => &n.e, _ => self }
+        match &self.next { Some(n) if self.ends_there() => &n.e, _ => self }
     }
     pub(super) fn end_mut(&mut self) -> &mut Engine {
-        if self.next.is_some() && !self.by_rows() { &mut self.next.as_mut().unwrap().e } else { self }
+        if self.ends_there() { &mut self.next.as_mut().unwrap().e } else { self }
     }
 
     /// Run `a` on this card and `b` on the one with the other rows, from a thread each: their kernels wait for each other, and one card's launches may fill its
@@ -799,9 +889,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Most rows of a decode step.
+    fn step_rows(&self) -> usize { self.batch.as_ref().map_or(1, |b| b.next.len()) }
+
     /// On two cards that share the rows: `n` rows of logits of both, in `all_logits` of the first.
     pub(super) fn gather_logits(&mut self, n: usize) -> R {
-        if self.all_logits.is_none() { self.all_logits = Some(self.core.gpu.stream.alloc_zeros(self.slots.len().min(BATCH_MAX) * self.core.cfg.whole().vocab)?); }
+        if self.all_logits.is_none() { self.all_logits = Some(self.core.gpu.stream.alloc_zeros(self.step_rows() * self.core.cfg.whole().vocab)?); }
         let f = |e: &mut Engine| -> R {
             let Engine { core: c, b, batch, all_logits, .. } = e;
             let own = match batch { Some(bt) if n > 1 => &bt.logits, _ => &b.logits };
@@ -815,16 +908,21 @@ impl Engine {
     /// Give the decoder what slot `slot` holds of a text of `pos` tokens, as far as it does not have it: the DeltaNet and conv states, and the KV entries.
     pub(super) fn hand_over(&mut self, slot: usize, pos: usize) -> R<&mut Engine> {
         let mut d = self.decoder.take().ok_or("no decoder")?;
+        let heads = |e: &Engine| { let c = &e.core.cfg; c.first_head()..c.first_head() + c.lin_heads };
+        let due = d.e.next.as_ref().map(|n| (slot, [heads(&d.e), heads(&n.e)]));
         self.slots[slot].cut(pos);
-        self.slots[slot].ahead = true;
         d.last = true;
-        let done = if self.slots[slot].live { Ok(()) } else { self.give(&mut d, slot, pos) };
+        let done = self.bring(due).and_then(|_| {
+            let tails = std::mem::replace(&mut self.slots[slot].ahead, true);
+            if self.slots[slot].live { Ok(()) } else { self.give(&mut d, slot, pos, tails) }
+        });
         let d = self.decoder.insert(d);
         done?;
         Ok(&mut d.e)
     }
 
-    fn give(&mut self, d: &mut Decoder, slot: usize, pos: usize) -> R {
+    /// `tails`: the last call of the prompt was one token, whose updates are behind the states.
+    fn give(&mut self, d: &mut Decoder, slot: usize, pos: usize, tails: bool) -> R {
         let keys = self.slots[slot].given..pos;
         let read = [&*self, &self.next.as_ref().ok_or("one card only")?.e];
         let decode = [&d.e, &d.e.next.as_ref().ok_or("one card only")?.e];
@@ -832,7 +930,7 @@ impl Engine {
         let mut pieces: [[Vec<Piece>; 2]; 2] = Default::default();
         for (x, from) in read.iter().enumerate() {
             for (li, st) in from.slots[slot].st.iter().enumerate() {
-                for (y, to) in decode.iter().enumerate() {
+                for (y, to) in decode.iter().enumerate().filter(|(y, _)| !self.by_turns() || *y == x) {
                     let (s, c) = (&to.core.gpu.stream, &to.core.cfg);
                     let out = &mut pieces[x][y];
                     match (st, &to.slots[slot].st[from.core.cfg.from + li]) {
@@ -847,7 +945,16 @@ impl Engine {
                             let (all, own, head, tail) = (from.core.cfg.lin_heads, c.lin_heads, LIN_DK * LIN_DK * 4, DN_TAIL * 4);
                             let (a, b) = (st.device_ptr(fs).0, ts.device_ptr(s).0);
                             out.push(Piece { from: a + (c.first_head() * head) as u64, to: b, len: own * head });
-                            out.push(Piece { from: a + (all * head + c.first_head() * tail) as u64, to: b + (own * head) as u64, len: own * tail });
+                            // a state that takes guesses back keeps more updates of each head
+                            let room = (ts.len() / own - LIN_DK * LIN_DK) * 4;
+                            if !tails {
+                                // the cards that read have no updates there, and a copy for each head would take longer than all states
+                                to.core.gpu.ctx.bind_to_thread()?;
+                                // SAFETY: what is behind the states in the buffer of the decoder
+                                unsafe { cudarc::driver::result::memset_d8_async(b + (own * head) as u64, 0, own * room, s.cu_stream())?; }
+                                continue;
+                            }
+                            out.extend((0..own).map(|h| Piece { from: a + (all * head + (c.first_head() + h) * tail) as u64, to: b + (own * head + h * room) as u64, len: tail }));
                         }
                         (LState::Attn { k, v }, LState::Attn { k: tk, v: tv }) if x != y => {
                             for (a, b) in [(k, tk), (v, tv)] {
@@ -874,6 +981,8 @@ impl Engine {
         let (a, b) = (carry(w0, &pieces[0])?, carry(w1, &pieces[1])?);
         let flips = &self.next.as_ref().unwrap().flips;
         flips.set(flips.get() + (a + b) as u64);
+        // shortcut: the layer that guesses starts at the first answer token; give it the end of the prompt when guesses on two cards are right less often
+        if let Some(x) = &mut d.e.draft { x.forget(slot); }
         (self.slots[slot].given, self.slots[slot].live) = (pos, true);
         Ok(())
     }
@@ -902,7 +1011,7 @@ impl Engine {
     }
 
     /// The kind of layout, as FERRIX_PAR names it.
-    pub fn layout(&self) -> &'static str { if self.decoder.is_some() { "both" } else if self.by_rows() { "rows" } else if self.next.is_some() { "pipe" } else { "one" } }
+    pub fn layout(&self) -> &'static str { if self.by_turns() { "turns" } else if self.decoder.is_some() { "both" } else if self.by_rows() { "rows" } else if self.next.is_some() { "pipe" } else { "one" } }
 
     /// The cards that the model runs on.
     pub fn cards(&self) -> String { self.next.as_ref().map_or_else(|| self.core.gpu.info.name.clone(), |n| format!("{} + {}", self.core.gpu.info.name, n.e.cards())) }
@@ -915,11 +1024,15 @@ impl Engine {
     /// Ends of the prefill calls for a prompt of `len` tokens (Core::prefill_ends, or plan_pair on two cards).
     pub fn prefill_ends(&self, len: usize, chunk: Option<usize>) -> Vec<usize> {
         match &self.next {
-            Some(n) if chunk.or(self.core.pin).is_none() && !n.calls.is_empty() => match &n.pipe {
-                Some(p) => plan_pair(len, &self.core.calls, &n.e.core.calls, p.hop_ms),
-                None => plan_calls(len, &n.calls),
+            Some(n) if chunk.or(self.core.pin).is_none() && !n.calls.is_empty() => match (&n.pipe, &n.relay) {
+                (Some(p), _) => plan_pair(len, &self.core.calls, &n.e.core.calls, p.hop_ms),
+                (_, Some(r)) if !n.e.core.calls.is_empty() => r.ends(len, [&self.core.calls, &n.e.core.calls], self.core.cfg.layers),
+                _ => plan_calls(len, &n.calls),
             },
-            _ => self.core.prefill_ends(len, chunk),
+            n => {
+                if let Some(r) = n.as_ref().and_then(|n| n.relay.as_ref()) { r.plain(); }
+                self.core.prefill_ends(len, chunk)
+            }
         }
     }
 
@@ -947,6 +1060,7 @@ impl Engine {
         self.sync()?;
         if let Some(d) = &mut self.decoder { d.e.flip_next()?; }
         if let Some(p) = self.next.as_mut().and_then(|n| n.pipe.as_mut()) { p.link.flip = true; }
+        if let Some(r) = self.next.as_mut().and_then(|n| n.relay.as_mut()) { r.flip = true; }
         if let Some(t) = &mut self.core.trade {
             let mut st = self.core.gpu.stream.clone_dtoh(&t.state)?;
             st[TRADE_BLOCKS + 1] = st[0] + 7;
