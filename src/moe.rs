@@ -852,6 +852,9 @@ const CPU_ROWS: usize = 256;
 const STEER: f64 = 1.04;
 /// Most rows of a prompt call and layer that the second card takes, and the fewest that it is held to when the first card waits for it.
 const FAR_ROWS: usize = 2048;
+/// From this many tokens on the first card runs a prompt call alone, and the second one keeps the experts it has: copies are on their way while the first has
+/// other work, and rows that go to the second card and back take longer than the first needs for them.
+const FAR_CALL: usize = 4096;
 const FAR_LEAST: f64 = 64.0;
 /// The slot of a guest (MoeJob in ferrix.cu).
 const GUEST: u16 = 1 << 15;
@@ -1997,6 +2000,7 @@ impl Moe {
         // number and place of the experts that the second card runs, and whether only its limit keeps it from more
         let mut apart: Vec<(usize, u16)> = Vec::new();
         let mut far_full = false;
+        let far = self.far.as_ref().filter(|_| t < FAR_CALL);
         {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
             seats.count_rows(&n, t);
@@ -2011,7 +2015,7 @@ impl Moe {
             by_use(&mut away, &seats.used);
             // The second card runs what it has, those with the fewest tokens first: for them a copy to this card takes the longest. The others come here if they
             // are in more use than one that is here, or as guests.
-            if let Some(f) = &self.far {
+            if let Some(f) = far {
                 let mut left = f.rows.most[t.ilog2().min(15) as usize].get() as i32;
                 let mut theirs: Vec<(usize, i32)> = away.iter().map(|&id| (id, self.shared.place(layer, id, c).load(SeqCst))).filter(|t| t.1 >= FAR).collect();
                 theirs.sort_by_key(|t| n[t.0]);
@@ -2044,8 +2048,8 @@ impl Moe {
             }
             away.extend(rest.into_iter().chain(late));
             by_use(&mut away, &seats.used);
-            // with a second card those that came early keep a place there too
-            let came_early = early.iter().map(|e| e.0).filter(|&id| self.far.is_some() && n[id] > 0 && self.shared.place(layer, id, c).load(SeqCst) < 0);
+            // where the second card helps, those that came early keep a place there too
+            let came_early = early.iter().map(|e| e.0).filter(|&id| far.is_some() && n[id] > 0 && self.shared.place(layer, id, c).load(SeqCst) < 0);
             for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| j.id as usize).chain(came_early).map(|id| (id, true)).chain(away.into_iter().map(|id| (id, false))) {
                 if !runs {
                     if let Some((p, loser)) = seats.place_near(id, near) {
@@ -2071,7 +2075,7 @@ impl Moe {
             launch!(w.aside, w.get, (cpu.tiles, 1), 256, 0; xn, &w.list, &w.off, &get, &cpu)?;
             Some(w.aside.stream.record_event(None)?)
         };
-        let theirs = match &self.far {
+        let theirs = match far {
             Some(f) if !apart.is_empty() => {
                 let (j, to) = (Jobs::new(&apart, &n, 1), f.rows.host.at());
                 launch!(w.aside, w.get, (j.tiles, 1), 256, 0; xn, &w.list, &w.off, &to, &j)?;
