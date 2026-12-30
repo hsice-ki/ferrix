@@ -51,8 +51,8 @@ Qwen4 looks at 2,048 earlier tokens only and slows down less: 54 behind 30,000 t
 
 | Qwen4-35B-A3B | 16,384 | 30,053 | 32,768 | 120,054 | 240,053 |
 |---|---|---|---|---|---|
-| RTX 3060 | 2,345 / 932 | 1,963 | 2,126 / 899 | 1,395 | 992 |
-| RTX 3050 | 1,611 / 586 | 1,080 | 1,482 / 537 | 800 | does not fit |
+| RTX 3060 | 2,343 / 932 | 1,971 | 2,130 / 899 | 1,395 | 992 |
+| RTX 3050 | 1,609 / 586 | 1,080 | 1,487 / 537 | 800 | does not fit |
 
 Those of 30,053, 120,054 and 240,053 tokens are the first ones after a start.
 
