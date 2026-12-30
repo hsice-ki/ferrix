@@ -6,13 +6,17 @@ mod gpu;
 mod gguf;
 mod graph;
 mod json;
+mod messages;
 mod metrics;
 mod model;
 mod pages;
+mod responses;
+mod rules;
 mod sample;
 mod sched;
 mod selftest;
 mod serve;
+mod stats;
 mod tok;
 mod tools;
 #[cfg(test)]
@@ -499,7 +503,7 @@ fn batch_cmd(a: &[String]) -> R {
     let mut queue = jobs.into_iter().enumerate();
     let mut sched: sched::Sched<(usize, Line)> = sched::Sched::new(false);
     let mut written = 0;
-    let mut on_tok = |job: &mut (usize, Line), t: u32| {
+    let mut on_tok = |job: &mut (usize, Line), t: u32, _: Option<rules::Known>| {
         job.1.push(&tk, t);
         true
     };
@@ -510,7 +514,7 @@ fn batch_cmd(a: &[String]) -> R {
             match job.request.and_then(|r| Line::new(&e, &tk, &model, r, n, think).map_err(|e| e.to_string())) {
                 Ok((line, prompt, n, stops)) => {
                     let slot = sched.free_slot(&e, slots, &prompt).expect("a slot is free");
-                    sched.admit(slot, sched::Request { job: (i, line), prompt, n, stops, sampling });
+                    sched.admit(slot, sched::Request { job: (i, line), prompt, n, stops, sampling, rules: None });
                 }
                 Err(error) => rows[i] = Some(failed(job.line, error)),
             }

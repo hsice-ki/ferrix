@@ -20,12 +20,12 @@ Ferrix is developed on an RTX 3060 and an RTX 3050. Everything beyond them needs
 | Any other NVIDIA card | [Run it on your card](#run-it-on-your-card) and send the output. RTX 40 and A100: does it work, and how fast? RTX 50: [#72](https://github.com/hsice-ki/ferrix/issues/72). RTX 20: [#70](https://github.com/hsice-ki/ferrix/issues/70). V100: [#67](https://github.com/hsice-ki/ferrix/issues/67). GTX 10 and P100: [#71](https://github.com/hsice-ki/ferrix/issues/71) |
 | An RTX 30 or 40 card and CUDA knowledge | Kernels: the experts of a prompt or answer ([#115](https://github.com/hsice-ki/ferrix/issues/115)), the DeltaNet scan ([#60](https://github.com/hsice-ki/ferrix/issues/60)), many requests at once ([#113](https://github.com/hsice-ki/ferrix/issues/113)) |
 | An RTX 30 or 40 card and Rust knowledge | Saved chats with two cards ([#142](https://github.com/hsice-ki/ferrix/issues/142)) |
-| No NVIDIA card | Test models made of random weights ([#49](https://github.com/hsice-ki/ferrix/issues/49)), the build with CUDA 13 ([#96](https://github.com/hsice-ki/ferrix/issues/96)), documentation. A CUDA toolkit is enough to compile and to run what CI runs |
+| No NVIDIA card | Test models made of random weights ([#49](https://github.com/hsice-ki/ferrix/issues/49)), documentation. A CUDA toolkit is enough to compile and to run what CI runs |
 | Little time | [#99](https://github.com/hsice-ki/ferrix/issues/99) is a small clean-up in one file |
 
 Say in the issue that you are working on it. For anything larger than a day, describe your plan there first: many ideas have been tried already, and [docs/FINDINGS.md](docs/FINDINGS.md) lists them with their results.
 
-Not wanted: AMD, Metal or CPU-only support, Python in the engine, and a move to CUDA 13 that drops older cards.
+Not wanted: AMD, Metal or CPU-only support, Python in the engine, and dropping CUDA 12, which older cards need.
 
 ## Run it on your card
 
@@ -81,7 +81,7 @@ Security problems: do not open an issue. [Report them privately](https://github.
 6. No option for something that the program can find out. A value that is measured gets a flag `--name auto|N` to pin it and a place in the tuning table.
 7. What cannot be done is refused with a message that names the reason. No silent fallback to something slower or less exact.
 8. Rust and CUDA only in the engine and its build. Python stays in `eval/`.
-9. The build keeps working with CUDA 12.x. CUDA 13 cannot build for Pascal and Volta.
+9. The build keeps working with CUDA 12.x and 13.x. Only 12.x builds for Pascal and Volta.
 10. No new dependency, version bump or change of `Cargo.lock` unless the pull request is about that.
 
 **The pull request**

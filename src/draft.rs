@@ -192,6 +192,9 @@ impl Engine {
         [std::mem::take(&mut d.made), std::mem::take(&mut d.right)]
     }
 
+    /// Guesses checked so far, and those that were right.
+    pub fn guessed(&self) -> [u64; 2] { self.draft.as_ref().map_or([0; 2], |d| [d.made, d.right]) }
+
     pub fn can_guess(&self) -> bool { self.draft.is_some() }
 
     /// The first rows of the lm_head get the kernel that is the fastest for all of them.

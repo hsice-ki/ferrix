@@ -9,6 +9,15 @@ use tokenizers::Tokenizer;
 /// How Qwen3.5 splits text before the merges (tokenizer.json, pre_tokenizer); a GGUF file only names it (`tokenizer.ggml.pre` = qwen35).
 const QWEN35_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// The byte that a vocabulary of the GPT-2 kind writes as `c`: printable ones as they are, the others from U+0100 on.
+fn byte_of(c: char) -> Option<u8> {
+    let printable = |b: &u8| matches!(b, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
+    match c as u32 {
+        n @ 0..0x100 => Some(n as u8).filter(printable),
+        n => (0..=255u8).filter(|b| !printable(b)).nth(n as usize - 0x100),
+    }
+}
+
 pub struct Tok(Tokenizer);
 
 impl Tok {
@@ -54,6 +63,13 @@ impl Tok {
     pub fn decode(&self, ids: &[u32]) -> Result<String, Box<dyn std::error::Error>> {
         Ok(self.0.decode(ids, false).map_err(|e| e.to_string())?)
     }
+    /// The bytes that token `id` writes. None: there is no such token.
+    pub fn bytes(&self, id: u32) -> Option<Vec<u8>> {
+        if let Some(a) = self.0.get_added_vocabulary().get_added_tokens_decoder().get(&id) { return Some(a.content.clone().into_bytes()); }
+        self.0.id_to_token(id)?.chars().map(byte_of).collect()
+    }
+    /// Whether `id` is a marker that no text contains, such as `<|im_end|>`.
+    pub fn special(&self, id: u32) -> bool { self.0.get_added_vocabulary().get_added_tokens_decoder().get(&id).is_some_and(|a| a.special) }
     /// The id of a token written as text, e.g. a marker such as `<|im_end|>`.
     pub fn id(&self, token: &str) -> Option<u32> {
         self.0.token_to_id(token)

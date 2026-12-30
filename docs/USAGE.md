@@ -12,7 +12,7 @@
 ## Install
 
 - Linux x86_64 and an NVIDIA card with a recent driver.
-- The CUDA toolkit 12.x; we use 12.9. CUDA 13 does not work, because it cannot build for older cards. If the toolkit is not in `/usr/local/cuda`, set `CUDA_PATH`.
+- The CUDA toolkit 12.x or 13.x; we use 12.9. CUDA 13 cannot build for GTX 10 and Volta cards, so those need 12.x. If the toolkit is not in `/usr/local/cuda`, set `CUDA_PATH`.
 - `g++` 12, 13 or 14 for `nvcc`. A newer system compiler may stay installed beside it.
 - Rust from [rustup.rs](https://rustup.rs).
 
@@ -58,11 +58,34 @@ As in Hugging Face, a marker such as `<|im_end|>` inside a message becomes the s
 ferrix serve M --port 8000 --slots 8
 ```
 
-It answers `/v1/models`, `/v1/completions` and `/v1/chat/completions` on `http://127.0.0.1:8000`, whole or streamed.
+It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
 
-- **Fields:** `messages` or `prompt`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stream`, `stream_options`, `tools`, `tool_choice`, `parallel_tool_calls`, `enable_thinking`. A field that Ferrix cannot honor is refused with a message, for example `n` above 1. Without `temperature` the server samples at 1.0, as the API of OpenAI does.
-- **Tools:** `tool_choice` is `auto` or `none`. A well-formed call comes back as `tool_calls`, with arguments of the types in the tool's schema. A malformed one stays text. `required` or a named function is refused, because nothing can force the model.
-- **Only this machine can reach it.** It listens on 127.0.0.1 and refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. There is no login. To offer it to others, put a proxy with a login in front that sends `Host: 127.0.0.1`.
+| Path | What it is |
+|---|---|
+| `/v1/chat/completions`, `/v1/completions` | the usual API of OpenAI |
+| `/v1/responses` | the newer API of OpenAI. The server keeps nothing: send the items so far in `input` |
+| `/v1/messages`, `/v1/messages/count_tokens` | the API of Anthropic |
+| `/v1/models` | the name of the model, which is the name of its folder or file |
+| `/health` | 200 when requests are served; 503 while the model loads, or when the engine hangs or fails again and again |
+| `/metrics` | counts and times in the format of Prometheus |
+
+**What a request can ask for.** A field that Ferrix cannot honor is refused with a message.
+
+| Field | What it does |
+|---|---|
+| `max_tokens`, `stop`, `stream`, `stream_options` | as in the API of OpenAI |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | sampling. Without `temperature` the server samples at 1.0, as the API of OpenAI does |
+| `n` | up to 32 replies to one prompt, which is read once. With a `seed`, reply number i has the seed plus i |
+| `response_format` | `json_object`, or `json_schema` with a schema: the answer is JSON that fits. Keys come in the order of the schema |
+| `tools`, `tool_choice`, `parallel_tool_calls` | a well-formed call comes back as `tool_calls`, with arguments of the types in the tool's schema. With `auto` the model decides, and a malformed call stays text. With `required` or a named function a well-formed call must come |
+| `enable_thinking`, `thinking_token_budget` | with or without thinking; after so many tokens of it the answer begins |
+| `logprobs`, `top_logprobs` | how likely the model found each token and up to 20 others, before any other setting |
+| `presence_penalty`, `frequency_penalty`, `logit_bias` | as in the API of OpenAI |
+| `priority` | a whole number. Of the requests that wait, the lowest goes first; without it, 0 |
+
+- **A form that must be kept** holds for the answer, not for the thinking in front of it. A reply that is cut off by `max_tokens` is not whole JSON, so give it room, and at a high temperature give strings a `maxLength`.
+- **Who may use it.** Only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`. To offer the server to other machines, put a proxy with a certificate in front that sends `Host: 127.0.0.1`.
+- **When it is busy.** Requests wait for a slot, 32 at most (`--queue N`). One more gets the status 503 and is asked to come again after a second, which the usual clients do by themselves.
 
 Saved text is used by itself. The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM (with one card), in at most half of the RAM that is free.
 
@@ -132,6 +155,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `-n N` | `generate`, `chat`, `batch` | at most N new tokens |
 | `--ctx N` | all | context in tokens; without it the model's full length, or what fits |
 | `--slots N` | `serve`, `batch` | requests at once |
+| `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
 | `--port N` | `serve` | default 8000 |
 | `--expert-ram G` | models with experts | GiB of RAM for the experts |
 | `--chunk N` | all | fixes how many tokens of a prompt are read per call, a multiple of 64; without it the measured best |
@@ -141,6 +165,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 
 | Variable | Meaning |
 |---|---|
+| `FERRIX_API_KEY` | the keys of `serve`, with commas between them |
 | `FERRIX_GPU` | the card or two cards: index or UUID |
 | `FERRIX_CACHE_DIR` | where tuning tables and counts of experts are kept, instead of `~/.cache/ferrix` |
 | `CUDA_PATH` | where the toolkit is, for the build |

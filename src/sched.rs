@@ -9,6 +9,7 @@
 //! ends are those of `run`.
 use crate::gpu::R;
 use crate::model::{Engine, Lane, Prompt, Reading, BATCH_MAX, CHUNK_STEP};
+use crate::rules::{Known, Rules};
 use crate::sample::Sampling;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -31,6 +32,7 @@ pub struct Request<J> {
     pub n: usize,
     pub stops: Vec<u32>,
     pub sampling: Option<Sampling>,
+    pub rules: Option<Box<Rules>>,
 }
 
 /// `logits` in `read`: takes the logits of a request's first token.
@@ -42,6 +44,7 @@ struct Running<J> {
     made: usize,
     n: usize,
     stops: Vec<u32>,
+    rules: Option<Box<Rules>>,
     reused: usize,
 }
 
@@ -164,7 +167,7 @@ impl<J> Sched<J> {
 
     /// One prefill call, or a part of one, for the requests whose turn it is, or none if it is the turn of the answers. When a prompt is read, the first token
     /// goes to `on_tok`, which returns false to end the reply. The requests that end here are returned.
-    pub fn read(&mut self, e: &mut Engine, on_tok: &mut impl FnMut(&mut J, u32) -> bool, mut logits: FirstLogits<J>) -> Vec<Ended<J>> {
+    pub fn read(&mut self, e: &mut Engine, on_tok: &mut impl FnMut(&mut J, u32, Option<Known>) -> bool, mut logits: FirstLogits<J>) -> Vec<Ended<J>> {
         let mut ended = Vec::new();
         let Some((who, shares)) = self.turn(e) else { return ended };
         let started = Instant::now();
@@ -225,12 +228,12 @@ impl<J> Sched<J> {
                 return ended;
             }
         };
-        for (i, (slot, r, reading)) in calls.into_iter().enumerate() {
+        for (i, (slot, mut r, reading)) in calls.into_iter().enumerate() {
             if !over || !reading.done() { self.reading.push_back((slot, r, Some(reading))); continue; }
             let first = (|| -> R<u32> {
                 e.last_of(i)?;
-                if let Some(s) = &r.sampling { e.sample(s, 0)?; }
-                let tok = e.read_token()?;
+                let tok = e.pick(r.sampling.map(|s| (s, 0)), r.rules.as_deref_mut())?;
+                if let Some(error) = r.rules.as_mut().and_then(|r| r.failed.take()) { return Err(error.into()); }
                 if let Some(f) = &mut logits { f(&r.job, e.read_logits()?); }
                 Ok(tok)
             })();
@@ -242,23 +245,24 @@ impl<J> Sched<J> {
                     continue;
                 }
             };
-            let Request { mut job, prompt, n, stops, sampling } = r;
-            let wanted = on_tok(&mut job, tok);
+            let Request { mut job, prompt, n, stops, sampling, mut rules } = r;
+            let wanted = on_tok(&mut job, tok, rules.as_mut().and_then(|r| r.known.pop_front()));
             let (pos, reused) = (prompt.len(), reading.reused);
             if !crate::more(wanted, tok, &stops, 1, n, pos, e.core.max_ctx) { e.rest(slot); ended.push((job, Ok(reused))); continue; }
-            self.running.push(Running { job, lane: Lane { slot, tok, pos, sampling: sampling.map(|s| (s, 1)) }, made: 1, n, stops, reused });
+            self.running.push(Running { job, lane: Lane { slot, tok, pos, sampling: sampling.map(|s| (s, 1)) }, made: 1, n, stops, rules, reused });
         }
         ended
     }
 
     /// One decode step for every running request. Returns those that ended. `logits` takes one row per token, with its job.
-    pub fn step(&mut self, e: &mut Engine, on_tok: &mut impl FnMut(&mut J, u32) -> bool, mut logits: Option<&mut dyn FnMut(&J, Vec<f32>)>) -> Vec<Ended<J>> {
+    pub fn step(&mut self, e: &mut Engine, on_tok: &mut impl FnMut(&mut J, u32, Option<Known>) -> bool, mut logits: Option<&mut dyn FnMut(&J, Vec<f32>)>) -> Vec<Ended<J>> {
         let mut ended = Vec::new();
         if self.running.is_empty() { return ended; }
         let started = Instant::now();
         let lanes: Vec<Lane> = self.running.iter().map(|r| r.lane).collect();
         let mut rows = Vec::new();
-        let next = match e.step(&lanes, logits.is_some().then_some(&mut rows)) {
+        let mut rules: Vec<Option<&mut Rules>> = self.running.iter_mut().map(|r| r.rules.as_deref_mut()).collect();
+        let next = match e.step(&lanes, &mut rules, logits.is_some().then_some(&mut rows)) {
             Ok(next) => next,
             Err(error) => {
                 // a failed step is every request's: none of the slots can be trusted
@@ -277,6 +281,11 @@ impl<J> Sched<J> {
                 ended.push((r.job, Err("no next token: a logit is NaN or +infinity, or all are -infinity (most likely an activation is larger than fp16 can hold, 65504)".into())));
                 continue;
             };
+            if let Some(error) = r.rules.as_mut().and_then(|r| r.failed.take()) {
+                e.rest(r.lane.slot);
+                ended.push((r.job, Err(error)));
+                continue;
+            }
             // what was guessed behind the last token of a reply is not part of it
             let goes_on = toks.into_iter().all(|tok| {
                 r.lane.tok = tok;
@@ -284,7 +293,7 @@ impl<J> Sched<J> {
                 r.made += 1;
                 if let Some((_, at)) = &mut r.lane.sampling { *at = r.made as u64; }
                 if let (Some(f), Some(row)) = (logits.as_deref_mut(), rows.next()) { f(&r.job, row); }
-                let wanted = on_tok(&mut r.job, tok);
+                let wanted = on_tok(&mut r.job, tok, r.rules.as_mut().and_then(|r| r.known.pop_front()));
                 crate::more(wanted, tok, &r.stops, r.made, r.n, r.lane.pos, e.core.max_ctx)
             });
             if goes_on { kept.push(r); } else { e.rest(r.lane.slot); ended.push((r.job, Ok(r.reused))); }

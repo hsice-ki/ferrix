@@ -81,6 +81,13 @@ fn kinds<'a>(schema: &'a J, out: &mut Vec<&'a str>) {
     }
 }
 
+/// Whether a value of this schema is written as it is, not as JSON.
+pub fn as_text(schema: &J) -> bool {
+    let mut types = Vec::new();
+    kinds(schema, &mut types);
+    types.is_empty() || types.contains(&"string")
+}
+
 /// The text of a value as the JSON value its schema declares; text that is not one stays text.
 fn typed(raw: &str, schema: Option<&J>) -> J {
     let mut types = Vec::new();

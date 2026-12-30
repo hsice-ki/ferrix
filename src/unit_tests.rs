@@ -827,8 +827,10 @@ fn request_fields_are_honoured_or_named() {
         (false, r#"{"prompt":"a","model":"other"}"#, "model"), (false, r#"{"prompt":["a","b"]}"#, "prompt"), (false, r#"{}"#, "prompt"),
         (false, r#"{"prompt":"a","temperature":-1}"#, "temperature"), (false, r#"{"prompt":"a","top_p":2}"#, "top_p"), (false, r#"{"prompt":"a","top_k":-1}"#, "top_k"),
         (false, r#"{"prompt":"a","min_p":"x"}"#, "min_p"), (false, r#"{"prompt":"a","seed":-1}"#, "seed"), (false, r#"{"prompt":"a","max_tokens":0}"#, "max_tokens"),
-        (false, r#"{"prompt":"a","stop":[""]}"#, "stop"), (false, r#"{"prompt":"a","stop":5}"#, "stop"), (false, r#"{"prompt":"a","n":2}"#, "n"),
-        (false, r#"{"prompt":"a","logit_bias":{}}"#, "logit_bias"), (false, r#"{"prompt":"a","stream_options":{"include_usage":true}}"#, "stream_options"),
+        (false, r#"{"prompt":"a","stop":[""]}"#, "stop"), (false, r#"{"prompt":"a","stop":5}"#, "stop"), (false, r#"{"prompt":"a","n":0}"#, "n"),
+        (false, r#"{"prompt":"a","logit_bias":{"x":1}}"#, "logit_bias"), (false, r#"{"prompt":"a","logit_bias":{"5":101}}"#, "logit_bias"), (false, r#"{"prompt":"a","presence_penalty":3}"#, "presence_penalty"),
+        (false, r#"{"prompt":"a","logprobs":6}"#, "logprobs"), (true, r#"{"messages":[],"logprobs":true,"top_logprobs":21}"#, "top_logprobs"), (true, r#"{"messages":[],"top_logprobs":2}"#, "top_logprobs"),
+        (true, r#"{"messages":[],"response_format":{"type":"json_schema"}}"#, "response_format"), (true, r#"{"messages":[],"thinking_token_budget":-1}"#, "thinking_token_budget"), (true, r#"{"messages":[],"priority":"high"}"#, "priority"), (false, r#"{"prompt":"a","stream_options":{"include_usage":true}}"#, "stream_options"),
         (false, r#"{"prompt":"a","stream":true,"stream_options":{"other":1}}"#, "stream_options"), (false, r#"{"prompt":"a","messages":[]}"#, "messages"),
         (true, r#"{"messages":[],"tools":[]}"#, "tools"), (true, r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}"#, "messages"),
         (true, r#"{"messages":[{"role":"user","content":"a","name":"x"}]}"#, "messages"), (true, r#"{"messages":[1]}"#, "messages"),
@@ -1306,13 +1308,12 @@ fn tool_fields_are_honoured_or_named() {
         assert!(tools_of(&more).is_empty(), "{more}");
     }
     for (more, named) in [
-        (r#""tool_choice":"required""#.to_string(), "tool_choice"), (r#""tool_choice":{"type":"function","function":{"name":"f"}}"#.into(), "tool_choice"),
+        (r#""tool_choice":"required""#.to_string(), "tool_choice"), (r#""tool_choice":{"type":"function","function":{"name":"f"}}"#.into(), "tool_choice"), (r#""tool_choice":"any""#.into(), "tool_choice"),
         (r#""tools":[]"#.into(), "tools"), (r#""tools":{}"#.into(), "tools"), (r#""tools":[1]"#.into(), "tools"), (r#""tools":[{"type":"function","function":{}}]"#.into(), "tools"),
         (r#""tools":[{"function":{"name":"f"}}]"#.into(), "tools"),
     ] {
         let e = params(true, format!(r#"{{"messages":[{ask}],{more}}}"#).as_bytes(), "m").unwrap_err();
         assert_eq!((e.status, e.param.as_deref()), (400, Some(named)), "{more}: {}", e.message);
-        if named == "tool_choice" { assert!(e.message.contains("cannot force a call"), "{}", e.message); }
     }
     assert_eq!(params(false, br#"{"prompt":"a","tools":[]}"#, "m").unwrap_err().param.as_deref(), Some("tools"));
     for message in [
@@ -1461,4 +1462,197 @@ fn the_use_of_experts_is_kept() {
     }
     std::fs::remove_file(&path).unwrap();
     assert_eq!(read_use(&path, 2, 3), None);
+}
+
+#[test]
+fn what_a_request_asks_of_its_logits_is_read() {
+    let p = |chat, body: &str| crate::serve::params(chat, body.as_bytes(), "m").unwrap();
+    let a = p(false, r#"{"prompt":"a","n":3,"priority":-2,"logit_bias":{"7":-100,"9":1.5},"presence_penalty":0.5,"frequency_penalty":-1,"logprobs":2}"#);
+    assert_eq!((a.n, a.priority, a.asks.bias, a.asks.presence, a.asks.frequency, a.asks.top), (3, -2, vec![(7, -100.0), (9, 1.5)], 0.5, -1.0, Some(2)));
+    let ask = r#""messages":[{"role":"user","content":"u"}],"tools":[{"type":"function","function":{"name":"f"}}]"#;
+    assert_eq!(p(true, &format!("{{{ask}}}")).asks.call, None);
+    assert_eq!(p(true, &format!(r#"{{{ask},"tool_choice":"required"}}"#)).asks.call, Some(None));
+    assert_eq!(p(true, &format!(r#"{{{ask},"tool_choice":{{"type":"function","function":{{"name":"f"}}}}}}"#)).asks.call, Some(Some("f".into())));
+    let b = p(true, r#"{"messages":[],"logprobs":true,"thinking_token_budget":0,"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"z":1,"a":2}}}}"#).asks;
+    assert_eq!((b.top, b.budget, b.json.as_ref().map(dumped).as_deref()), (Some(0), Some(0), Some(r#"{"z": 1, "a": 2}"#)), "keys stay in the order sent");
+    assert!(p(true, r#"{"messages":[],"response_format":{"type":"text"}}"#).asks.json.is_none());
+}
+
+#[test]
+fn the_queue_takes_the_lowest_priority_and_then_the_first() {
+    use crate::serve::next_of;
+    assert_eq!(next_of([5, 0, 9, 0].into_iter()), Some(1));
+    assert_eq!(next_of([3, 3].into_iter()), Some(0));
+    assert_eq!(next_of(std::iter::empty()), None);
+}
+
+#[test]
+fn only_a_known_key_opens_the_server() {
+    use crate::serve::{key_ok, read_request};
+    let keys = ["alpha".to_string(), "beta2".to_string()];
+    for (given, ok) in [(Some("alpha"), true), (Some("beta2"), true), (Some("alph"), false), (Some("alphaa"), false), (Some(""), false), (Some("ALPHA"), false), (None, false), (Some("alpha,beta2"), false)] {
+        assert_eq!(key_ok(&keys, given), ok, "{given:?}");
+    }
+    assert!(key_ok(&[], None) && key_ok(&[], Some("x")));
+    let key = |head: &str| read_request(&mut format!("GET / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes(), std::time::Instant::now() + std::time::Duration::from_secs(5), || {}).unwrap().unwrap().key;
+    assert_eq!((key("Authorization: Bearer abc"), key("authorization: bearer  abc "), key("X-Api-Key: abc")), (Some("abc".into()), Some("abc".into()), Some("abc".into())));
+    assert_eq!((key("Authorization: Basic abc"), key("Accept: x")), (None, None));
+}
+
+#[test]
+fn health_and_metrics_say_what_happened() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = crate::stats::Stats::new();
+    assert_eq!(s.health(), (false, "loading"));
+    s.ready.store(true, Relaxed);
+    assert_eq!(s.health(), (true, "ok"));
+    for _ in 0..3 { s.end("error"); }
+    assert_eq!(s.health(), (false, "failing"));
+    s.end("stop");
+    assert_eq!(s.health(), (true, "ok"));
+    s.beat(2);
+    s.first.add(0.03);
+    s.first.add(100.0);
+    let text = s.text(4, 8);
+    for line in ["ferrix_requests_running 2", "ferrix_requests_waiting 4", "ferrix_slots 8", "ferrix_requests_total{end=\"error\"} 3", "ferrix_first_token_seconds_bucket{le=\"0.025\"} 0",
+        "ferrix_first_token_seconds_bucket{le=\"0.05\"} 1", "ferrix_first_token_seconds_bucket{le=\"60\"} 1", "ferrix_first_token_seconds_bucket{le=\"+Inf\"} 2", "ferrix_first_token_seconds_count 2", "ferrix_first_token_seconds_sum 100.03"] {
+        assert!(text.lines().any(|l| l == line), "{line} is missing in\n{text}");
+    }
+}
+
+/// Tokens of one byte each, 0 to 255, and 256 as the one that ends a reply.
+fn letters() -> crate::rules::Grammars {
+    let words = (0..256u32).map(|b| vec![b as u8]).chain([b"\xffend".to_vec()]).collect();
+    crate::rules::Grammars::of(words, &[256]).unwrap()
+}
+
+/// Whether a grammar takes a whole reply.
+fn takes(g: &crate::rules::Grammars, grammar: &str, reply: &str) -> bool {
+    let mut m = g.start(grammar.into()).unwrap();
+    reply.bytes().all(|b| m.compute_mask_or_eos().unwrap().is_allowed(b as u32) && m.consume_token(b as u32).is_ok()) && m.compute_mask_or_eos().unwrap().is_allowed(256)
+}
+
+#[test]
+fn a_grammar_holds_json_and_calls_in_shape() {
+    use crate::{json::J, rules::grammar};
+    let g = letters();
+    let schema = J::parse(r##"{"type":"object","properties":{"z":{"type":"integer"},"a":{"$ref":"#/$defs/x"}},"required":["z","a"],"additionalProperties":false,"$defs":{"x":{"enum":["u","v"]}}}"##).unwrap();
+    let json = grammar("\n\n", Some(&schema), &[], true, "\n");
+    for (reply, ok) in [(r#"{"z": 3, "a": "u"}"#, true), ("\n\n{\"z\":3,\"a\":\"v\"}", true), (r#"{"a": "u", "z": 3}"#, false), (r#"{"z": 3}"#, false), (r#"{"z": 3, "a": "w"}"#, false), ("Sure: {}", false),
+        ("{\n\t\"z\": 3,\n\n    \"a\": \"u\"\n}", true), ("{\"z\":  3, \"a\": \"u\"}", false), ("{\n\n\n\"z\": 3, \"a\": \"u\"}", false)] {
+        assert_eq!(takes(&g, &json, reply), ok, "{reply}");
+    }
+    let tool = J::parse(r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string"},"n":{"type":"number"},"e":{"type":"string","enum":["a b","c"]}},"required":["s"]}}}"#).unwrap();
+    let bare = J::parse(r#"{"type":"function","function":{"name":"g"}}"#).unwrap();
+    let f = |inner: &str| format!("<tool_call>\n<function=f>\n{inner}</function>\n</tool_call>");
+    let s = "<parameter=s>\nany </text>\nof <two> lines\n</parameter>\n";
+    let n = "<parameter=n>\n1.5\n</parameter>\n";
+    let empty = "<tool_call>\n<function=g>\n</function>\n</tool_call>";
+    let calls = grammar("", None, &[&tool, &bare], true, "\n");
+    for (reply, ok) in [(f(s), true), (f(&format!("{s}{n}")), true), (format!("{s}{empty}").replace(s, &format!("{}\n", f(s))), true), (empty.into(), true), (f(n), false), (f(&format!("{n}{s}")), false),
+        (f(&format!("{s}<parameter=n>\nhi\n</parameter>\n")), false), (f(&format!("{s}<parameter=e>\na b\n</parameter>\n")), true), (f(&format!("{s}<parameter=e>\na\n</parameter>\n")), false), ("hello".into(), false)] {
+        assert_eq!(takes(&g, &calls, &reply), ok, "{reply}");
+    }
+    let one = grammar("", None, &[&bare], false, "\n");
+    assert!(takes(&g, &one, empty) && !takes(&g, &one, &format!("{empty}\n{empty}")));
+    // what the grammar lets through is what the reader of calls reads
+    let reply = f(&format!("{s}{n}"));
+    let (text, found) = crate::tools::parse(&reply, std::slice::from_ref(&tool));
+    assert_eq!((text, found.len(), dumped(&found[0].args).as_str()), ("", 1, r#"{"s": "any </text>\nof <two> lines", "n": 1.5}"#));
+    assert!(g.start(grammar("", Some(&J::parse(r#"{"type":"nonsense"}"#).unwrap()), &[], true, "")).is_err());
+}
+
+#[test]
+fn rules_follow_a_reply_and_the_guesses_in_front_of_it() {
+    use crate::rules::Rules;
+    let g = letters();
+    let digits = || g.start("start: /[0-9]+/ \"x\"".into()).unwrap();
+    let mut r = Rules::new(vec![256]);
+    assert!(!r.any());
+    r.keep_to(digits());
+    // the first row, then those behind the guesses 1 and x; the last guess cannot come
+    let allowed = |e: &crate::rules::Edits, c: char| e.allows(c as u32);
+    let rows = r.rows(&['1' as u32, 'x' as u32, '5' as u32]);
+    assert_eq!(rows.len(), 4);
+    assert!(allowed(&rows[0], '7') && !allowed(&rows[0], 'x') && allowed(&rows[1], 'x') && !allowed(&rows[2], '5') && rows[2].allows(256));
+    // looking ahead changed nothing
+    assert!(!allowed(&r.rows(&[])[0], 'x'));
+    for t in ['4' as u32, 'x' as u32] { r.took(t, None); }
+    assert!(r.rows(&[])[0].allows(256) && r.failed.is_none());
+    // thinking first: free, two tokens at most, then its end is written, and the grammar holds from there on
+    let mut r = Rules::new(vec![256]);
+    r.keep_to(digits());
+    r.think(vec![10, 200], Some(2));
+    assert!(r.any());
+    let rows = r.rows(&['a' as u32, 'b' as u32, 10, 200, '3' as u32]);
+    assert_eq!(rows.iter().map(|e| e.force).collect::<Vec<_>>(), [None, None, Some(10), Some(200), None, None]);
+    assert!(rows[0].allows('q' as u32) && !allowed(&rows[4], 'x') && allowed(&rows[5], 'x'));
+    for t in ['a' as u32, 200] { r.took(t, None); } // it ended by itself
+    assert!(r.rows(&[])[0].force.is_none() && !allowed(&r.rows(&[])[0], 'x'));
+    // the penalties count the reply and the guesses
+    let mut r = Rules::new(vec![256]);
+    (r.bias, r.presence, r.frequency) = (vec![(5, 2.0)], 0.5, 0.25);
+    r.took(5, None);
+    let rows = r.rows(&[5, 6]);
+    assert_eq!(rows.iter().map(|e| (e.added(5), e.added(6))).collect::<Vec<_>>(), [(1.25, 0.0), (1.0, 0.0), (1.0, -0.75)]);
+}
+
+#[test]
+fn the_other_two_apis_say_the_same_as_a_chat() {
+    let chat = |f: fn(serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, crate::serve::Refusal>, body: &str| f(serde_json::from_str(body).unwrap());
+    let v = chat(crate::messages::to_chat, r#"{"model":"m","max_tokens":9,"system":[{"type":"text","text":"x-anthropic-billing-header: 1"},{"type":"text","text":"S","cache_control":{}}],"metadata":{},
+        "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"T","signature":""},{"type":"text","text":"A"},{"type":"tool_use","id":"t1","name":"f","input":{"z":1,"a":2}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"R"}]},{"type":"text","text":"go on"}]}],
+        "tools":[{"name":"f","description":"D","input_schema":{"type":"object"}}],"tool_choice":{"type":"any","disable_parallel_tool_use":true},"thinking":{"type":"enabled","budget_tokens":50},"stop_sequences":["x"]}"#).unwrap();
+    assert_eq!(v, serde_json::json!({"model": "m", "max_tokens": 9, "messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "A", "reasoning_content": "T", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{\"z\":1,\"a\":2}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "R"}, {"role": "user", "content": "go on"}], "stop": ["x"], "tools": [{"type": "function", "function": {"name": "f", "description": "D", "parameters": {"type": "object"}}}],
+        "tool_choice": "required", "parallel_tool_calls": false, "enable_thinking": true, "thinking_token_budget": 50}));
+    assert!(crate::serve::params(true, v.to_string().as_bytes(), "m").is_ok());
+    for (body, named) in [(r#"{"messages":[{"role":"user","content":[{"type":"image"}]}]}"#, "messages"), (r#"{"messages":[],"mcp_servers":[]}"#, "mcp_servers"), (r#"{}"#, "messages"), (r#"{"messages":[],"tools":[{"type":"web_search_20250305","name":"w"}]}"#, "tools")] {
+        assert_eq!(chat(crate::messages::to_chat, body).unwrap_err().param.as_deref(), Some(named), "{body}");
+    }
+    let v = chat(crate::responses::to_chat, r#"{"model":"m","instructions":"S","max_output_tokens":9,"store":false,"reasoning":{"effort":"high"},"include":["reasoning.encrypted_content"],
+        "input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"T"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"A"}]},
+        {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call","call_id":"c2","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"R"},{"role":"developer","content":"D"}],
+        "tools":[{"type":"function","name":"f","parameters":{"type":"object"},"strict":true}],"tool_choice":{"type":"function","name":"f"},"text":{"format":{"type":"json_object"},"verbosity":"low"}}"#).unwrap();
+    let call = |id: &str| serde_json::json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    assert_eq!(v, serde_json::json!({"model": "m", "max_tokens": 9, "messages": [{"role": "system", "content": "S\n\nD"}, {"role": "user", "content": "hi"},
+        {"role": "assistant", "reasoning_content": "T", "content": "A", "tool_calls": [call("c1"), call("c2")]}, {"role": "tool", "tool_call_id": "c1", "content": "R"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}], "tool_choice": {"type": "function", "function": {"name": "f"}}, "enable_thinking": true, "response_format": {"type": "json_object"}}));
+    for (body, named) in [(r#"{"input":"a","previous_response_id":"r"}"#, "previous_response_id"), (r#"{"input":"a","background":true}"#, "background"), (r#"{"input":[{"type":"computer_call"}]}"#, "input"), (r#"{}"#, "input"), (r#"{"input":"a","tools":[{"type":"web_search"}]}"#, "tools")] {
+        assert_eq!(chat(crate::responses::to_chat, body).unwrap_err().param.as_deref(), Some(named), "{body}");
+    }
+}
+
+/// The events of a stream: name and data.
+fn events(text: &str) -> Vec<(String, serde_json::Value)> {
+    text.split("\n\n").filter(|e| !e.is_empty()).map(|e| { let (n, d) = e.split_once('\n').unwrap(); (n.strip_prefix("event: ").unwrap().into(), serde_json::from_str(d.strip_prefix("data: ").unwrap()).unwrap()) }).collect()
+}
+
+#[test]
+fn a_reply_comes_as_blocks_and_as_items() {
+    use crate::{chat::Part, json::J, serve::{Ev, Head, Reply}, tools::Call};
+    let head = |stream| Head { id: 7, created: 1, model: "m".into(), prompt: 3, stream, usage: false, logs: false, n: 1 };
+    let news = || vec![Ev::Text(Part::Thinking, "hm".into()), Ev::Text(Part::Answer, "a".into()), Ev::Text(Part::Answer, "b".into()), Ev::Call(Call { name: "f".into(), args: J::parse(r#"{"x": 1}"#).unwrap() }),
+        Ev::Done { finish: "tool_calls", completion: 9, thinking: 2, stop: None }];
+    let play = |r: &mut dyn Reply| { let mut s = r.open(); for ev in news() { s += &r.take(0, ev); } s + &r.close() };
+    let mut m = crate::messages::Message::new(head(true));
+    let all = events(&play(&mut m));
+    assert_eq!(all.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["message_start", "ping", "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop",
+        "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
+    assert!(all.iter().all(|e| e.1["type"] == e.0.as_str()));
+    assert_eq!(all.iter().filter_map(|e| e.1["index"].as_u64()).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2]);
+    assert_eq!(all[0].1["message"]["content"], serde_json::json!([]));
+    assert_eq!((&all[13].1["delta"]["stop_reason"], &all[13].1["usage"]["output_tokens"]), (&serde_json::json!("tool_use"), &serde_json::json!(9)));
+    let whole = m.body();
+    assert_eq!(whole["content"], serde_json::json!([{"type": "thinking", "thinking": "hm", "signature": ""}, {"type": "text", "text": "ab"}, {"type": "tool_use", "id": "toolu_7_2", "name": "f", "input": {"x": 1}}]));
+    let mut r = crate::responses::Response::new(head(true), b"{}");
+    let all = events(&play(&mut r));
+    assert_eq!(all.iter().map(|e| e.0.strip_prefix("response.").unwrap()).collect::<Vec<_>>(), ["created", "in_progress", "output_item.added", "content_part.added", "reasoning_text.delta", "reasoning_text.done", "content_part.done", "output_item.done",
+        "output_item.added", "content_part.added", "output_text.delta", "output_text.delta", "output_text.done", "content_part.done", "output_item.done", "output_item.added", "function_call_arguments.delta", "function_call_arguments.done", "output_item.done", "completed"]);
+    assert_eq!(all.iter().map(|e| e.1["sequence_number"].as_u64().unwrap()).collect::<Vec<_>>(), (0..all.len() as u64).collect::<Vec<_>>());
+    let last = &all[19].1["response"];
+    assert_eq!((last["status"].as_str(), last["output"][1]["content"][0]["text"].as_str(), last["output"][1]["status"].as_str(), last["output"][2]["arguments"].as_str()), (Some("completed"), Some("ab"), Some("completed"), Some(r#"{"x": 1}"#)));
+    assert_eq!((&last["usage"]["output_tokens"], &last["usage"]["output_tokens_details"]["reasoning_tokens"]), (&serde_json::json!(9), &serde_json::json!(2)));
 }

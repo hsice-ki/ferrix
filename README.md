@@ -1,6 +1,6 @@
 # Ferrix
 
-Ferrix runs large language models on NVIDIA cards. It is one program written in Rust and CUDA, with no Python in it, and it answers from a terminal or as a server with the OpenAI API.
+Ferrix runs large language models on NVIDIA cards. It is one program written in Rust and CUDA, with no Python in it, and it answers from a terminal or as a server with the APIs of OpenAI and Anthropic.
 
 - **Models larger than the card.** A mixture-of-experts model of 20.7 GiB runs on a card with 8 or 12 GB at 52 or 79 tokens per second: the experts in use sit on the card, the others in RAM or on the SSD.
 - **Tuned on your card.** On the first start Ferrix times its kernels on the card it finds and keeps the fastest. Nothing is chosen from a list of known cards.
@@ -42,7 +42,7 @@ Not supported: AMD, Apple and CPU-only machines, Windows, other model families, 
 
 ## How to run
 
-You need Linux x86_64, a recent NVIDIA driver, the CUDA toolkit 12.x (not 13), `g++` 12, 13 or 14, and [Rust](https://rustup.rs).
+You need Linux x86_64, a recent NVIDIA driver, the CUDA toolkit 12 or 13, `g++` 12, 13 or 14, and [Rust](https://rustup.rs).
 
 ```
 git clone https://github.com/hsice-ki/ferrix && cd ferrix
@@ -62,7 +62,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -d '{"messages": [{"role": "user"
 
 ## Features
 
-- Chat in the terminal, single answers, files of requests, and a server with streaming, tool calls and stop strings
+- Chat in the terminal, single answers, files of requests, and a server with streaming, tool calls, JSON that fits a schema, log probabilities, API keys, priorities and metrics
 - Several requests at once (`--slots N`), with short pauses for the running answers while a long prompt is read
 - The full context of the model, 262,144 tokens, where the card has room
 - Saved chats: a new turn reads only the new text, and requests with the same system prompt read it once

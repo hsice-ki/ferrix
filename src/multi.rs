@@ -50,7 +50,7 @@ impl Share {
 
 impl Cfg {
     /// The model that this card holds a share of.
-    pub(super) fn whole(&self) -> &Cfg { self.share.as_ref().map_or(self, |s| &s.whole) }
+    pub fn whole(&self) -> &Cfg { self.share.as_ref().map_or(self, |s| &s.whole) }
 
     /// The first KV head on this card.
     pub(super) fn first_kv(&self) -> usize { self.share.as_ref().map_or(0, |s| s.kv.start) }

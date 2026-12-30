@@ -10,10 +10,18 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
+    # `build` is the name of the required check on main; the CUDA 13 job stands beside it.
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: build, cuda: 12.9.1 }
+          - { name: build-cuda-13, cuda: 13.5.1 }
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # nvcc only compiles here; GitHub runners have no GPU, so tests run on a real GPU before merge.
-    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
