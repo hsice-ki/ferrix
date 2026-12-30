@@ -901,7 +901,7 @@ impl Engine {
         let due = d.e.next.as_ref().map(|n| (slot, [heads(&d.e), heads(&n.e)]));
         self.slots[slot].cut(pos);
         d.last = true;
-        let done = self.level(due).and_then(|_| {
+        let done = self.bring(due).and_then(|_| {
             let tails = std::mem::replace(&mut self.slots[slot].ahead, true);
             if self.slots[slot].live { Ok(()) } else { self.give(&mut d, slot, pos, tails) }
         });

@@ -1524,7 +1524,9 @@ fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
         first.push(format!("{len}: {:.1} ms ({:.0} tok/s)", mid(ms.clone()), len as f64 / mid(ms) * 1e3));
         // as a server does it: with saved states, and up to the second token, in front of which the cards bring the states to where the answer is written
         let mut both = [Vec::new(), Vec::new()];
-        for _ in 0..if len < 4096 { 7 } else { 3 } {
+        for rep in 0..if len < 4096 { 7 } else { 3 } {
+            // another text each time, of which no slot and no chat in RAM has the start
+            let prompt: Vec<u32> = text.iter().cycle().skip(1 + 37 * (first.len() * 7 + rep)).take(len).copied().collect();
             e.reset(0)?;
             e.sync()?;
             let t = std::time::Instant::now();

@@ -179,7 +179,7 @@ impl Relay {
         Ok(())
     }
 
-    /// The other card gets what the last call left on its own. Returns the number of tries that failed. `due` as in Engine::level.
+    /// The other card gets what the last call left on its own. Returns the number of tries that failed. `due` as in Engine::bring.
     fn level(&mut self, pair: [&mut Engine; 2], due: Option<(usize, [std::ops::Range<usize>; 2])>) -> R<u64> {
         let Some(mut leg) = self.last.take() else { return Ok(0) };
         let [a, b] = pair;
@@ -262,10 +262,10 @@ impl Engine {
     }
 
     /// On two cards that read in turns: from here on both have what the slots hold.
-    pub fn even(&mut self) -> R { self.level(None) }
+    pub fn even(&mut self) -> R { self.bring(None) }
 
     /// `even`. `due`: this slot now writes its answer, with these value heads on each card, so no card needs the others at the end of the prompt.
-    pub(super) fn level(&mut self, due: Option<(usize, [std::ops::Range<usize>; 2])>) -> R {
+    pub(super) fn bring(&mut self, due: Option<(usize, [std::ops::Range<usize>; 2])>) -> R {
         let Some(mut n) = self.next.take() else { return Ok(()) };
         let multi::Next { e, relay, flips, .. } = &mut *n;
         let done = relay.as_mut().map_or(Ok(0), |r| r.level([self, e], due));
