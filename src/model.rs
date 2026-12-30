@@ -1445,6 +1445,9 @@ impl Core {
     }
 }
 
+/// Tokens of a prompt that says nothing, for timing and comparing.
+fn probe(len: usize) -> Vec<u32> { (0..len as u32).map(|i| (i * 7919 + 1) % 4096).collect() }
+
 /// Ends of the prefill calls of `chunk` tokens each for a prompt of `len` tokens.
 fn chunk_ends(len: usize, chunk: usize) -> Vec<usize> {
     let mut ends = Vec::new();
@@ -2292,7 +2295,8 @@ impl Engine {
             return Err(format!("{path}: prefill_calls must hold every multiple of {CHUNK_STEP} up to {}", self.core.cap).into());
         }
         self.core.calls = calls;
-        Ok(row["gemm_tuning"]["prefill_calls"].is_array())
+        // one card of two that share the rows never finds that out alone
+        Ok(row["gemm_tuning"]["prefill_calls"].is_array() && !(self.core.calls.is_empty() && self.core.cfg.share.is_some()))
     }
 
     /// Time every tile variant on each distinct prefill GEMM shape (real weights, random activations) and keep the fastest.
@@ -2757,6 +2761,25 @@ impl Engine {
         Ok(t.elapsed().as_secs_f64() * 1e3)
     }
 
+    /// Whether a prompt of `len` tokens has the logits of one read in CHUNK_REF-token calls when it is cut behind `n` tokens, for each n of `cuts` (0: not cut).
+    pub(super) fn same_cuts(&mut self, len: usize, cuts: impl Iterator<Item = usize>) -> R<bool> {
+        let probe = probe(len);
+        let logits = |e: &mut Self, ends: &[usize]| -> R<Vec<u32>> {
+            e.reset(0)?;
+            e.prefill_calls(0, &probe, ends)?;
+            Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
+        };
+        let ends = self.core.prefill_ends(len, Some(CHUNK_REF));
+        let reference = logits(self, &ends)?;
+        for n in cuts {
+            if logits(self, &[n, len][usize::from(n == 0)..])? != reference {
+                eprintln!("autotune: a prompt of {n} + {} tokens has other logits than one of {CHUNK_REF}-token calls; using those", len - n);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Time a prefill call of every size, so that plan_calls can cut any prompt the fastest way (issues #81, #31). Deeper in a prompt only attention
     /// gets slower, so its kernel is timed alone at two depths. If calls of other sizes change a bit of the logits, none is recorded and the chunk
     /// stays CHUNK_REF.
@@ -2765,21 +2788,9 @@ impl Engine {
         let s = self.core.gpu.stream.clone();
         let cap = self.core.cap;
         let sizes: Vec<usize> = (1..=cap / CHUNK_STEP).map(|i| i * CHUNK_STEP).collect();
-        let probe: Vec<u32> = (0..cap as u32).map(|i| (i * 7919 + 1) % 4096).collect();
-        let logits = |e: &mut Self, ends: &[usize]| -> R<Vec<u32>> {
-            e.reset(0)?;
-            e.prefill_calls(0, &probe, ends)?;
-            Ok(e.read_logits()?.iter().map(|x| x.to_bits()).collect())
-        };
-        // one prompt, cut as n | cap - n and as one call, runs every size
-        let ends = self.core.prefill_ends(cap, Some(CHUNK_REF));
-        let reference = logits(self, &ends)?;
-        for n in (0..=cap / 2).step_by(CHUNK_STEP) {
-            if logits(self, &[n, cap][usize::from(n == 0)..])? != reference {
-                eprintln!("autotune: a prompt of {n} + {} tokens has other logits than one of {CHUNK_REF}-token calls; using those", cap - n);
-                return Ok(());
-            }
-        }
+        let probe = probe(cap);
+        // one prompt, cut as n | cap - n and as one call, runs every size. With some of the rows of the matrices a card has no logits to compare (Engine::join_rows)
+        if self.core.cfg.share.is_none() && !self.same_cuts(cap, (0..=cap / 2).step_by(CHUNK_STEP))? { return Ok(()); }
         // interleaved: each round times every size once, after a warm-up round. Sizes above TMAX take long enough for 3 rounds to be exact. A call waits for the one before it (the token upload is checked),
         // so its wall time is what it adds to a prompt.
         let mut times: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];

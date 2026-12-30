@@ -711,7 +711,7 @@ impl Engine {
             (first(), b.join().unwrap_or_else(|_| Err("the second card's loader stopped".into())))
         });
         match (a, b) {
-            (Ok((a, None)), Ok((b, None))) if layers.is_none() => Self::join(a, b),
+            (Ok((a, None)), Ok((b, None))) if layers.is_none() => Self::join_rows(a, b),
             (Ok((a, da)), Ok((b, db))) => {
                 let mut e = if turns { Self::in_turns(a, b)? } else { Self::chain(a, b)? };
                 if let (Some(a), Some(b)) = (da, db) {
@@ -765,6 +765,17 @@ impl Engine {
         a.settle()?;
         let n = a.next.as_mut().unwrap();
         n.calls = a.core.calls.iter().zip(&n.e.core.calls).map(|(x, y)| CallRec { tokens: x.tokens, ms: x.ms.max(y.ms) + ms * x.tokens as f64, ms_per_ki: x.ms_per_ki.max(y.ms_per_ki) }).collect();
+        Ok(a)
+    }
+
+    /// `join` for two that read prompts too. Only now can they tell whether the cut of a prompt leaves its bits alone.
+    fn join_rows(a: Engine, b: Engine) -> R<Self> {
+        const LEN: usize = 2 * CHUNK_REF;
+        let mut a = Self::join(a, b)?;
+        let n = a.next.as_ref().ok_or("one card only")?;
+        if n.calls.len() * CHUNK_STEP < LEN || a.core.max_ctx < LEN || a.same_cuts(LEN, [0, CHUNK_STEP].into_iter())? { return Ok(a); }
+        a.core.calls.clear();
+        a.next.as_mut().ok_or("one card only")?.calls.clear();
         Ok(a)
     }
 
