@@ -494,14 +494,20 @@ extern "C++" template <bool PICK> FD void attn_fa_t(const half* q, const half* k
     };
     auto used = [&](int w) -> uint32_t& { return *(uint32_t*)(sm + (w >> 2) * FA_LD + 256 + (w & 3) * 2); };
     if constexpr (PICK) {
-        uint32_t u = 0;
-        for (int jt = tid * 32; jt < min(tid * 32 + 32, nkt); jt += 4)
-            for (int row = q0; row < min(q0 + FA_ROWS, T); row++) {
-                const uint32_t p = *(const uint32_t*)(picks + (size_t)row * stride + jt);
+        // All threads look, each at some rows for four tiles: a few that read row after row would keep the others waiting. Of 4,096 keys nearly every tile has
+        // one that somebody picked, so nobody looks there.
+        const bool look = nkt > 4096 / FA_BK;
+        for (int w = tid; w * 32 < nkt; w += 256) used(w) = look ? 0u : ~0u;
+        __syncthreads();
+        for (int i = tid; look && i < FA_ROWS * ((nkt + 3) / 4); i += 256) {
+            const int row = q0 + i % FA_ROWS, jt = i / FA_ROWS * 4;
+            if (row >= T) continue;
+            const uint32_t p = *(const uint32_t*)(picks + (size_t)row * stride + jt);
+            uint32_t u = 0;
 #pragma unroll
-                for (int k = 0; k < 4; k++) if (p >> (k * 8) & 255u) u |= 1u << ((jt + k) & 31);
-            }
-        used(tid) = u;
+            for (int k = 0; k < 4; k++) if (p >> (k * 8) & 255u) u |= 1u << ((jt + k) & 31);
+            if (u & ~*(volatile uint32_t*)&used(jt >> 5)) atomicOr(&used(jt >> 5), u);
+        }
         __syncthreads();
     }
     auto next = [&](int jt) {  // the first tile from jt on that has a picked key
