@@ -42,7 +42,7 @@ def stop():
 def ask(messages):
     """The answer, and the tokens of the prompt that were not read again."""
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
-    c.request("POST", "/v1/chat/completions", json.dumps({"messages": messages, "max_tokens": 24, "enable_thinking": False}), {"Content-Type": "application/json"})
+    c.request("POST", "/v1/chat/completions", json.dumps({"messages": messages, "max_tokens": 24, "temperature": 0, "enable_thinking": False}), {"Content-Type": "application/json"})
     r = c.getresponse()
     d = json.loads(r.read())
     check(r.status == 200, "status", d)

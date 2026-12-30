@@ -255,7 +255,7 @@ impl Engine {
     }
 
     /// On two cards that read in turns: from here on both have what the slots hold.
-    pub(super) fn even(&mut self) -> R {
+    pub fn even(&mut self) -> R {
         let Some(mut n) = self.next.take() else { return Ok(()) };
         let multi::Next { e, relay, flips, .. } = &mut *n;
         let done = relay.as_mut().map_or(Ok(0), |r| r.level([self, e]));

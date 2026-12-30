@@ -818,6 +818,7 @@ fn decode_16(e: &mut Engine, len: usize) -> R<(Vec<u32>, u64)> {
 
 /// Milliseconds to the first token of `toks`, through the slot (`session`) or read in full from a zero state, and the tokens reused.
 fn first_token_ms(e: &mut Engine, toks: &[u32], session: bool) -> R<(f64, usize)> {
+    e.even()?; // two cards: what the prompt before still has to bring to the other one is not part of this one
     e.sync()?;
     let t = std::time::Instant::now();
     let reused = if session { e.prefill_session(0, toks)? } else { e.reset(0)?; e.prefill(0, toks, None)?; 0 };
@@ -1515,12 +1516,27 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
 /// Milliseconds to the first token of prompts of some lengths, and decode tok/s behind the first and the last of them.
 fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
     e.guesses(false); // the text repeats itself, so all of them would be right; guess-test has their speed
-    let (mut first, mut decode) = (Vec::new(), Vec::new());
+    let (mut first, mut second, mut decode) = (Vec::new(), Vec::new(), Vec::new());
     for len in [64usize, 512, 2048, 4096, 16_384] {
         let prompt: Vec<u32> = text.iter().cycle().take(len).copied().collect();
         let mut ms = Vec::new();
         for _ in 0..if len < 4096 { 7 } else { 3 } { ms.push(first_token_ms(e, &prompt, false)?.0); }
         first.push(format!("{len}: {:.1} ms ({:.0} tok/s)", mid(ms.clone()), len as f64 / mid(ms) * 1e3));
+        // as a server does it: with saved states, and up to the second token, in front of which the cards bring the states to where the answer is written
+        let mut both = [Vec::new(), Vec::new()];
+        for _ in 0..if len < 4096 { 7 } else { 3 } {
+            e.reset(0)?;
+            e.sync()?;
+            let t = std::time::Instant::now();
+            e.prefill_session(0, &prompt)?;
+            let tok = e.read_token()?;
+            both[0].push(t.elapsed().as_secs_f64() * 1e3);
+            e.forward_decode(0, tok, len)?;
+            e.read_token()?;
+            both[1].push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let [one, two] = both.map(mid);
+        second.push(format!("{len}: {one:.1} and {two:.1} ms"));
         if len != 512 && len != 16_384 { continue; }
         let mut tok = e.read_token()?;
         let mut ms = Vec::new();
@@ -1534,6 +1550,7 @@ fn pair_speeds(e: &mut Engine, text: &[u32], what: &str) -> R {
     }
     let (mut many, slots) = (Vec::new(), e.slots());
     for b in [2, 4, 8].into_iter().filter(|&b| b <= slots) { many.push(format!("{b}: {:.0}", batch_speed(e, b, text, 128, false)?.0)); }
+    println!("PAIR speed {what}, with saved states, first and second token {}", second.join(", "));
     println!("PAIR speed {what}: first token {} | decode tok/s {} | requests at once, tok/s of all {}", first.join(", "), decode.join(", "), many.join(", "));
     Ok(())
 }
