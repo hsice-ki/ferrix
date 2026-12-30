@@ -516,6 +516,12 @@ fn template_writes_qwen35_turns() {
     let off = Template { thinks_by_default: false, skips_other_arguments: false, qwen4: false };
     let one = [message("user", "  hi\n\n")];
     let asked = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+    let seen = [crate::chat::message_with(2, "hi")];
+    let marks = "<|vision_start|><|image_pad|><|vision_end|>".repeat(2);
+    assert_eq!(off.render(&seen, &[], None).unwrap(), format!("<|im_start|>user\n{marks}hi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    let four = Template { thinks_by_default: true, skips_other_arguments: false, qwen4: true }.render(&seen, &[], None).unwrap();
+    assert!(four.contains(&format!("<|im_start|>user\n{marks}hi<|im_end|>\n")), "{four}");
+    assert!(off.render(&msgs(r#"[{"role":"system","content":[{"type":"image_url"}]},{"role":"user","content":"a"}]"#), &[], None).is_err());
     assert_eq!(off.render(&one, &[], None).unwrap(), format!("{asked}<think>\n\n</think>\n\n"));
     assert_eq!(off.render(&one, &[], Some(true)).unwrap(), format!("{asked}<think>\n"));
     assert_eq!(Template { thinks_by_default: true, skips_other_arguments: false, qwen4: false }.render(&one, &[], None).unwrap(), format!("{asked}<think>\n"));
@@ -1642,6 +1648,15 @@ fn the_other_two_apis_say_the_same_as_a_chat() {
         {"role": "tool", "tool_call_id": "t1", "content": "R"}, {"role": "user", "content": "go on"}], "stop": ["x"], "tools": [{"type": "function", "function": {"name": "f", "description": "D", "parameters": {"type": "object"}}}],
         "tool_choice": "required", "parallel_tool_calls": false, "enable_thinking": true, "thinking_token_budget": 50}));
     assert!(crate::serve::params(true, v.to_string().as_bytes(), "m").is_ok());
+    // pictures: "AAAA" is three zero bytes
+    let v = chat(crate::messages::to_chat, r#"{"model":"m","max_tokens":9,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]},
+        {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"AAAA"}}]}]}]}"#).unwrap();
+    let url = |kind: &str| serde_json::json!({"type": "image_url", "image_url": {"url": format!("data:image/{kind};base64,AAAA")}});
+    assert_eq!((&v["messages"][0]["content"], &v["messages"][2]["content"]), (&serde_json::json!([{"type": "text", "text": "a\nb"}, url("png")]), &serde_json::json!([url("jpeg")])));
+    let p = crate::serve::params(true, v.to_string().as_bytes(), "m").unwrap();
+    assert_eq!(p.pictures, [[0; 3], [0; 3]]);
+    let v = chat(crate::responses::to_chat, r#"{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_image","detail":"auto","image_url":"data:image/png;base64,AAAA"}]}]}"#).unwrap();
+    assert_eq!(crate::serve::params(true, v.to_string().as_bytes(), "m").unwrap().pictures.len(), 1);
     for (body, named) in [(r#"{"messages":[{"role":"user","content":[{"type":"image"}]}]}"#, "messages"), (r#"{"messages":[],"mcp_servers":[]}"#, "mcp_servers"), (r#"{}"#, "messages"), (r#"{"messages":[],"tools":[{"type":"web_search_20250305","name":"w"}]}"#, "tools")] {
         assert_eq!(chat(crate::messages::to_chat, body).unwrap_err().param.as_deref(), Some(named), "{body}");
     }

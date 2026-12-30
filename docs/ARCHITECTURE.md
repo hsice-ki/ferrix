@@ -49,6 +49,8 @@ All kernels are in `kernels/ferrix.cu`. `build.rs` compiles them for sm_60, 70, 
 | `stats.rs` | health and metrics of the server |
 | `park.rs` | chats that wait in RAM |
 | `shelf.rs` | the same chats in files |
+| `picture.rs` | PNG and JPEG files as patches, and the tokens that stand for a picture in a text |
+| `vision.rs` | the picture part of a model: a vision transformer, run some blocks at a time, whose rows take the place of embeddings; and the positions of tokens behind a picture |
 | `moe.rs`, `disk.rs`, `watch.rs`, `embed.rs` | experts in RAM and on the card, experts read from the file, checksums, embedding table in RAM |
 | `qwen4.rs` | the parts that only Qwen4 has |
 | `draft.rs` | guessed tokens |

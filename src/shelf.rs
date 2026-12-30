@@ -156,7 +156,8 @@ impl Shelf {
         Ok(Self { chats, dir: dir.to_path_buf(), key, todo: Some(todo), writer: Some(writer) })
     }
 
-    pub(super) fn has(&self, toks: &[u32]) -> bool { self.chats.iter().any(|c| c.0 == toks) }
+    /// Whether nothing is left to do for the chat `toks`. One with pictures gets no file: their numbers mean something else after a restart.
+    pub(super) fn has(&self, toks: &[u32]) -> bool { toks.iter().any(|&t| crate::picture::of_token(t).is_some()) || self.chats.iter().any(|c| c.0 == toks) }
 
     /// As Park::find.
     pub(super) fn find(&self, toks: &[u32]) -> Option<(usize, usize)> {

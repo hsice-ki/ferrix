@@ -28,7 +28,8 @@ impl TensorInfo {
 
 /// The weights of a model: one mapped file per shard (`(mmap, data_start)`), and every tensor with the shard it lives in.
 /// `meta` is the metadata of a GGUF file; a Hugging Face folder has none here.
-pub struct Weights { shards: Vec<(Mmap, usize)>, paths: Vec<PathBuf>, pub tensors: BTreeMap<String, TensorInfo>, pub meta: Option<Meta> }
+/// `pictures`, in what the function of that name gives: heads of the picture part, and the token that stands where a picture is.
+pub struct Weights { shards: Vec<(Mmap, usize)>, paths: Vec<PathBuf>, pub tensors: BTreeMap<String, TensorInfo>, pub meta: Option<Meta>, pub pictures: (usize, u32) }
 
 type Err = Box<dyn std::error::Error>;
 
@@ -55,7 +56,7 @@ impl Weights {
     pub fn open(dir: &Path) -> Result<Self, Err> {
         if dir.is_file() {
             let (map, start, found, meta) = gguf::parse(dir, None)?;
-            let mut all = Self { shards: vec![(map, start)], paths: vec![dir.to_path_buf()], tensors: found.into_iter().collect(), meta: None };
+            let mut all = Self { shards: vec![(map, start)], paths: vec![dir.to_path_buf()], tensors: found.into_iter().collect(), meta: None, pictures: (0, 0) };
             for path in gguf::other_parts(dir, &meta)? {
                 let (map, start, found, own) = gguf::parse(&path, Some(&meta))?;
                 if own.get("split.no").and_then(serde_json::Value::as_u64) != Some(all.shards.len() as u64) { return Err(format!("{}: not part {} of the model", path.display(), all.shards.len() + 1).into()); }
@@ -90,7 +91,29 @@ impl Weights {
             }
             shards.push((mmap, data_start));
         }
-        Ok(Self { shards, paths: paths.to_vec(), tensors, meta: None })
+        Ok(Self { shards, paths: paths.to_vec(), tensors, meta: None, pictures: (0, 0) })
+    }
+
+    /// The weights of the model's picture part: in the same files, or for a GGUF model in the `mmproj*.gguf` next to it.
+    pub fn pictures(&self) -> Result<Option<Self>, Err> {
+        let folder = self.paths[0].parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let Some(own) = &self.meta else {
+            if !self.tensors.contains_key("model.visual.pos_embed.weight") { return Ok(None); }
+            let mut all = Self::open_files(&self.paths)?;
+            let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("config.json"))?)?;
+            let n = |v: &serde_json::Value| v.as_u64().ok_or("config.json: vision_config.num_heads or image_token_id is missing");
+            all.pictures = (n(&cfg["vision_config"]["num_heads"])? as usize, n(&cfg["image_token_id"])? as u32);
+            return Ok(Some(all));
+        };
+        let name = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(folder)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| name(p).starts_with("mmproj") && name(p).ends_with(".gguf")).collect();
+        // of several the one with the types of the model's own weights
+        files.sort_by_key(|p| (["bf16", "f16"].iter().position(|t| name(p).contains(t)).unwrap_or(2), name(p)));
+        let Some(file) = files.first() else { return Ok(None) };
+        let (map, start, found, meta) = gguf::parse(file, None)?;
+        let heads = meta.get("clip.vision.attention.head_count").and_then(serde_json::Value::as_u64).ok_or("no clip.vision.attention.head_count")? as usize;
+        let pad = own.get("tokenizer.ggml.tokens").and_then(|t| t.as_array()?.iter().position(|t| t == "<|image_pad|>")).ok_or("the model has no token <|image_pad|>")? as u32;
+        Ok(Some(Self { shards: vec![(map, start)], paths: vec![file.clone()], tensors: found.into_iter().collect(), meta: Some(meta), pictures: (heads, pad) }))
     }
 
     /// One safetensors file: its map, the start of its data, and its tensors (the caller sets the shard index).

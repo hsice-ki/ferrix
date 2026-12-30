@@ -29,7 +29,21 @@ pub fn message(role: &str, content: &str) -> J {
     J::Obj(vec![("role".into(), J::Str(role.into())), ("content".into(), J::Str(content.into()))])
 }
 
-/// The text of a message's `content`: a string, a list of text parts, or nothing.
+/// A message of the user with `pictures` pictures in front of its text.
+pub fn message_with(pictures: usize, text: &str) -> J {
+    let part = |kind: &str, more: Option<(String, J)>| J::Obj([("type".into(), J::Str(kind.into()))].into_iter().chain(more).collect());
+    let parts = (0..pictures).map(|_| part("image_url", None)).chain([part("text", Some(("text".into(), J::Str(text.into()))))]).collect();
+    J::Obj(vec![("role".into(), J::Str("user".into())), ("content".into(), J::Arr(parts))])
+}
+
+/// What the templates write for a picture; `picture::put_in` puts its tokens in the place of the middle one.
+const PICTURE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+/// Whether a part of a message is a picture.
+fn is_picture(p: &J) -> bool { matches!(p.get("type").and_then(J::str), Some("image" | "image_url")) || p.get("image").is_some() || p.get("image_url").is_some() }
+
+pub fn has_picture(m: &J) -> bool { matches!(m.get("content"), Some(J::Arr(parts)) if parts.iter().any(is_picture)) }
+
+/// The text of a message's `content`: a string, a list of texts and pictures, or nothing.
 fn text_of(m: &J) -> Result<String, String> {
     match m.get("content") {
         None | Some(J::Null) => Ok(String::new()),
@@ -37,9 +51,11 @@ fn text_of(m: &J) -> Result<String, String> {
         Some(J::Arr(parts)) => {
             let mut s = String::new();
             for p in parts {
-                let kind = p.get("type").and_then(J::str);
-                if ["image", "image_url", "video"].iter().any(|k| p.get(k).is_some() || kind == Some(*k)) {
-                    return Err("images and video are not supported".into());
+                if p.get("video").is_some() || p.get("type").and_then(J::str) == Some("video") { return Err("video is not supported".into()); }
+                if is_picture(p) {
+                    if m.get("role").and_then(J::str) == Some("system") { return Err("System message cannot contain images.".into()); }
+                    s += PICTURE;
+                    continue;
                 }
                 s += p.get("text").and_then(J::str).ok_or("Unexpected item type in content.")?;
             }
@@ -204,7 +220,8 @@ fn text4(v: Option<&J>) -> Result<String, String> {
                 match (p, p.get("type").and_then(J::str)) {
                     (J::Str(t), _) => s += t,
                     (_, Some("text")) => s += p.get("text").and_then(J::str).unwrap_or(""),
-                    (_, kind) => return Err(format!("a message part of type {} is not supported, only text", kind.unwrap_or("none"))),
+                    (_, Some("image" | "image_url")) => s += PICTURE,
+                    (_, kind) => return Err(format!("a message part of type {} is not supported, only text and image_url", kind.unwrap_or("none"))),
                 }
             }
             s
@@ -220,7 +237,8 @@ fn in_call_order(messages: &[J]) -> Vec<&J> {
     for m in messages.iter().map(Some).chain([None]) {
         let role = m.and_then(|m| m.get("role")).and_then(J::str);
         if let (Some(m), Some("tool")) = (m, role) {
-            let text = matches!(m.get("content"), None | Some(J::Null | J::Str(_) | J::Arr(_)));
+            // a run with a picture stays in the order it has
+            let text = match m.get("content") { None | Some(J::Null | J::Str(_)) => true, Some(J::Arr(_)) => !has_picture(m), _ => false };
             let at = id(m.get("tool_call_id")).and_then(|id| ids.iter().position(|i| *i == id));
             run.push((at.filter(|_| text), m));
             continue;

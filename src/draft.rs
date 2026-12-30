@@ -419,7 +419,7 @@ impl Engine {
         let ids: Vec<i32> = toks[g.t - n..].iter().map(|&t| t as i32).collect();
         if c.words.is_some() { c.send_rows(b, &ids)?; } else { c.gpu.ids_upload_verified(&ids, &mut b.tok)?; }
         c.draft_input(b, None, &d.layer, &d.parts, n)?;
-        let of = Of { row: 0, t: n, pos0: at - n, st: &mut d.st[g.slot], at: Vec::new(), saved: &mut [] };
+        let of = Of { row: 0, t: n, pos0: at - n, turn: g.turn.plus(at - n - g.pos0), st: &mut d.st[g.slot], at: Vec::new(), saved: &mut [] };
         c.layer(&d.layer, &mut [of], b, n, false, 0)
     }
 }

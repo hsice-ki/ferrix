@@ -596,6 +596,11 @@ impl HostMem {
         unsafe { (self.ptr as *const u32).add(i).read_volatile() }
     }
 
+    pub fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the whole allocation, initialized; &mut self: no other reference to it
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+    }
+
     /// The first `n` words.
     pub fn words(&mut self, n: usize) -> &mut [f32] {
         assert!(n * 4 <= self.bytes);

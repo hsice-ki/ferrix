@@ -109,16 +109,16 @@ impl DecodeGraph {
         Ok(Self { graph, nodes, launches })
     }
 
-    /// Patch the per-token arguments (`pos` = position of the token, `ctx` = keys it attends over = pos + 1, `splits` = decode
+    /// Patch the per-token arguments (`pos` = place of the token in the text, `turn` = its position, `ctx` = keys it attends over = pos + 1, `splits` = decode
     /// attention splits, 0 when the plain attention kernel runs) and replay the graph.
-    pub fn run(&mut self, pos: usize, ctx: usize, splits: usize) -> R {
+    pub fn run(&mut self, pos: usize, mut turn: i32, ctx: usize, splits: usize) -> R {
         let (mut p0, mut ctxi, mut sp) = (pos as i32, ctx as i32, splits as i32);
         let exec = self.graph.cu_graph_exec();
         for n in &self.nodes {
             let mut args = n.args.clone();
             let mut p = n.params;
             match n.kind {
-                Kind::Rope => args[2] = &mut p0 as *mut i32 as *mut c_void,
+                Kind::Rope => args[2] = &mut turn as *mut i32 as *mut c_void,
                 Kind::KvStore => args[4] = &mut p0 as *mut i32 as *mut c_void,
                 Kind::Attn => { args[4] = &mut p0 as *mut i32 as *mut c_void; p.sharedMemBytes = (ctx * 4) as u32; }
                 Kind::DecPart => { args[4] = &mut ctxi as *mut i32 as *mut c_void; args[6] = &mut sp as *mut i32 as *mut c_void; p.gridDimX = splits as u32; }

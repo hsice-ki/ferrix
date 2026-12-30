@@ -87,6 +87,26 @@ fn hf_name(gguf: &str) -> Option<String> {
     Some(format!("model.language_model.{rest}"))
 }
 
+/// The same for the picture part, which has a file of its own (`mmproj*.gguf`).
+fn picture_name(gguf: &str) -> Option<String> {
+    let rest = match gguf {
+        "v.position_embd.weight" => "pos_embed.weight".into(),
+        // of the first and of the second frame
+        "v.patch_embd.weight" | "v.patch_embd.weight.1" | "v.patch_embd.bias" => gguf.replace("v.patch_embd", "patch_embed.proj"),
+        _ => {
+            let (name, kind) = gguf.rsplit_once('.').filter(|n| ["weight", "bias"].contains(&n.1))?;
+            let part = |n: &str| Some(match n { "attn_qkv" => "attn.qkv", "attn_out" => "attn.proj", "ffn_up" => "mlp.linear_fc1", "ffn_down" => "mlp.linear_fc2", "ln1" => "norm1", "ln2" => "norm2", _ => return None });
+            match name {
+                "v.post_ln" => format!("merger.norm.{kind}"),
+                "mm.0" => format!("merger.linear_fc1.{kind}"),
+                "mm.2" => format!("merger.linear_fc2.{kind}"),
+                _ => { let (i, n) = name.strip_prefix("v.blk.")?.split_once('.')?; format!("blocks.{i}.{}.{kind}", part(n)?) }
+            }
+        }
+    };
+    Some(format!("model.visual.{rest}"))
+}
+
 /// The value the Hugging Face model has where the GGUF converter stored `x`: norm weights + 1 (not the DeltaNet norm), and -exp(A_log).
 pub fn hf_value(name: &str, x: f32) -> f32 {
     if name.ends_with(".A_log") { (-x).ln() }
@@ -173,7 +193,7 @@ pub fn parse(path: &Path, first: Option<&Meta>) -> Result<(Mmap, usize, Vec<(Str
         // what this engine does not know of a layer that guesses is no reason to refuse the model
         if layer.is_some_and(|l| l.0 >= layers) && (hf_name(&name).is_none() || Dtype::from_ggml(ty).is_none()) { continue; }
         let pair = layer.and_then(|(l, rest)| PAIRS.iter().find(|p| p.0 == rest).map(|p| [p.1, p.2].map(|n| format!("model.language_model.layers.{l}.{n}"))));
-        let hf = match pair { Some(p) => p.to_vec(), None => vec![hf_name(&name).ok_or_else(|| format!("GGUF: tensor {name} is not part of the supported Qwen3.5 and Qwen4 layouts"))?] };
+        let hf = match pair { Some(p) => p.to_vec(), None => vec![hf_name(&name).or_else(|| picture_name(&name)).ok_or_else(|| format!("GGUF: tensor {name} is not part of the supported Qwen3.5 and Qwen4 layouts"))?] };
         let dtype = Dtype::from_ggml(ty).ok_or_else(|| format!("GGUF: {name} has the unsupported ggml type {ty}"))?;
         table.push((name, hf, dims, dtype, offset));
     }

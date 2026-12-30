@@ -10,6 +10,7 @@ mod messages;
 mod metrics;
 mod model;
 mod pages;
+mod picture;
 mod responses;
 mod rules;
 mod sample;
@@ -300,8 +301,8 @@ fn generate(a: &[String]) -> R {
     if has(a, "--chat") {
         return generate_chat(a, &dir, &tk, &text, sampling.as_ref());
     }
-    if ["--system", "--think", "--no-think"].iter().any(|f| has(a, f)) {
-        return Err("--system, --think and --no-think need --chat".into());
+    if ["--system", "--think", "--no-think", "--image"].iter().any(|f| has(a, f)) {
+        return Err("--system, --think, --no-think and --image need --chat".into());
     }
     let ids = tk.encode(&text)?;
     let n = num(a, "-n", 64usize)?;
@@ -336,20 +337,27 @@ fn profile_table(a: &[String], e: &mut Engine) -> R {
     Ok(())
 }
 
-/// `generate --chat`: the prompt is one user message, the answer goes to stdout, thinking and speed to stderr.
+/// `generate --chat`: the prompt is one user message, behind the pictures of `--image FILE` (as often as wanted); the answer goes to stdout, thinking and speed to stderr.
 fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str, sampling: Option<&Sampling>) -> R {
     let template = chat::Template::load(dir)?;
     let think = think_flag(a)?;
     let n = num(a, "-n", 64usize)?;
+    let files = a.iter().enumerate().filter(|x| x.1 == "--image").map(|(i, _)| Ok(std::fs::read(a.get(i + 1).ok_or("--image needs a file")?)?)).collect::<R<Vec<_>>>()?;
     let mut e = Engine::load(dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    let mut pictures = Vec::new();
+    if !files.is_empty() {
+        let most = e.pictures().ok_or("this model reads no pictures here: a GGUF model needs its mmproj file next to it, and the card memory for them")?;
+        for f in &files { pictures.push(picture::Picture::read(f, most)?); }
+    }
     if has(a, "--profile") { e.profile(true); }
     let model = chat::Model::new(template, |t| tk.id(t), &e.core.cfg.eos)?;
     let mut conv = chat::Conversation::new(&model, think);
     conv.messages.extend(opt(a, "--system").map(|s| chat::message("system", s)));
-    conv.messages.push(chat::message("user", text));
-    let ids = tk.encode(&conv.prompt(&model)?)?;
+    conv.messages.push(chat::message_with(pictures.len(), text));
+    let mut ids = tk.encode(&conv.prompt(&model)?)?;
+    if !pictures.is_empty() { ids = picture::put_in(&ids, tk.id("<|image_pad|>").ok_or("the tokenizer has no <|image_pad|>")?, &pictures)?; }
     announce(sampling);
-    let r = turn(&mut e, tk, &mut conv, false, &ids, n, sampling)?;
+    let r = turn(&mut e, tk, &mut conv, !pictures.is_empty(), &ids, n, sampling)?;
     eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
     profile_table(a, &mut e)
 }
@@ -555,6 +563,7 @@ impl Line {
                 let model = model.as_ref().map_err(String::clone)?;
                 let mut conv = chat::Conversation::new(model, own.or(think));
                 (conv.messages, conv.tools) = (messages, tools);
+                if conv.messages.iter().any(chat::has_picture) { return Err("messages: pictures are not supported here, only in serve and generate --image".into()); }
                 (conv.prompt(model)?, Some(conv))
             }
         };
@@ -852,6 +861,7 @@ fn main() -> R {
         Some("guess-test") => selftest::guess_test(&PathBuf::from(&a[1]), num(&a, "-n", 200)?, slots_pin(&a)?),
         Some("pair-test") => selftest::pair_test(&PathBuf::from(&a[1]), &a[2..]),
         Some("expert-test") => selftest::expert_test(&PathBuf::from(&a[1]), &PathBuf::from(a.get(2).ok_or("expert-test <model> <text file>")?)),
+        Some("picture-test") => selftest::picture_test(&PathBuf::from(&a[1]), &PathBuf::from(a.get(2).ok_or("picture-test <model> <folder of eval/dump_pictures.py>")?)),
         Some("cache-test") => selftest::cache_test(&PathBuf::from(&a[1])),
         _ => probe(),
     }

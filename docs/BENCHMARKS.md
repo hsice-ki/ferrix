@@ -9,8 +9,9 @@ All speeds are tokens per second. "Prompt" is the time until the first token of 
 5. [Guessed tokens](#guessed-tokens)
 6. [Several requests at once](#several-requests-at-once)
 7. [Two cards](#two-cards)
-8. [Accuracy](#accuracy)
-9. [How it was measured](#how-it-was-measured)
+8. [Pictures](#pictures)
+9. [Accuracy](#accuracy)
+10. [How it was measured](#how-it-was-measured)
 
 ## Where Ferrix is not ahead
 
@@ -21,6 +22,7 @@ All speeds are tokens per second. "Prompt" is the time until the first token of 
 | New kinds of text with little RAM (Qwen3.5-35B-A3B, 8 GiB for the experts) | level: 41 tokens per second at first; 54 in the first answer after a start, 83 in a text that goes on |
 | Several requests, any model but Qwen3.5-35B-A3B | not compared |
 | Two cards | not compared |
+| Small pictures, models with experts | seen in 236 ms instead of 28 (80 tokens); the answer still starts sooner |
 | Answers of the 35B models behind more than 4,096 tokens | not compared |
 | Other engines (vLLM, SGLang, TensorRT-LLM) | not compared |
 
@@ -214,6 +216,29 @@ What two cards do not help with:
 - Guesses of the 0.8B: 59% are right instead of 71%, because the layer that guesses does not see the prompt.
 
 With more than eight requests and room for the model on both, each card gets a copy: 16 clients of the 0.8B get 1,559 instead of 1,200 tokens per second.
+
+## Pictures
+
+Milliseconds from the decoded picture to the rows that the model reads, for pictures of 256 x 320, 704 x 1,024 and 1,312 x 1,888 pixels:
+
+| | 80 tokens | 704 tokens | 2,419 tokens |
+|---|---|---|---|
+| 0.8B, RTX 3050 | 8 | 73 | 381 |
+| 2B, RTX 3060 | 16 | 152 | 749 |
+| 4B, RTX 3060 | 16 | 151 | 758 |
+| Qwen4-35B-A3B Q4_K_XL, RTX 3060 | 203 | 376 | 1,128 |
+| Qwen3.5-35B-A3B Q4_K_XL, RTX 3060 | 236 | 422 | 1,170 |
+| the same in llama.cpp | 28 | 238 | 1,283 |
+| Until the first token of the answer, Ferrix / llama.cpp | 449 / 1,437 | 1,103 / 2,529 | 2,564 / 5,728 |
+
+The last two rows are Qwen3.5-35B-A3B on the RTX 3060. The first large picture after a start takes up to 0.6 s longer. A model whose experts fill the card brings its picture part anew for each picture (0.9 GB), so small ones are seen later than in llama.cpp, which keeps that part on the card and has fewer experts there.
+
+Error against Hugging Face's code in fp32, which bf16 brings there in brackets:
+
+| | rows of the picture | logits behind the prompt | equal tokens of the answers |
+|---|---|---|---|
+| 0.8B | 0.006 to 0.033 (0.036 to 0.16) | 0.0025 to 0.0046 (0.024 to 0.029) | 96 of 96 |
+| 2B | 0.013 to 0.10 (0.12 to 0.28) | 0.0066 to 0.011 (0.028 to 0.035) | 96 of 96 |
 
 ## Accuracy
 

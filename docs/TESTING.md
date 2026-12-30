@@ -49,6 +49,8 @@ Both builds use the tuning table of the base, so that only the code differs. If 
 
 `eval/dump_reference.py` runs Hugging Face's own code in fp32 and in bf16 and writes the logits, the hidden state after every layer and 32 greedy tokens for each prompt. The nine prompts, 5 to 1,060 tokens long, are in `eval/batch_prompts.json`.
 
+`eval/dump_pictures.py` does the same for pictures (it needs `pillow` and `torchvision` too), and `ferrix picture-test M folder` compares the patches, the rows of the picture part and the logits.
+
 - fp32 is what we compare with. bf16 is there to show how much Hugging Face's own rounding changes.
 - References from two different cards differ by about one millionth in fp32 and by about 1% in bf16. So compare two builds with the same folder, and do not copy error numbers from one folder to another.
 - The 4B does not fit a 12 GB card in fp32. `FERRIX_REF_FP32_DEVICE=cpu` runs that part on the CPU.
@@ -82,6 +84,7 @@ bash eval/checks/server.sh
 | `chats.sh` | the same after a restart of the server; a damaged file is noticed |
 | `copies.sh` | two cards: 16 clients at once get the replies of one card, faster |
 | `sampling.sh` | the kept tokens against Hugging Face's filters |
+| `pictures.sh` | colours of drawn pictures, several at once, the next turn, all three APIs, what is refused |
 | `api.sh` | JSON, forced calls, log probabilities, `n`, the other two APIs, keys, priorities, metrics |
 | `server.sh` | the API: streaming, stop strings, bad requests, clients that leave, speed |
 | `tools.sh` | tool calls, streamed and as history |

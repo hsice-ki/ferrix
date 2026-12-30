@@ -26,6 +26,37 @@ fn text(name: &str, v: &Value) -> Result<String, Refusal> {
     }
 }
 
+/// Texts and pictures as the content of a chat message: text alone is one text, with `between` between two blocks.
+pub fn content(parts: Vec<Value>, between: &str) -> Value {
+    let mut all: Vec<Value> = Vec::new();
+    for p in parts {
+        match (all.last_mut(), &p) {
+            (Some(Value::String(had)), Value::String(t)) => *had = format!("{had}{between}{t}"),
+            _ => all.push(p),
+        }
+    }
+    match &all[..] {
+        [] => json!(""),
+        [Value::String(_)] => all.remove(0),
+        _ => all.into_iter().map(|p| if p.is_string() { json!({"type": "text", "text": p}) } else { p }).collect(),
+    }
+}
+
+fn picture(b: &Value) -> Result<Value, Refusal> {
+    let (kind, data) = (b["source"]["media_type"].as_str(), b["source"]["data"].as_str());
+    let (Some(kind), Some(data)) = (kind, data) else { return Err(field("messages", "the source of a picture must be {\"type\": \"base64\", \"media_type\", \"data\"}")) };
+    Ok(json!({"type": "image_url", "image_url": {"url": format!("data:{kind};base64,{data}")}}))
+}
+/// What a tool gave back.
+fn result(v: &Value) -> Result<Value, Refusal> {
+    match v {
+        Value::Array(blocks) if blocks.iter().any(|b| b["type"] == "image") => {
+            Ok(content(blocks.iter().map(|b| if b["type"] == "image" { picture(b) } else { Ok(json!(text("messages", &json!([b]))?)) }).collect::<Result<_, _>>()?, "\n"))
+        }
+        v => Ok(json!(text("messages", v)?)),
+    }
+}
+
 /// One message, as those of a chat request that say the same.
 fn message(m: &Value, out: &mut Vec<Value>) -> Result<(), Refusal> {
     let bad = |what: String| field("messages", what);
@@ -35,20 +66,21 @@ fn message(m: &Value, out: &mut Vec<Value>) -> Result<(), Refusal> {
         Value::String(s) => { out.push(json!({"role": role, "content": s})); return Ok(()); }
         _ => return Err(bad("content must be text or a list of blocks".into())),
     };
-    let (mut texts, mut thinking, mut calls) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut parts, mut thinking, mut calls) = (Vec::new(), Vec::new(), Vec::new());
     for b in blocks {
         match (b["type"].as_str().unwrap_or(""), role) {
-            ("text", _) => texts.push(b["text"].as_str().ok_or_else(|| bad("a text block needs text".into()))?),
+            ("text", _) => parts.push(json!(b["text"].as_str().ok_or_else(|| bad("a text block needs text".into()))?)),
+            ("image", "user") => parts.push(picture(b)?),
             ("thinking", "assistant") => thinking.push(b["thinking"].as_str().unwrap_or("")),
             ("redacted_thinking", "assistant") => {}
             ("tool_use", "assistant") => calls.push(json!({"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": b["input"].to_string()}})),
-            ("tool_result", "user") => out.push(json!({"role": "tool", "tool_call_id": b["tool_use_id"], "content": text("messages", &b["content"])?})),
+            ("tool_result", "user") => out.push(json!({"role": "tool", "tool_call_id": b["tool_use_id"], "content": result(&b["content"])?})),
             (kind, _) => return Err(bad(format!("a block of type {kind:?} is not supported in a message of role {role}"))),
         }
     }
     // the results of tools alone are no message of the user
-    if texts.is_empty() && role == "user" { return Ok(()); }
-    let mut one = json!({"role": role, "content": texts.join("\n")});
+    if parts.is_empty() && role == "user" { return Ok(()); }
+    let mut one = json!({"role": role, "content": content(parts, "\n")});
     if !thinking.is_empty() { one["reasoning_content"] = json!(thinking.join("\n")); }
     if !calls.is_empty() { one["tool_calls"] = json!(calls); }
     out.push(one);
