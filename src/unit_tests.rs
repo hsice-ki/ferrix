@@ -199,21 +199,23 @@ fn two_cards_read_a_prompt_in_turns() {
     let slow: Vec<CallRec> = fast.iter().map(|c| CallRec { ms: 1.5 * c.ms, ..c.clone() }).collect();
     let one = |t: usize| fast[t / CHUNK_STEP - 1].ms;
     // a short prompt: the faster card alone
-    assert_eq!(turns(64, [&fast, &slow], 24, 3.0, [0.0; 2]), (one(64), vec![64], 0));
-    assert_eq!(turns(64, [&slow, &fast], 24, 3.0, [0.0; 2]), (one(64), vec![64], 1));
+    assert_eq!(turns(64, [&fast, &slow], 24, 3.0, [0.0; 2], 0.0), (one(64), vec![64], 0));
+    assert_eq!(turns(64, [&slow, &fast], 24, 3.0, [0.0; 2], 0.0), (one(64), vec![64], 1));
     // the card that ends it computes the token too
-    assert_eq!(turns(64, [&fast, &slow], 24, 3.0, [100.0, 0.0]).2, 1);
+    assert_eq!(turns(64, [&fast, &slow], 24, 3.0, [100.0, 0.0], 0.0).2, 1);
     // what one card reads in one call goes faster in two
-    let (ms, ends, _) = turns(1024, [&fast, &slow], 24, 3.0, [0.0; 2]);
+    let (ms, ends, _) = turns(1024, [&fast, &slow], 24, 3.0, [0.0; 2], 0.0);
     assert!(ends.len() == 2 && ms < 0.75 * one(1024), "{ends:?}: {ms} ms");
     // if the copies take too long, it does not
-    assert_eq!(turns(1024, [&fast, &slow], 24, 3000.0, [0.0; 2]).1, [1024]);
+    assert_eq!(turns(1024, [&fast, &slow], 24, 3000.0, [0.0; 2], 0.0).1, [1024]);
+    // nor if two calls take longer than expected by more than they win
+    assert_eq!(turns(1024, [&fast, &slow], 24, 3.0, [0.0; 2], one(1024)).1, [1024]);
     // a long one goes at the speed of both together
     let both = 16.0 / (1.0 / one(1024) + 1.0 / (1.5 * one(1024)));
-    let ms = turns(16_384, [&fast, &slow], 24, 3.0, [0.0; 2]).0;
+    let ms = turns(16_384, [&fast, &slow], 24, 3.0, [0.0; 2], 0.0).0;
     assert!((0.99..1.08).contains(&(ms / both)), "{ms} ms, {both} at best");
     for len in [1, 63, 64, 65, 1000, 1088, 2058, 4097, 32_773, 262_144] {
-        let ends = turns(len, [&fast, &slow], 24, 3.0, [0.0; 2]).1;
+        let ends = turns(len, [&fast, &slow], 24, 3.0, [0.0; 2], 0.0).1;
         assert_eq!(*ends.last().unwrap(), len);
         let starts: Vec<usize> = std::iter::once(0).chain(ends.iter().copied()).take(ends.len()).collect();
         assert!(starts.iter().all(|s| s % CHUNK_STEP == 0) && starts.iter().zip(&ends).all(|(s, e)| s < e && e - s <= TMAX), "{len}: {ends:?}");
