@@ -90,7 +90,8 @@ There is nothing to set. What to know:
 
   | RAM for experts (Qwen3.5, RTX 3060) | all | 12 GiB | 8 GiB | 4 GiB |
   |---|---|---|---|---|
-  | Tokens per second in a text that goes on | 83 | 81 | 77 | 60 |
+  | First answer after a start, tokens per second | 78 | 69 | 54 | 35 |
+  | Later, in a text that goes on | 87 | 85 | 83 | 61 |
 
 - **Processor.** Any 64-bit PC gives the right answer; one with AVX2 gives the speed. All of our numbers are from 12 cores of a Xeon E5-2650 v4 from 2016.
 - **It gets faster.** Ferrix remembers which experts your texts use (numbers only, in `~/.cache/ferrix/experts`) and loads those first at the next start.

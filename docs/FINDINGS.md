@@ -1,6 +1,6 @@
 # Findings
 
-What we tried and what it taught us, so that nobody has to learn it twice. Search here before you start on a kernel or a measurement. The numbers (F1 to F76) are fixed, because code and issues cite them; new entries go to the end of their section with the next number.
+What we tried and what it taught us, so that nobody has to learn it twice. Search here before you start on a kernel or a measurement. The numbers (F1 to F84) are fixed, because code and issues cite them; new entries go to the end of their section with the next number.
 
 Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long version of every entry, with tables, is in the history: [docs at `36428dd`](https://github.com/hsice-ki/ferrix/tree/36428dd/docs).
 
@@ -92,6 +92,8 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 - **F73.** Eight requests on a 35B model are as fast as the RAM lets the processor be. Eight different texts pick 54 experts per layer in a step; on the RTX 3060 14 of them are not on the card and take most of the step. Eight requests about the same text miss only 6.5. Other rules for who stays on the card change the 14 by less than one (simulated on recorded picks).
 - **F74.** Do not measure a cost once at the start and steer by it for hours. How many experts of a prompt the processor takes depended on the time of a copy, measured when the model loads. It came out differently from start to start, and after an unlucky one prompts of 512 tokens were 10% slower until the next start. No single value fits anyway: prompts of 64 tokens want twice the share that is best for 512. Now the engine looks after each layer who waited for whom, the card or the processor, and moves the share by a few percent. Prompts of 64 tokens became 12% faster.
 - **F75.** A rule measured on one model has to be measured on the next one. Three guesses picked from the frequent tokens are the best for Qwen3.5-35B-A3B (112 tokens per second against 104 with two guesses from all tokens). For Qwen4-35B-A3B, whose guesses are right less often, it is the other way round (85 against 89).
+- **F83.** Guessing the experts of a later layer costs more than it brings, and nearly all of the cost is the guess itself. With 8 GiB of RAM for the experts of Qwen3.5-35B-A3B, running the router of the layer two ahead takes 0.55 ms per token, and reading what it names from the SSD 0.12 ms. First answers become 2% faster and all later ones 5% slower.
+- **F84.** Work that is multiplied by zero still has to be read. Qwen4's attention looks at 512 groups of keys per token, and the kernel read all the others too. Asking first which tiles of 32 keys no row of the block picked makes the attention 25% faster at 32,768 tokens and 3% at 16,384. Prompts of 4,096 tokens gain nothing: there nearly every tile has a key that somebody picked.
 
 ## Two cards
 
