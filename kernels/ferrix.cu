@@ -709,9 +709,18 @@ extern "C" __global__ void count_diff(const unsigned* __restrict__ a, const unsi
 }
 
 // Adds to *sum the n words of `a`, each times its place (an odd number, so that no flipped bit cancels out): what two cards compare after a copy through the host.
+// Blocks of 256 threads. One of each adds to *sum: if all did, one after another on the same word, that would take longer than the copy.
 extern "C" __global__ void word_sum(const unsigned* __restrict__ a, long n, unsigned long long* sum) {
+    __shared__ unsigned long long warps[8];
     unsigned long long s = 0;
     for (long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) s += a[i] * (2ull * i + 1);
+#pragma unroll
+    for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
+    if ((threadIdx.x & 31) == 0) warps[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x) return;
+#pragma unroll
+    for (int w = 1; w < 8; w++) s += warps[w];
     atomicAdd(sum, s);
 }
 
