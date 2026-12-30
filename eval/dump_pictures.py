@@ -9,6 +9,7 @@ import json, os, shutil, sys
 import torch
 from PIL import Image, ImageDraw, ImageFont
 from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers.image_utils import load_image
 
 model_dir, out_dir, files = sys.argv[1], sys.argv[2], sys.argv[3:]
 os.makedirs(out_dir, exist_ok=True)
@@ -32,7 +33,7 @@ for f in files:
     d = f"{out_dir}/{os.path.basename(f).split('.')[0]}"
     os.makedirs(d, exist_ok=True)
     (shutil.move if f.startswith(out_dir) else shutil.copy)(f, f"{d}/{os.path.basename(f)}")
-    im = Image.open(f"{d}/{os.path.basename(f)}")
+    im = load_image(f"{d}/{os.path.basename(f)}")  # turned as the file asks for, which the processor does not do with an open picture
     said = [{"role": "user", "content": [{"type": "image", "image": im}, {"type": "text", "text": "What shapes and what text are in this picture?"}]}]
     x = proc.apply_chat_template(said, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt")
     json.dump(x["input_ids"][0].tolist(), open(f"{d}/ids.json", "w"))
