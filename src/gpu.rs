@@ -280,8 +280,10 @@ impl Gpu {
         Ok(open)
     }
 
-    /// The indices in FERRIX_GPU. None: it is not set.
+    /// The indices in FERRIX_GPU. None: it is not set. Every way to a card begins here.
     fn named() -> R<Option<Vec<usize>>> {
+        // SAFETY: loading the driver's library runs nothing but its own start. Without it, cudarc panics at the first call
+        if !unsafe { cudarc::driver::sys::is_culib_present() } { return Err("there is no NVIDIA driver on this machine (its library libcuda was not found): install it, and check with nvidia-smi".into()); }
         let Ok(list) = std::env::var("FERRIX_GPU") else { return Ok(None) };
         let cards = list.split(',').map(|s| Self::index_of(s.trim())).collect::<R<Vec<_>>>()?;
         if cards.len() > 2 || (cards.len() == 2 && cards[0] == cards[1]) { return Err(format!("FERRIX_GPU={list}: one card, or two different ones").into()); }

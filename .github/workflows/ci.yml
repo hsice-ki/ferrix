@@ -20,7 +20,7 @@ jobs:
           - { name: build-cuda-13, cuda: 13.5.1 }
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # nvcc only compiles here; GitHub runners have no GPU, so tests run on a real GPU before merge.
+    # GitHub runners have no GPU and no driver: only the tests that need neither run here, the others on a real GPU before merge.
     container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -30,7 +30,9 @@ jobs:
       - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy
       # Engine, build and run time have no Python (CONTRIBUTING.md). Nothing before the build may bring one in.
       - run: "! command -v python3 && ! command -v python"
-      - run: . "$HOME/.cargo/env" && cargo build --release --locked && cargo test --release --locked --no-run
+      - run: . "$HOME/.cargo/env" && cargo build --release --locked && cargo test --release --locked
+      # No driver here: Ferrix must start and say so.
+      - run: out=$(target/release/ferrix argmax-test 2>&1 || true); echo "$out"; echo "$out" | grep -q "no NVIDIA driver"
       - run: py=$(find src kernels -name '*.py') && echo "$py" && [ -z "$py" ]
       - run: libs=$(ldd target/release/ferrix) && echo "$libs" && ! echo "$libs" | grep -i python
       - run: . "$HOME/.cargo/env" && cargo clippy --release --locked --all-targets -- -D clippy::correctness -D clippy::suspicious

@@ -8,7 +8,7 @@ In the commands, `F` is `target/release/ferrix`, `M` a model and `R` the folder 
 
 | Test | Needs a card | What it proves |
 |---|---|---|
-| `cargo test --release` | no, but the NVIDIA driver must be installed | templates, tokenizer, file formats, scheduling, planning of calls and layouts |
+| `cargo test --release` | no | templates, tokenizer, file formats, scheduling, planning of calls and layouts |
 | `cargo test --release -- --include-ignored --test-threads=1` | yes | the same and a few kernels |
 | `$F attn-test`, `deltanet-test`, `gemm-test`, `gemv-var`, `gemm-var`, `argmax-test` | yes | each kernel against fp64 or against an older kernel, on random data |
 | `$F chunk-test M` | yes | a prompt gives the same bits however it is cut into calls |

@@ -12,7 +12,7 @@
 
 ## Install
 
-- Linux x86_64 and an NVIDIA card with a recent driver.
+- Linux x86_64 and an NVIDIA card with a recent driver. Building needs neither the card nor the driver.
 - The CUDA toolkit 12.x or 13.x; we use 12.9. CUDA 13 cannot build for GTX 10 and Volta cards, so those need 12.x. If the toolkit is not in `/usr/local/cuda`, set `CUDA_PATH`.
 - `g++` 12, 13 or 14 for `nvcc`. A newer system compiler may stay installed beside it.
 - Rust from [rustup.rs](https://rustup.rs).
@@ -201,6 +201,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 
 | What you see | What to do |
 |---|---|
+| `there is no NVIDIA driver on this machine` | Install the driver. In a container, start it with the card (`--gpus all`) |
 | The first start takes a minute | Ferrix times its kernels once for each model and card. Later starts are quick |
 | `nvcc` complains about the host compiler | Install `g++-14`; the build finds it by its name |
 | The model does not fit | Use a quantized file or a smaller `--ctx` or `--slots`. The message says how much fits |
