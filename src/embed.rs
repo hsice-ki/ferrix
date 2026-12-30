@@ -45,8 +45,11 @@ impl Core {
     /// Type of those rows for embed_value (ferrix.cu).
     pub(super) fn rows_type(&self) -> i32 { self.words.as_ref().map_or(0, |e| e.dtype.ggml()) }
 
-    /// Where those rows are in `tok`, in a step with one token of each of `n` requests (Engine::decode_rows).
-    pub(super) fn rows_at(&self, n: usize) -> usize { 3 * n + self.q4.as_ref().map_or(0, |q| usize::from(q.drafts.is_some()) + n * qwen4::WORDS) }
+    /// Where those rows are in `tok`, in a step of `n` rows (Engine::decode_rows).
+    pub(super) fn rows_at(&self, n: usize) -> usize { self.words_at(n) + if self.q4.is_some() { n * qwen4::WORDS } else { 0 } }
+
+    /// Where what belongs to the rows of a step ends in `tok`: tokens, positions, slots, and with guesses Draft::begin.
+    pub(super) fn words_at(&self, n: usize) -> usize { n * if self.drafts.is_some() { 4 } else { 3 } }
 
     /// Address of the rows: of a step, from value `at` of `tok` on, or of a prompt call.
     pub(super) fn sent_rows(&self, b: &Bufs, at: Option<usize>) -> u64 {

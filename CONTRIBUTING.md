@@ -18,8 +18,8 @@ Ferrix is developed on an RTX 3060 and an RTX 3050. Everything beyond them needs
 | You have | What helps |
 |---|---|
 | Any other NVIDIA card | [Run it on your card](#run-it-on-your-card) and send the output. RTX 40 and A100: does it work, and how fast? RTX 50: [#72](https://github.com/hsice-ki/ferrix/issues/72). RTX 20: [#70](https://github.com/hsice-ki/ferrix/issues/70). V100: [#67](https://github.com/hsice-ki/ferrix/issues/67). GTX 10 and P100: [#71](https://github.com/hsice-ki/ferrix/issues/71) |
-| An RTX 30 or 40 card and CUDA knowledge | Kernels: the experts of a prompt or answer ([#115](https://github.com/hsice-ki/ferrix/issues/115), [#135](https://github.com/hsice-ki/ferrix/issues/135)), the DeltaNet scan ([#60](https://github.com/hsice-ki/ferrix/issues/60)), many requests at once ([#113](https://github.com/hsice-ki/ferrix/issues/113)) |
-| An RTX 30 or 40 card and Rust knowledge | Guessed tokens with several requests ([#140](https://github.com/hsice-ki/ferrix/issues/140)) or for Qwen3.5 ([#139](https://github.com/hsice-ki/ferrix/issues/139)), saved chats with two cards ([#142](https://github.com/hsice-ki/ferrix/issues/142)) |
+| An RTX 30 or 40 card and CUDA knowledge | Kernels: the experts of a prompt or answer ([#115](https://github.com/hsice-ki/ferrix/issues/115)), the DeltaNet scan ([#60](https://github.com/hsice-ki/ferrix/issues/60)), many requests at once ([#113](https://github.com/hsice-ki/ferrix/issues/113)) |
+| An RTX 30 or 40 card and Rust knowledge | Saved chats with two cards ([#142](https://github.com/hsice-ki/ferrix/issues/142)) |
 | No NVIDIA card | Test models made of random weights ([#49](https://github.com/hsice-ki/ferrix/issues/49)), the build with CUDA 13 ([#96](https://github.com/hsice-ki/ferrix/issues/96)), documentation. A CUDA toolkit is enough to compile and to run what CI runs |
 | Little time | [#99](https://github.com/hsice-ki/ferrix/issues/99) is a small clean-up in one file |
 
@@ -101,6 +101,7 @@ Run the first row for every change, and the rows that fit yours. `M` is the mode
 | A kernel, or how the model runs | `cargo test --release -- --include-ignored --test-threads=1`, then `eval/suite.sh --model M --ref R --base upstream/main --speed` | 15 min |
 | Requests at once, the server, chat, sampling, tools | the matching script in [`eval/checks`](docs/TESTING.md#check-the-program-from-outside), for example `server.sh` and `batch.sh` | 1 min each |
 | Reading of GGUF files, quantized kernels | the same scripts with a GGUF file as the model, and [`verify` before and after](docs/TESTING.md#quantized-files) | 5 min |
+| Answers, or guessed tokens | `target/release/ferrix guess-test M --slots 8` with the folder of the 0.8B from Hugging Face | 3 min |
 | Two cards | `target/release/ferrix pair-test M` | 1 min |
 | Models with experts | `target/release/ferrix expert-test M text.txt` with a 35B model | 3 min |
 | Documentation | the commands that you wrote down | |

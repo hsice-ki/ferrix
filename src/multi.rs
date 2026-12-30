@@ -379,6 +379,8 @@ pub struct Trades { pub token: f64, pub prompt: f64 }
 pub struct Plan { pub layout: Layout, pub ctx: usize, pub fits: bool, pub ms: f64 }
 const ASK: usize = 1024;
 const ANSWER: usize = 256;
+/// How many times faster a single answer is with guesses. Measured with the 0.8B, the 2B and the 4B: 1.7 to 2.1.
+const GUESSED: f64 = 1.7;
 /// What the RTX 3050 and the RTX 3060 reach with the 0.8B and the 4B: share of the memory's GB/s in decode, prefill TFLOP/s per TFLOP/s of the data sheet, and
 /// milliseconds of small launches per layer and decoded token.
 const DECODE_GBS: f64 = 0.92;
@@ -398,13 +400,15 @@ pub fn rival(plans: &[Plan]) -> Option<Plan> {
 
 /// Every way to run a model on two cards, the best first. That is the fastest of those with `want` tokens of context in each of `slots`; without a wish, with as
 /// much as the better card holds alone, so that a second card takes nothing away, or when neither holds the model, with the most there is. `only`: FERRIX_PAR.
+/// `ahead`: what the layer that guesses takes on a card, if one card alone is to use it.
 #[allow(clippy::too_many_arguments)]
-pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, cards: [Card; 2], trades: Trades, slots: usize, want: Option<usize>, only: Option<&str>) -> Vec<Plan> {
+pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, cards: [Card; 2], trades: Trades, slots: usize, want: Option<usize>, only: Option<&str>, ahead: Option<usize>) -> Vec<Plan> {
     let q8 = cfg.precision == "Q8_0";
     let auto = ((cards[0].gbs / (cards[0].gbs + cards[1].gbs) * 32.0).round() as usize).clamp(1, 31);
     // a share of 32nds is only tried when it was asked for
     let shares: Vec<usize> = if only.is_some_and(|o| o.contains(':')) { (1..32).collect() } else { vec![auto] };
-    let named: Vec<(&str, &crate::weights::TensorInfo, usize)> = tensors.iter().filter_map(|(n, t)| Some((n.strip_prefix("model.language_model.")?, t, card_bytes(n, t.dtype, &t.shape, true, q8)))).collect();
+    // shortcut: two cards run without the layer that guesses, which is behind the others; issue #7
+    let named: Vec<(&str, &crate::weights::TensorInfo, usize)> = tensors.iter().filter(|(n, _)| layer_of(n).is_none_or(|i| i < cfg.layers)).filter_map(|(n, t)| Some((n.strip_prefix("model.language_model.")?, t, card_bytes(n, t.dtype, &t.shape, true, q8)))).collect();
     let (mut whole, mut flops, mut table) = (vec![0usize; cfg.layers], vec![0f64; cfg.layers], 0);
     for &(n, t, b) in &named { match layer_of(&format!(".{n}")) { Some(i) => { whole[i] += b; flops[i] += 2.0 * t.numel() as f64; } None => table += b } }
     let gbs = cards.map(|c| c.gbs * DECODE_GBS * 1e6); // bytes per ms
@@ -422,8 +426,9 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
     let sum = |v: &[usize]| v.iter().sum::<usize>();
     let total = |prompt: f64, token: f64| prompt + ANSWER as f64 * token;
     for c in 0..2 {
-        let ms = total(flops.iter().sum::<f64>() / speed[c], (sum(&whole) + table) as f64 / gbs[c] + layers_ms);
-        out.push(Plan { layout: Layout::One(c), ctx: ctx(c, cfg, &all, sum(&whole), None), fits: false, ms });
+        let token = (sum(&whole) + table) as f64 / gbs[c] + layers_ms;
+        let ms = total(flops.iter().sum::<f64>() / speed[c], if ahead.is_some() { token / GUESSED } else { token });
+        out.push(Plan { layout: Layout::One(c), ctx: ctx(c, cfg, &all, sum(&whole) + ahead.unwrap_or(0), None), fits: false, ms });
     }
     // each card needs layers of both kinds, for its tuning
     let both_kinds = |r: Range<usize>| (1..r.len()).contains(&lin(&r));
@@ -516,7 +521,9 @@ impl Engine {
         let mut cards = [Card { free: 0, gbs: 0.0, tflops: 0.0 }; 2];
         for (c, g) in cards.iter_mut().zip(&gpus) { *c = Card { free: g.vram_free()?, gbs: g.info.peak_bw_gbs, tflops: g.info.peak_fp32_tflops }; }
         let trades = match cfg.split(cards[0].gbs / (cards[0].gbs + cards[1].gbs)) { Some(s) => time_trades(&gpus, &s)?, None => Trades { token: 0.0, prompt: 0.0 } };
-        let plans = plans(&st.tensors, cfg, cards, trades, nslots, max_ctx, only);
+        // for several requests at once the second card brings as much as guesses, which more than four do not get
+        let ahead = draft::Names::of(st, cfg).filter(|_| nslots == 1).map(|n| n.bytes(st, cfg.precision == "Q8_0"));
+        let plans = plans(&st.tensors, cfg, cards, trades, nslots, max_ctx, only, ahead);
         if plans.is_empty() { return Err(format!("FERRIX_PAR={}: expected one, pipe, rows or both, or one of them with numbers, as pipe:<layers of the first card>, rows:<32nds of the rows on the first card>, both:<layers>:<32nds>", only.unwrap_or("")).into()); }
         let names = [gpus[0].info.name.as_str(), &gpus[1].info.name];
         let load = |p: &Plan| -> R<Self> {
@@ -524,7 +531,7 @@ impl Engine {
             for g in &gpus { g.stream.synchronize()?; }
             eprintln!("ferrix: {} (an exchange between the cards takes {:.0} us; {} should hold {} tokens of context)", p.layout.describe(cfg.layers, names), trades.token * 1e3 / (4 * cfg.layers) as f64, p.layout, p.ctx);
             match p.layout {
-                Layout::One(c) => Self::load_part(st, cfg.clone(), gpus[c].clone(), None, max_ctx, chunk, false, nslots, &|ctx| Ok(ctx)),
+                Layout::One(c) => Self::load_part(st, cfg.clone(), gpus[c].clone(), None, max_ctx, chunk, true, nslots, &|ctx| Ok(ctx)),
                 l => Self::load_two(st, cfg, gpus.clone(), max_ctx, chunk, nslots, l),
             }
         };
@@ -534,7 +541,7 @@ impl Engine {
             let file = tune_cache_path(&gpus[0].info, cfg, nslots).map(|p| p.with_extension(format!("with-{}.json", names[1].replace(|c: char| !c.is_ascii_alphanumeric(), "_"))));
             // the numbers of a layout can move by one from launch to launch, with the measured exchange
             let kind = |p: &Plan| p.layout.to_string().split(':').next().unwrap_or("").to_string();
-            let pair = format!("{} or {}, {max_ctx:?}", kind(&order[0]).min(kind(&other)), kind(&order[0]).max(kind(&other)));
+            let pair = format!("{} or {}, {max_ctx:?}{}", kind(&order[0]).min(kind(&other)), kind(&order[0]).max(kind(&other)), if ahead.is_some() { ", guesses" } else { "" });
             let kept = file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v["between"] == pair.as_str());
             let better = match kept {
                 Some(v) => v["best"] == kind(&other).as_str(),
@@ -576,6 +583,7 @@ impl Engine {
         const STEPS: usize = 24;
         let toks: Vec<u32> = (0..(ASK + STEPS) as u32).map(|i| (i * 7919 + 1) % 4096).collect();
         if self.core.max_ctx < toks.len() { return Ok((0.0, 0)); } // too short to tell, and too short to matter
+        self.guesses(false); // these tokens are noise
         let (mut prompt, mut steps) = (f64::INFINITY, Vec::new());
         for _ in 0..3 {
             self.reset(0)?;
@@ -594,8 +602,10 @@ impl Engine {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for x in self.read_logits()? { h.write_u32(x.to_bits()); }
         self.reset(0)?;
+        self.guesses(true);
+        let faster = if self.can_guess() && self.slots.len() == 1 { GUESSED } else { 1.0 };
         // the first ones capture the graph and hand over the states
-        Ok((prompt + ANSWER as f64 * median(&mut steps[8..]), h.finish()))
+        Ok((prompt + ANSWER as f64 * median(&mut steps[8..]) / faster, h.finish()))
     }
 
     /// Load the model on two cards, which do so side by side. The first has the first layers, or the first rows of every matrix.

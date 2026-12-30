@@ -1,6 +1,6 @@
 # Findings
 
-What we tried and what it taught us, so that nobody has to learn it twice. Search here before you start on a kernel or a measurement. The numbers (F1 to F66) are fixed, because code and issues cite them; new entries go to the end of their section with the next number.
+What we tried and what it taught us, so that nobody has to learn it twice. Search here before you start on a kernel or a measurement. The numbers (F1 to F76) are fixed, because code and issues cite them; new entries go to the end of their section with the next number.
 
 Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long version of every entry, with tables, is in the history: [docs at `36428dd`](https://github.com/hsice-ki/ferrix/tree/36428dd/docs).
 
@@ -25,6 +25,7 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 | F33 | Two buffers in the scan, for half the barriers | 57% slower: 8 KB more shared memory, so 2 blocks per SM instead of 3 |
 | F34 | A scan with 256 threads and smaller register tiles | 28 to 36% slower: twice the reads of shared memory for each operation |
 | F35 | Attention heads that share K and V in one block | no gain at 512 tokens, slower on short prompts |
+| F67 | One launch for the three of a hyper-connection (Qwen4, #135) | nothing: 1.65 instead of 1.62 ms for the 81 of a token in a CUDA graph, on both cards. With 8 rows 3.30 instead of 3.29 ms |
 | #118 | Guessing the next experts and reading them early (35B model) | 5% faster while the card fills up, 4 to 5% slower ever after |
 
 ## Kernels for prompts
@@ -51,6 +52,8 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 - **F45.** Indexing an array in a struct parameter (`d.n[i]`) puts the struct into slow local memory. Choose the field with `?:`.
 - **F46.** A load after a store waits for it. All loads first, then all stores: 2.3 us instead of 4.0.
 - **F48.** The DeltaNet state need not be written back for every token. Writing it on every fourth and keeping the small updates in between saves 17 to 36% of that kernel with the same bits.
+- **F68.** A guessed token must be cheap to pay. Choosing it from the whole vocabulary took the 0.8B a third of a step, and its answers got 45% faster. From the first 32,768 tokens, the frequent ones, fewer guesses are right (76 instead of 85%), and answers get 73% faster.
+- **F69.** Work that only some steps need must cost the others nothing. The state kernels for guesses took 3.5% of a step with eight rows and no guess: they always kept the old values, in an array with an index that changes, which lies in slow local memory. Now those values are in registers, and a row alone takes the short way.
 
 ## The tuner
 
@@ -70,6 +73,7 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 - **F41.** Rounding where torch's bf16 model rounds only adds error. Without it the mean error fell from 0.0100 to 0.0016 (2B).
 - **F53.** Compare tables that may hold NaN as integers. As floats, no copy of a NaN is equal to the original.
 - **F59.** The reference needs a test of its own. Our first unpacking of IQ4_NL had 85% of the values wrong, and nothing in the result said so.
+- **F76.** What is kept for later must come from the kernels that would write it later. Other kernels read a prompt of under 16 tokens, so its K and V have other bits. A longer prompt that began like it, in the same slot, kept them and copied only the rest from another slot. The words were the same and the logits were not. Our test for shared starts had no short prompt in it, and found this only when a test ran with three slots instead of four.
 
 ## Models with experts
 
@@ -83,6 +87,11 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 - **F64.** Memory of the card can change owners while the engine runs: 80 MiB in 3 to 4 ms, and it is read as fast as any other.
 - **F65.** A long prompt does not need short calls to let answers through. Stopping a long call between two layers keeps its speed. Page-locked memory is slow to get (9 to 14 ms for 16 MiB), so get it in small pieces.
 - **F66.** With two cards, the experts of a prompt must be on the card that reads it. The second and third prompt after a start show this, the first does not.
+- **F70.** When the texts at hand need about as many experts as the card has places for, every place counts. Eight texts need about 53 per layer; with 58 places instead of 60, 4% more picks missed the card.
+- **F72.** Read neighbours at the same time. A warp of the expert kernel had 16 rows and went through their columns one after another, so each load took 32 bytes from 16 distant places, and the memory gave 60% of its speed. Now the 8 warps of a block stand side by side over the columns of the same rows: gate and up take 26% less time on the RTX 3060 and 20% less on the RTX 3050, with the same bits. Prompts keep the old order: there it is as fast, and 2.4% faster at 4,096 tokens, where many tokens share the weights of an expert. Loading further ahead in the old order had gained nothing.
+- **F73.** Eight requests on a 35B model are as fast as the RAM lets the processor be. Eight different texts pick 54 experts per layer in a step; on the RTX 3060 14 of them are not on the card and take most of the step. Eight requests about the same text miss only 6.5. Other rules for who stays on the card change the 14 by less than one (simulated on recorded picks).
+- **F74.** Do not measure a cost once at the start and steer by it for hours. How many experts of a prompt the processor takes depended on the time of a copy, measured when the model loads. It came out differently from start to start, and after an unlucky one prompts of 512 tokens were 10% slower until the next start. No single value fits anyway: prompts of 64 tokens want twice the share that is best for 512. Now the engine looks after each layer who waited for whom, the card or the processor, and moves the share by a few percent. Prompts of 64 tokens became 12% faster.
+- **F75.** A rule measured on one model has to be measured on the next one. Three guesses picked from the frequent tokens are the best for Qwen3.5-35B-A3B (112 tokens per second against 104 with two guesses from all tokens). For Qwen4-35B-A3B, whose guesses are right less often, it is the other way round (85 against 89).
 
 ## Two cards
 
@@ -98,6 +107,7 @@ Unless a card is named, numbers are from the RTX 3060 with the 0.8B. The long ve
 - **F17.** A label must come from what ran, not from what was asked for. Our first tuned rows named the wrong tile.
 - **F22, F30.** Nsight holds the clock at about 1.3 GHz, so its times are 35% too long; use its ratios. It counts "tensor pipe active" against the fp16 rate, so 40% can be 88% of what bf16 allows.
 - **F56.** Drop the model file from the page cache before a benchmark. With old pages on the wrong socket llama.cpp ran at 23 instead of 43 tokens per second, and we published that wrong number for a day.
+- **F71.** With experts, the first run of a text also brings its experts to the card. The second run of the same thing was 5% faster, so compare the later ones only.
 
 ## The machine
 

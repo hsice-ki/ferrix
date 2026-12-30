@@ -6,7 +6,7 @@ use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS,
 use crate::json::J;
 use crate::model::{card_bytes, DN_TAIL, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
-use crate::model::{mtp::{Guess, Hits}, multi::plan_pair};
+use crate::model::multi::plan_pair;
 use crate::{kl, more, num, nums};
 
 const CU: &str = include_str!("../kernels/ferrix.cu");
@@ -245,7 +245,7 @@ fn the_best_layout_for_two_cards() {
     let cards = [Card { free: 11_900 << 20, gbs: 360.0, tflops: 13.2 }, Card { free: 7_900 << 20, gbs: 224.0, tflops: 9.1 }];
     let link = Trades { token: 1.3, prompt: 0.2 };
     let [large, small] = two_models();
-    let best = |c: &crate::model::Cfg, cards: [Card; 2], link: Trades, slots: usize, want: Option<usize>, only: Option<&str>| { let p = plans(&tensors(c), c, cards, link, slots, want, only); (p[0].layout, p[0].ctx, p) };
+    let best = |c: &crate::model::Cfg, cards: [Card; 2], link: Trades, slots: usize, want: Option<usize>, only: Option<&str>| { let p = plans(&tensors(c), c, cards, link, slots, want, only, None); (p[0].layout, p[0].ctx, p) };
     let alone = |c: &crate::model::Cfg| best(c, cards, link, 1, None, Some("one:0")).1;
     // the small model fits in every way: prompts by layers, answers by rows
     let (layout, ctx, _) = best(&small, cards, Trades { token: 0.7, prompt: 0.1 }, 1, None, None);
@@ -277,7 +277,10 @@ fn the_best_layout_for_two_cards() {
     assert_eq!(best(&large, cards, link, 1, Some(4096), Some("both:14:18")).0, Layout::Both(14, 18));
     assert!(matches!(best(&large, cards, link, 1, Some(4096), Some("pipe")).0, Layout::Pipe(_)));
     assert!(best(&large, cards, link, 4, Some(16_640), None).1 >= 16_640);
-    assert!(plans(&tensors(&large), &large, cards, link, 1, None, Some("columns")).is_empty());
+    assert!(plans(&tensors(&large), &large, cards, link, 1, None, Some("columns"), None).is_empty());
+    // a layer that guesses, on one card only: it alone makes up for the second card
+    let all = plans(&tensors(&large), &large, cards, link, 1, None, None, Some(400 << 20));
+    assert!(matches!(all[0].layout, Layout::One(0)) && all[0].ctx < alone(&large), "{}", all[0].layout);
 }
 
 #[test]
@@ -381,6 +384,16 @@ fn experts_come_early_if_a_token_will_pick_them() {
     assert_eq!(s.likely(40, 0..2), [3, 2]); // one of 40 tokens will pick expert 4
     s.count_rows(&[0, 0, 0, 4096, 0, 0, 0, 0], 4096);
     assert!(!s.likely(4096, 0..2).contains(&3)); // it will get a place
+}
+
+#[test]
+fn one_token_of_a_prompt_moves_no_expert() {
+    let mut s = crate::model::moe::Seats::new(2, 1);
+    let (p, _) = s.place_for(0, ..).unwrap();
+    s.settle(p, true);
+    s.count_rows(&[0, 1], 1);
+    assert_eq!(s.place_near(1, 1), None);
+    assert_eq!(s.place_for(1, ..), Some((0, Some(0)))); // one of an answer does
 }
 
 #[test]
@@ -652,17 +665,6 @@ fn gpu_gemv_variants_are_bit_identical() {
 #[ignore = "needs a CUDA card"]
 fn gpu_argmax_reports_a_broken_logit() {
     crate::selftest::argmax_test().unwrap();
-}
-
-/// mtp-probe's counting: cell pos guesses the token at pos + 2 (g1, second choice) and, fed g1, the one at pos + 3 (g2).
-#[test]
-fn mtp_hits_score_the_tokens_two_and_three_ahead() {
-    let ids = [10u32, 11, 12, 13, 14];
-    let g = |pos, g1, second, g2| Guess { pos, g1, second, g2 };
-    let mut h = Hits::default();
-    // both right; g1 wrong but the second choice right (g2 right alone); the last cell has no token at pos + 3; no token at pos + 2
-    h.count(&ids, &[g(0, 12, 0, 13), g(1, 0, 13, 14), g(2, 14, 0, 14), g(3, 14, 14, 14)]);
-    assert_eq!(h, Hits { n1: 3, g1: 2, second: 1, n2: 2, g2: 2, both: 1 });
 }
 
 /// What a slot does with one prompt after another, positions only; returns where it resumed.

@@ -156,12 +156,10 @@ pub(super) struct Parts {
     top: Hc,
     ngram: Ngram,
     table: Table,
-    /// steps have guesses
-    pub(super) drafts: Option<draft::Kernels>,
 }
 
 impl Parts {
-    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, (top, ngram): (Hc, Ngram), drafts: bool, aside: usize) -> R<Self> {
+    pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, (top, ngram): (Hc, Ngram), aside: usize) -> R<Self> {
         let f = |n: &str| gpu.func(n);
         let k = Kernels {
             norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, down: f("hc_down")?, up_mix: f("hc_up_mix")?,
@@ -170,7 +168,7 @@ impl Parts {
             attn: f("attn_fa_picks")?, dec_part: f("qsa_dec_part_s")?, dec_merge: f("qsa_dec_merge_s")?,
         };
         k.attn.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM as i32)?;
-        Ok(Self { k, top, ngram, table: Table::load(st, c, aside)?, drafts: if drafts { Some(draft::Kernels::new(gpu)?) } else { None } })
+        Ok(Self { k, top, ngram, table: Table::load(st, c, aside)? })
     }
 }
 
@@ -188,12 +186,13 @@ pub(super) enum Past<'a, 'b> {
 }
 
 impl Engine {
-    /// Qwen4: put the table's rows for the tokens `toks` from position `pos` of slot `slot` on behind `ids`, with which they go to the card.
+    /// The tokens `toks` stand from position `pos` of slot `slot` on. Qwen4: put the table's rows for them behind `ids`, with which they go to the card.
     pub(super) fn look_up(&mut self, slot: usize, toks: &[u32], pos: usize, ids: &mut Vec<i32>) {
-        let (Some(q), Some(c), log) = (&self.core.q4, &self.core.cfg.q4, &mut self.slots[slot].log) else { return };
-        log.resize(pos, c.end);
+        let (q4, log) = (self.core.q4.as_ref().zip(self.core.cfg.q4.as_ref()), &mut self.slots[slot].log);
+        if q4.is_none() && self.draft.is_none() { return; }
+        log.resize(pos, q4.map_or(0, |(_, c)| c.end));
         log.extend_from_slice(toks);
-        q.table.look_up(c, log, pos, ids);
+        if let Some((q, c)) = q4 { q.table.look_up(c, log, pos, ids); }
     }
 }
 
@@ -266,9 +265,9 @@ impl Core {
 
     /// The n-gram layer. The table's rows are behind the ids in `tok`.
     fn ngram(&self, b: &mut Bufs, n: usize, past: Past) -> R {
-        let (q, s, prof, eps, ti) = (self.q4()?, &self.gpu.stream, &self.prof, self.cfg.eps, n as i32);
+        let (q, s, prof, eps) = (self.q4()?, &self.gpu.stream, &self.prof, self.cfg.eps);
         let (k, g, step, wide) = (&q.k, &q.ngram, !matches!(past, Past::Call(..)), STREAMS * WIDE);
-        let rows = b.tok.device_ptr(s).0 + (if step { 3 * n + usize::from(q.drafts.is_some()) } else { n } * 4) as u64;
+        let rows = b.tok.device_ptr(s).0 + (if step { self.words_at(n) } else { n } * 4) as u64;
         prof.timed(&self.gpu, "ngram.rows", (n * WORDS * 4) as u64, 0, || launch!(self.gpu, k.rows, (n, 1), 256, 0; &rows, &mut b.tmp))?;
         if step { self.gemv_q("ngram.key+value", false, &b.tmp, &[&g.key, &g.value], &[&b.qkv, &b.xn], n)?; }
         else { self.gemm("ngram.key", &b.tmp, &g.key, &mut b.qkv, n)?; self.gemm("ngram.value", &b.tmp, &g.value, &mut b.xn, n)?; }
@@ -294,9 +293,9 @@ impl Core {
                 Ok(())
             }
             Past::Step(past) => {
-                let (slot, drop) = (b.tok.slice(2 * n..3 * n), b.tok.slice(3 * n..3 * n + 1));
-                prof.timed(&self.gpu, "ngram.conv", (n * wide * PAST * 4) as u64, 0, || match &q.drafts {
-                    Some(d) => launch!(self.gpu, d.ngram, (wide / 256, 1), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot, &drop, &ti),
+                let (slot, run) = (b.tok.slice(2 * n..3 * n), b.tok.slice(if self.drafts.is_some() { 3 * n..4 * n } else { 0..n }));
+                prof.timed(&self.gpu, "ngram.conv", (n * wide * PAST * 4) as u64, 0, || match self.drafts.as_ref().and_then(|d| d.q4.as_ref()) {
+                    Some([f, _]) => launch!(self.gpu, f, (wide / 256, n), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot, &run),
                     None => launch!(self.gpu, k.conv_step, (wide / 256, n), 256, 0; &mut b.h, &b.conv, past, &g.conv, &slot),
                 })
             }
@@ -346,11 +345,12 @@ impl Core {
     pub(super) fn index_keys(&self, ix: &Index, bt: &Batch, b: &Bufs, li: usize, n: usize) -> R {
         if self.max_ctx <= ALL_KEYS { return Ok(()); }
         let (k, prof, eps) = (&self.q4()?.k, &self.prof, self.cfg.eps);
-        let (mc, kvh, rot, ni) = (self.max_ctx as i32, self.cfg.kv_heads as i32, self.cfg.rot_dim as i32, n as i32);
+        let (mc, kvh, rot) = (self.max_ctx as i32, self.cfg.kv_heads as i32, self.cfg.rot_dim as i32);
         let (pos, slot, kc) = (b.tok.slice(n..2 * n), b.tok.slice(2 * n..3 * n), &bt.tabs[li].0);
+        let run = b.tok.slice(if self.drafts.is_some() { 3 * n..4 * n } else { 0..n });
         self.gemv_q("index.qk_proj", false, &b.xn, &[&ix.q, &ix.k], &[&b.z, &b.dn], n)?;
-        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || match &self.q4()?.drafts {
-            Some(d) => launch!(self.gpu, d.pool, (1, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps, &ni),
+        prof.timed(&self.gpu, "index.pool", (n * INDEX * 3) as u64, 0, || match self.drafts.as_ref().and_then(|d| d.q4.as_ref()) {
+            Some([_, f]) => launch!(self.gpu, f, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &run, &self.inv_freq, &rot, &eps),
             None => launch!(self.gpu, k.pool_s, (n, 1), INDEX, 0; &b.dn, kc, &mc, &kvh, &ix.k_norm, &pos, &slot, &self.inv_freq, &rot, &eps),
         })
     }

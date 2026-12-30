@@ -101,8 +101,15 @@ There is nothing to set. What to know:
 Only for Qwen4:
 
 - Its table with 160 million rows for pairs and triples of tokens (10.7 GiB) stays in RAM if it fits beside the experts, and in the file otherwise, which costs 4% of the speed.
-- It guesses its next tokens and checks them in the same step. The answer has the same bits as without guesses, and is 30 to 70% faster: most with code, JSON or a text that repeats something from the prompt. This works with one slot.
 - It needs a card with tensor cores for bf16 (RTX 30 or later).
+
+## Guessed tokens
+
+The files of many models have a small extra layer that guesses the next tokens. Ferrix checks the guesses in the same step, so the answer has the same bits as without them, and comes 1.2 to 2.1 times as fast: most with code, tool calls or a text that repeats something from the prompt, least with stories ([table](BENCHMARKS.md#guessed-tokens)). There is nothing to set. If a model guesses, a line at the start says so.
+
+- **Files with the layer:** the Hugging Face folders of the Qwen3.5 models, Qwen4-35B-A3B, and GGUF files made with it, such as [unsloth/Qwen3.5-35B-A3B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.5-35B-A3B-MTP-GGUF). Many GGUF files of Qwen3.5 were made without it.
+- **Several requests:** up to four at once gain, the first most. With more, the step is full and runs without guesses.
+- It takes a card with tensor cores for bf16 (RTX 30 or later).
 
 ## Two cards
 
@@ -111,6 +118,7 @@ With two cards Ferrix uses both if that is faster or if one has no room, and the
 - Prompts: the first layers run on one card and the others on the second, on different parts of the prompt at the same time.
 - Answers: each card has a share of the rows of every matrix, by the speed of its memory.
 - Models with experts: the second card holds more experts. Prompts still run on the first.
+- A small model that [guesses tokens](#guessed-tokens) runs on one card if it has one slot and fits there: guesses make a single answer faster than the second card does.
 
 An RTX 3050 beside an RTX 3060 gives the 2B 34% and the 4B 42% more tokens per second in answers, and starts them 28 and 26% sooner after a prompt of 4,096 tokens. Prompts of 64 tokens start 2 to 7 ms later than on one card. More in [BENCHMARKS.md](BENCHMARKS.md#two-cards).
 

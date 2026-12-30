@@ -13,6 +13,7 @@ In the commands, `F` is `target/release/ferrix`, `M` a model and `R` the folder 
 | `$F attn-test`, `deltanet-test`, `gemm-test`, `gemv-var`, `gemm-var`, `argmax-test` | yes | each kernel against fp64 or against an older kernel, on random data |
 | `$F chunk-test M` | yes | a prompt gives the same bits however it is cut into calls |
 | `$F batch-test M`, `cache-test M` | yes | a request gets the same bits alone, among others and from a saved state; speed of several requests |
+| `$F guess-test M --slots 8` | yes, and a model whose file has the layer that guesses | answers have the same bits with guessed tokens as without, one by one and up to eight at once; how much faster they are |
 | `$F pair-test M` | two cards | two cards give the bits of one; a flipped bit on the way is found; a card that stops ends with an error |
 | `$F expert-test M text.txt` | yes, and a 35B model | the bits do not depend on where an expert runs; a changed bit in RAM is found and repaired |
 | `$F sample-test M` | yes | sampling against fp64 |
@@ -111,7 +112,7 @@ It loads the model once, warms up, times the repeats, and then profiles one extr
 - **Warnings.** `sanity_warnings` in a row must be empty. It reports uncommitted changes and results that are too good to be true, such as more bytes per second than the memory can deliver.
 - **llama.cpp.** Use the same file, flash attention, and the best of ubatch 512 and 2,048. The first sample of `llama-bench` is slow, so take medians. For a file larger than the card, also try `-ncmoe` with a few values, and drop the file from the page cache before each run (`dd if=<file> iflag=nocache count=0`): with old pages in the wrong place llama.cpp ran at half its speed here.
 
-Settings for comparisons only, not for users: `FERRIX_GEMM=tc64` (one fixed tile), `FERRIX_GEMM=fp32`, `FERRIX_ATTN=simple`, `FERRIX_DELTANET=seq` (the paths for cards without tensor cores), `FERRIX_GRAPH=off` (launch every kernel of a token), `FERRIX_DRAFT=0` (no guesses for Qwen4), `FERRIX_PAR` (a fixed layout for two cards, see `src/multi.rs`).
+Settings for comparisons only, not for users: `FERRIX_GEMM=tc64` (one fixed tile), `FERRIX_GEMM=fp32`, `FERRIX_ATTN=simple`, `FERRIX_DELTANET=seq` (the paths for cards without tensor cores), `FERRIX_GRAPH=off` (launch every kernel of a token), `FERRIX_DRAFT=0` (no guessed tokens; `bench` runs without them anyway, because every guess would be right in its text), `FERRIX_PAR` (a fixed layout for two cards, see `src/multi.rs`).
 
 ## When results change from run to run
 
