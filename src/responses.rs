@@ -2,11 +2,8 @@
 //! server keeps nothing: a client sends the items so far with every request, as it does with `store` false.
 use crate::chat::Part;
 use crate::messages::{content, named};
-use crate::serve::{field, listed, Ev, Head, Log, Refusal, Reply};
+use crate::serve::{field, listed, Ev, Head, Log, Refusal, Reply, ASIDE};
 use serde_json::{json, Map, Value};
-
-/// Taken and left aside: they change nothing about the text of a reply.
-const ASIDE: [&str; 8] = ["metadata", "store", "user", "safety_identifier", "prompt_cache_key", "prompt_cache_retention", "service_tier", "client_metadata"];
 
 /// The text of an item's `content` or `output`: text, or a list of parts with text.
 fn text(v: &Value) -> Result<String, Refusal> {
@@ -93,7 +90,7 @@ pub fn to_chat(mut f: Map<String, Value>) -> Result<Value, Refusal> {
     if let Some(c) = f.remove("tool_choice") {
         out.insert("tool_choice".into(), if c["type"] == "function" { json!({"type": "function", "function": {"name": c["name"]}}) } else { c });
     }
-    if let Some(r) = f.remove("reasoning") && let Some(effort) = r["effort"].as_str() { out.insert("enable_thinking".into(), json!(!matches!(effort, "none" | "minimal"))); }
+    if let Some(r) = f.remove("reasoning") { out.insert("reasoning_effort".into(), r["effort"].clone()); }
     if let Some(Value::Object(mut t)) = f.remove("text") {
         t.remove("verbosity");
         if let Some(x) = t.remove("format") {
@@ -115,11 +112,11 @@ pub fn to_chat(mut f: Map<String, Value>) -> Result<Value, Refusal> {
 }
 
 /// A reply as output items: reasoning, a message, calls, each done before the next one begins.
-pub struct Response { h: Head, asked: Value, items: Vec<Value>, open: bool, logs: Vec<Log>, status: &'static str, output: usize, thinking: usize, sent: usize }
+pub struct Response { h: Head, asked: Value, items: Vec<Value>, open: bool, logs: Vec<Log>, status: &'static str, cached: usize, output: usize, thinking: usize, sent: usize }
 
 impl Response {
     pub fn new(h: Head, body: &[u8]) -> Self {
-        Self { h, asked: serde_json::from_slice(body).unwrap_or(Value::Null), items: Vec::new(), open: false, logs: Vec::new(), status: "in_progress", output: 0, thinking: 0, sent: 0 }
+        Self { h, asked: serde_json::from_slice(body).unwrap_or(Value::Null), items: Vec::new(), open: false, logs: Vec::new(), status: "in_progress", cached: 0, output: 0, thinking: 0, sent: 0 }
     }
 
     fn whole(&self) -> Value {
@@ -132,7 +129,7 @@ impl Response {
             "parallel_tool_calls": asked("parallel_tool_calls", json!(true)), "previous_response_id": null, "reasoning": asked("reasoning", json!({"effort": null, "summary": null})), "store": false,
             "temperature": asked("temperature", json!(1.0)), "top_p": asked("top_p", json!(1.0)), "text": asked("text", json!({"format": {"type": "text"}})),
             "tool_choice": asked("tool_choice", json!("auto")), "tools": asked("tools", json!([])), "truncation": "disabled",
-            "usage": if over { json!({"input_tokens": self.h.prompt, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": self.output, "output_tokens_details": {"reasoning_tokens": self.thinking}, "total_tokens": self.h.prompt + self.output}) } else { Value::Null },
+            "usage": if over { json!({"input_tokens": self.h.prompt, "input_tokens_details": {"cached_tokens": self.cached}, "output_tokens": self.output, "output_tokens_details": {"reasoning_tokens": self.thinking}, "total_tokens": self.h.prompt + self.output}) } else { Value::Null },
         })
     }
 
@@ -228,8 +225,8 @@ impl Reply for Response {
                 out += &self.event("response.function_call_arguments.done", done);
                 out + &self.end_item()
             }
-            Ev::Done { finish, completion, thinking, .. } => {
-                (self.output, self.thinking) = (completion, thinking);
+            Ev::Done { finish, cached, completion, thinking, .. } => {
+                (self.cached, self.output, self.thinking) = (cached, completion, thinking);
                 let out = self.end_item();
                 self.status = if finish == "length" { "incomplete" } else { "completed" };
                 if let Some(i) = self.items.last_mut().filter(|i| finish == "length" && i.get("status").is_some()) { i["status"] = json!("incomplete"); }

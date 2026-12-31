@@ -222,17 +222,19 @@ pub fn parse(path: &Path, first: Option<&Meta>) -> Result<(Mmap, usize, Vec<(Str
     Ok((map, start, found, meta))
 }
 
-/// The matrix `b` of Q5_K blocks with Q8_0 weights: the kernels for a layer that only drafts are those for Q8_0, and what it loses here costs a few guesses.
-pub fn q5k_to_q8(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len() / 176 * 8 * 34);
-    for b in b.chunks_exact(176) {
+/// The matrix `b` of Q5_K blocks, or of Q4_K ones, with Q8_0 weights: for a layer that only drafts, where the kernels take no other type. What it loses here costs
+/// a few guesses.
+pub fn to_q8(b: &[u8], five: bool) -> Vec<u8> {
+    let size = if five { 176 } else { 144 };
+    let mut out = Vec::with_capacity(b.len() / size * 8 * 34);
+    for b in b.chunks_exact(size) {
         let half = |i: usize| crate::weights::f16_value(u16::from_le_bytes([b[i], b[i + 1]])) as f32;
-        let (d, dmin, s, high, low) = (half(0), half(2), &b[4..16], &b[16..48], &b[48..176]);
+        let (d, dmin, s, high, low) = (half(0), half(2), &b[4..16], &b[16..size - 128], &b[size - 128..]);
         for part in 0..8 {
             let six = |at: usize, up: u32| if part < 4 { s[at + part] & 63 } else { (s[4 + part] >> up & 15) | (s[at + part - 4] >> 6 << 4) };
             let (scale, min) = (d * f32::from(six(0, 0)), dmin * f32::from(six(4, 4)));
             let v: [f32; 32] = std::array::from_fn(|i| {
-                let q = (low[part / 2 * 32 + i] >> (part % 2 * 4) & 15) | (high[i] >> part & 1) << 4;
+                let q = (low[part / 2 * 32 + i] >> (part % 2 * 4) & 15) | if five { (high[i] >> part & 1) << 4 } else { 0 };
                 scale * f32::from(q) - min
             });
             let unit = v.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;

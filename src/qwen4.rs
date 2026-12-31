@@ -19,11 +19,12 @@ pub(super) const LOW: usize = 272;
 /// Parts of a product with `down` in a decode step, and values of a row that a block of hc_up_mix makes (both in ferrix.cu).
 const HC_PARTS: usize = 4;
 const HC_V: usize = 32;
-/// Rows that the n-gram table has for a token, values and IQ4_NL bytes of a row, and the 32-bit words of all rows.
+/// Rows that the n-gram table has for a token, and values of a row.
 const HEADS: usize = 16;
 const VALUES: usize = 128;
-const ROW: usize = VALUES / 32 * 18;
-pub(super) const WORDS: usize = HEADS * ROW / 4;
+pub(super) const TABLE: &str = "model.language_model.ngram_embedding.weight";
+/// The 32-bit words of a token's rows in a table of this type.
+pub(super) fn words(table: Dtype) -> usize { HEADS * table.bytes(VALUES) / 4 }
 /// Rows in front of a token that the convolution of the n-gram layer reads (NG_PAST in ferrix.cu).
 pub(super) const PAST: usize = 9;
 /// Most tokens in front of and with one that it attends to without the index: 512 groups and up to three behind them (QSA_KEEP in ferrix.cu).
@@ -75,7 +76,8 @@ impl Cfg {
 }
 
 /// The n-gram table, as it is in the file.
-pub(super) enum Table { Ram(Arc<InRam>), File(Mmap, usize) }
+pub(super) struct Table { dtype: Dtype, rows: Rows }
+enum Rows { Ram(Arc<InRam>), File(Mmap, usize) }
 
 /// Threads that read rows of a table that is not in RAM.
 const READERS: usize = 32;
@@ -83,45 +85,50 @@ const READERS: usize = 32;
 impl Table {
     /// Into RAM, if it has room for all of it and more, `aside` for one thing. The experts have theirs by now: a token reads far more of those.
     fn load(st: &Weights, c: &Cfg, aside: usize) -> R<Self> {
-        let name = "model.language_model.ngram_embedding.weight";
+        let name = TABLE;
         let t = st.tensors.get(name).ok_or("GGUF: no per_layer_token_embd.weight; it is in the second file of the model")?;
         let rows = (0..HEADS).map(|i| c.sizes[i] + c.offsets[i]).max().unwrap_or(0) as usize;
-        if t.dtype != Dtype::Iq4Nl || t.shape.len() != 2 || t.shape[1] != VALUES || t.shape[0] < rows { return Err(format!("{name}: expected IQ4_NL [{rows} or more, {}], got {:?} {:?}", VALUES, t.dtype, t.shape).into()); }
+        if !super::embed::Embed::takes(t.dtype) || t.shape.len() != 2 || t.shape[1] != VALUES || t.shape[0] < rows { return Err(format!("{name}: expected IQ4_NL or Q8_0 [{rows} or more, {}], got {:?} {:?}", VALUES, t.dtype, t.shape).into()); }
         let (t0, from) = (Instant::now(), st.bytes(name).unwrap());
         let tight = moe::ram_tight(from.len());
         let ram = moe::ram_free().is_none_or(|free| free >= from.len() + aside + moe::RAM_LEFT);
         let (path, at) = st.place(name).unwrap();
-        let table = if ram { Self::Ram(Arc::new(InRam::of(from, (path, at), |part| if tight { st.let_go(part) })?)) } else { Self::map(path, at as usize)? };
+        let all = if ram { Rows::Ram(Arc::new(InRam::of(from, (path, at), |part| if tight { st.let_go(part) })?)) } else { Rows::map(path, at as usize)? };
         eprintln!("ferrix: n-gram table of {} MiB {}", from.len() >> 20, if ram { format!("in RAM, read in {:.1} s", t0.elapsed().as_secs_f64()) } else { "read from the file when it is needed: RAM has no room for it".into() });
-        Ok(table)
+        Ok(Self { dtype: t.dtype, rows: all })
     }
 
+    /// Of a token.
+    pub(super) fn words(&self) -> usize { words(self.dtype) }
+
+    /// Put `words` for each token of `log` from `from` on behind `to`.
+    fn look_up(&self, c: &Cfg, log: &[u32], from: usize, to: &mut Vec<i32>) {
+        let start = to.len();
+        to.resize(start + (log.len() - from) * self.words(), 0);
+        let (to, per) = (&mut to[start..], self.words() / HEADS);
+        let row = |i: usize| c.row(log, from + i / HEADS, i % HEADS) * per * 4;
+        let fill = |table: &[u8], first: usize, to: &mut [i32]| for (i, to) in to.chunks_exact_mut(per).enumerate() {
+            let at = row(first + i);
+            for (to, b) in to.iter_mut().zip(table[at..at + per * 4].chunks_exact(4)) { *to = i32::from_le_bytes([b[0], b[1], b[2], b[3]]); }
+        };
+        match &self.rows {
+            Rows::Ram(all) => for (i, to) in to.chunks_exact_mut(per).enumerate() { for (to, x) in to.iter_mut().zip(all.from(row(i), per)) { *to = x as i32; } },
+            // each row is a read of its own, so as many as the disk takes at a time
+            Rows::File(map, at) => {
+                let some = (to.len() / per).div_ceil(READERS);
+                std::thread::scope(|s| for (i, to) in to.chunks_mut(some * per).enumerate() { let fill = &fill; s.spawn(move || fill(&map[*at..], i * some, to)); });
+            }
+        }
+    }
+}
+
+impl Rows {
     fn map(path: &Path, at: usize) -> R<Self> {
         // SAFETY: as for the other weights, the file must not change while the model runs
         let map = unsafe { Mmap::map(&std::fs::File::open(path)?)? };
         #[cfg(unix)]
         map.advise(memmap2::Advice::Random)?;
         Ok(Self::File(map, at))
-    }
-
-    /// Put WORDS for each token of `log` from `from` on behind `to`.
-    fn look_up(&self, c: &Cfg, log: &[u32], from: usize, to: &mut Vec<i32>) {
-        let start = to.len();
-        to.resize(start + (log.len() - from) * WORDS, 0);
-        let (to, per) = (&mut to[start..], ROW / 4);
-        let row = |i: usize| c.row(log, from + i / HEADS, i % HEADS) * ROW;
-        let fill = |table: &[u8], first: usize, to: &mut [i32]| for (i, to) in to.chunks_exact_mut(per).enumerate() {
-            let at = row(first + i);
-            for (to, b) in to.iter_mut().zip(table[at..at + ROW].chunks_exact(4)) { *to = i32::from_le_bytes([b[0], b[1], b[2], b[3]]); }
-        };
-        match self {
-            Self::Ram(all) => for (i, to) in to.chunks_exact_mut(per).enumerate() { for (to, x) in to.iter_mut().zip(all.from(row(i), per)) { *to = x as i32; } },
-            // each row is a read of its own, so as many as the disk takes at a time
-            Self::File(map, at) => {
-                let some = (to.len() / per).div_ceil(READERS);
-                std::thread::scope(|s| for (i, to) in to.chunks_mut(some * per).enumerate() { let fill = &fill; s.spawn(move || fill(&map[*at..], i * some, to)); });
-            }
-        }
     }
 }
 
@@ -130,7 +137,7 @@ pub(super) struct Hc { down: W, up: W }
 
 impl Hc {
     pub(super) fn new(down: W, up: W) -> R<Self> {
-        if [up.dtype, down.dtype] != [Dtype::Q8_0; 2] { return Err("the kernels for the hyper-connections of Qwen4 take Q8_0 only, on a card with tensor cores".into()); }
+        if down.dtype != Dtype::Q8_0 || !matches!(up.dtype, Dtype::Q8_0 | Dtype::Q4K) { return Err(format!("the kernels for the hyper-connections of Qwen4 take `down` in Q8_0 and `up` in Q8_0 or Q4_K, on a card with tensor cores; got {:?} and {:?}", down.dtype, up.dtype).into()); }
         Ok(Self { down, up })
     }
     pub(super) fn bytes(&self) -> usize { self.down.bytes() + self.up.bytes() }
@@ -143,7 +150,7 @@ pub(super) struct Index { pub q: W, pub k: W, pub q_norm: CudaSlice<f32>, pub k_
 pub(super) struct Ngram { pub key: W, pub value: W, pub norm_key: CudaSlice<f32>, pub norm_query: CudaSlice<f32>, pub norm_out: CudaSlice<f32>, pub conv: CudaSlice<f32> }
 
 struct Kernels {
-    norm: CudaFunction, low: CudaFunction, mix: CudaFunction, down: CudaFunction, up_mix: CudaFunction,
+    norm: CudaFunction, low: CudaFunction, mix: CudaFunction, down: CudaFunction, up_mix: [CudaFunction; 2],
     rows: CudaFunction, gate: CudaFunction, conv: CudaFunction, past: CudaFunction, conv_step: CudaFunction,
     query: CudaFunction, pool: CudaFunction, pool_s: CudaFunction, score: CudaFunction, score_s: CudaFunction, mask: CudaFunction, list: CudaFunction,
     attn: CudaFunction, dec_part: CudaFunction, dec_merge: CudaFunction,
@@ -155,14 +162,14 @@ pub(super) struct Parts {
     /// the hyper-connection in front of the lm_head
     top: Hc,
     ngram: Ngram,
-    table: Table,
+    pub(super) table: Table,
 }
 
 impl Parts {
     pub(super) fn new(gpu: &Gpu, st: &Weights, c: &Cfg, (top, ngram): (Hc, Ngram), aside: usize) -> R<Self> {
         let f = |n: &str| gpu.func(n);
         let k = Kernels {
-            norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, down: f("hc_down")?, up_mix: f("hc_up_mix")?,
+            norm: f("hc_norm")?, low: f("hc_low")?, mix: f("hc_mix")?, down: f("hc_down")?, up_mix: [f("hc_up_mix")?, f("hc_up_mix_q4")?],
             rows: f("ngram_rows")?, gate: f("ngram_gate")?, conv: f("ngram_conv")?, past: f("ngram_past")?, conv_step: f("ngram_step")?,
             query: f("qsa_query")?, pool: f("qsa_pool")?, pool_s: f("qsa_pool_s")?, score: f("qsa_score")?, score_s: f("qsa_score_s")?, mask: f("qsa_mask")?, list: f("qsa_list")?,
             attn: f("attn_fa_picks")?, dec_part: f("qsa_dec_part_s")?, dec_merge: f("qsa_dec_merge_s")?,
@@ -198,7 +205,7 @@ impl Engine {
 
 impl Parts {
     /// The n-gram table, if it is in RAM.
-    pub(super) fn in_ram(&self) -> Option<Arc<InRam>> { if let Table::Ram(all) = &self.table { Some(all.clone()) } else { None } }
+    pub(super) fn in_ram(&self) -> Option<Arc<InRam>> { if let Rows::Ram(all) = &self.table.rows { Some(all.clone()) } else { None } }
 
     /// The two fp16 matrices that a decode step runs in one launch.
     pub(super) fn pair(&self) -> Vec<&W> { vec![&self.ngram.key, &self.ngram.value] }
@@ -224,7 +231,7 @@ impl Core {
         if step {
             // `gate` holds the parts of the sums of `down`
             prof.timed(&self.gpu, "hc.down", hc.down.bytes() as u64, (2 * n * hc.down.n * hc.down.k) as u64, || launch!(self.gpu, k.down, (HC_PARTS, LOW / 16), 128, 0; &*xw, &hc.down.buf, &mut *gate, &ld, &rows))?;
-            return prof.timed(&self.gpu, "hc.up+mix", hc.up.bytes() as u64, (2 * n * hc.up.n * hc.up.k) as u64, || launch!(self.gpu, k.up_mix, (WIDE / HC_V, 1), 128, 0; &*gate, &mut *lo, &hc.up.buf, &*xw, &mut *xn, &ld, &rows));
+            return prof.timed(&self.gpu, "hc.up+mix", hc.up.bytes() as u64, (2 * n * hc.up.n * hc.up.k) as u64, || launch!(self.gpu, k.up_mix[usize::from(hc.up.dtype == Dtype::Q4K)], (WIDE / HC_V, 1), 128, 0; &*gate, &mut *lo, &hc.up.buf, &*xw, &mut *xn, &ld, &rows));
         }
         self.gemm("hc.down", xw, &hc.down, lo, n)?;
         prof.timed(&self.gpu, "hc.low", (n * RANK * 4) as u64, 0, || launch!(self.gpu, k.low, (n, 1), 256, 0; &*lo, &mut *mg, &ld))?;
@@ -267,8 +274,8 @@ impl Core {
     fn ngram(&self, b: &mut Bufs, n: usize, past: Past) -> R {
         let (q, s, prof, eps) = (self.q4()?, &self.gpu.stream, &self.prof, self.cfg.eps);
         let (k, g, step, wide) = (&q.k, &q.ngram, !matches!(past, Past::Call(..)), STREAMS * WIDE);
-        let rows = b.tok.device_ptr(s).0 + (if step { self.words_at(n) } else { n } * 4) as u64;
-        prof.timed(&self.gpu, "ngram.rows", (n * WORDS * 4) as u64, 0, || launch!(self.gpu, k.rows, (n, 1), 256, 0; &rows, &mut b.tmp))?;
+        let (rows, kind) = (b.tok.device_ptr(s).0 + (if step { self.words_at(n) } else { n } * 4) as u64, q.table.dtype.ggml());
+        prof.timed(&self.gpu, "ngram.rows", (n * q.table.words() * 4) as u64, 0, || launch!(self.gpu, k.rows, (n, 1), 256, 0; &rows, &mut b.tmp, &kind))?;
         if step { self.gemv_q("ngram.key+value", false, &b.tmp, &[&g.key, &g.value], &[&b.qkv, &b.xn], n)?; }
         else { self.gemm("ngram.key", &b.tmp, &g.key, &mut b.qkv, n)?; self.gemm("ngram.value", &b.tmp, &g.value, &mut b.xn, n)?; }
         prof.timed(&self.gpu, "ngram.gate", (n * wide * 12) as u64, 0, || launch!(self.gpu, k.gate, (n, STREAMS), 256, 0; &mut b.h, &b.qkv, &b.xn, &mut b.conv, &g.norm_key, &g.norm_query, &g.norm_out, &eps))?;
@@ -394,20 +401,22 @@ mod tests {
 
     #[test]
     fn rows_from_ram_and_from_the_file() {
-        let (c, skip) = (cfg(), 100);
-        let data: Vec<u8> = (0..skip + HEADS * 101 * ROW).map(|i| (i * 31 + i / 251) as u8).collect();
-        let path = std::env::temp_dir().join(format!("ferrix-table-{}", std::process::id()));
-        std::fs::write(&path, &data).unwrap();
-        let log: Vec<u32> = (0..70).map(|i| i * i % 23).collect();
-        let (mut a, mut b) = (vec![1, 2], vec![3]);
-        Table::Ram(Arc::new(InRam::of(&data[skip..], (&path, skip as u64), |_| {}).unwrap())).look_up(&c, &log, 3, &mut a);
-        let file = Table::map(&path, skip).unwrap();
-        file.look_up(&c, &log, 3, &mut b);
-        assert_eq!((a.len(), &a[..2], &b[..1]), (2 + 67 * WORDS, &[1, 2][..], &[3][..]));
-        assert_eq!(a[2..], b[1..]);
-        let at = skip + c.row(&log, 3, 1) * ROW;
-        assert_eq!(a[2 + ROW / 4].to_le_bytes(), data[at..at + 4]);
-        drop(file);
-        std::fs::remove_file(path).unwrap();
+        for (dtype, len) in [(Dtype::Iq4Nl, 72), (Dtype::Q8_0, 136)] {
+            let (c, skip) = (cfg(), 100);
+            let data: Vec<u8> = (0..skip + HEADS * 101 * len).map(|i| (i * 31 + i / 251) as u8).collect();
+            let path = std::env::temp_dir().join(format!("ferrix-table-{len}-{}", std::process::id()));
+            std::fs::write(&path, &data).unwrap();
+            let log: Vec<u32> = (0..70).map(|i| i * i % 23).collect();
+            let (mut a, mut b) = (vec![1, 2], vec![3]);
+            Table { dtype, rows: Rows::Ram(Arc::new(InRam::of(&data[skip..], (&path, skip as u64), |_| {}).unwrap())) }.look_up(&c, &log, 3, &mut a);
+            let file = Table { dtype, rows: Rows::map(&path, skip).unwrap() };
+            file.look_up(&c, &log, 3, &mut b);
+            assert_eq!((a.len(), &a[..2], &b[..1]), (2 + 67 * 4 * len, &[1, 2][..], &[3][..]));
+            assert_eq!(a[2..], b[1..]);
+            let at = skip + c.row(&log, 3, 1) * len;
+            assert_eq!(a[2 + len / 4].to_le_bytes(), data[at..at + 4]);
+            drop(file);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }

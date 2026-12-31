@@ -227,7 +227,7 @@ CLAUDE = {"model": NAME, "max_tokens": 400, "temperature": 0}
 q = "What is the capital of Italy?"
 want, usage = chat({"messages": user(q), **NO, "max_tokens": 400, "temperature": 0})
 m = ask("/v1/messages", {**CLAUDE, "messages": user(q), "metadata": {"user_id": "x"}}, headers={"x-api-key": KEYS[1], "anthropic-version": "2023-06-01"})
-check((m["type"], m["role"], m["content"], m["stop_reason"], m["usage"]["input_tokens"], m["usage"]["output_tokens"]) == ("message", "assistant", [{"type": "text", "text": want[0][0]}], "end_turn", usage["prompt_tokens"], usage["completion_tokens"]), "/v1/messages", m, want)
+check((m["type"], m["role"], m["content"], m["stop_reason"], m["usage"]["input_tokens"] + m["usage"]["cache_read_input_tokens"], m["usage"]["output_tokens"]) == ("message", "assistant", [{"type": "text", "text": want[0][0]}], "end_turn", usage["prompt_tokens"], usage["completion_tokens"]), "/v1/messages", m, want)
 check(ask("/v1/messages/count_tokens", {"model": NAME, "messages": user(q)}) == {"input_tokens": usage["prompt_tokens"]}, "count_tokens")
 tools = [{"name": t["function"]["name"], "input_schema": t["function"]["parameters"]} for t in TOOLS]
 call = {**CLAUDE, "messages": user("Weather in Rome for 3 days?"), "tools": tools, "tool_choice": {"type": "tool", "name": "weather", "disable_parallel_tool_use": True}}
@@ -278,6 +278,8 @@ for body, good in zip(bodies, [lambda r: is_call((r["output"][-1]["name"], json.
     check([d["sequence_number"] for _, d in es] == list(range(len(es))), "sequence numbers")
     last = es[-1][1]["response"]
     plain_ids = lambda o: re.sub(r"(resp|rs|msg|fc|call)_\d+", r"\1", json.dumps(o))
+    for u in (last["usage"], whole["usage"]):
+        del u["input_tokens_details"]  # the second one finds more of its prompt
     check(plain_ids(last["output"]) == plain_ids(whole["output"]) and last["usage"] == whole["usage"], "a streamed response", last["output"], whole["output"])
     text = "".join(d["delta"] for n, d in es if n == "response.output_text.delta")
     check(text == "".join(p["text"] for o in whole["output"] if o["type"] == "message" for p in o["content"]), "text of a streamed response", text)
@@ -285,11 +287,29 @@ r = ask("/v1/responses", {**RESPONSE, "input": [{"role": "user", "content": "Wea
 check(r["output"], "after a function_call_output", r)
 print("FEATURE api: /v1/responses gives the text of a chat, calls, JSON and reasoning, whole and streamed")
 
+# ---- what coding agents send by themselves, and how much of a prompt was read before ----
+for more in ({"store": False, "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": True}}, {"store": True, "reasoning_effort": "none"}):
+    check(chat({"messages": user(q), **more, "max_tokens": 400, "temperature": 0})[0] == want, f"{more} does not give the answer without thinking")
+RULES = "You help in a workshop. " + " ".join(f"Rule {i}: put tool number {i} back into drawer {i * 7 % 40}." for i in range(1, 41))
+turns = [{"role": "user", "content": "Where does tool 3 go?"}, {"role": "assistant", "content": "Into drawer 21."}, {"role": "user", "content": "And tool 5?"}]
+for path, body in [("/v1/chat/completions", lambda t: {"messages": [{"role": "system", "content": RULES + " A"}, *t], **NO, "max_tokens": 8}),
+                   ("/v1/messages", lambda t: {**CLAUDE, "system": RULES + " B", "messages": t, "max_tokens": 8}),
+                   ("/v1/responses", lambda t: {**RESPONSE, "instructions": RULES + " C", "input": t, "reasoning": {"effort": "none"}, "max_output_tokens": 8})]:
+    for t in (turns[:1], turns):
+        d = ask(path, body(t))
+        u = d["usage"]
+        told = {"/v1/chat/completions": lambda: (u["prompt_tokens"], u["prompt_tokens_details"]["cached_tokens"]), "/v1/messages": lambda: (u["input_tokens"] + u["cache_read_input_tokens"], u["cache_read_input_tokens"]),
+                "/v1/responses": lambda: (u["input_tokens"], u["input_tokens_details"]["cached_tokens"])}[path]()
+        said = re.search(rf"request {re.split('[-_]', d['id'])[-1]}: (\d+) prompt tokens, (\d+) reused", open(LOG).read())
+        check(told == tuple(map(int, said.groups())), f"{path}: tokens read before", told, said[0])
+    check(told[1] > 500, f"{path}: the second turn of a chat reads its beginning again", told)
+print("FEATURE api: the settings that coding agents send by themselves; all three APIs say how much of a prompt was read before")
+
 # ---- requests that cannot be served ----
 for path, body, field in [("/v1/chat/completions", {"messages": user("a"), "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "nonsense"}}}}, "response_format"),
                           ("/v1/chat/completions", {"messages": user("a"), "tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "other"}}}, "tool_choice"),
                           ("/v1/chat/completions", {"messages": user("a"), "thinking_token_budget": 5, **NO}, "thinking_token_budget"), ("/v1/completions", {"prompt": "a", "logit_bias": {"999999999": 1}}, "logit_bias"),
-                          ("/v1/completions", {"prompt": "a", "n": 33}, "n"), ("/v1/responses", {"input": "a", "previous_response_id": "resp_1"}, "previous_response_id")]:
+                          ("/v1/completions", {"prompt": "a", "n": 33}, "n"), ("/v1/chat/completions", {"messages": user("a"), "chat_template_kwargs": {"other": 1}}, "chat_template_kwargs"), ("/v1/responses", {"input": "a", "previous_response_id": "resp_1"}, "previous_response_id")]:
     e = ask(path, body, status=400)
     check(e["error"]["param"] == field, f"{body}: the field of the error", e, field)
 

@@ -163,8 +163,9 @@ GeForce cards cannot read each other's memory. They trade through pinned RAM, an
 - Answers: every card has a share of the rows of each matrix, and the cards trade four times per layer.
 - Prompts, where each card has room for the whole model: the cards read the text in turns (`relay.rs`). While one is at layer 10 of its part, the other is at layer 9 of the next. In front of each layer it gets what the part before left there: K and V, or the states. In the end each card has everything; saved states follow beside the answer. No wrong bit stays: both add up what went over, and if the sums differ the prompt is read again.
 - Prompts of larger models: the first layers are on one card and the rest on the other. Sharing rows would move gigabytes (F51).
+- Models with experts: the second card has the last rows of the output matrix (`lm_head`) too, as many as its memory speed allows, and gives its part of the logits in every step of an answer. The first card keeps the whole matrix for prompts.
 - Experts: the second card is a place for more of them. Each runs where it is, in answers and in prompts, and a prompt leaves those of the second card there (F77), except in calls of 4,096 tokens (F82).
-- Guessed tokens: both cards have rows of the layer that guesses, and the first one decides which guesses a step gets.
+- Guessed tokens: both cards have rows of the layer that guesses, and the first one decides which guesses a step gets. When an answer begins, the layer reads the last 256 tokens of the prompt.
 - More than 8 requests: a step takes 8, so where there is room each card gets a copy of the model and a share of the slots.
 
 `plans` in `multi.rs` estimates all layouts from the free memory, the speeds and the measured time of an exchange, and the best is loaded. Every transfer carries check words.

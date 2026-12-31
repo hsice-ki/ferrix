@@ -79,7 +79,7 @@ It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
 | `n` | up to 32 replies to one prompt, which is read once. With a `seed`, reply number i has the seed plus i |
 | `response_format` | `json_object`, or `json_schema` with a schema: the answer is JSON that fits. Keys come in the order of the schema |
 | `tools`, `tool_choice`, `parallel_tool_calls` | a well-formed call comes back as `tool_calls`, with arguments of the types in the tool's schema. With `auto` the model decides, and a malformed call stays text. With `required` or a named function a well-formed call must come |
-| `enable_thinking`, `thinking_token_budget` | with or without thinking; after so many tokens of it the answer begins |
+| `enable_thinking`, `thinking_token_budget` | with or without thinking; after so many tokens of it the answer begins. `chat_template_kwargs` with `enable_thinking`, and `reasoning_effort` (`none` and `minimal`: without), do the same |
 | `logprobs`, `top_logprobs` | how likely the model found each token and up to 20 others, before any other setting |
 | `presence_penalty`, `frequency_penalty`, `logit_bias` | as in the API of OpenAI |
 | `priority` | a whole number. Of the requests that wait, the lowest goes first; without it, 0 |
@@ -88,9 +88,19 @@ It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
 - **Who may use it.** Only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`. To offer the server to other machines, put a proxy with a certificate in front that sends `Host: 127.0.0.1`.
 - **When it is busy.** Requests wait for a slot, 32 at most (`--queue N`). One more gets the status 503 and is asked to come again after a second, which the usual clients do by themselves.
 
-Saved text is used by itself. The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM, in at most half of the RAM that is free.
+Saved text is used by itself, and `usage` says how much of a prompt that was (`cached_tokens`). The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM, in at most half of the RAM that is free.
 
 With `--chats DIR` chats also survive a restart of the server. Ferrix writes them to files in that folder, once the server has had nothing to do for two seconds or when a chat loses its slot, and takes at most half of the space that is free there. The chat that nobody used for longest goes first. A chat of 8,000 tokens takes about 220 MB with Qwen3.5-35B-A3B. The files hold what people wrote, so only you can read them, and without the option nothing is written.
+
+**A coding agent.** [pi](https://pi.dev) needs this in `~/.pi/agent/models.json`, with the name that `/v1/models` gives. Other agents that speak one of the three APIs need the same address and name.
+
+```json
+{"providers": {"ferrix": {"baseUrl": "http://127.0.0.1:8000/v1", "api": "openai-completions", "apiKey": "none", "models": [
+  {"id": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "reasoning": true, "input": ["text", "image"], "contextWindow": 131072, "maxTokens": 32768,
+   "samplingParams": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}]}}}
+```
+
+`contextWindow` may be as large as the context that the server names when it starts. For two agents at once start it with `--slots 2`.
 
 ## Several requests at once
 
@@ -122,6 +132,7 @@ In a request to the server a picture is a part of a message from the user, or of
 - A picture takes one token of the context for each 32 x 32 pixels, so 300 for 640 x 480. One with more than 4,096 tokens is made smaller, and so is a larger one than the memory of the card allows; the line at the start says how many tokens fit.
 - The next turn of a chat sends the picture again, as the APIs want it, but the server does not read it again.
 - Pictures need a card with tensor cores (RTX 30 or later).
+- With a 35B model the first picture takes 0.9 GiB of RAM that stays taken, if it is free. The next pictures are seen 0.15 to 0.2 seconds sooner for it.
 
 ## Models with experts
 
@@ -134,7 +145,8 @@ ferrix chat Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 
 There is nothing to set. What to know:
 
-- **RAM.** Qwen3.5 takes 19 GiB if that much is free, Qwen4 33 GiB. With less, the experts used least are read from the file while you wait, so keep it on an SSD. `--expert-ram 8` limits the experts to 8 GiB; the least is 3.5. The answer has the same bits.
+- **Files.** Qwen3.5 in UD-Q4_K_XL. Qwen4 in UD-Q4_K_XL, in UD-IQ2_XXS, which is the fastest and the least exact, or in Q8_0, which is the slowest and the most exact.
+- **RAM.** Qwen3.5 takes 19 GiB if that much is free, Qwen4 33 GiB (UD-IQ2_XXS 23, Q8_0 53). With less, the experts used least are read from the file while you wait, so keep it on an SSD. `--expert-ram 8` limits the experts to 8 GiB; the least is 3.5. The answer has the same bits.
 
   | RAM for experts (Qwen3.5, RTX 3060) | all | 12 GiB | 8 GiB | 4 GiB |
   |---|---|---|---|---|
@@ -149,7 +161,7 @@ There is nothing to set. What to know:
 
 Only for Qwen4:
 
-- Its table with 160 million rows for pairs and triples of tokens (10.7 GiB) stays in RAM if it fits beside the experts, and in the file otherwise, which costs 4% of the speed.
+- Its table with 160 million rows for pairs and triples of tokens (10.7 GiB, in Q8_0 20.3) stays in RAM if it fits beside the experts, and in the file otherwise, which costs 4% of the speed.
 - It needs a card with tensor cores for bf16 (RTX 30 or later).
 
 ## Guessed tokens

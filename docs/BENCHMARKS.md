@@ -18,17 +18,17 @@ All speeds are tokens per second. "Prompt" is the time until the first token of 
 | Case | |
 |---|---|
 | 4B in bf16, answers without guesses | 0.2 to 0.5% behind llama.cpp; with guesses on both sides Ferrix is ahead |
-| 2B in Q4_K_M, prompts of 512 tokens | level |
+| Qwen4-35B-A3B in UD-IQ2_XXS on the RTX 3060, which llama.cpp has whole on the card: first prompt of 64 tokens after a start | level |
 | New kinds of text with little RAM (Qwen3.5-35B-A3B, 8 GiB for the experts) | level: 41 tokens per second at first; 54 in the first answer after a start, 83 in a text that goes on |
 | Several requests, any model but Qwen3.5-35B-A3B | not compared |
 | Two cards | not compared |
-| Small pictures, models with experts | seen in 236 ms instead of 28 (80 tokens); the answer still starts sooner |
+| Small pictures, models with experts | seen in 94 ms instead of 28 (80 tokens); the answer still starts sooner |
 | Answers of the 35B models behind more than 4,096 tokens | not compared |
 | Other engines (vLLM, SGLang, TensorRT-LLM) | not compared |
 
 ## Models with experts
 
-UD-Q4_K_XL files, larger than the card. Ferrix / llama.cpp:
+Files larger than the card, UD-Q4_K_XL if no other type is named. Ferrix / llama.cpp:
 
 | | Prompt of 64 tokens | 512 | 4,096 | Answer |
 |---|---|---|---|---|
@@ -36,7 +36,10 @@ UD-Q4_K_XL files, larger than the card. Ferrix / llama.cpp:
 | Qwen3.5-35B-A3B, RTX 3050 | 202 / 65 | 406 / 257 | 1,377 / 622 | 53.9 / 31.6 |
 | Qwen4-35B-A3B, RTX 3060 | 221 / 91 | 805 / 404 | 2,242 / 938 | 75.9 / 36.4 |
 | Qwen4-35B-A3B, RTX 3050 | 157 / 52 | 364 / 250 | 1,184 / 591 | 49.6 / 27.2 |
-
+| Qwen4-35B-A3B UD-IQ2_XXS, RTX 3060 | 806 / 816 | 1,718 / 1,540 | 2,092 / 1,878 | 91.4 / 72.3 |
+| Qwen4-35B-A3B UD-IQ2_XXS, RTX 3050 | 217 / 166 | 793 / 539 | 1,488 / 971 | 63.4 / 34.8 |
+| Qwen4-35B-A3B Q8_0, RTX 3060 | 107 / 39 | 378 / 212 | 1,519 / 585 | 38.8 / 23.4 |
+| Qwen4-35B-A3B Q8_0, RTX 3050 | 74 / 24 | 197 / 133 | 794 / 379 | 22.5 / 15.0 |
 Ferrix's prompts are the first ones after a start. Later ones are faster, because their experts are on the card by then. For llama.cpp each cell is its best placement, so no single setting of it gives a whole row.
 
 The answers are without guesses, which make them 20 to 50% faster ([table](#guessed-tokens)).
@@ -70,22 +73,22 @@ The same model with less RAM for the experts, on the RTX 3060 with the file on a
 
 In brackets the difference to llama.cpp with the same file.
 
-2B, Q4_K_M:
+Q4_K_M:
 
-| | RTX 3060 | RTX 3050 |
-|---|---|---|
-| Prompt of 64 tokens | 4,936 (+6%) | 3,797 (+1%) |
-| Prompt of 512 tokens | 7,679 (level) | 5,609 (level) |
-| Prompt of 4,096 tokens | 8,400 (+5%) | 6,338 (+9%) |
-| Answer | 210.5 (+9%) | 141.8 (+6%) |
+| | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 | 4B, RTX 3050 |
+|---|---|---|---|---|---|---|
+| Prompt of 64 tokens | 9,442 (+17%) | 7,470 (+20%) | 5,122 (+10%) | 3,898 (+4%) | 2,470 (+9%) | 1,808 (+4%) |
+| Prompt of 512 tokens | 17,522 (+57%) | 12,300 (+25%) | 8,301 (+7%) | 6,114 (+9%) | 3,430 (+6%) | 2,592 (+9%) |
+| Prompt of 4,096 tokens | 18,579 (+38%) | 13,634 (+34%) | 9,351 (+17%) | 6,932 (+20%) | 3,645 (+8%) | 2,712 (+10%) |
+| Answer | 402.3 (+24%) | 287.9 (+21%) | 210.5 (+9%) | 141.8 (+6%) | 95.9 (+2%) | 64.7 (+4%) |
 
 Q8_0:
 
 | | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 | 4B, RTX 3050 |
 |---|---|---|---|---|---|---|
-| Prompt of 64 tokens | 9,530 (+24%) | 7,088 (+23%) | 5,458 (+21%) | 4,037 (+21%) | 2,658 (+22%) | 1,950 (+29%) |
-| Prompt of 512 tokens | 17,465 (+27%) | 12,673 (+46%) | 8,663 (+5%) | 6,506 (+10%) | 3,656 (+1%) | 2,717 (+6%) |
-| Prompt of 4,096 tokens | 18,629 (+33%) | 13,752 (+33%) | 9,482 (+14%) | 7,003 (+14%) | 3,674 (+2%) | 2,786 (+4%) |
+| Prompt of 64 tokens | 9,818 (+28%) | 7,347 (+27%) | 5,644 (+25%) | 4,174 (+25%) | 2,702 (+24%) | 1,966 (+30%) |
+| Prompt of 512 tokens | 18,028 (+31%) | 13,112 (+51%) | 9,098 (+10%) | 6,640 (+12%) | 3,812 (+5%) | 2,818 (+10%) |
+| Prompt of 4,096 tokens | 19,334 (+38%) | 14,119 (+37%) | 9,934 (+19%) | 7,370 (+20%) | 3,891 (+8%) | 2,906 (+8%) |
 | Answer | 322.7 (+22%) | 219.9 (+15%) | 149.4 (+7%) | 97.6 (+6%) | 69.0 (+5%) | 44.6 (+4%) |
 
 ## Full bf16 weights
@@ -163,15 +166,17 @@ Tokens per second of all requests together, without guesses, behind 128 tokens e
 |---|---|---|---|---|
 | 0.8B | 195 / 128 | 378 / 249 | 704 / 472 | 1,237 / 832 |
 | 0.8B Q8_0 | 322 / 220 | 618 / 423 | 1,135 / 789 | 1,978 / 1,380 |
+| 0.8B Q4_K_M | 399 / 283 | 752 / 536 | 1,358 / 977 | 2,215 / 1,627 |
 | 2B | 85 / 54 | 167 / 107 | 320 / 208 | 584 / 389 |
 | 2B Q8_0 | 149 / 98 | 292 / 191 | 554 / 369 | 1,023 / 687 |
 | 2B Q4_K_M | 206 / 139 | 399 / 269 | 754 / 512 | 1,331 / 927 |
 | 4B | 39 / does not fit | 76 / - | 148 / - | not measured |
 | 4B Q8_0 | 69 / 45 | 134 / 87 | 255 / 167 | 464 / does not fit |
+| 4B Q4_K_M | 96 / 65 | 185 / 125 | 346 / 235 | 605 / 410 |
 | 35B-A3B Q4_K_XL | 76 / 49 | 124 / 76 | 177 / 99 | 220 / 115 |
 | Qwen4-35B-A3B Q4_K_XL | 70 / 48 | 116 / 78 | 170 / 108 | 217 / 128 |
 
-A 35B model keeps about a third of eight times one request, the others 77 to 90%. Eight different texts need about 53 different experts per layer in every step, and the processor computes those that are not on the card ([#113](https://github.com/hsice-ki/ferrix/issues/113)). llama.cpp gets 35, 50, 64 and 70 with Qwen3.5-35B-A3B on the RTX 3060 (`llama-batched-bench`, a similar test but not the same).
+A 35B model keeps about a third of eight times one request, the others 69 to 90%. Behind 1,024 tokens each the 0.8B in Q4_K_M keeps 65 and 66% ([#162](https://github.com/hsice-ki/ferrix/issues/162)). Eight different texts need about 53 different experts per layer in every step, and the processor computes those that are not on the card ([#113](https://github.com/hsice-ki/ferrix/issues/113)). llama.cpp gets 35, 50, 64 and 70 with Qwen3.5-35B-A3B on the RTX 3060 (`llama-batched-bench`, a similar test but not the same).
 
 A prompt of 7,000 tokens that arrives while three answers are running:
 
@@ -196,15 +201,15 @@ The RTX 3060 alone / with the RTX 3050 beside it. The 0.8B and both files of the
 | First token after 16,384 tokens | 999 / 612 ms | 1,886 / 1,119 ms | 5,030 / 3,276 ms | 2,031 / 1,261 ms | 4,803 / 3,286 ms |
 | Second token after the first, at 512 tokens | 5 / 12 ms | 12 / 16 ms | 26 / 31 ms | 5 / 12 ms | 15 / 24 ms |
 | Answer, tokens per second | 196 / 220 | 85 / 114 | 38.7 / 55.1 | 207 / 218 | 69.0 / 89.2 |
-| Answer with guesses | 327 / 330 | 159 / 193 | 81.5 / 104 | - | - |
+| Answer with guesses | 336 / 350 | 161 / 200 | 81.5 / 110 | - | - |
 | 4 requests at once, all together | 700 / 778 | 318 / 418 | no room | 748 / 744 | 254 / 313 |
 
 The 2B in Q4_K_M and the 4B in Q8_0 are files without the layer that guesses. The 4B in bf16 has room for three slots of 16,640 tokens; two requests at once get 76 / 107 tokens per second.
 
 | Models with experts | Answer | Answer with guesses | Prompt of 512 tokens | Prompt of 4,096 tokens | 8 requests |
 |---|---|---|---|---|---|
-| Qwen3.5-35B-A3B | 86 / 92 | 126 / 140 | 1,250 to 1,380 / 1,620 to 1,950 | 2,790 to 2,880 / the same | 220 / 301 |
-| Qwen4-35B-A3B | 76 / 79 | 106 / 114 | 1,070 to 1,220 / 1,270 to 1,530 | 2,350 to 2,430 / the same | 217 / 247 |
+| Qwen3.5-35B-A3B | 86 / 96 | 126 / 142 | 1,250 to 1,380 / 1,620 to 1,950 | 2,790 to 2,880 / the same | 220 / 301 |
+| Qwen4-35B-A3B | 76 / 82 | 106 / 116 | 1,070 to 1,220 / 1,270 to 1,530 | 2,350 to 2,430 / the same | 217 / 247 |
 
 Tokens per second. The second card holds 98 and 90 more of the 256 experts of each layer.
 
@@ -213,7 +218,7 @@ What two cards do not help with:
 - Prompts of 64 tokens; those of the 4B start 4 to 7 ms later.
 - The second token after a long prompt that was split by layers: 102 ms after 16,384 tokens with the 4B, 28 on one card.
 - Eight requests with the 2B in Q4_K_M: 1,255 instead of 1,321 tokens per second.
-- Guesses of the 0.8B: 59% are right instead of 71%, because the layer that guesses does not see the prompt.
+- Guesses: up to two of a hundred fewer are right (0.8B 68%, on one card 70%). Two cards read a prompt in turns, and the layer that guesses sees the last call only.
 
 With more than eight requests and room for the model on both, each card gets a copy: 16 clients of the 0.8B get 1,559 instead of 1,200 tokens per second.
 
@@ -226,12 +231,12 @@ Milliseconds from the decoded picture to the rows that the model reads, for pict
 | 0.8B, RTX 3050 | 8 | 73 | 381 |
 | 2B, RTX 3060 | 16 | 152 | 749 |
 | 4B, RTX 3060 | 16 | 151 | 758 |
-| Qwen4-35B-A3B Q4_K_XL, RTX 3060 | 203 | 376 | 1,128 |
-| Qwen3.5-35B-A3B Q4_K_XL, RTX 3060 | 236 | 422 | 1,170 |
+| Qwen4-35B-A3B Q4_K_XL, RTX 3060 | 98 | 211 | 969 |
+| Qwen3.5-35B-A3B Q4_K_XL, RTX 3060 | 94 | 216 | 1,151 |
 | the same in llama.cpp | 28 | 238 | 1,283 |
 | Until the first token of the answer, Ferrix / llama.cpp | 449 / 1,437 | 1,103 / 2,529 | 2,564 / 5,728 |
 
-The last two rows are Qwen3.5-35B-A3B on the RTX 3060. The first large picture after a start takes up to 0.6 s longer. A model whose experts fill the card brings its picture part anew for each picture (0.9 GB), so small ones are seen later than in llama.cpp, which keeps that part on the card and has fewer experts there.
+The last two rows are Qwen3.5-35B-A3B on the RTX 3060; the last one is from before Ferrix saw small pictures 0.14 to 0.2 s sooner. The first large picture after a start takes 0.7 s longer. A model whose experts fill the card brings its picture part anew for each picture (0.9 GB), so small ones are seen later than in llama.cpp, which keeps that part on the card and has fewer experts there.
 
 Error against Hugging Face's code in fp32, which bf16 brings there in brackets:
 
@@ -248,17 +253,19 @@ The error is the distance of the logits from the exact result, relative to their
 |---|---|---|---|
 | 0.8B / 2B / 4B, bf16 | 0.0018 / 0.0016 / 0.0011 | not measured | 0.0147 / 0.0130 / 0.0115 |
 | 0.8B / 2B / 4B, Q8_0 | 0.0021 / 0.0016 / 0.0012 | 0.028 / 0.027 / 0.019 | |
-| 2B, Q4_K_M | 0.0017 | 0.025 | |
+| 0.8B / 2B / 4B, Q4_K_M | 0.0017 / 0.0017 / 0.0012 | 0.026 / 0.025 / 0.018 | |
 | Qwen3.5-35B-A3B, UD-Q4_K_XL | 0.030 | 0.068 | 0.060 |
 | Qwen4-35B-A3B, UD-Q4_K_XL | 0.074 | 0.119 | 0.119 |
+| Qwen4-35B-A3B, UD-IQ2_XXS (five of the prompts) | 0.051 | not measured | 0.095 |
+| Qwen4-35B-A3B, Q8_0 (three of the prompts) | 0.056 | not measured | 0.120 |
 
 Why the models with experts have a larger error: in every layer the model takes the 8 experts with the highest scores out of 256, and the 8th and 9th are often almost equal. The smallest rounding error then swaps them. The other expert is about as good by the model's own scores, but the logits move by a few percent. Hugging Face's exact model does the same when its input is changed by a thousandth: 0.032 to 0.038. If it is made to take the experts that Ferrix took, the two are 0.001 apart, as with the other models.
 
 ## How it was measured
 
 - **Machine:** RTX 3060 12 GB and RTX 3050 8 GB, 12 cores of a Xeon E5-2650 v4 with DDR4-2400, PCIe 3.0, driver 580, CUDA 12.9. Your processor and RAM matter for the models with experts only.
-- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-25 and 26 (quantized files) and 2026-12-28 (models with experts, several requests); two cards and guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card.
-- **llama.cpp:** b13562, unmodified, flash attention on, the same card, the same file or the same weights as a bf16 GGUF. It gets the best of several settings: ubatch 512 to 4,096; for the models with experts also 22 to 36 layers of experts on the processor, 12 threads, and a file that is read into its own memory instead of mapped. The page cache is dropped before each run.
+- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-31 (prompts of quantized files), 2026-12-25 and 26 (their answers) and 2026-12-28 (models with experts, several requests); two cards and guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card. From 2026-12-30 and 31, one run each: answers of the 0.8B and the 4B in Q4_K_M, Qwen4 in UD-IQ2_XXS and in Q8_0, pictures of the 35B models, and answers on two cards of the 35B models and with guesses.
+- **llama.cpp:** b13562, unmodified, flash attention on, the same card, the same file or the same weights as a bf16 GGUF. It gets the best of several settings: ubatch 512 to 4,096; for the models with experts also 0 to 38 layers of experts on the processor, 12 threads, and for Qwen3.5-35B-A3B a file that is read into its own memory instead of mapped. The page cache is dropped before each run.
 - **To repeat it:** `ferrix bench` and the rules in [TESTING.md](TESTING.md#measure-speed).
 
 The records of every step up to 2026-12-28, with raw rows, are in the history: [docs](https://github.com/hsice-ki/ferrix/tree/36428dd/docs) and [results](https://github.com/hsice-ki/ferrix/tree/36428dd/results) at commit `36428dd`.

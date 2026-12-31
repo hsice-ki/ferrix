@@ -417,7 +417,7 @@ pub fn rival(plans: &[Plan]) -> Option<Plan> {
 /// `ahead`: what the layer that guesses takes on a card, if there is one. It makes a single answer faster, and those of several requests hardly.
 #[allow(clippy::too_many_arguments)]
 pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, cards: [Card; 2], trades: Trades, slots: usize, want: Option<usize>, only: Option<&str>, ahead: Option<usize>) -> Vec<Plan> {
-    let q8 = cfg.precision == "Q8_0";
+    let q8 = q8_mixers(tensors);
     let auto = ((cards[0].gbs / (cards[0].gbs + cards[1].gbs) * 32.0).round() as usize).clamp(1, 31);
     // a share of 32nds is only tried when it was asked for
     let shares: Vec<usize> = if only.is_some_and(|o| o.contains(':')) { (1..32).collect() } else { vec![auto] };
@@ -461,7 +461,7 @@ pub fn plans(tensors: &BTreeMap<String, crate::weights::TensorInfo>, cfg: &Cfg, 
         let part = |c: &Cfg| {
             let (mut rows, mut copied, mut head) = (vec![0usize; cfg.layers], vec![0usize; cfg.layers], (0, 0));
             for &(n, t, b) in &named {
-                let kept = t.shape.len() == 2 && keeps_planes(n, t.dtype, t.shape[0], t.shape[1], q8);
+                let kept = t.shape.len() == 2 && keeps_planes(n, t.dtype, t.shape[0], t.shape[1], true, q8);
                 match (layer_of(&format!(".{n}")), c.rows_of(n)) {
                     (Some(i), Some(r)) => { let b = b / t.shape[0] * r.iter().map(|r| r.len()).sum::<usize>(); rows[i] += b; if kept || r.len() > 1 || t.shape.len() != 2 { copied[i] += b; } }
                     (Some(i), None) => { rows[i] += b; copied[i] += b; }
@@ -540,7 +540,7 @@ impl Engine {
         let mut cards = [Card { free: 0, gbs: 0.0, tflops: 0.0 }; 2];
         for (c, g) in cards.iter_mut().zip(&gpus) { *c = Card { free: g.vram_free()?, gbs: g.info.peak_bw_gbs, tflops: g.info.peak_fp32_tflops }; }
         let trades = match cfg.split(cards[0].gbs / (cards[0].gbs + cards[1].gbs)) { Some(s) => time_trades(&gpus, &s)?, None => Trades { token: 0.0, prompt: 0.0 } };
-        let ahead = draft::Names::of(st, cfg).map(|n| n.bytes(st, cfg.precision == "Q8_0"));
+        let ahead = draft::Names::of(st, cfg).map(|n| n.bytes(st, q8_mixers(&st.tensors)));
         let plans = plans(&st.tensors, cfg, cards, trades, nslots, max_ctx, only, ahead);
         if plans.is_empty() { return Err(format!("FERRIX_PAR={}: expected one, pipe, rows, both or turns, or one of them with numbers, as pipe:<layers of the first card>, rows:<32nds of the rows on the first card>, both:<layers>:<32nds>, turns:<32nds>", only.unwrap_or("")).into()); }
         let names = [gpus[0].info.name.as_str(), &gpus[1].info.name];
@@ -924,6 +924,13 @@ impl Engine {
     /// `tails`: the last call of the prompt was one token, whose updates are behind the states.
     fn give(&mut self, d: &mut Decoder, slot: usize, pos: usize, tails: bool) -> R {
         let keys = self.slots[slot].given..pos;
+        // the hidden states of the prompt's end, for the layer that guesses. Behind the last picture only: the decoder has no place for the positions of one
+        let tail = self.tail.take().filter(|t| t.0 == slot && t.1 == pos).and_then(|(_, _, all, toks)| {
+            let (at, t) = (pos - toks.len(), toks.len());
+            let (rows, turn) = self.turns(&[(slot, &toks, at, &[])], t);
+            if rows.is_some() { return None; }
+            Some((Seg { slot, row: 0, t, pos0: at, turn: turn[0], at: Vec::new() }, all - t, toks))
+        });
         let read = [&*self, &self.next.as_ref().ok_or("one card only")?.e];
         let decode = [&d.e, &d.e.next.as_ref().ok_or("one card only")?.e];
         // [from card][to card]
@@ -981,8 +988,22 @@ impl Engine {
         let (a, b) = (carry(w0, &pieces[0])?, carry(w1, &pieces[1])?);
         let flips = &self.next.as_ref().unwrap().flips;
         flips.set(flips.get() + (a + b) as u64);
-        // shortcut: the layer that guesses starts at the first answer token; give it the end of the prompt when guesses on two cards are right less often
         if let Some(x) = &mut d.e.draft { x.forget(slot); }
+        if let Some((g, first, toks)) = &tail {
+            // as many rows at a time as the buffers of the decoder take. The last one of a part waits for the token behind it, and is the first one of the next
+            let (x, row, mut at) = (usize::from(self.ends_there()), cores[0].cfg.hidden * 4, 0);
+            loop {
+                let t = (g.t - at).min(CHUNK_STEP);
+                let from = read[x].b.h.device_ptr(&cores[x].gpu.stream).0 + ((first + at) * row) as u64;
+                let to = [&d.e, &d.e.next.as_ref().ok_or("one card only")?.e].map(|e| vec![Piece { from, to: e.b.h.device_ptr(&e.core.gpu.stream).0, len: t * row }]);
+                let failed = carry(&mut d.ways[x], &to)?;
+                flips.set(flips.get() + failed as u64);
+                let (part, toks) = (Seg { slot, row: 0, t, pos0: g.pos0 + at, turn: g.turn.plus(at), at: Vec::new() }, &toks[at..at + t]);
+                d.e.both(|e| e.read_end(&part, toks, at), |e| e.read_end(&part, toks, at))?;
+                at += t - 1;
+                if at + 1 >= g.t { break; }
+            }
+        }
         (self.slots[slot].given, self.slots[slot].live) = (pos, true);
         Ok(())
     }

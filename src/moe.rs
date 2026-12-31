@@ -6,10 +6,10 @@
 //!
 //! The bits do not depend on where an expert runs: most of a product is exact integer arithmetic (moe_ints in ferrix.cu), the CPU does the rest in the order of
 //! the kernels with the same fused multiply-adds, and it takes silu from a table that the card computed.
-use super::BATCH_MAX;
+use super::{BATCH_MAX, HEAD, W};
 use crate::disk::{Direct, Frames, Pages};
 use crate::graph::DecodeGraph;
-use crate::gpu::{Gpu, HostMem, Prof, HUGE, R};
+use crate::gpu::{qt_smem, Gpu, HostMem, Prof, QDims, HUGE, Q8_KERNELS, QT_KERNELS, R};
 use crate::pages::{Pieces, Space, PIECE};
 use crate::weights::{f16_bits, f16_value, Dtype, Weights};
 use cudarc::driver::{result, CudaEvent, CudaFunction, CudaSlice, DevicePtr, PushKernelArg};
@@ -35,26 +35,78 @@ pub struct Cfg {
     pub inter: usize,
 }
 
-/// A Q4_K, Q5_K or Q6_K matrix [n, k] of an expert, in planes with the bytes of the file. A block of 256 columns is in 8 halves of 32: half h is the low (h even)
-/// or the high nibbles of bytes h / 2 * 32 on, and has one scale and one min (Q6_K: two scales).
+/// A matrix [n, k] of an expert, in planes: each holds the same part of all blocks of 256 columns, one block after the other. A block is in 8 halves of 32
+/// columns.
+///
+/// Q4_K, Q5_K and Q6_K, with the bytes of the file: half h is the low (h even) or the high nibbles of bytes h / 2 * 32 on, and has one scale and one min (Q6_K:
+/// two scales).
 ///   low 4 bits  as in the file
 ///   high bits   one per value for Q5_K, two for Q6_K (`high_bits`)
 ///   headers     Q4_K, Q5_K: fp16 d, fp16 dmin, 6-bit scales and mins [12]; Q6_K: int8 scale[16], and the fp16 d of all blocks behind them
+/// The others have no min:
+///   Q8_0        the bytes of half h from h * 32 on; headers: the fp16 d of the 8 halves
+///   IQ2_XXS     for every quarter of 64 columns four times (columns 8 t on of both halves) two indices into the codebook and two bytes with the signs; headers:
+///               fp16 d, 0, 4-bit scales of the halves [4]
+///   IQ2_XS, _S  the same; high bits: a u16 per quarter with bits 8 and 9 of its indices; headers: fp16 d, where the codebook of the type begins, 4-bit scales of
+///               16 columns each [8], 0 [4]
+///   IQ3_XXS     nibbles in the places of those of Q4_K, a number of 3 bits (`iq3_value`) and the sign above it; headers as IQ2_XXS
 #[derive(Clone, Copy, Debug)]
 pub struct Planes { pub ty: Dtype, pub n: usize, pub k: usize }
 
+/// The types of an expert's matrix as the kernels number and name them: H and the end of the name (moe_low in ferrix.cu). Bytes of a block in each plane.
+const KINDS: [(&str, [usize; 4]); 7] = [("q4", [128, 0, 16, 0]), ("q5", [128, 32, 16, 0]), ("q6", [128, 64, 16, 2]), ("q8", [256, 0, 16, 0]), ("iq2_xxs", [64, 0, 8, 0]), ("iq2", [64, 8, 16, 0]), ("iq3_xxs", [128, 0, 8, 0])];
+
+/// The numbers of a file with a codebook.
+const fn numbers<const N: usize>(text: &str) -> [u16; N] {
+    let (t, mut to, mut n, mut i) = (text.as_bytes(), [0; N], 0, 0);
+    while i < t.len() {
+        if t[i] == b'/' { while t[i] != b'\n' { i += 1; } }
+        else if t[i] == b',' { n += 1; }
+        else if t[i].is_ascii_digit() { to[n] = to[n] * 10 + (t[i] - b'0') as u16; }
+        i += 1;
+    }
+    assert!(n == N);
+    to
+}
+static IQ3: [u16; 256] = numbers(include_str!("../kernels/iq3.inc"));
+/// The codebooks of IQ2_XXS, IQ2_XS (from 256 on) and IQ2_S (from 768 on): 8 values of a byte each.
+static IQ2: [u64; 1792] = {
+    let (from, mut to, mut i) = (numbers::<1792>(include_str!("../kernels/iq2.inc")), [0; 1792], 0);
+    while i < 1792 * 8 {
+        let m = (from[i / 8] >> (i % 8 * 2) & 3) as u64;
+        to[i / 8] |= (8 + 17 * m + (m >> 1)) << (i % 8 * 8);
+        i += 1;
+    }
+    to
+};
+/// The value of a nibble of IQ3_XXS.
+const fn iq3_value(nibble: u8) -> i8 { let m = (nibble & 7) as i8; let v = 4 + 8 * m + m / 7 * 2; if nibble > 7 { -v } else { v } }
+
 impl Planes {
     fn new(ty: Dtype, n: usize, k: usize) -> Result<Self, String> {
-        let ok = match k { WIDE => matches!(ty, Dtype::Q4K | Dtype::Q5K), NARROW => matches!(ty, Dtype::Q4K | Dtype::Q5K | Dtype::Q6K), _ => false };
+        let wide = matches!(ty, Dtype::Q4K | Dtype::Q5K | Dtype::Q8_0 | Dtype::Iq2Xxs | Dtype::Iq2Xs | Dtype::Iq2S);
+        let ok = match k { WIDE => wide, NARROW => wide || matches!(ty, Dtype::Q6K | Dtype::Iq3Xxs), _ => false };
         if ok { Ok(Self { ty, n, k }) } else { Err(format!("experts with {ty:?} matrices of {k} columns are not supported")) }
     }
-    pub fn bytes(&self) -> usize { self.ty.bytes(self.n * self.k) }
+    /// place in KINDS
+    #[inline]
+    fn kind(&self) -> usize {
+        match self.ty { Dtype::Q4K => 0, Dtype::Q5K => 1, Dtype::Q6K => 2, Dtype::Q8_0 => 3, Dtype::Iq2Xxs => 4, Dtype::Iq2Xs | Dtype::Iq2S => 5, Dtype::Iq3Xxs => 6, _ => unreachable!("no expert has this type") }
+    }
+    /// Bytes of a block of 256 columns in the planes: low bits, high bits, headers, and d of Q6_K.
+    #[inline]
+    fn sizes(&self) -> [usize; 4] { KINDS[self.kind()].1 }
+    fn blocks(&self) -> usize { self.n * self.k / 256 }
+    /// where plane `i` begins
+    #[inline]
+    fn at(&self, i: usize) -> usize { self.blocks() * self.sizes()[..i].iter().sum::<usize>() }
+    pub fn bytes(&self) -> usize { self.at(4) }
+    /// what the matrix takes in the file
+    fn file_bytes(&self) -> usize { self.ty.bytes(self.n * self.k) }
     /// bits of a value above the low 4
     fn high(&self) -> usize { match self.ty { Dtype::Q5K => 1, Dtype::Q6K => 2, _ => 0 } }
-    fn high_at(&self) -> usize { self.n * self.k / 2 }
-    fn head_at(&self) -> usize { self.high_at() + self.n * self.k / 8 * self.high() }
-    /// Q6_K only
-    fn d_at(&self) -> usize { self.head_at() + self.n * self.k / 16 }
+    /// where the codebook of the type begins
+    fn book(&self) -> usize { match self.ty { Dtype::Iq2Xs => 256, Dtype::Iq2S => 768, _ => 0 } }
 
     /// The column of a block where half `h` begins.
     fn col(&self, h: usize) -> usize { if self.ty == Dtype::Q6K { h / 4 * 128 + h / 2 % 2 * 32 + h % 2 * 64 } else { h * 32 } }
@@ -71,15 +123,15 @@ impl Planes {
 
     /// Where the planes have `n` blocks from block `first` on: offset and length of their low bits, high bits, headers, and d of Q6_K.
     fn spots(&self, first: usize, n: usize) -> [(usize, usize); 4] {
-        let (high, d) = (32 * self.high(), if self.ty == Dtype::Q6K { 2 } else { 0 });
-        [(first * 128, n * 128), (self.high_at() + first * high, n * high), (self.head_at() + first * 16, n * 16), (self.head_at() + self.n * self.k / 16 + first * d, n * d)]
+        let size = self.sizes();
+        std::array::from_fn(|i| (self.at(i) + first * size[i], n * size[i]))
     }
 
     /// From the order of the file, in pieces as `Experts::write` does.
     #[cfg(test)]
     pub fn pack(&self, src: &[u8], dst: &mut [u8]) {
-        let n = self.n * self.k / 256 / PIECES;
-        for (i, piece) in src.chunks_exact(n * self.ty.block().1).enumerate() {
+        let n = self.blocks() / PIECES;
+        for (i, piece) in src.chunks_exact(self.ty.bytes(n * 256)).enumerate() {
             let spots = self.spots(i * n, n);
             let mut to = spots.map(|s| vec![0; s.1]);
             self.pack_blocks(piece, to.each_mut().map(|t| &mut t[..]));
@@ -89,8 +141,12 @@ impl Planes {
 
     /// Blocks in the order of the file, to their `spots`.
     fn pack_blocks(&self, src: &[u8], [lows, highs, heads, ds]: [&mut [u8]; 4]) {
-        let size = self.ty.block().1;
-        assert!(src.len() % size == 0 && lows.len() == src.len() / size * 128);
+        let (size, [low, high, head, _]) = (self.ty.bytes(256), self.sizes());
+        assert!(src.len() % size == 0 && lows.len() == src.len() / size * low);
+        if self.kind() > 2 {
+            for (i, b) in src.chunks_exact(size).enumerate() { self.pack_codes(b, &mut lows[i * low..][..low], &mut highs[i * high..][..high], &mut heads[i * head..][..head]); }
+            return;
+        }
         for (i, b) in src.chunks_exact(size).enumerate() {
             let low = match self.ty { Dtype::Q6K => &b[..128], _ => &b[size - 128..] };
             lows[i * 128..][..128].copy_from_slice(low);
@@ -120,12 +176,89 @@ impl Planes {
         }
     }
 
+    /// `pack_blocks` for one block of a type without a min.
+    fn pack_codes(&self, b: &[u8], low: &mut [u8], high: &mut [u8], head: &mut [u8]) {
+        if self.ty == Dtype::Q8_0 {
+            for (h, b) in b.chunks_exact(34).enumerate() { head[h * 2..][..2].copy_from_slice(&b[..2]); low[h * 32..][..32].copy_from_slice(&b[2..]); }
+            return;
+        }
+        let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        // the file leaves out one sign of eight: the number of minuses is even
+        let signs = |bits: u32| { let s = bits & 127; (s | s.count_ones() % 2 << 7) as u8 };
+        head.fill(0);
+        head[..2].copy_from_slice(&b[..2]);
+        // the word of a half with four times 7 signs, and above them its scale
+        let last = |h: usize| word(if self.ty == Dtype::Iq2Xxs { 6 + h * 8 } else { 66 + h * 4 });
+        if self.kind() == 5 {
+            head[2..4].copy_from_slice(&(self.book() as u16).to_le_bytes());
+            head[4..12].copy_from_slice(&b[b.len() - 8..]);
+        } else {
+            head[4..8].copy_from_slice(&(0..8).fold(0, |all, h| all | last(h) >> 28 << (4 * h)).to_le_bytes());
+        }
+        if self.ty == Dtype::Iq3Xxs {
+            low.fill(0);
+            for h in 0..8 {
+                let s = std::array::from_fn::<u8, 4, _>(|t| signs(last(h) >> (7 * t)));
+                for i in 0..32 {
+                    let v = (IQ3[b[2 + h * 8 + i / 4] as usize] >> (i % 4 * 3) & 7) as u8 | (s[i / 8] >> (i % 8) & 1) << 3;
+                    low[h / 2 * 32 + i] |= v << (h % 2 * 4);
+                }
+            }
+            return;
+        }
+        let mut more = 0u64;
+        for (h, t) in (0..8).flat_map(|h| (0..4).map(move |t| (h, t))) {
+            let i = h * 4 + t;
+            let (at, s) = match self.ty {
+                Dtype::Iq2Xxs => (b[2 + h * 8 + t].into(), signs(last(h) >> (7 * t))),
+                Dtype::Iq2Xs => { let v = u16::from_le_bytes([b[2 + i * 2], b[3 + i * 2]]); (v & 511, signs(u32::from(v >> 9))) }
+                _ => (u16::from(b[2 + i]) | u16::from(b[66 + h] >> (2 * t) & 3) << 8, b[34 + i]),
+            };
+            let to = h / 2 * 16 + t * 4 + h % 2;
+            (low[to], low[to + 2]) = (at as u8, s);
+            more |= u64::from(at >> 8) << (to + h % 2);
+        }
+        if !high.is_empty() { high.copy_from_slice(&more.to_le_bytes()); }
+    }
+
+    /// `eight` for the types without a min: 4-bit scales are (2 q + 1) d / 8, or d / 4 for IQ3_XXS.
+    fn eight_codes(&self, m: &[u8], first: usize, x: &Ints) -> [f32; 8] {
+        let size = self.sizes();
+        std::array::from_fn(|b| {
+            let [low, high, head]: [&[u8]; 3] = std::array::from_fn(|i| &m[self.at(i) + (first + b) * size[i]..][..size[i]]);
+            let half = |at: usize| f16_value(u16::from_le_bytes([head[at], head[at + 1]])) as f32;
+            let value = |h: usize, i: usize| i32::from(match self.ty {
+                Dtype::Q8_0 => low[h * 32 + i] as i8,
+                Dtype::Iq3Xxs => iq3_value(low[h / 2 * 32 + i] >> (h % 2 * 4) & 15),
+                _ => {
+                    let at = h / 2 * 16 + i / 8 * 4 + h % 2;
+                    let bits = at + h % 2;
+                    let more = if high.is_empty() { 0 } else { usize::from(high[bits / 8] >> (bits % 8) & 3) << 8 };
+                    let v = IQ2[self.book() + (usize::from(low[at]) | more)].to_le_bytes()[i % 8] as i8;
+                    if low[at + 2] >> (i % 8) & 1 == 1 { -v } else { v }
+                }
+            });
+            let scale = |i: usize| half(0) * f32::from((head[4 + i / 2] >> (i % 2 * 4) & 15) * 2 + 1) * if self.ty == Dtype::Iq3Xxs { 0.25 } else { 0.125 };
+            let mut acc = 0f32;
+            for h in 0..8 {
+                let sum = |i: std::ops::Range<usize>| i.map(|i| value(h, i) * i32::from(x.v[b][h][i % 2 * 16 + i / 2])).sum::<i32>() as f32 * x.p[h][b];
+                match self.kind() {
+                    3 => acc = half(h * 2).mul_add(sum(0..32), acc),
+                    5 => for e in 0..2 { acc = scale(h * 2 + e).mul_add(sum(e * 16..e * 16 + 16), acc); },
+                    _ => acc = scale(h).mul_add(sum(0..32), acc),
+                }
+            }
+            acc
+        })
+    }
+
     /// Sums of blocks `first` to `first` + 7 times x, each as in moe_panels of ferrix.cu.
     fn eight(&self, m: &[u8], first: usize, x: &Ints) -> [f32; 8] {
+        if self.kind() > 2 { return self.eight_codes(m, first, x); }
         let half = |at: usize| f16_value(u16::from_le_bytes([m[at], m[at + 1]])) as f32;
         std::array::from_fn(|b| {
             let (block, mut acc) = (first + b, 0f32);
-            let (low, high, hd) = (&m[block * 128..][..128], &m[self.high_at() + block * 32 * self.high()..], &m[self.head_at() + block * 16..][..16]);
+            let (low, high, hd) = (&m[block * 128..][..128], &m[self.at(1) + block * 32 * self.high()..], &m[self.at(2) + block * 16..][..16]);
             for h in 0..8 {
                 let (c, s) = (h / 2, h % 2);
                 // q X of value i, with q - 32 for Q6_K
@@ -136,13 +269,13 @@ impl Planes {
                 };
                 let (p, sum) = (x.p[h][b], |i: std::ops::Range<usize>| i.map(term).sum::<i32>() as f32);
                 if self.ty == Dtype::Q6K {
-                    let d = half(self.d_at() + block * 2);
+                    let d = half(self.at(3) + block * 2);
                     for e in 0..2 { acc = (d * f32::from(hd[c / 2 * 8 + c % 2 * 2 + s * 4 + e] as i8)).mul_add(sum(e * 16..e * 16 + 16) * p, acc); }
                     continue;
                 }
                 // the scales are in bytes 4 to 7 and the mins in 8 to 11; their upper two bits belong to the last four halves, whose low bits follow
                 let six = |at: usize, sh: usize| f32::from(if h < 4 { hd[at + h] & 63 } else { (hd[8 + h] >> sh & 15) | (hd[at + h - 4] >> 2 & 48) });
-                let at = self.head_at() + block * 16;
+                let at = self.at(2) + block * 16;
                 acc = (half(at) * six(4, 0)).mul_add(sum(0..32) * p, acc);
                 acc = (-half(at + 2) * six(8, 4)).mul_add(x.z[h][b], acc);
             }
@@ -188,7 +321,7 @@ impl Ints {
 /// `Planes::eight` and the integers of x with AVX2: the same bits.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Dtype, Ints, Planes, WIDE};
+    use super::{iq3_value, Dtype, Ints, Planes, IQ2, WIDE};
     use std::arch::x86_64::*;
 
     pub fn here() -> bool { is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") }
@@ -233,8 +366,76 @@ mod avx2 {
             match p.ty {
                 Dtype::Q6K => blocks::<2>(p, m, first, x),
                 Dtype::Q5K => blocks::<1>(p, m, first, x),
-                _ => blocks::<0>(p, m, first, x),
+                Dtype::Q4K => blocks::<0>(p, m, first, x),
+                Dtype::Q8_0 => codes::<3>(p, m, first, x),
+                Dtype::Iq2Xxs => codes::<4>(p, m, first, x),
+                Dtype::Iq3Xxs => codes::<6>(p, m, first, x),
+                _ => codes::<5>(p, m, first, x),
             }
+        }
+    }
+
+    /// `eight` for the types without a min, by their place in KINDS.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn codes<const H: usize>(p: &Planes, m: *const u8, first: usize, x: &Ints) -> [f32; 8] {
+        // SAFETY: as for `eight`; Ints is aligned, and an index into the codebook has at most the bits of its type
+        unsafe {
+            let size = p.sizes();
+            let [low, high, head]: [*const u8; 3] = std::array::from_fn(|i| m.add(p.at(i) + first * size[i]));
+            // the words of the 8 headers, each word of all of them side by side
+            let words = if matches!(H, 4 | 6) {
+                let [a, b] = [0, 32].map(|i| _mm256_loadu_ps(head.add(i).cast()));
+                let side = |v| _mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(v));
+                [side(_mm256_shuffle_ps::<0x88>(a, b)), side(_mm256_shuffle_ps::<0xDD>(a, b)), _mm256_setzero_si256(), _mm256_setzero_si256()]
+            } else { heads(head) };
+            // fp16 in the lower half of every word
+            let half = |v: __m256i| _mm256_cvtph_ps(_mm256_castsi256_si128(_mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(_mm256_and_si256(v, _mm256_set1_epi32(0xffff)), v))));
+            let d = _mm256_mul_ps(half(words[0]), _mm256_set1_ps(if H == 6 { 0.25 } else { 0.125 }));
+            let scale = |i: usize| {
+                let q = _mm256_and_si256(_mm256_srl_epi32(words[1 + i / 8], _mm_cvtsi32_si128(i as i32 % 8 * 4)), _mm256_set1_epi32(15));
+                _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_slli_epi32::<1>(q), _mm256_set1_epi32(1))))
+            };
+            let three = _mm256_broadcastsi128_si256(_mm_loadu_si128(const { let (mut v, mut i) = ([0i8; 16], 0); while i < 16 { v[i] = iq3_value(i as u8); i += 1; } v }.as_ptr().cast()));
+            let (book, one) = (IQ2.as_ptr().add(p.book()), _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64));
+            let mut acc = _mm256_setzero_ps();
+            for h in 0..8 {
+                let (c, s) = (h / 2, h % 2);
+                let mut v = [_mm256_setzero_si256(); 8];
+                for (b, v) in v.iter_mut().enumerate() {
+                    if (b * size[0] + h * size[0] / 8) % 64 == 0 { _mm_prefetch::<_MM_HINT_T0>(low.add(1536 + b * size[0] + h * size[0] / 8).cast()); }
+                    let q = match H {
+                        3 => _mm256_loadu_si256(low.add(b * 256 + h * 32).cast()),
+                        6 => {
+                            let w = _mm256_loadu_si256(low.add(b * 128 + c * 32).cast());
+                            _mm256_shuffle_epi8(three, _mm256_and_si256(if s == 0 { w } else { _mm256_srli_epi16::<4>(w) }, _mm256_set1_epi8(15)))
+                        }
+                        _ => {
+                            let at = low.add(b * 64 + c * 16);
+                            let more = if H == 5 { usize::from(high.add(b * 8 + c * 2).cast::<u16>().read_unaligned()) >> (2 * s) } else { 0 };
+                            let eight = |t: usize| *book.add(usize::from(*at.add(t * 4 + s)) | (more >> (4 * t) & 3) << 8) as i64;
+                            let v = _mm256_set_epi64x(eight(3), eight(2), eight(1), eight(0));
+                            // the byte with the signs of eight columns, in each of their bytes
+                            let from = _mm256_add_epi8(_mm256_setr_epi64x(0x0202_0202_0202_0202, 0x0606_0606_0606_0606, 0x0A0A_0A0A_0A0A_0A0A, 0x0E0E_0E0E_0E0E_0E0E), _mm256_set1_epi8(s as i8));
+                            let minus = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(at.cast())), from), one);
+                            let minus = _mm256_cmpeq_epi8(minus, one);
+                            _mm256_sub_epi8(_mm256_xor_si256(v, minus), minus)
+                        }
+                    };
+                    let (even, odd, x) = (_mm256_srai_epi16::<8>(_mm256_slli_epi16::<8>(q)), _mm256_srai_epi16::<8>(q), x.v[b][h].as_ptr());
+                    *v = _mm256_add_epi32(_mm256_madd_epi16(even, _mm256_load_si256(x.cast())), _mm256_madd_epi16(odd, _mm256_load_si256(x.add(16).cast())));
+                }
+                let ([a, b], pow) = (sums(&v), _mm256_load_ps(x.p[h].as_ptr()));
+                let times = |s: __m256i| _mm256_mul_ps(_mm256_cvtepi32_ps(s), pow);
+                if H == 5 {
+                    for (e, sum) in [a, b].into_iter().enumerate() { acc = _mm256_fmadd_ps(scale(h * 2 + e), times(sum), acc); }
+                } else {
+                    let a_h = if H == 3 { half(if s == 0 { words[c] } else { _mm256_srli_epi32::<16>(words[c]) }) } else { scale(h) };
+                    acc = _mm256_fmadd_ps(a_h, times(_mm256_add_epi32(a, b)), acc);
+                }
+            }
+            let mut to = [0f32; 8];
+            _mm256_storeu_ps(to.as_mut_ptr(), acc);
+            to
         }
     }
 
@@ -243,12 +444,12 @@ mod avx2 {
     unsafe fn blocks<const H: usize>(p: &Planes, m: *const u8, first: usize, x: &Ints) -> [f32; 8] {
         // SAFETY: as for `eight`; Ints is aligned
         unsafe {
-            let (low, high, h) = (m.add(first * 128), m.add(p.high_at() + first * 32 * H), heads(m.add(p.head_at() + first * 16)));
+            let (low, high, h) = (m.add(first * 128), m.add(p.at(1) + first * 32 * H), heads(m.add(p.at(2) + first * 16)));
             let (nib, six, two) = (_mm256_set1_epi8(15), _mm256_set1_epi8(63), _mm256_set1_epi8(48));
             // d, -dmin; scales and mins of the first four halves, then of the last
             let (d, dm, sc, mn);
             if H == 2 {
-                d = _mm256_cvtph_ps(_mm_loadu_si128(m.add(p.d_at() + first * 2).cast()));
+                d = _mm256_cvtph_ps(_mm_loadu_si128(m.add(p.at(3) + first * 2).cast()));
                 (dm, sc, mn) = (d, [h[0]; 2], [h[0]; 2]);
             } else {
                 let both = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(_mm256_and_si256(h[0], _mm256_set1_epi32(0xffff)), _mm256_srli_epi32::<16>(h[0])));
@@ -386,8 +587,8 @@ impl LayerAt {
     /// `to` has `each` bytes, and nobody else uses these blocks of them.
     unsafe fn write(&self, to: *mut u8, part: usize, first: usize, from: &[u8]) -> u64 {
         let (p, skip) = (self.parts()[part], self.parts()[..part].iter().map(|p| p.bytes()).sum::<usize>());
-        let n = from.len() / p.ty.block().1;
-        assert!((first + n) * p.ty.block().1 <= p.bytes());
+        let n = from.len() / p.ty.bytes(256);
+        assert!(first + n <= p.blocks());
         // SAFETY: in range; the caller's for the rest
         let slice = |(at, bytes): (usize, usize)| unsafe { std::slice::from_raw_parts_mut(to.add(skip + at), bytes) };
         let spots = p.spots(first, n);
@@ -503,7 +704,7 @@ impl Experts {
                     let (l, x) = (i / c.experts, i % c.experts);
                     // SAFETY: each expert's bytes are written by the one thread that drew its number, and nobody reads them before all are done
                     let sum = (0..3).fold(0u64, |s, part| {
-                        let n = e.layers[l].parts()[part].bytes();
+                        let n = e.layers[l].parts()[part].file_bytes();
                         let from = &st.bytes(&names[l][part]).unwrap()[x * n..][..n];
                         let sum = unsafe { e.write(l, x, part, 0, from) };
                         if tight { st.let_go(from); }
@@ -533,8 +734,8 @@ impl Experts {
         if word_sum(self.bytes(layer, id), 0) == want { return Ok(false); }
         let (mut right, mut sum) = (vec![0u32; l.each / 4], 0u64);
         for (part, (&(file, at), p)) in self.at[layer].iter().zip(l.parts()).enumerate() {
-            let mut buf = Pages::new(p.bytes());
-            let from = self.files[file].read(at + (id * p.bytes()) as u64, p.bytes(), &mut buf)?;
+            let mut buf = Pages::new(p.file_bytes());
+            let from = self.files[file].read(at + (id * p.file_bytes()) as u64, p.file_bytes(), &mut buf)?;
             // SAFETY: `right` has the bytes of an expert, and nobody else knows it
             sum = sum.wrapping_add(unsafe { l.write(right.as_mut_ptr() as *mut u8, part, 0, from) });
         }
@@ -592,7 +793,7 @@ impl Experts {
     /// A thread that reads what `ask` wants.
     fn read(&self) -> R {
         let Some(d) = &self.disk else { return Ok(()) };
-        let mut buf = Pages::new(self.layers.iter().flat_map(LayerAt::parts).map(Planes::bytes).max().unwrap_or(0));
+        let mut buf = Pages::new(self.layers.iter().flat_map(LayerAt::parts).map(Planes::file_bytes).max().unwrap_or(0));
         let mut wrong = 0;
         loop {
             let r = {
@@ -604,7 +805,7 @@ impl Experts {
                 }
             };
             let ((file, at), p) = (self.at[r.layer][r.part], self.layers[r.layer].parts()[r.part]);
-            let (bytes, blocks) = (p.bytes() / PIECES, p.n * p.k / 256 / PIECES);
+            let (bytes, blocks) = (p.file_bytes() / PIECES, p.blocks() / PIECES);
             let t0 = Instant::now();
             let from = self.files[file].read(at + ((r.id * PIECES + r.piece) * bytes) as u64, bytes, &mut buf)?;
             let t1 = Instant::now();
@@ -932,6 +1133,8 @@ struct Shared {
     held: Mutex<Vec<Seats>>,
     /// how many of the places of a layer are on the first card. Only the engine's thread changes it, while no copy is under way (Moe::quiet)
     near: AtomicUsize,
+    /// layers of the model; one that guesses may be behind them
+    steps: usize,
     /// the use of each expert over many texts, [layers][experts], and the file for it
     long: Mutex<Vec<f64>>,
     kept: Mutex<Option<PathBuf>>,
@@ -975,8 +1178,11 @@ impl Shared {
         unsafe { AtomicI32::from_ptr((self.places.at() as *mut i32).add(i)) }
     }
 
-    /// Place `p` of a layer in the map of the kernels: the first ones are on the first card.
-    fn number(&self, p: usize) -> i32 { let near = self.near.load(Relaxed); if p < near { p as i32 } else { FAR + (p - near) as i32 } }
+    /// The places of layer `li` that are on the first card.
+    fn near(&self, li: usize) -> usize { places_of(li, self.steps, self.near.load(Relaxed)) }
+
+    /// Place `p` of layer `li` in the map of the kernels: the first ones are on the first card.
+    fn number(&self, li: usize, p: usize) -> i32 { let near = self.near(li); if p < near { p as i32 } else { FAR + (p - near) as i32 } }
 
     /// This thread's share of the job.
     fn share(&self, d: &mut Desk) {
@@ -1086,7 +1292,7 @@ impl Shared {
         let mut tasks = Vec::<Task>::with_capacity(CHOICES);
         let there = |m: Move, good: bool| {
             self.held.lock().unwrap()[m.layer].settle(m.place, good);
-            if good { self.place(m.layer, m.id, c).store(self.number(m.place), SeqCst); self.copies.fetch_add(1, Relaxed); }
+            if good { self.place(m.layer, m.id, c).store(self.number(m.layer, m.place), SeqCst); self.copies.fetch_add(1, Relaxed); }
         };
         loop {
             let post = word(0).load(Acquire);
@@ -1226,12 +1432,12 @@ impl Shared {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            let near = self.near.load(Relaxed);
+            let near = self.near(m.layer);
             let (card, place) = if m.place < near { (0, m.place) } else { (1, m.place - near) };
-            let End { gpu, sum, pool, each, got } = &mut ends[card];
+            let End { gpu, sum, pool, got } = &mut ends[card];
             gpu.ctx.bind_to_thread()?;
             let (bytes, want) = (self.experts.bytes(m.layer, m.id), self.experts.sums[m.layer * (self.experts.sums.len() / self.experts.layers.len()) + m.id].load(Relaxed));
-            let (to, words) = (pool[m.layer] + (place * *each) as u64, (bytes.len() / 4) as i64);
+            let (to, words) = (pool[m.layer].0 + (place * pool[m.layer].1) as u64, (bytes.len() / 4) as i64);
             if let Some(id) = m.loser { self.rescue(c, gpu, to, m.layer, id)?; }
             let mut good = false;
             for attempt in 1..=crate::gpu::UPLOAD_TRIES {
@@ -1318,16 +1524,28 @@ impl Shared {
 }
 
 /// Where copies of experts go: a card with a stream for them, `word_sum`, its places by layer and the bytes from one to the next, and a number for the sum.
-struct End { gpu: Gpu, sum: CudaFunction, pool: Vec<u64>, each: usize, got: CudaSlice<u64> }
+struct End {
+    gpu: Gpu,
+    sum: CudaFunction,
+    /// by layer: its first place, and the bytes to the next one
+    pool: Vec<(u64, usize)>,
+    got: CudaSlice<u64>,
+}
 impl End {
     fn new(gpu: &Gpu, p: &Places) -> R<Self> {
         let gpu = Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() };
-        Ok(Self { sum: gpu.func("word_sum")?, pool: p.at.clone(), each: p.each, got: gpu.stream.alloc_zeros(1)?, gpu })
+        Ok(Self { sum: gpu.func("word_sum")?, pool: p.at.iter().enumerate().map(|(li, &at)| (at, p.step(li))).collect(), got: gpu.stream.alloc_zeros(1)?, gpu })
     }
 }
 
+/// The layer that guesses gets one place for so many of any other layer. With 2 it guesses as fast as with 1 and leaves a place per layer to the experts of the
+/// model; with 8 answers with guesses are 4 to 7% slower.
+const DRAFT_SHARE: usize = 2;
+/// Places of layer `li` on a card where each of the model's `steps` layers has `n`.
+fn places_of(li: usize, steps: usize, n: usize) -> usize { if li < steps { n } else { n.div_ceil(DRAFT_SHARE) } }
+
 /// The kernels that run the experts of a decode step on a card, and their memory there. Each layer has the same number of places: the i-th ones of all layers lie
-/// behind each other, so the last ones can go and come back.
+/// behind each other, so the last ones can go and come back. Those of the layer that guesses are fewer and have a part of the memory of their own.
 struct Places {
     /// owns the places
     mem: RefCell<Space>,
@@ -1338,37 +1556,60 @@ struct Places {
     /// address of every layer's first place, and the bytes from one place of a layer to its next
     at: Vec<u64>,
     each: usize,
+    /// the layer that guesses, if there is one: its number, where its memory begins, and the bytes of an expert
+    draft: Option<(usize, usize, usize)>,
     /// gate and up of the experts on the card, and their output rows by request and rank
     mid: CudaSlice<u16>,
     out: CudaSlice<f32>,
-    /// moe_gate_up_q4 and q5, moe_down_q4, q5 and q6
-    gate_up: [CudaFunction; 2],
-    down: [CudaFunction; 3],
+    run: ByKind,
+}
+/// The kernels for gate and up, and those for down, in the order of KINDS: None where no matrix of that shape can have the type.
+struct ByKind([[Option<CudaFunction>; KINDS.len()]; 2]);
+impl ByKind {
+    fn new(gpu: &Gpu, name: &str) -> Self { Self(["gate_up", "down"].map(|part| KINDS.map(|(kind, _)| gpu.func(&format!("{name}_{part}_{kind}")).ok()))) }
+    fn gate_up(&self, l: &LayerAt) -> R<&CudaFunction> { Ok(self.0[0][l.gate.kind()].as_ref().ok_or("no kernel for the gates of these experts")?) }
+    fn down(&self, l: &LayerAt) -> R<&CudaFunction> { Ok(self.0[1][l.down.kind()].as_ref().ok_or("no kernel for `down` of these experts")?) }
 }
 impl Places {
-    /// With all the memory of the card but `reserve` bytes.
-    fn new(gpu: &Gpu, layers: &[LayerAt], c: &Cfg, reserve: usize) -> R<Self> {
+    /// With all the memory of the card but `reserve` bytes. `steps`: how many of `layers` a decode step has; one that guesses may be behind them.
+    fn new(gpu: &Gpu, layers: &[LayerAt], steps: usize, c: &Cfg, reserve: usize) -> R<Self> {
         let s = &gpu.stream;
         let (mid, out) = (s.alloc_zeros(CHOICES * c.inter)?, s.alloc_zeros(CHOICES * WIDE)?);
         s.synchronize()?;
-        let each = layers.iter().map(|l| l.each).sum::<usize>();
-        let (mut free, mut mem) = (Pieces::new(gpu, gpu.vram_free()?.saturating_sub(reserve))?, Space::new(gpu, each * c.experts)?);
-        let n = (free.free() * PIECE / each).min(c.experts);
-        mem.back(&mut free, std::iter::once(0..n * each))?;
-        let at = layers.iter().scan(mem.at(), |next, l| { let at = *next; *next += l.each as u64; Some(at) }).collect();
-        Ok(Self { mem: RefCell::new(mem), free: RefCell::new(free), n: Cell::new(n), each, at, mid, out, gate_up: [gpu.func("moe_gate_up_q4")?, gpu.func("moe_gate_up_q5")?], down: [gpu.func("moe_down_q4")?, gpu.func("moe_down_q5")?, gpu.func("moe_down_q6")?] })
+        let each = layers[..steps].iter().map(|l| l.each).sum::<usize>();
+        let own = (each * c.experts).next_multiple_of(PIECE);
+        let draft = layers.get(steps).map(|l| (steps, own, l.each));
+        let (free, mem) = (Pieces::new(gpu, gpu.vram_free()?.saturating_sub(reserve))?, Space::new(gpu, own + draft.map_or(0, |d| d.2 * c.experts))?);
+        let mut at: Vec<u64> = layers[..steps].iter().scan(mem.at(), |next, l| { let at = *next; *next += l.each as u64; Some(at) }).collect();
+        at.extend(draft.map(|d| mem.at() + d.1 as u64));
+        let p = Self { n: Cell::new(0), each, at, draft, mid, out, run: ByKind::new(gpu, "moe"), mem: RefCell::new(mem), free: RefCell::new(free) };
+        p.n.set(p.fit(p.free.borrow().free()).min(c.experts));
+        p.mem.borrow_mut().back(&mut p.free.borrow_mut(), p.parts(p.n.get()))?;
+        Ok(p)
+    }
+
+    /// Places of layer `li` when a layer of the model has `n`.
+    fn of(&self, li: usize, n: usize) -> usize { places_of(li, self.draft.map_or(usize::MAX, |d| d.0), n) }
+    /// Bytes from one place of layer `li` to its next.
+    fn step(&self, li: usize) -> usize { self.draft.filter(|d| d.0 == li).map_or(self.each, |d| d.2) }
+    /// The parts of the memory for `n` places.
+    fn parts(&self, n: usize) -> impl Iterator<Item = std::ops::Range<usize>> + Clone + use<> { std::iter::once(0..n * self.each).chain(self.draft.map(|(li, at, each)| at..at + self.of(li, n) * each)) }
+    /// The places that so many pieces of memory hold.
+    fn fit(&self, pieces: usize) -> usize {
+        let take = |n: usize| self.parts(n).map(|p| p.len().div_ceil(PIECE)).sum::<usize>();
+        (0..=pieces * PIECE / self.each).rev().find(|&n| take(n) <= pieces).unwrap_or(0)
     }
 
     /// Run those of layer `li` that `pick` names for the rows `x` of `n` requests, or of any number of them (0).
     fn run(&self, gpu: &Gpu, prof: &Prof, c: &Cfg, layers: &[LayerAt], li: usize, x: &CudaSlice<u16>, pick: &CudaSlice<u32>, n: usize) -> R {
         let l = &layers[li];
-        let (pool, each, down_at) = (self.at[li], self.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
+        let (pool, each, down_at) = (self.at[li], self.step(li) as i64, (l.gate.bytes() + l.up.bytes()) as i64);
         // shortcut: one shape of launch for every card, the best of a probe on the RTX 3060 and the RTX 3050; time others at load when a card is slow
         let blocks = (c.used * 16, gpu.info.sms * 2);
         // all of them, as if they were on the card
         let (bytes, flops) = (|b: usize| (b * c.used * n) as u64, |p: &Planes| (2 * p.n * p.k * c.used * n) as u64);
-        prof.timed(gpu, "moe.gate_up", bytes(l.gate.bytes() + l.up.bytes()), 2 * flops(&l.gate), || launch!(gpu, self.gate_up[l.gate.high()], (blocks.0, 1), 256, 0; x, &pool, &each, &self.mid, pick))?;
-        prof.timed(gpu, "moe.down", bytes(l.down.bytes()), flops(&l.down), || launch!(gpu, self.down[l.down.high()], (blocks.1, 1), 256, 0; &self.mid, &pool, &each, &down_at, &self.out, pick))
+        prof.timed(gpu, "moe.gate_up", bytes(l.gate.bytes() + l.up.bytes()), 2 * flops(&l.gate), || launch!(gpu, *self.run.gate_up(l)?, (blocks.0, 1), 256, 0; x, &pool, &each, &self.mid, pick))?;
+        prof.timed(gpu, "moe.down", bytes(l.down.bytes()), flops(&l.down), || launch!(gpu, *self.run.down(l)?, (blocks.1, 1), 256, 0; &self.mid, &pool, &each, &down_at, &self.out, pick))
     }
 }
 
@@ -1383,8 +1624,8 @@ struct Far {
     seq: CudaSlice<u32>,
     take: CudaFunction,
     send: CudaFunction,
-    /// the launches of a whole step
-    step: RefCell<Option<DecodeGraph>>,
+    /// the launches of a whole step, by the rows of logits that it has a part in
+    step: RefCell<[Option<DecodeGraph>; BATCH_MAX + 1]>,
     rows: FarRows,
 }
 impl Far {
@@ -1394,10 +1635,46 @@ impl Far {
         for li in layers.clone() {
             let layer = li as i32;
             launch!(g, self.take, (1, 1), 256, 0; &mail, &self.seq, &self.pick, &self.x, &d, &layer)?;
+            if li == self.places.at.len() { continue; } // the layer that guesses has nothing here, but its posts have numbers
             self.places.run(g, &prof, c, of, li, &self.x, &self.pick, 0)?;
             launch!(g, self.send, (1, 1), 256, 0; &mail, &self.seq, &self.pick, &self.places.out, &d)?;
         }
         Ok(4 * layers.len() as u64)
+    }
+}
+
+/// The logits of a decode step on two cards: the second one has the last rows of the lm_head, and gets the hidden rows and gives its logits through page-locked
+/// memory (HEAD_ROW and HEAD_OUT in ferrix.cu).
+struct Head {
+    w: W,
+    /// the rows of the matrix, and how many of them the first card multiplies
+    all: usize,
+    first: usize,
+    host: HostMem,
+    /// on the first card: the number of the last post
+    posts: CudaSlice<u32>,
+    post: CudaFunction,
+    merge: CudaFunction,
+    /// on the second card, as in Far
+    x: CudaSlice<u16>,
+    y: CudaSlice<f32>,
+    seq: CudaSlice<u32>,
+    take: CudaFunction,
+    gemv: CudaFunction,
+    /// threads and shared memory of its blocks
+    block: (usize, usize),
+    send: CudaFunction,
+}
+impl Head {
+    /// The second card's launches for `n` rows.
+    fn launch(&self, g: &Gpu, mail: u64, n: usize) -> R<u64> {
+        let (blocks, rows, hd, count, host) = (g.info.sms as usize, n as i32, WIDE as i32, (n * self.w.n) as i32, self.host.at());
+        let d = QDims { ty: [self.w.dtype.ggml(); 3], n: [self.w.n as i32; 3], end: [blocks as i32; 3], f32: 1, first: 0 };
+        let (w, y) = (&self.w.buf, &self.y);
+        launch!(g, self.take, (1, 1), 256, 0; &mail, &self.seq, &host, &self.x, &rows, &hd)?;
+        launch!(g, self.gemv, (blocks, 1), self.block.0, self.block.1; &self.x, w, w, w, y, y, y, &d, &rows)?;
+        launch!(g, self.send, (1, 1), 256, 0; y, &count, &self.seq, &host)?;
+        Ok(3)
     }
 }
 
@@ -1451,21 +1728,7 @@ struct Rows {
     fill: CudaFunction,
     sum: CudaFunction,
     merge: CudaFunction,
-    of: RowKernels,
-}
-
-/// The kernels that run experts for the rows of a prompt call.
-struct RowKernels {
-    gate_up: [CudaFunction; 2],
-    down: [CudaFunction; 3],
-}
-impl RowKernels {
-    fn new(gpu: &Gpu) -> R<Self> {
-        Ok(Self {
-            gate_up: [gpu.func("moe_rows_gate_up_q4")?, gpu.func("moe_rows_gate_up_q5")?],
-            down: [gpu.func("moe_rows_down_q4")?, gpu.func("moe_rows_down_q5")?, gpu.func("moe_rows_down_q6")?],
-        })
-    }
+    of: ByKind,
 }
 
 /// What the second card needs to run its experts for rows of a prompt call. They reach it through the host's memory, as those of the CPU team do.
@@ -1478,7 +1741,7 @@ struct FarRows {
     off: CudaSlice<i32>,
     /// the lists of moe_rows_gate_up and of moe_rows_down that take the i-th row from and to the i-th place
     list: [CudaSlice<u32>; 2],
-    of: RowKernels,
+    of: ByKind,
     /// how many rows it takes, by the size of the call: more while it is done before the first card, and fewer when that waits (STEER)
     most: [Cell<f64>; 16],
 }
@@ -1488,7 +1751,7 @@ impl FarRows {
         let up = |of: fn(u32) -> u32| -> R<CudaSlice<u32>> { Ok(s.clone_htod(&(0..FAR_ROWS as u32).map(of).collect::<Vec<_>>())?) };
         Ok(Self {
             host: HostMem::new(g, FAR_ROWS * WIDE * 6 + 257 * 4)?, x: s.alloc_zeros(FAR_ROWS * WIDE)?, mid: s.alloc_zeros(FAR_ROWS * NARROW)?, out: s.alloc_zeros(FAR_ROWS * WIDE)?, off: s.alloc_zeros(257)?,
-            list: [up(|i| i << 3)?, up(|i| i >> 1 << 3 | i & 1)?], of: RowKernels::new(g)?,
+            list: [up(|i| i << 3)?, up(|i| i >> 1 << 3 | i & 1)?], of: ByKind::new(g, "moe_rows"),
             most: [const { Cell::new(FAR_ROWS as f64 / 2.0) }; 16],
         })
     }
@@ -1512,8 +1775,8 @@ impl FarRows {
             result::memcpy_htod_async(self.off.device_ptr(s).0, off, s.cu_stream())?;
             result::memcpy_htod_async(self.x.device_ptr(s).0, std::slice::from_raw_parts(self.host.at() as *const u16, rows * WIDE), s.cu_stream())?;
         }
-        launch!(g, self.of.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; &self.x, &pool, &each, &none, &none, &self.mid, &self.list[0], &self.off, &j)?;
-        launch!(g, self.of.down[l.down.high()], (d.tiles as usize * 4, 1), 256, 0; &self.mid, &pool, &each, &none, &none, &down_at, &y, &self.list[1], &self.off, &d)?;
+        launch!(g, *self.of.gate_up(l)?, (j.tiles as usize * 4, 1), 256, 0; &self.x, &pool, &each, &none, &none, &self.mid, &self.list[0], &self.off, &j)?;
+        launch!(g, *self.of.down(l)?, (d.tiles as usize * 4, 1), 256, 0; &self.mid, &pool, &each, &none, &none, &down_at, &y, &self.list[1], &self.off, &d)?;
         // SAFETY: as above
         unsafe { result::memcpy_dtoh_async(std::slice::from_raw_parts_mut(self.back() as *mut f32, rows * WIDE), self.out.device_ptr(s).0, s.cu_stream())?; }
         Ok(s.record_event(None)?)
@@ -1557,6 +1820,7 @@ pub struct Moe {
     pool: Option<Places>,
     /// a card that `open` is to put experts on too
     pub second: Option<Gpu>,
+    head: Option<Head>,
     far: Option<Far>,
     /// for expert-test: the second card gets no part of a step
     pub absent: Cell<bool>,
@@ -1589,13 +1853,58 @@ impl Moe {
         let shared = Arc::new(Shared {
             long: Mutex::new(long), kept: Mutex::new(kept), experts, math, silu, job: UnsafeCell::new(Job { layer: 0, tasks: Vec::with_capacity(CHOICES) }), mid: UnsafeCell::new(vec![0; CHOICES * cfg.inter]),
             epoch: Line::default(), gate_next: Line::default(), down_next: Line::default(), down_done: Line::default(), ready: std::array::from_fn(|_| Line::default()), idle: Line::default(), asleep: Line::default(),
-            awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, held: Mutex::new(Vec::new()), near: AtomicUsize::new(0), wishes: Mutex::new(Vec::new()), hush: AtomicBool::new(false),
+            awake: AtomicBool::new(false), stop: AtomicBool::new(false), places, held: Mutex::new(Vec::new()), near: AtomicUsize::new(0), steps, wishes: Mutex::new(Vec::new()), hush: AtomicBool::new(false),
             picks: AtomicU64::new(0), misses: AtomicU64::new(0), copies: AtomicU64::new(0), work: AtomicU64::new(0),
             rows: Mutex::new((0, Vec::new())), rows_put: AtomicU32::new(0), rows_done: AtomicU32::new(0), task_ns: AtomicU64::new(0),
         });
         let mail = HostMem::new(gpu, (OUTS + CHOICES * WIDE) * 4)?;
         Ok(Self { gpu: gpu.clone(), cfg, steps, hidden: hidden as i32, route: gpu.func("gemv_f32")?, route_rows: gpu.func("gemm_f32")?, post: gpu.func("moe_post")?, merge: gpu.func("moe_merge")?,
-            z: s.alloc_zeros(BATCH_MAX * (cfg.experts + 1))?, pick: s.alloc_zeros(PICK_WORDS)?, seq: s.alloc_zeros(1)?, shared, leader: None, mover: None, readers: Vec::new(), pool: None, second: None, far: None, absent: Cell::new(false), limit: Cell::new(usize::MAX), rows: None, cpus, mail })
+            z: s.alloc_zeros(BATCH_MAX * (cfg.experts + 1))?, pick: s.alloc_zeros(PICK_WORDS)?, seq: s.alloc_zeros(1)?, shared, leader: None, mover: None, readers: Vec::new(), pool: None, second: None, head: None, far: None, absent: Cell::new(false), limit: Cell::new(usize::MAX), rows: None, cpus, mail })
+    }
+
+    /// The second card `g` is to multiply the last rows of the lm_head in decode steps. `w`: the matrix on this one, which keeps it for prompts.
+    pub(super) fn share_head(&mut self, st: &Weights, w: &W, g: &Gpu) -> R {
+        // shortcut: shares by the nominal speeds of the memories, and an eighth less there for the way through the host; time both at load if two cards differ
+        // in something else
+        let (here, there) = (self.gpu.info.peak_bw_gbs, g.info.peak_bw_gbs * 0.875);
+        let (first, rows) = ((w.n as f64 * here / (here + there)) as usize / 16 * 16, w.k / 256);
+        let (gemv, block) = match w.dtype {
+            Dtype::Q8_0 => { let v = Q8_KERNELS.iter().find(|v| v.0 == rows).ok_or("no kernel for the lm_head")?; (g.func(&format!("q8_gemv_k{rows}"))?, (32 * v.1, 0)) }
+            _ => { let v = QT_KERNELS.iter().find(|v| v.0 == rows).ok_or("no kernel for the lm_head")?; let smem = qt_smem(v.0, v.1, false); (g.func_smem(&format!("qt_gemv_k{rows}"), smem)?, (32 * v.1, smem)) }
+        };
+        let (s, own, row) = (&g.stream, &self.gpu, w.dtype.bytes(w.k));
+        self.head = Some(Head {
+            host: HostMem::new(own, (32 + BATCH_MAX * WIDE / 2 + BATCH_MAX * (w.n - first)) * 4)?, posts: own.stream.alloc_zeros(1)?, post: own.func("head_post")?, merge: own.func("head_merge")?,
+            w: { g.ctx.bind_to_thread()?; W::load(g, HEAD, w.dtype, &st.bytes(HEAD).ok_or("the file has no lm_head")?[first * row..], (w.n - first, w.k), true, false)? }, all: w.n, first,
+            x: s.alloc_zeros(BATCH_MAX * WIDE)?, y: s.alloc_zeros(BATCH_MAX * (w.n - first))?, seq: s.alloc_zeros(1)?, take: g.func("head_take")?, gemv, block, send: g.func("head_send")?,
+        });
+        s.synchronize()?;
+        Ok(self.gpu.ctx.bind_to_thread()?)
+    }
+
+    /// The rows of the lm_head that this card multiplies in a decode step, if the second one has the others.
+    pub fn first_rows(&self) -> Option<usize> { self.head.as_ref().map(|h| h.first) }
+
+    /// For expert-test: the second card's launches for `n` rows, without a step.
+    pub fn far_head(&self, n: usize) -> R {
+        let (Some(f), Some(h)) = (&self.far, &self.head) else { return Err("the lm_head is on one card".into()) };
+        f.gpu.ctx.bind_to_thread()?;
+        h.launch(&f.gpu, self.mail.at(), n)?;
+        Ok(self.gpu.ctx.bind_to_thread()?)
+    }
+
+    /// Give the second card the `n` normed rows `x` of a step for its part of the logits.
+    pub fn post_head(&self, prof: &Prof, x: &CudaSlice<u16>, n: usize) -> R {
+        let h = self.head.as_ref().ok_or("the lm_head is on one card")?;
+        let (rows, host) = (n as i32, h.host.at());
+        prof.timed(&self.gpu, "head.post", (n * WIDE * 2) as u64, 0, || launch!(self.gpu, h.post, (1, 1), 256, 0; x, &rows, &self.hidden, &h.posts, &host))
+    }
+
+    /// Wait for that part and put it into y[n][vocab].
+    pub fn merge_head(&self, prof: &Prof, y: &CudaSlice<f32>, n: usize) -> R {
+        let h = self.head.as_ref().ok_or("the lm_head is on one card")?;
+        let (rows, first, all, host, mail) = (n as i32, h.first as i32, h.all as i32, h.host.at(), self.mail.at());
+        prof.timed(&self.gpu, "head.merge", (n * h.w.n * 4) as u64, 0, || launch!(self.gpu, h.merge, (self.gpu.info.sms, 1), 256, 0; &mail, &h.posts, &host, y, &rows, &first, &all))
     }
 
     /// Take what prompt calls of up to `tmax` tokens need, and the rest of the card but `reserve` bytes for experts, and start the team. Once, before the first launch.
@@ -1612,27 +1921,27 @@ impl Moe {
                 z: s.alloc_zeros(tmax * (self.cfg.experts + 1))?, id: s.alloc_zeros(picks)?, p: s.alloc_zeros(tmax * (USED_MAX + 1))?, cnt: s.alloc_zeros(256)?, off: s.alloc_zeros(257)?, next: s.alloc_zeros(256)?,
                 list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
                 sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), fit: Cell::new(1), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, share: std::array::from_fn(|_| Cell::new(1.0)), get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
-                sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, of: RowKernels::new(gpu)?,
+                sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, of: ByKind::new(gpu, "moe_rows"),
             });
             s.synchronize()?;
         }
         let c = &self.cfg;
-        let pool = Places::new(gpu, layers, c, reserve)?;
+        let pool = Places::new(gpu, layers, self.steps, c, reserve)?;
         let far = match &self.second {
             Some(g) => {
                 g.ctx.bind_to_thread()?;
                 let s = &g.stream;
                 let (x, pick, seq) = (s.alloc_zeros(BATCH_MAX * WIDE)?, s.alloc_zeros(PICK_WORDS)?, s.alloc_zeros(1)?);
                 let rows = FarRows::new(g)?;
-                let places = Places::new(g, layers, c, reserve)?;
+                let places = Places::new(g, layers, self.steps, c, reserve)?;
                 places.n.set(places.n.get().min(c.experts - pool.n.get()));
-                Some(Far { places, x, pick, seq, take: g.func("moe_take")?, send: g.func("moe_send")?, step: RefCell::new(None), rows, gpu: g.clone() })
+                Some(Far { places, x, pick, seq, take: g.func("moe_take")?, send: g.func("moe_send")?, step: Default::default(), rows, gpu: g.clone() })
             }
             None => None,
         };
         let there = far.as_ref().map_or(0, |f| f.places.n.get());
         self.shared.near.store(pool.n.get(), Relaxed);
-        *self.shared.held.lock().unwrap() = layers.iter().map(|_| Seats::new(c.experts, pool.n.get() + there)).collect();
+        *self.shared.held.lock().unwrap() = (0..layers.len()).map(|li| Seats::new(c.experts, pool.of(li, pool.n.get()) + pool.of(li, there))).collect();
         eprintln!("ferrix: places for {} of the {} experts of each layer on the {}{}; a long text takes {} MiB of them for every 1,024 tokens", pool.n.get(), c.experts, gpu.info.name, far.as_ref().map_or(String::new(), |f| format!(" and {there} on the {}", f.gpu.info.name)), (kv_token << 10) >> 20);
         // SAFETY of Send: the threads are joined before the mail and the places go (Drop)
         let (moves, todo) = mpsc::channel();
@@ -1698,7 +2007,10 @@ impl Moe {
     fn empty(&self) {
         let c = &self.cfg;
         for l in 0..self.shared.experts.layers.len() { for id in 0..c.experts { self.shared.place(l, id, c).store(-1, SeqCst); } }
-        for s in self.shared.held.lock().unwrap().iter_mut() { *s = Seats::new(c.experts, self.all_places().min(self.limit.get())); }
+        for (li, s) in self.shared.held.lock().unwrap().iter_mut().enumerate() {
+            let all = [self.pool.as_ref(), self.far.as_ref().map(|f| &f.places)].into_iter().flatten().map(|p| p.of(li, p.n.get())).sum::<usize>();
+            *s = Seats::new(c.experts, all.min(self.limit.get()));
+        }
     }
 
     /// Put the experts on the cards, and into RAM if not all are there, that the texts before this run and the tokens since the load (Engine::warm) used most.
@@ -1715,11 +2027,11 @@ impl Moe {
                 let s = &mut sh.held.lock().unwrap()[li];
                 s.recall(long, c.used);
                 for (i, &id) in order.iter().take(s.held.len()).enumerate() { (s.held[i], s.busy[i]) = (Some(id), true); }
-                (sh.near.load(Relaxed).min(s.held.len()), s.held.len())
+                (sh.near(li).min(s.held.len()), s.held.len())
             };
             for (i, ids) in order[..near].chunks(GUESTS).enumerate() {
                 sh.fetch(li, c, &order[i * GUESTS..], ids.len(), true);
-                let loads: Vec<Load> = ids.iter().enumerate().map(|(j, &id)| (id, (i * GUESTS + j) as u16, p.at[li] + ((i * GUESTS + j) * p.each) as u64)).collect();
+                let loads: Vec<Load> = ids.iter().enumerate().map(|(j, &id)| (id, (i * GUESTS + j) as u16, p.at[li] + ((i * GUESTS + j) * p.step(li)) as u64)).collect();
                 self.send(w, li, (&loads, false), 0)?;
                 self.arrive(w, li, (&loads, false), 0)?;
                 sh.experts.release(li, ids.iter().copied());
@@ -1778,7 +2090,7 @@ impl Moe {
         if lacks > free {
             let has = p.mem.borrow().has() + free;
             if lacks > has { return Err("the memory of the card is full".into()); }
-            self.resize((has - lacks) * PIECE / p.each)?;
+            self.resize(p.fit(has - lacks))?;
         }
         to.back(&mut p.free.borrow_mut(), parts.iter().cloned())
     }
@@ -1792,7 +2104,7 @@ impl Moe {
     /// The experts get the memory that nobody has.
     pub fn fill(&self) -> R {
         let p = self.pool()?;
-        let n = (p.mem.borrow().has() + p.free.borrow().free()) * PIECE / p.each;
+        let n = p.fit(p.mem.borrow().has() + p.free.borrow().free());
         if n > p.n.get() { self.resize(n)?; }
         Ok(())
     }
@@ -1803,7 +2115,7 @@ impl Moe {
         let (n, had, there) = (n.min(c.experts - self.far.as_ref().map_or(0, |f| f.places.n.get())), p.n.get(), sh.near.load(Relaxed));
         if n == had { return Ok(()); }
         self.quiet()?;
-        if n > had { p.mem.borrow_mut().back(&mut p.free.borrow_mut(), std::iter::once(0..n * p.each))?; }
+        if n > had { p.mem.borrow_mut().back(&mut p.free.borrow_mut(), p.parts(n))?; }
         if self.limit.get() < self.all_places() {
             p.n.set(n);
             sh.near.store(n, Relaxed);
@@ -1811,14 +2123,15 @@ impl Moe {
         } else {
             let mut held = sh.held.lock().unwrap();
             if n < had { self.close_ranks(p, &mut held, n, there)?; }
-            for s in held.iter_mut() {
+            for (li, s) in held.iter_mut().enumerate() {
+                let [n, had] = [n, had].map(|n| p.of(li, n));
                 s.held.splice(n.min(had)..had, std::iter::repeat_n(None, n.saturating_sub(had)));
                 s.busy.splice(n.min(had)..had, std::iter::repeat_n(false, n.saturating_sub(had)));
             }
             p.n.set(n);
             sh.near.store(n, Relaxed);
         }
-        if n < had { p.mem.borrow_mut().keep(&mut p.free.borrow_mut(), std::iter::once(0..n * p.each))?; }
+        if n < had { p.mem.borrow_mut().keep(&mut p.free.borrow_mut(), p.parts(n))?; }
         Ok(())
     }
 
@@ -1827,6 +2140,7 @@ impl Moe {
         let (g, c, sh, w) = (&self.gpu, &self.cfg, &self.shared, self.rows.as_ref().ok_or("the experts are not open for prompts")?);
         let mut moved = Vec::new();
         for (li, s) in held.iter_mut().enumerate() {
+            let [n, had] = [n, had].map(|n| p.of(li, n));
             let mut order: Vec<usize> = (0..had).collect();
             order.sort_by(|&a, &b| s.held[a].map_or(-1.0, |h| s.used[h]).total_cmp(&s.held[b].map_or(-1.0, |h| s.used[h])));
             let lose = &order[..had - n];
@@ -1841,9 +2155,9 @@ impl Moe {
         for (i, &(li, id, from, to)) in moved.iter().enumerate() {
             sh.place(li, id, c).store(-1, SeqCst);
             let (at, bytes, sum) = (p.at[li], sh.experts.layers[li].each, sums.device_ptr(&g.stream).0 + i as u64 * 8);
-            let (to, words) = (at + (to * p.each) as u64, (bytes / 4) as i64);
+            let (to, words) = (at + (to * p.step(li)) as u64, (bytes / 4) as i64);
             // SAFETY: two places of the layer that no launch and no copy uses (`quiet`)
-            unsafe { result::memcpy_dtod_async(to, at + (from * p.each) as u64, bytes, g.stream.cu_stream())?; }
+            unsafe { result::memcpy_dtod_async(to, at + (from * p.step(li)) as u64, bytes, g.stream.cu_stream())?; }
             launch!(g, w.sum, (32, 1), 256, 0; &to, &words, &sum)?;
         }
         // a copy on the card can flip a bit too: that expert comes from RAM again when somebody wants it
@@ -1856,7 +2170,7 @@ impl Moe {
     }
 
     /// The file types of the experts of a layer.
-    pub fn kind(&self, r: &Route) -> (usize, usize) { let l = &self.shared.experts.layers[r.layer as usize]; (l.gate.high(), l.down.high()) }
+    pub fn kind(&self, r: &Route) -> [i32; 3] { let l = &self.shared.experts.layers[r.layer as usize]; [&l.gate, &l.up, &l.down].map(|p| p.ty.ggml()) }
 
     /// Values of 75 random rows for which a prompt call and decode steps have other bits.
     pub fn check_rows(&self, r: &Route) -> R<usize> {
@@ -1901,15 +2215,16 @@ impl Moe {
         if let Some(l) = &self.leader { l.thread().unpark(); }
     }
 
-    /// `wake` before the launches of a whole decode step, which the second card gets its part of here.
-    pub fn step(&self) -> R {
+    /// `wake` before the launches of a whole decode step with `rows` rows of logits, which the second card gets its part of here.
+    pub fn step(&self, rows: usize) -> R {
         self.wake();
         let Some(f) = self.far.as_ref().filter(|_| !self.absent.get()) else { return Ok(()) };
         f.gpu.ctx.bind_to_thread()?;
-        let mut step = f.step.borrow_mut();
+        let head = self.head.as_ref().filter(|_| rows > 0);
+        let step = &mut f.step.borrow_mut()[if head.is_some() { rows } else { 0 }];
         if step.is_none() {
-            let layers = &self.shared.experts.layers;
-            *step = Some(DecodeGraph::fixed(&f.gpu.stream, || f.launch(&self.cfg, layers, 0..self.steps, self.mail.at()))?);
+            let (layers, mail) = (&self.shared.experts.layers, self.mail.at());
+            *step = Some(DecodeGraph::fixed(&f.gpu.stream, || Ok(f.launch(&self.cfg, layers, 0..self.steps, mail)? + head.map_or(Ok(0), |h| h.launch(&f.gpu, mail, rows))?))?);
         }
         step.as_mut().unwrap().replay()?;
         Ok(self.gpu.ctx.bind_to_thread()?)
@@ -1933,9 +2248,11 @@ impl Moe {
         let Some(f) = self.far.as_ref().filter(|_| self.mail.word(LOST) != 0) else { return Ok(true) };
         f.gpu.ctx.bind_to_thread()?;
         f.gpu.stream.synchronize()?; // it waits for nobody while LOST is set
-        let last = [self.mail.word(0)];
-        // SAFETY: the card is idle, and `last` lives until the copy is over
-        unsafe { result::memcpy_htod_async(f.seq.device_ptr(&f.gpu.stream).0, &last, f.gpu.stream.cu_stream())?; }
+        let last = [self.mail.word(0), self.head.as_ref().map_or(0, |h| h.host.word(0))];
+        for (seq, last) in [Some(&f.seq), self.head.as_ref().map(|h| &h.seq)].into_iter().zip(&last) {
+            // SAFETY: the card is idle, and `last` lives until the copy is over
+            if let Some(seq) = seq { unsafe { result::memcpy_htod_async(seq.device_ptr(&f.gpu.stream).0, std::slice::from_ref(last), f.gpu.stream.cu_stream())?; } }
+        }
         f.gpu.stream.synchronize()?;
         // SAFETY: both cards are idle, and the team does not use this word
         unsafe { AtomicU32::from_ptr((self.mail.at() as *mut u32).add(LOST)) }.store(0, SeqCst);
@@ -2009,7 +2326,7 @@ impl Moe {
                 let p = self.shared.place(layer, id, c).load(SeqCst);
                 if (0..FAR).contains(&p) { here.push((id, p as u16)); } else if !early.iter().any(|e| e.0 == id) { away.push(id); }
             }
-            let near = self.shared.near.load(Relaxed).min(seats.held.len());
+            let near = self.shared.near(layer).min(seats.held.len());
             // by use: none of them takes the place of one that got it here
             let by_use = |ids: &mut Vec<usize>, used: &[f64]| ids.sort_by(|&a, &b| used[b].total_cmp(&used[a]));
             by_use(&mut away, &seats.used);
@@ -2054,7 +2371,7 @@ impl Moe {
                 if !runs {
                     if let Some((p, loser)) = seats.place_near(id, near) {
                         for id in loser.into_iter().chain([id]) { self.shared.place(layer, id, c).store(-1, SeqCst); }
-                        stay.push((id, p as u16, at + (p * pool.each) as u64));
+                        stay.push((id, p as u16, at + (p * pool.step(layer)) as u64));
                         continue;
                     }
                     guests.push((id, 0, 0));
@@ -2086,10 +2403,10 @@ impl Moe {
         let run = |jobs: &[(usize, u16)]| -> R {
             if jobs.is_empty() { return Ok(()); }
             let (j, d) = (Jobs::new(jobs, &n, TILE), Jobs::new(jobs, &n, 2 * TILE));
-            let (each, guest, down_at) = (pool.each as i64, w.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
+            let (each, guest, down_at) = (pool.step(layer) as i64, w.each as i64, (l.gate.bytes() + l.up.bytes()) as i64);
             let (picks, bytes) = (jobs.iter().map(|j| n[j.0] as u64).sum::<u64>(), |b: usize, j: &Jobs| b as u64 * j.tiles as u64);
-            prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes(), &j), picks * (4 * NARROW * WIDE) as u64, || launch!(g, w.of.gate_up[l.gate.high()], (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
-            prof.timed(g, "moe.rows_down", bytes(l.down.bytes(), &d), picks * (2 * NARROW * WIDE) as u64, || launch!(g, w.of.down[l.down.high()], (d.tiles as usize * 4, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &d))
+            prof.timed(g, "moe.rows_gate_up", bytes(l.gate.bytes() + l.up.bytes(), &j), picks * (4 * NARROW * WIDE) as u64, || launch!(g, *w.of.gate_up(l)?, (j.tiles as usize * 4, 1), 256, 0; xn, &at, &each, &w.guests, &guest, &mid, &w.list, &w.off, &j))?;
+            prof.timed(g, "moe.rows_down", bytes(l.down.bytes(), &d), picks * (2 * NARROW * WIDE) as u64, || launch!(g, *w.of.down(l)?, (d.tiles as usize * 4, 1), 256, 0; &mid, &at, &each, &w.guests, &guest, &down_at, &out, &w.list, &w.off, &d))
         };
         // The guests, with an equal part of the experts that are on the card behind each load of them: so the card has work while the next load comes, and the
         // places of the last one are soon free again. Then those that take a place, whose expert was needed until then.
@@ -2156,7 +2473,7 @@ impl Moe {
             let steer = match own.is_complete() { true if !early => 1.0 / STEER, false if early && far_full => STEER, _ => 1.0 };
             most.set((most.get() * steer).clamp(FAR_LEAST, FAR_ROWS as f64));
             g.ctx.bind_to_thread()?;
-            let (near, from) = (self.shared.near.load(Relaxed), f.rows.back());
+            let (near, from) = (self.shared.near(layer), f.rows.back());
             let seats = &mut self.shared.held.lock().unwrap()[layer];
             for a in &apart { seats.busy[near + a.1 as usize] = false; }
             prof.timed(g, "moe.put_rows", (j.tiles as usize * WIDE * 4) as u64, 0, || launch!(g, w.put, (j.tiles, 1), 256, 0; &from, &out, &w.list, &w.off, &j))?;
