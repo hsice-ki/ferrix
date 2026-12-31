@@ -3059,13 +3059,32 @@ template <int T> FD void q_chunk_load(QChunk& q, const QMat& m, size_t row, int 
         q.hdr.y = ((const unsigned short*)m.d)[block];
     } else q.hdr = ((const uint4*)m.hdr)[block];
 }
-// 1 + q / 2^bits, where q is the `bits` bits of v from bit `at`: q goes to the top of the mantissa, which is faster than an integer conversion.
-FD float q_mantissa(uint v, int at, int bits) {
-    const int up = 23 - bits - at;
-    return __uint_as_float(((up >= 0 ? v << up : v >> -up) & (((1u << bits) - 1) << (23 - bits))) | 0x3f800000u);
+// The planes from this row on, so that a thread that stays with its rows computes their addresses once.
+template <int T> FD QMat q_from_row(const QMat& m, size_t row, int S) {
+    if constexpr (T == 13) return {m.nib + row * S * 8, m.hi + row * S * 32, m.hdr + row * S * 16, nullptr};
+    if constexpr (T == 14) return {m.nib + row * S * 8, m.hi + row * S * 64, m.hdr + row * S * 16, m.d + row * S};
+    return {m.nib + row * S * 8, nullptr, m.hdr + row * S * 16, nullptr};
 }
-// Eight of the chunk's weights to fp16: part p (0, 1) of side 0 (columns 16 h on; the low nibbles) or side 1 (columns 32 + 16 h on; the high ones)
-template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int side, int p, half* out) {
+// The scales of the chunk, once for all of its weights and in the place of the header: a weight q of side s is hdr[2 s] * (1/2 + q / 2^(BITS + 1)) - hdr[2 s + 1].
+template <int T> FD void q_chunk_scales(QChunk& q, int k64, int h) {
+    if constexpr (T == 8) return;
+    constexpr float UP = T == 12 ? 16.f : T == 13 ? 32.f : 64.f;
+    float a[2], c[2];  // weight = a * q - c
+    if constexpr (T == 14) {
+#pragma unroll
+        for (int s = 0; s < 2; s++) { a[s] = q_half(q.hdr.y) * (float)(signed char)(q.hdr.x >> (8 * (h + 2 * s))); c[s] = 32.f * a[s]; }
+    } else {
+        uint sc, mn; q_scales(q.hdr, k64, sc, mn);
+        const float d = q_half(q.hdr.x), dmin = q_half(q.hdr.x >> 16);
+        a[0] = d * (float)(sc & 255u); a[1] = d * (float)(sc >> 8);
+        c[0] = dmin * (float)(mn & 255u); c[1] = dmin * (float)(mn >> 8);
+    }
+    q.hdr = make_uint4(__float_as_uint(a[0] * (2.f * UP)), __float_as_uint(a[0] * UP + c[0]), __float_as_uint(a[1] * (2.f * UP)), __float_as_uint(a[1] * UP + c[1]));
+}
+FD uint q_shift(uint v, int up) { return up >= 0 ? v << up : v >> -up; }
+// Eight of the chunk's weights to fp16: part p (0, 1) of side 0 (columns 16 h on; the low nibbles) or side 1 (columns 32 + 16 h on; the high ones). A byte with
+// the bits of q below its top one becomes the third byte of the float 1/2 + q / 2^(BITS + 1): one instruction, where an integer conversion is a slow one.
+template <int T> FD void q_chunk_unpack(const QChunk& q, int side, int p, half* out) {
     half2 r[4];
     if constexpr (T == 8) {
         // Two weights per instruction. A byte b (weight + 128) in the low bits of the fp16 number 1024 makes 1024 + b, so less 1152 it is the weight, exact.
@@ -3083,21 +3102,15 @@ template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int sid
     }
     constexpr int BITS = T == 12 ? 4 : T == 13 ? 5 : 6;
     const uint w[4] = {q.n.x, q.n.y, q.n.z, q.n.w};
-    float a, c;  // weight = a * q - c
-    if constexpr (T == 14) { a = q_half(q.hdr.y) * (float)(signed char)(q.hdr.x >> (8 * (h + 2 * side))); c = 32.f * a; }
-    else {
-        uint sc, mn; q_scales(q.hdr, k64, sc, mn);
-        a = q_half(q.hdr.x) * (float)(side ? sc >> 8 : sc & 255u); c = q_half(q.hdr.x >> 16) * (float)(side ? mn >> 8 : mn & 255u);
-    }
-    const float am = a * (float)(1 << BITS), cm = am + c;
+    const float a = __uint_as_float(side ? q.hdr.z : q.hdr.x), c = __uint_as_float(side ? q.hdr.w : q.hdr.y);
 #pragma unroll
     for (int i = 0; i < 2; i++) {
-        uint v = w[2 * p + i];
-        if constexpr (T == 13) v = ((v >> (4 * side)) & 0x0f0f0f0fu) | (((q.h0 >> (4 * side + 2 * p + i)) & 0x01010101u) << 4);
-        if constexpr (T == 14) v = ((v >> (4 * side)) & 0x0f0f0f0fu) | ((((side ? q.h1 : q.h0) >> (2 * (2 * p + i))) & 0x03030303u) << 4);
+        uint v = q_shift(w[2 * p + i], 7 - BITS - 4 * side) & (0x0f0f0f0fu << (7 - BITS));
+        if constexpr (T == 13) v |= q_shift(q.h0, 6 - (4 * side + 2 * p + i)) & 0x40404040u;
+        if constexpr (T == 14) v |= q_shift(side ? q.h1 : q.h0, 5 - 2 * (2 * p + i)) & 0x60606060u;
         float f[4];
 #pragma unroll
-        for (int b = 0; b < 4; b++) f[b] = q_mantissa(v, 8 * b + (T == 12 ? 4 * side : 0), BITS) * am - cm;
+        for (int b = 0; b < 4; b++) f[b] = __uint_as_float(__byte_perm(v, 0x3f000000u, 0x7044 | b << 8)) * a - c;
         r[i * 2] = __floats2half2_rn(f[0], f[1]);
         r[i * 2 + 1] = __floats2half2_rn(f[2], f[3]);
     }
@@ -3110,14 +3123,14 @@ template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int sid
 template <int T, int TM, int TN, int TK, int NST, int WM, int WN, int AHEAD, bool MIX, bool DUAL, bool ODD>
 __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K, int bx = blockIdx.x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int NT = 32 * WM * WN, LD = TK + 8, CH = TK / 8, PER = 64 / TK, MI = TM / WM / 16, NJ = TN / WN / 8, NW = DUAL ? 2 : 1, CHUNKS = (TN * 2 + NT - 1) / NT;
+    constexpr int NT = 32 * WM * WN, LD = TK + 8, CH = TK / 8, PER = 64 / TK, MI = TM / WM / 16, NJ = TN / WN / 8, NW = DUAL ? 2 : 1, ALL = TN * 2, CHUNKS = (ALL * NW + NT - 1) / NT;
     static_assert(NJ % 2 == 0 && MI >= 1, "warp tile must be a multiple of 16x16");
+    static_assert(!DUAL || ALL % NT == 0 || NT == ALL * 2, "gate and up do not share the threads evenly");
     extern __shared__ __align__(16) unsigned char smraw[];
     half* As = (half*)smraw;
     half* Bs = As + NST * TM * LD;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp % WM, wn = warp / WM;
     const int m0 = blockIdx.y * TM, n0 = bx * TN, S = K / 256, KT = K / TK;
-    const QMat mat[2] = {q_mat<T>(W, (size_t)N * S), q_mat<T>(Wu, (size_t)N * S)};
     float acc[NW][MI][NJ][4];
     uint32_t part[NW][MI][NJ][2];  // the open fp16 sums
 #pragma unroll
@@ -3129,36 +3142,47 @@ __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const cha
                 acc[w][i][j][0] = acc[w][i][j][1] = acc[w][i][j][2] = acc[w][i][j][3] = 0.f;
                 part[w][i][j][0] = part[w][i][j][1] = 0;
             }
+    constexpr int XC = (TM * CH + NT - 1) / NT;
+    const half* xs[XC];
+#pragma unroll
+    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = X + (size_t)(gm < M ? gm : 0) * K + c % CH * 8; }
     auto load_x = [&](int kt) {
         half* a = As + kt % NST * TM * LD;
-        for (int c = tid; c < TM * CH; c += NT) {
-            const int r = c / CH, ch = c % CH, gm = m0 + r;
-            const bool ok = gm < M;
-            cp_async16(smem_u32(&a[r * LD + ch * 8]), X + (size_t)(ok ? gm : 0) * K + kt * TK + ch * 8, ok);
+#pragma unroll
+        for (int i = 0; i < XC; i++) {
+            const int c = tid + i * NT;
+            if (TM * CH % NT == 0 || c < TM * CH) cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), xs[i] + kt * TK, m0 + c / CH < M);
         }
     };
-    QChunk q[AHEAD][NW][CHUNKS];
+    // A thread's chunk i is number c of the ALL of matrix w. With more threads than one matrix has chunks, each half of them unpacks one of the two.
+    constexpr bool HALVES = DUAL && NT == ALL * 2;
+    auto chunk_w = [&](int i) { return HALVES ? tid / ALL : i * NT / ALL; };
+    auto chunk_c = [&](int i) { return HALVES ? tid % ALL : tid + i * NT % ALL; };
+    QMat rows[CHUNKS];
+#pragma unroll
+    for (int i = 0; i < CHUNKS; i++) {
+        const QMat m = q_mat<T>((HALVES ? tid >= ALL : i * NT >= ALL) ? Wu : W, (size_t)N * S);
+        rows[i] = T == 8 ? m : q_from_row<T>(m, min(n0 + chunk_c(i) / 2, N - 1), S);
+    }
+    QChunk q[AHEAD][CHUNKS];
     auto load_w = [&](int k64, int slot) {
         const int half = ODD ? (tid & 1) * (k64 < S / 8 * 32 ? 32 : S % 8 * 4) : 0;  // tid & 1 is c & 1 below
 #pragma unroll
         for (int i = 0; i < CHUNKS; i++) {
-            const int c = tid + i * NT;
-            if (c < TN * 2)
-#pragma unroll
-                for (int w = 0; w < NW; w++) q_chunk_load<T>(q[slot][w][i], mat[w], min(n0 + c / 2, N - 1), S, k64, c & 1, ODD ? half : (c & 1) * 32);
+            const int c = chunk_c(i);
+            if (HALVES || ALL % NT == 0 || c < ALL) q_chunk_load<T>(q[slot][i], rows[i], T == 8 ? min(n0 + c / 2, N - 1) : 0, S, k64, c & 1, ODD ? half : (c & 1) * 32);
         }
     };
     // columns ks / 16 * 16 on, 16 of them, of tile kt
     auto unpack_w = [&](int kt, int slot, int half_lane, int ks) {
 #pragma unroll
         for (int i = 0; i < CHUNKS; i++) {
-            const int c = tid + i * NT, side = TK == 64 ? ks / 32 : half_lane;
-            if (c < TN * 2)
-#pragma unroll
-                for (int w = 0; w < NW; w++) {
-                    half* row = Bs + ((kt & 1) * NW + w) * TN * LD + c / 2 * LD + (c & 1) * 16 + (TK == 64 ? side * 32 : 0);
-                    q_chunk_unpack<T>(q[slot][w][i], kt / PER, c & 1, side, ks / 16 & 1, row);
-                }
+            const int c = chunk_c(i), side = TK == 64 ? ks / 32 : half_lane;
+            if (HALVES || ALL % NT == 0 || c < ALL) {
+                half* row = Bs + ((kt & 1) * NW + chunk_w(i)) * TN * LD + c / 2 * LD + (c & 1) * 16 + (TK == 64 ? side * 32 : 0);
+                if (ks == 0 && half_lane == 0) q_chunk_scales<T>(q[slot][i], kt / PER, c & 1);  // the first use of these words
+                q_chunk_unpack<T>(q[slot][i], side, ks / 16 & 1, row);
+            }
         }
     };
 #pragma unroll
@@ -3280,22 +3304,23 @@ Q_TILE(tq_128x64x32_s2w4, 128, 64, 32, 2, 2, 2, 2, true)
 Q_TILE(tq_128x128x64_s2w8, 128, 128, 64, 2, 2, 4, 2, true)
 Q_TILE(tq_128x128x32_s2w8, 128, 128, 32, 2, 2, 4, 2, true)
 Q_TILE(tq_192x128x64_s2w8, 192, 128, 64, 2, 4, 2, 1, true)
-Q_TILE(tq_192x128x32_s2w8, 192, 128, 32, 2, 4, 2, 2, true)
-Q_TILE(tq_256x128x32_s3w8, 256, 128, 32, 3, 4, 2, 1, true)
+Q_TILE(tq_192x128x32_s2w8, 192, 128, 32, 2, 4, 2, 1, true)
+Q_TILE(tq_128x192x64_s2w16, 128, 192, 64, 2, 4, 4, 1, true)
 Q_DUAL_TILE(dq_64x64x32_s2w4, 64, 64, 32, 2, 2, 2, 2, false)
 Q_DUAL_TILE(dq_64x48x32_s2w6, 64, 48, 32, 2, 2, 3, 2, false)
 Q_DUAL_TILE(dq_64x64x64_s2w8, 64, 64, 64, 2, 2, 4, 4, false)
 Q_DUAL_TILE(dq_128x64x32_s2w8, 128, 64, 32, 2, 2, 4, 2, true)
 Q_DUAL_TILE(dq_128x96x64_s2w12, 128, 96, 64, 2, 4, 3, 1, true)
 Q_DUAL_TILE(dq_192x64x64_s2w8, 192, 64, 64, 2, 4, 2, 1, true)
-Q_DUAL_TILE(dq_192x64x32_s2w8, 192, 64, 32, 2, 4, 2, 2, true)
+Q_DUAL_TILE(dq_192x64x32_s2w8, 192, 64, 32, 2, 4, 2, 1, true)
 Q_TRIPLE_TILE(iq_64x128x64_s2w8, 64, 128, 64, 2, 2, 4, 2, false)
 Q_TRIPLE_TILE(iq_64x64x64_s2w4, 64, 64, 64, 2, 2, 2, 2, false)
 Q_TRIPLE_TILE(iq_128x64x32_s2w4, 128, 64, 32, 2, 2, 2, 2, true)
 Q_TRIPLE_TILE(iq_128x128x64_s2w8, 128, 128, 64, 2, 2, 4, 2, true)
 Q_TRIPLE_TILE(iq_128x128x32_s2w8, 128, 128, 32, 2, 2, 4, 2, true)
 Q_TRIPLE_TILE(iq_192x128x64_s2w8, 192, 128, 64, 2, 4, 2, 1, true)
-Q_TRIPLE_TILE(iq_192x128x32_s2w8, 192, 128, 32, 2, 4, 2, 2, true)
+Q_TRIPLE_TILE(iq_192x128x32_s2w8, 192, 128, 32, 2, 4, 2, 1, true)
+Q_TRIPLE_TILE(iq_128x192x64_s2w16, 128, 192, 64, 2, 4, 4, 1, true)
 
 // ---- fp32 residual stream: h is kept in fp32 across layers; layer outputs (x) and the normalised rows (y) are fp16 ----
 extern "C" __global__ void embed_f32(const half* table, const int* tok, float* out, int D) {

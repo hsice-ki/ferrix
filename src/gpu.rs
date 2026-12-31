@@ -179,7 +179,7 @@ pub const Q_TILES: &[QTile] = &[
     QTile { name: "tq_128x128x32_s2w8", mats: 1, bm: 128, bn: 128, bk: 32, st: 2, wm: 2, wn: 4 },
     QTile { name: "tq_192x128x64_s2w8", mats: 1, bm: 192, bn: 128, bk: 64, st: 2, wm: 4, wn: 2 },
     QTile { name: "tq_192x128x32_s2w8", mats: 1, bm: 192, bn: 128, bk: 32, st: 2, wm: 4, wn: 2 },
-    QTile { name: "tq_256x128x32_s3w8", mats: 1, bm: 256, bn: 128, bk: 32, st: 3, wm: 4, wn: 2 },
+    QTile { name: "tq_128x192x64_s2w16", mats: 1, bm: 128, bn: 192, bk: 64, st: 2, wm: 4, wn: 4 },
     QTile { name: "dq_64x64x32_s2w4", mats: 2, bm: 64, bn: 64, bk: 32, st: 2, wm: 2, wn: 2 },
     QTile { name: "dq_64x48x32_s2w6", mats: 2, bm: 64, bn: 48, bk: 32, st: 2, wm: 2, wn: 3 },
     QTile { name: "dq_64x64x64_s2w8", mats: 2, bm: 64, bn: 64, bk: 64, st: 2, wm: 2, wn: 4 },
@@ -194,6 +194,7 @@ pub const Q_TILES: &[QTile] = &[
     QTile { name: "iq_128x128x32_s2w8", mats: 3, bm: 128, bn: 128, bk: 32, st: 2, wm: 2, wn: 4 },
     QTile { name: "iq_192x128x64_s2w8", mats: 3, bm: 192, bn: 128, bk: 64, st: 2, wm: 4, wn: 2 },
     QTile { name: "iq_192x128x32_s2w8", mats: 3, bm: 192, bn: 128, bk: 32, st: 2, wm: 4, wn: 2 },
+    QTile { name: "iq_128x192x64_s2w16", mats: 3, bm: 128, bn: 192, bk: 64, st: 2, wm: 4, wn: 4 },
 ];
 
 /// Decode kernels for the quantized matrices of a GGUF file and one request (`q_gemv_*`, `q_gemv3_*` and `q_swiglu_*` in ferrix.cu, for K = 2048 and 6144):
