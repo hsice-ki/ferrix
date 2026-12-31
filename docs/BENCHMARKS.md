@@ -18,8 +18,6 @@ All speeds are tokens per second. "Prompt" is the time until the first token of 
 | Case | |
 |---|---|
 | 4B in bf16, answers without guesses | 0.2 to 0.5% behind llama.cpp; with guesses on both sides Ferrix is ahead |
-| 2B in Q4_K_M, prompts of 512 tokens | level |
-| 4B in Q4_K_M, prompts | RTX 3060: 1 to 4% behind; RTX 3050: from 1% behind to 2% ahead |
 | Qwen4-35B-A3B in UD-IQ2_XXS on the RTX 3060, which llama.cpp has whole on the card: first prompt of 64 tokens after a start | level |
 | New kinds of text with little RAM (Qwen3.5-35B-A3B, 8 GiB for the experts) | level: 41 tokens per second at first; 54 in the first answer after a start, 83 in a text that goes on |
 | Several requests, any model but Qwen3.5-35B-A3B | not compared |
@@ -79,18 +77,18 @@ Q4_K_M:
 
 | | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 | 4B, RTX 3050 |
 |---|---|---|---|---|---|---|
-| Prompt of 64 tokens | 8,782 (+9%) | 6,900 (+11%) | 4,936 (+6%) | 3,797 (+1%) | 2,243 (-1%) | 1,711 (-1%) |
-| Prompt of 512 tokens | 16,693 (+50%) | 11,688 (+19%) | 7,679 (level) | 5,609 (level) | 3,097 (-4%) | 2,368 (level) |
-| Prompt of 4,096 tokens | 17,492 (+30%) | 12,896 (+27%) | 8,400 (+5%) | 6,338 (+9%) | 3,344 (-1%) | 2,499 (+2%) |
+| Prompt of 64 tokens | 9,442 (+17%) | 7,470 (+20%) | 5,122 (+10%) | 3,898 (+4%) | 2,470 (+9%) | 1,808 (+4%) |
+| Prompt of 512 tokens | 17,522 (+57%) | 12,300 (+25%) | 8,301 (+7%) | 6,114 (+9%) | 3,430 (+6%) | 2,592 (+9%) |
+| Prompt of 4,096 tokens | 18,579 (+38%) | 13,634 (+34%) | 9,351 (+17%) | 6,932 (+20%) | 3,645 (+8%) | 2,712 (+10%) |
 | Answer | 402.3 (+24%) | 287.9 (+21%) | 210.5 (+9%) | 141.8 (+6%) | 95.9 (+2%) | 64.7 (+4%) |
 
 Q8_0:
 
 | | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 | 4B, RTX 3050 |
 |---|---|---|---|---|---|---|
-| Prompt of 64 tokens | 9,530 (+24%) | 7,088 (+23%) | 5,458 (+21%) | 4,037 (+21%) | 2,658 (+22%) | 1,950 (+29%) |
-| Prompt of 512 tokens | 17,465 (+27%) | 12,673 (+46%) | 8,663 (+5%) | 6,506 (+10%) | 3,656 (+1%) | 2,717 (+6%) |
-| Prompt of 4,096 tokens | 18,629 (+33%) | 13,752 (+33%) | 9,482 (+14%) | 7,003 (+14%) | 3,674 (+2%) | 2,786 (+4%) |
+| Prompt of 64 tokens | 9,818 (+28%) | 7,347 (+27%) | 5,644 (+25%) | 4,174 (+25%) | 2,702 (+24%) | 1,966 (+30%) |
+| Prompt of 512 tokens | 18,028 (+31%) | 13,112 (+51%) | 9,098 (+10%) | 6,640 (+12%) | 3,812 (+5%) | 2,818 (+10%) |
+| Prompt of 4,096 tokens | 19,334 (+38%) | 14,119 (+37%) | 9,934 (+19%) | 7,370 (+20%) | 3,891 (+8%) | 2,906 (+8%) |
 | Answer | 322.7 (+22%) | 219.9 (+15%) | 149.4 (+7%) | 97.6 (+6%) | 69.0 (+5%) | 44.6 (+4%) |
 
 ## Full bf16 weights
@@ -266,7 +264,7 @@ Why the models with experts have a larger error: in every layer the model takes 
 ## How it was measured
 
 - **Machine:** RTX 3060 12 GB and RTX 3050 8 GB, 12 cores of a Xeon E5-2650 v4 with DDR4-2400, PCIe 3.0, driver 580, CUDA 12.9. Your processor and RAM matter for the models with experts only.
-- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-25 and 26 (quantized files) and 2026-12-28 (models with experts, several requests); two cards and guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card. From 2026-12-30 and 31, one run each: the 0.8B and the 4B in Q4_K_M, Qwen4 in UD-IQ2_XXS and in Q8_0, pictures of the 35B models, and answers on two cards of the 35B models and with guesses.
+- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-31 (prompts of quantized files), 2026-12-25 and 26 (their answers) and 2026-12-28 (models with experts, several requests); two cards and guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card. From 2026-12-30 and 31, one run each: answers of the 0.8B and the 4B in Q4_K_M, Qwen4 in UD-IQ2_XXS and in Q8_0, pictures of the 35B models, and answers on two cards of the 35B models and with guesses.
 - **llama.cpp:** b13562, unmodified, flash attention on, the same card, the same file or the same weights as a bf16 GGUF. It gets the best of several settings: ubatch 512 to 4,096; for the models with experts also 0 to 38 layers of experts on the processor, 12 threads, and for Qwen3.5-35B-A3B a file that is read into its own memory instead of mapped. The page cache is dropped before each run.
 - **To repeat it:** `ferrix bench` and the rules in [TESTING.md](TESTING.md#measure-speed).
 
