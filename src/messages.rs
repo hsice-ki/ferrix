@@ -151,14 +151,18 @@ pub fn named(name: &str, mut data: Value) -> String {
 }
 
 /// A reply as content blocks: thinking, text and calls, each closed before the next one begins.
-pub struct Message { h: Head, blocks: Vec<Value>, open: bool, stop: (&'static str, Option<String>), output: usize }
+pub struct Message { h: Head, blocks: Vec<Value>, open: bool, stop: (&'static str, Option<String>), cached: usize, output: usize }
 
 impl Message {
-    pub fn new(h: Head) -> Self { Self { h, blocks: Vec::new(), open: false, stop: ("end_turn", None), output: 0 } }
+    pub fn new(h: Head) -> Self { Self { h, blocks: Vec::new(), open: false, stop: ("end_turn", None), cached: 0, output: 0 } }
+
+    /// Here the tokens of a prompt that were read before are counted by themselves.
+    fn usage(&self) -> Value {
+        json!({"input_tokens": self.h.prompt - self.cached, "cache_read_input_tokens": self.cached, "cache_creation_input_tokens": 0, "output_tokens": self.output})
+    }
 
     fn whole(&self) -> Value {
-        json!({"id": format!("msg_{}", self.h.id), "type": "message", "role": "assistant", "model": self.h.model, "content": self.blocks, "stop_reason": null, "stop_sequence": null,
-            "usage": {"input_tokens": self.h.prompt, "output_tokens": self.output}})
+        json!({"id": format!("msg_{}", self.h.id), "type": "message", "role": "assistant", "model": self.h.model, "content": self.blocks, "stop_reason": null, "stop_sequence": null, "usage": self.usage()})
     }
 
     fn end_block(&mut self) -> String {
@@ -203,8 +207,8 @@ impl Reply for Message {
                 self.open = true;
                 out + &self.end_block()
             }
-            Ev::Done { finish, completion, stop, .. } => {
-                self.output = completion;
+            Ev::Done { finish, cached, completion, stop, .. } => {
+                (self.cached, self.output) = (cached, completion);
                 self.stop = match (finish, stop) { ("tool_calls", _) => ("tool_use", None), ("length", _) => ("max_tokens", None), (_, Some(s)) => ("stop_sequence", Some(s)), _ => ("end_turn", None) };
                 self.end_block()
             }
@@ -213,7 +217,7 @@ impl Reply for Message {
     }
 
     fn close(&mut self) -> String {
-        named("message_delta", json!({"delta": {"stop_reason": self.stop.0, "stop_sequence": self.stop.1}, "usage": {"output_tokens": self.output}})) + &named("message_stop", json!({}))
+        named("message_delta", json!({"delta": {"stop_reason": self.stop.0, "stop_sequence": self.stop.1}, "usage": self.usage()})) + &named("message_stop", json!({}))
     }
 
     fn body(&mut self) -> Value {

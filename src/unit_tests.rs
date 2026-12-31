@@ -2,7 +2,7 @@
 //! CUDA card: `cargo test --release -- --ignored --test-threads=1`.
 use crate::batch::{parse, Input, Request};
 use crate::chat::{message, Conversation, Model, Part, Template};
-use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, Q8, Q8_KERNELS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
+use crate::gpu::{QDims, DUAL_VARIANTS, GEMV_VARIANTS, qt_smem, Q8, Q8_KERNELS, QT, QT_KERNELS, Q_KERNELS, Q_TILES, Q_VARIANTS, SCAN_VARIANTS, TC_VARIANTS};
 use crate::json::J;
 use crate::model::{card_bytes, DN_TAIL, resume_point, save_over, save_points, SAVED_STATES, call_cap, check_weights, chunk_end, m_bucket, pick_ctx, slot_ctx, plan_calls, q_split, tc_ref_index, CallRec, CHUNK_STEP, ATTN_STATIC_SMEM, DEC_SPLIT_KEYS, FA_SMEM, TMAX, TMAX_CAP, SCAN_BUCKETS, TUNE_BUCKETS};
 use crate::weights::{f16_bits, f16_value, Dtype};
@@ -105,10 +105,19 @@ fn gemv_names_match_fields() {
 #[test]
 fn quantized_decode_table_matches_the_kernels() {
     for (name, warps) in Q_KERNELS { assert!(CU.contains(&format!("\nQ_VARIANT({name}, {warps}, ")), "{name}"); }
-    for (name, k, per_sm) in Q_VARIANTS { assert_eq!(*name, if *k == Q8 { format!("q8_x{per_sm}") } else { format!("q_{}_x{per_sm}", Q_KERNELS[*k].0) }); }
+    for (name, k, per_sm) in Q_VARIANTS { assert_eq!(*name, if *k == Q8 { format!("q8_x{per_sm}") } else if *k == QT { format!("qt_x{per_sm}") } else { format!("q_{}_x{per_sm}", Q_KERNELS[*k].0) }); }
     for (kc, warps, swiglu) in Q8_KERNELS {
         assert!(warps >= 4 && CU.contains(&format!("\nQ8_GEMV({kc}, {warps}, {})", kc / warps)), "K = {kc} x 256");
         assert_eq!(swiglu, CU.contains(&format!("\nQ8_SWIGLU({kc}, {warps}, {})", kc / warps)), "K = {kc} x 256");
+    }
+    for (kc, warps, two) in QT_KERNELS {
+        assert!(warps >= 4 && CU.contains(&format!("\nQT_GEMV({kc}, {warps}, {}, ", kc / warps)), "K = {kc} x 256");
+        assert_eq!(two > 0, CU.contains(&format!("\nQT_SWIGLU({kc}, ")), "K = {kc} x 256");
+        assert!(two == 0 || two >= 4 && CU.contains(&format!("\nQT_SWIGLU({kc}, {two}, {})", kc / two)), "K = {kc} x 256");
+        // QT_SMEM(14, warps, kc / warps, 1) and QT_SMEM(12, two, kc / two, 2) in ferrix.cu
+        assert_eq!(qt_smem(kc, warps, false), warps * (16 * 4 * 48 + 1024 + kc / warps * 16 * 32));
+        assert!(two == 0 || qt_smem(kc, two, true) == two * (2 * 16 * 4 * 32 + 2 * 1024 + kc / two * 8 * 32));
+        assert!(qt_smem(kc, warps, false) <= SMEM_SM86);
     }
     for v in Q_TILES {
         assert!(CU.contains(&format!("\nQ_{}({}, {}, {}, {}, {}, {}, {}, ", ["TILE", "DUAL_TILE", "TRIPLE_TILE"][v.mats - 1], v.name, v.bm, v.bn, v.bk, v.st, v.wm, v.wn)), "{}", v.name);
@@ -862,6 +871,12 @@ fn request_fields_are_honoured_or_named() {
     assert_eq!(p(false, r#"{"prompt":"hi","max_tokens":null}"#).unwrap().sampling.unwrap().temperature, 1.0, "the API default");
     let chat = p(true, r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a"}]}],"enable_thinking":true,"max_completion_tokens":7}"#).unwrap();
     assert!(matches!(chat.input, Input::Chat { think: Some(true), .. }) && chat.max_tokens == Some(7));
+    // what coding agents send without being told about this server, and the ways to switch the thinking
+    assert!(p(false, r#"{"prompt":"a","store":false,"user":"u","metadata":{}}"#).is_ok());
+    for (more, want) in [(r#""store":false"#, None), (r#""chat_template_kwargs":{"enable_thinking":false,"preserve_thinking":true}"#, Some(false)), (r#""chat_template_kwargs":{}"#, None), (r#""reasoning_effort":"medium","store":true"#, Some(true)),
+        (r#""reasoning_effort":"none""#, Some(false)), (r#""enable_thinking":true,"chat_template_kwargs":{"enable_thinking":true},"reasoning_effort":"high""#, Some(true))] {
+        assert!(matches!(p(true, &format!(r#"{{"messages":[],{more}}}"#)).unwrap().input, Input::Chat { think, .. } if think == want), "{more}");
+    }
     for (chat, body, named) in [
         (false, r#"{"prompt":"a","model":"other"}"#, "model"), (false, r#"{"prompt":["a","b"]}"#, "prompt"), (false, r#"{}"#, "prompt"),
         (false, r#"{"prompt":"a","temperature":-1}"#, "temperature"), (false, r#"{"prompt":"a","top_p":2}"#, "top_p"), (false, r#"{"prompt":"a","top_k":-1}"#, "top_k"),
@@ -874,6 +889,8 @@ fn request_fields_are_honoured_or_named() {
         (true, r#"{"messages":[],"tools":[]}"#, "tools"), (true, r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}"#, "messages"),
         (true, r#"{"messages":[{"role":"user","content":"a","name":"x"}]}"#, "messages"), (true, r#"{"messages":[1]}"#, "messages"),
         (true, r#"{"messages":[],"max_tokens":1,"max_completion_tokens":2}"#, "max_completion_tokens"),
+        (true, r#"{"messages":[],"chat_template_kwargs":{"preserve_thinking":false}}"#, "chat_template_kwargs"), (true, r#"{"messages":[],"chat_template_kwargs":{"other":1}}"#, "chat_template_kwargs"),
+        (true, r#"{"messages":[],"enable_thinking":false,"reasoning_effort":"high"}"#, "reasoning_effort"), (true, r#"{"messages":[],"reasoning_effort":1}"#, "reasoning_effort"), (false, r#"{"prompt":"a","chat_template_kwargs":{}}"#, "chat_template_kwargs"),
     ] {
         let r = p(chat, body).unwrap_err();
         assert_eq!((r.status, r.param.as_deref()), (400, Some(named)), "{body}: {}", r.message);
@@ -899,11 +916,14 @@ fn a_quantized_matrix_counts_as_its_own_bytes() {
     assert_eq!(card_bytes("embed_tokens.weight", Dtype::Q4K, &[n, k], false, false), q4);
     assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Bf16, &[n, k], true, false), n * k * 2);
     assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q4K, &[n, 512], true, false), n * 512 * 2);
+    // the widths of the 0.8B and the 4B have kernels on tensor cores only
+    assert_eq!([true, false].map(|tc| card_bytes("mlp.down_proj.weight", Dtype::Q6K, &[2560, 9216], tc, false)), [Dtype::Q6K.bytes(2560 * 9216), 2560 * 9216 * 2]);
     assert_eq!(card_bytes("norm.weight", Dtype::F32, &[k], true, false), k * 4);
-    // Q8_0 stays quantized in a Q8_0 file on a card with tensor cores, but for the 32 rows of in_a | in_b
+    // Q8_0 stays quantized on a card with tensor cores, but for the 32 rows of in_a | in_b
     let q8 = Dtype::Q8_0.bytes(n * k);
     assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q8_0, &[n, k], true, true), q8);
-    assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q8_0, &[n, k], true, false), n * k * 2);
+    assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q8_0, &[n, k], true, false), q8);
+    assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q8_0, &[n, k], false, false), n * k * 2);
     assert_eq!(card_bytes("linear_attn.in_proj_a.weight", Dtype::Q8_0, &[16, k], true, true), 16 * k * 2);
     assert_eq!(card_bytes("mlp.down_proj.weight", Dtype::Q4K, &[n, k], true, true), n * k * 2);
     // the lm_head runs alone, so beside Q8_0 matrices it stays what it is
@@ -930,14 +950,18 @@ fn q5k_becomes_q8() {
         b[48 + part / 2 * 32 + at] |= (q(i) & 15) << (part % 2 * 4);
         b[16 + at] |= (q(i) >> 4) << part;
     }
-    let out = crate::gguf::q5k_to_q8(&b);
-    assert_eq!(out.len(), 8 * 34);
+    // the same with the low bits alone is a block of Q4_K
+    let four = [&b[..16], &b[48..]].concat();
     let half = |x: f32| f16_value(f16_bits(x)) as f32;
-    for i in 0..256 {
-        let block = &out[i / 32 * 34..];
-        let unit = f16_value(u16::from_le_bytes([block[0], block[1]])) as f32;
-        let (got, want) = (unit * f32::from(block[2 + i % 32] as i8), half(d) * f32::from(scale[i / 32]) * f32::from(q(i)) - half(dmin) * f32::from(min[i / 32]));
-        assert!((got - want).abs() <= unit * 0.6, "{i}: {got} instead of {want}");
+    for (b, five) in [(b, true), (four, false)] {
+        let out = crate::gguf::to_q8(&b, five);
+        assert_eq!(out.len(), 8 * 34);
+        for i in 0..256 {
+            let (block, q) = (&out[i / 32 * 34..], if five { q(i) } else { q(i) & 15 });
+            let unit = f16_value(u16::from_le_bytes([block[0], block[1]])) as f32;
+            let (got, want) = (unit * f32::from(block[2 + i % 32] as i8), half(d) * f32::from(scale[i / 32]) * f32::from(q) - half(dmin) * f32::from(min[i / 32]));
+            assert!((got - want).abs() <= unit * 0.6, "{i}: {got} instead of {want}");
+        }
     }
 }
 
@@ -1084,7 +1108,8 @@ fn random_blocks(dtype: Dtype, values: usize, rnd: &mut dyn FnMut() -> u64) -> V
     let mut b: Vec<u8> = (0..dtype.bytes(values)).map(|_| rnd() as u8).collect();
     for b in b.chunks_exact_mut(size) {
         let (d, m) = ((0x1000 + (rnd() % 0x800) as u16).to_le_bytes(), (0x1400 + (rnd() % 0x800) as u16).to_le_bytes());
-        if dtype == Dtype::Q6K { b[208..].copy_from_slice(&d); } else { b[..2].copy_from_slice(&d); b[2..4].copy_from_slice(&m); }
+        if dtype == Dtype::Q6K { b[208..].copy_from_slice(&d); } else { b[..2].copy_from_slice(&d); }
+        if matches!(dtype, Dtype::Q4K | Dtype::Q5K) { b[2..4].copy_from_slice(&m); }
     }
     b
 }
@@ -1126,7 +1151,7 @@ fn gpu_quantized_tiles_match_the_fp16_ones() {
             launch!(gpu, swiglu, ((m * n).div_ceil(256), 1), 256, 0; &want[0], &want[1], &mut fused, &len)?;
             let want = [s.clone_dtoh(&want[0])?, s.clone_dtoh(&fused)?, s.clone_dtoh(&want[1])?];
             for (v, fs) in Q_TILES.iter().zip(&tiles) {
-                let Some(f) = &fs[if v.mats == 3 { 0 } else { ti }] else { continue };
+                let Some(f) = &fs[v.kernel(ti, k)] else { continue };
                 let mut y = [s.alloc_zeros::<u16>(m * n)?, s.alloc_zeros::<u16>(m * n)?, s.alloc_zeros::<u16>(m * n)?];
                 let [y0, y1, y2] = &mut y;
                 let checks: &[(usize, usize)] = if v.mats == 3 { // (output, wanted)
@@ -1145,9 +1170,11 @@ fn gpu_quantized_tiles_match_the_fp16_ones() {
         Ok(())
     };
     for (ti, dtype) in [Dtype::Q4K, Dtype::Q5K, Dtype::Q6K].into_iter().enumerate() {
-        for (n, k) in [(274, 2048), (130, 6144)] { run(n, k, ti, dtype).unwrap(); }
+        for (n, k) in [(274, 2048), (130, 6144), (274, 1024), (144, 3584), (144, 2560)] { run(n, k, ti, dtype).unwrap(); }
     }
     for (n, k) in [(272, 1024), (144, 3584), (144, 2560)] { run(n, k, 3, Dtype::Q8_0).unwrap(); }
+    // the `up` matrices of Qwen4's hyper-connections
+    run(272, 256, 0, Dtype::Q4K).unwrap();
 }
 
 /// GPU: the planes that decode reads hold the values of the file, and the q_*, qt_* and q8_* kernels give the products of a sum in fp64. Each kernel gives the
@@ -1183,26 +1210,31 @@ fn gpu_quantized_gemv_matches_fp64() {
         let (want, want_half) = (sums(&|i| w[i] as f64), sums(&|i| f16_value(h[i])));
         let dx = s.clone_htod(&x)?;
         let q8 = Q8_KERNELS.iter().find(|v| dtype == Dtype::Q8_0 && v.0 * 256 == k);
+        let qt = QT_KERNELS.iter().find(|v| dtype != Dtype::Q8_0 && v.0 * 256 == k);
         for tc in [false, true] {
-            if tc && (!gpu.tc_capable() || n % 16 != 0) || !tc && dtype == Dtype::Q8_0 { continue; }
+            if tc && (!gpu.tc_capable() || n % 16 != 0) || !tc && !matches!((dtype, k), (Dtype::Q4K | Dtype::Q5K | Dtype::Q6K, 2048 | 6144)) { continue; }
             let mut first: Option<Vec<Vec<u32>>> = None; // of all rows
             let q = |blocks: i32| Q_KERNELS.map(|(name, warps)| (name, warps, 1usize, blocks));
             let cases = if tc { [(8, 1), (8, 3), (8, 40), (5, 3), (1, 3), (1, 40)].map(|(rows, blocks)| ("tensor cores", 8, rows, blocks)).to_vec() } else { [q(1), q(3), q(40)].concat() };
             for (name, warps, rows, blocks) in cases {
                 // the matrix twice and its fp16 copy, as in_qkv, in_z and in_ab share a launch
                 let mut y = [s.alloc_zeros::<f32>(rows * n)?, s.alloc_zeros::<f32>(rows * n)?, s.alloc_zeros::<f32>(rows * n)?];
-                let d = QDims { ty: [ty, ty, 1], n: [ni; 3], end: [blocks, blocks + 1, blocks * 2 + 1], f32: 1 };
+                let d = QDims { ty: [ty, ty, 1], n: [ni; 3], end: [blocks, blocks + 1, blocks * 2 + 1], f32: 1, first: 0 };
                 let (mut act, zero, ri) = (s.alloc_zeros::<u16>(rows * n)?, 0u64, rows as i32);
-                let swiglu = q8.map_or(dtype == Dtype::Q4K && k == 2048, |v| v.2);
+                let swiglu = if tc { q8.is_some_and(|v| v.2) || dtype == Dtype::Q4K && qt.is_some_and(|v| v.2 > 0) } else { dtype == Dtype::Q4K && k == 2048 };
                 let [y0, y1, y2] = &mut y;
                 if tc {
-                    let (g, gs, threads, gate) = match q8 {
-                        Some((kc, warps, _)) => (f(&format!("q8_gemv_k{kc}")), swiglu.then(|| f(&format!("q8_swiglu_k{kc}"))), 32 * warps, 32 * warps),
-                        None => (f(if k == 2048 { "qt_gemv" } else { "qt_gemv3" }), swiglu.then(|| f("qt_swiglu")), 256, 128),
+                    let (g, gs, threads, gate, [smem, smem2]) = match (q8, qt) {
+                        (Some((kc, warps, _)), _) => (f(&format!("q8_gemv_k{kc}")), swiglu.then(|| f(&format!("q8_swiglu_k{kc}"))), 32 * warps, 32 * warps, [0, 0]),
+                        (_, Some(&(kc, warps, two))) => {
+                            let smem = [qt_smem(kc, warps, false), qt_smem(kc, two, true)];
+                            (gpu.func_smem(&format!("qt_gemv_k{kc}"), smem[0])?, if swiglu { Some(gpu.func_smem(&format!("qt_swiglu_k{kc}"), smem[1])?) } else { None }, 32 * warps, 32 * two, smem)
+                        }
+                        _ => panic!("no kernel for {k} columns"),
                     };
-                    launch!(gpu, g, (blocks * 2 + 1, 1), threads, 0; &dx, &planes, &planes, &half, y0, y1, y2, &d, &ri)?;
+                    launch!(gpu, g, (blocks * 2 + 1, 1), threads, smem; &dx, &planes, &planes, &half, y0, y1, y2, &d, &ri)?;
                     let d = QDims { end: [blocks; 3], ..d };
-                    if let Some(gs) = gs { launch!(gpu, gs, (blocks, 1), gate, 0; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d, &ri)?; }
+                    if let Some(gs) = gs { launch!(gpu, gs, (blocks, 1), gate, smem2; &dx, &planes, &planes, &zero, &mut act, &zero, &zero, &d, &ri)?; }
                 } else {
                     let (g, threads, smem) = if k == 2048 { (f(&format!("q_gemv_{name}")), 32 * warps, 0) } else { (f(&format!("q_gemv3_{name}")), 48 * warps, n * 12) };
                     let gs = f(&format!("q_swiglu_{name}"));
@@ -1228,6 +1260,7 @@ fn gpu_quantized_gemv_matches_fp64() {
     };
     for dtype in [Dtype::Q4K, Dtype::Q5K, Dtype::Q6K] {
         for (n, k) in [(37, 2048), (21, 6144), (112, 2048), (64, 6144)] { run(n, k, dtype, &mut rnd).unwrap(); }
+        for (kc, ..) in QT_KERNELS { if ![8, 24].contains(&kc) { run(48, kc * 256, dtype, &mut rnd).unwrap(); } }
     }
     for (kc, ..) in Q8_KERNELS { run(if kc == 4 { 112 } else { 48 }, kc * 256, Dtype::Q8_0, &mut rnd).unwrap(); }
 }
@@ -1390,7 +1423,13 @@ fn parallel_tool_calls_false_brings_one_call() {
     assert!(ask(r#","parallel_tool_calls":1"#).is_err());
 }
 
-/// Value `i` of a tensor in ggml's Q4_K, Q5_K or Q6_K, as ggml's dequantize_row computes it.
+/// The codebooks of ggml: that of its IQ2 types, and that of IQ3_XXS.
+fn books() -> &'static [Vec<u16>; 2] {
+    static ALL: std::sync::OnceLock<[Vec<u16>; 2]> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| [include_str!("../kernels/iq2.inc"), include_str!("../kernels/iq3.inc")].map(|t| t.lines().filter(|l| !l.starts_with("//")).flat_map(|l| l.split(',')).filter_map(|n| n.parse().ok()).collect()))
+}
+
+/// Value `i` of a tensor in one of ggml's types with blocks, as ggml's dequantize_row computes it.
 fn ggml_weight(src: &[u8], i: usize, ty: Dtype) -> f64 {
     let (b, j) = (&src[i / 256 * ty.block().1..], i % 256);
     let half = |at: usize| f16_value(u16::from_le_bytes([b[at], b[at + 1]]));
@@ -1399,6 +1438,24 @@ fn ggml_weight(src: &[u8], i: usize, ty: Dtype) -> f64 {
         let low = b[part * 64 + j % 64] >> (j % 128 / 64 * 4) & 15;
         let high = b[128 + part * 32 + col] >> (j / 32 % 4 * 2) & 3;
         return half(208) * f64::from(b[192 + j / 16] as i8) * (f64::from(low | high << 4) - 32.0);
+    }
+    let (h, word) = (j / 32, |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]));
+    // seven signs of eight are in the file: the eighth makes the number of minuses even
+    let signed = |v: u16, seven: u32, i: usize| f64::from(v) * if (if i < 7 { seven >> i & 1 } else { (seven & 127).count_ones() & 1 }) == 1 { -1.0 } else { 1.0 };
+    let (book, scale) = (|from: usize, at: usize| [8, 25, 43][(books()[0][from + at] >> (j % 8 * 2) & 3) as usize], |at: usize| half(0) * (0.5 + f64::from(b[at + j / 32] >> (j / 16 % 2 * 4) & 15)) * 0.25);
+    match ty {
+        Dtype::Q8_0 => { let b = &src[i / 32 * 34..]; return f16_value(u16::from_le_bytes([b[0], b[1]])) * f64::from(b[2 + i % 32] as i8); }
+        Dtype::Iq2Xxs => { let s = word(6 + h * 8); return half(0) * (0.5 + f64::from(s >> 28)) * 0.25 * signed(book(0, b[2 + h * 8 + j % 32 / 8].into()), s >> (j % 32 / 8 * 7), j % 8); }
+        Dtype::Iq2Xs => { let v = word(2 + j / 8 * 2); return scale(66) * signed(book(256, (v & 511) as usize), v >> 9, j % 8); }
+        Dtype::Iq2S => {
+            let at = usize::from(b[2 + j / 8]) | usize::from(b[66 + h] >> (j / 8 % 4 * 2) & 3) << 8;
+            return scale(74) * f64::from(book(768, at)) * if b[34 + j / 8] >> (j % 8) & 1 == 1 { -1.0 } else { 1.0 };
+        }
+        Dtype::Iq3Xxs => {
+            let (s, v) = (word(66 + h * 4), books()[1][b[2 + j / 4] as usize] >> (j % 4 * 3) & 7);
+            return half(0) * (0.5 + f64::from(s >> 28)) * 0.5 * signed([4, 12, 20, 28, 36, 44, 52, 62][v as usize], s >> (j % 32 / 8 * 7), j % 8);
+        }
+        _ => {}
     }
     let (row, col, five) = (j / 32, j % 32, ty == Dtype::Q5K);
     let low = b[if five { 48 } else { 16 } + row / 2 * 32 + col] >> (row % 2 * 4) & 15;
@@ -1413,7 +1470,8 @@ fn ggml_weight(src: &[u8], i: usize, ty: Dtype) -> f64 {
 fn expert_rows() {
     use crate::model::moe::{Ints, Math, Planes};
     let mut rnd = xorshift(0x9E37_79B9_7F4A_7C15);
-    for (ty, n, k) in [(Dtype::Q4K, 24, 2048), (Dtype::Q5K, 24, 2048), (Dtype::Q4K, 64, 512), (Dtype::Q5K, 64, 512), (Dtype::Q6K, 64, 512)] {
+    for (ty, n, k) in [(Dtype::Q4K, 24, 2048), (Dtype::Q5K, 24, 2048), (Dtype::Q4K, 64, 512), (Dtype::Q5K, 64, 512), (Dtype::Q6K, 64, 512), (Dtype::Q8_0, 24, 2048), (Dtype::Q8_0, 64, 512), (Dtype::Iq2Xxs, 24, 2048), (Dtype::Iq2Xxs, 64, 512),
+        (Dtype::Iq2Xs, 24, 2048), (Dtype::Iq2Xs, 64, 512), (Dtype::Iq2S, 24, 2048), (Dtype::Iq2S, 64, 512), (Dtype::Iq3Xxs, 64, 512)] {
         let (p, file) = (Planes { ty, n, k }, random_blocks(ty, n * k, &mut rnd));
         let mut m = vec![0xAAu8; p.bytes()];
         p.pack(&file, &mut m);
@@ -1667,7 +1725,7 @@ fn the_other_two_apis_say_the_same_as_a_chat() {
     let call = |id: &str| serde_json::json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}});
     assert_eq!(v, serde_json::json!({"model": "m", "max_tokens": 9, "messages": [{"role": "system", "content": "S\n\nD"}, {"role": "user", "content": "hi"},
         {"role": "assistant", "reasoning_content": "T", "content": "A", "tool_calls": [call("c1"), call("c2")]}, {"role": "tool", "tool_call_id": "c1", "content": "R"}],
-        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}], "tool_choice": {"type": "function", "function": {"name": "f"}}, "enable_thinking": true, "response_format": {"type": "json_object"}}));
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}], "tool_choice": {"type": "function", "function": {"name": "f"}}, "reasoning_effort": "high", "response_format": {"type": "json_object"}}));
     for (body, named) in [(r#"{"input":"a","previous_response_id":"r"}"#, "previous_response_id"), (r#"{"input":"a","background":true}"#, "background"), (r#"{"input":[{"type":"computer_call"}]}"#, "input"), (r#"{}"#, "input"), (r#"{"input":"a","tools":[{"type":"web_search"}]}"#, "tools")] {
         assert_eq!(chat(crate::responses::to_chat, body).unwrap_err().param.as_deref(), Some(named), "{body}");
     }
@@ -1683,7 +1741,7 @@ fn a_reply_comes_as_blocks_and_as_items() {
     use crate::{chat::Part, json::J, serve::{Ev, Head, Reply}, tools::Call};
     let head = |stream| Head { id: 7, created: 1, model: "m".into(), prompt: 3, stream, usage: false, logs: false, n: 1 };
     let news = || vec![Ev::Text(Part::Thinking, "hm".into()), Ev::Text(Part::Answer, "a".into()), Ev::Text(Part::Answer, "b".into()), Ev::Call(Call { name: "f".into(), args: J::parse(r#"{"x": 1}"#).unwrap() }),
-        Ev::Done { finish: "tool_calls", completion: 9, thinking: 2, stop: None }];
+        Ev::Done { finish: "tool_calls", cached: 1, completion: 9, thinking: 2, stop: None }];
     let play = |r: &mut dyn Reply| { let mut s = r.open(); for ev in news() { s += &r.take(0, ev); } s + &r.close() };
     let mut m = crate::messages::Message::new(head(true));
     let all = events(&play(&mut m));
@@ -1692,7 +1750,7 @@ fn a_reply_comes_as_blocks_and_as_items() {
     assert!(all.iter().all(|e| e.1["type"] == e.0.as_str()));
     assert_eq!(all.iter().filter_map(|e| e.1["index"].as_u64()).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2]);
     assert_eq!(all[0].1["message"]["content"], serde_json::json!([]));
-    assert_eq!((&all[13].1["delta"]["stop_reason"], &all[13].1["usage"]["output_tokens"]), (&serde_json::json!("tool_use"), &serde_json::json!(9)));
+    assert_eq!((&all[13].1["delta"]["stop_reason"], &all[13].1["usage"]), (&serde_json::json!("tool_use"), &serde_json::json!({"input_tokens": 2, "cache_read_input_tokens": 1, "cache_creation_input_tokens": 0, "output_tokens": 9})));
     let whole = m.body();
     assert_eq!(whole["content"], serde_json::json!([{"type": "thinking", "thinking": "hm", "signature": ""}, {"type": "text", "text": "ab"}, {"type": "tool_use", "id": "toolu_7_2", "name": "f", "input": {"x": 1}}]));
     let mut r = crate::responses::Response::new(head(true), b"{}");
@@ -1702,7 +1760,7 @@ fn a_reply_comes_as_blocks_and_as_items() {
     assert_eq!(all.iter().map(|e| e.1["sequence_number"].as_u64().unwrap()).collect::<Vec<_>>(), (0..all.len() as u64).collect::<Vec<_>>());
     let last = &all[19].1["response"];
     assert_eq!((last["status"].as_str(), last["output"][1]["content"][0]["text"].as_str(), last["output"][1]["status"].as_str(), last["output"][2]["arguments"].as_str()), (Some("completed"), Some("ab"), Some("completed"), Some(r#"{"x": 1}"#)));
-    assert_eq!((&last["usage"]["output_tokens"], &last["usage"]["output_tokens_details"]["reasoning_tokens"]), (&serde_json::json!(9), &serde_json::json!(2)));
+    assert_eq!(last["usage"], serde_json::json!({"input_tokens": 3, "input_tokens_details": {"cached_tokens": 1}, "output_tokens": 9, "output_tokens_details": {"reasoning_tokens": 2}, "total_tokens": 12}));
 }
 
 #[test]

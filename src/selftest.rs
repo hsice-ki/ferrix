@@ -1781,6 +1781,10 @@ pub fn expert_test(dir: &std::path::Path, text: &std::path::Path) -> R {
             println!("{places:3} places, prompt cut at {ends:?}: {differ} logits differ");
         }
     }
+    for (n, differ, ms) in e.core.check_head()? {
+        bad += differ;
+        println!("{n} rows of logits: {differ} differ when two cards share the lm_head; {:.3} ms on one card, {:.3} ms on two", ms[0], ms[1]);
+    }
     if e.core.experts().unwrap().two() {
         // the second card does not take part in a step: an error within seconds, and the next request is right again
         let step = |e: &mut Engine, i: usize| -> R<u32> { e.forward_decode(0, answer[i], prompt.len() + i)?; e.read_token() };

@@ -174,7 +174,8 @@ check(seeded == seeded_ref, "seeded chat differs from generate --chat", seeded, 
 chunks, _ = stream("/v1/chat/completions", {"messages": [{"role": "user", "content": ASK}], **ask, "stream_options": {"include_usage": True}})
 check((joined(chunks, "reasoning_content"), joined(chunks, "content")) == reply, "streamed chat differs", chunks[-3:], reply)
 check(chunks[0]["choices"][0]["delta"] == {"role": "assistant"}, "first chunk", chunks[0], "the role")
-check(chunks[-1]["choices"] == [] and chunks[-1]["usage"] == usage, "usage chunk", chunks[-1], usage)
+cached = [u.pop("prompt_tokens_details")["cached_tokens"] for u in (usage, chunks[-1]["usage"])]
+check(chunks[-1]["choices"] == [] and chunks[-1]["usage"] == usage and cached[0] <= cached[1] < usage["prompt_tokens"], "usage chunk", (chunks[-1], cached), usage)
 check(all(c["usage"] is None for c in chunks[:-1]) and chunks[-2]["choices"][0]["finish_reason"] == finish, "chunks before the usage", chunks[-2], finish)
 print(f"FEATURE server: /v1/models, completions (seeded and greedy) and chat (reasoning_content of {len(reply[0])} chars apart from content {reply[1]!r}; seeded answer of {len(seeded[1])} chars) equal to generate, streamed too; include_usage in its own last chunk")
 print(f"HASH server-text {digest([poem, capital, thinking_ref, seeded_ref])}")

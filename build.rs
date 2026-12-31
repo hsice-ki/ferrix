@@ -8,6 +8,7 @@ const NATIVE_ARCHS_13: &[u32] = &[75, 80, 86, 89, 90, 100, 120];
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels/ferrix.cu");
+    println!("cargo:rerun-if-changed=kernels/iq2.inc");
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let nvcc = env::var("CUDA_PATH").map(|p| format!("{p}/bin/nvcc")).unwrap_or_else(|_| "/usr/local/cuda/bin/nvcc".into());

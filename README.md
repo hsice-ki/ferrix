@@ -27,9 +27,9 @@ Answers with guesses are the mean of 30 questions, and llama.cpp guesses there t
 
 | Model | Files | Memory |
 |---|---|---|
-| Qwen3.5 0.8B, 2B, 4B | Hugging Face folder (bf16) or GGUF in Q8_0; the 2B also in Q4_K_M | 1.7 GiB (2B Q4_K_M) to 12 GB (4B bf16) on the card |
+| Qwen3.5 0.8B, 2B, 4B | Hugging Face folder (bf16) or GGUF in Q8_0 or Q4_K_M | 1.0 GiB (0.8B Q4_K_M) to 12 GB (4B bf16) on the card |
 | Qwen3.5-35B-A3B | GGUF in UD-Q4_K_XL | a card with 8 GB or more; best with 19 GiB of free RAM, 3.5 GiB is the least |
-| Qwen4-35B-A3B | GGUF in UD-Q4_K_XL (two files) | the same card; best with 33 GiB of free RAM |
+| Qwen4-35B-A3B | GGUF in UD-IQ2_XXS, UD-Q4_K_XL or Q8_0 (two files each) | the same card; best with 23, 33 or 53 GiB of free RAM |
 
 All of them read pictures; a GGUF model needs its `mmproj` file for that ([how](docs/USAGE.md#pictures)).
 
@@ -88,4 +88,4 @@ The most useful thing is a run on a card that we do not have. It takes about ten
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The codebooks in `kernels/iq2.inc` and `kernels/iq3.inc` come from [ggml](https://github.com/ggml-org/ggml), also under the MIT licence.

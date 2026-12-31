@@ -3,8 +3,9 @@
 //!
 //! It runs in front of the prompt call that needs its rows, some blocks at a time, so that the answers of others go on. Its buffers are on the card while it runs;
 //! with experts they get the memory of some, and else what the KV cache has left. Its matrices stay on the card where there is room for them. If not, every
-//! picture brings them anew, a block at a time.
+//! picture brings them anew, a block at a time: the first one from the file, the next ones from page-locked memory, where RAM has room for them.
 use super::*;
+use cudarc::driver::CudaEvent;
 use std::sync::Arc;
 use crate::picture::{find, of_token, Picture, MOST, PATCH};
 
@@ -24,7 +25,7 @@ struct Kernels { put: CudaFunction, start: CudaFunction, norm: CudaFunction, qkv
 struct Small { all: CudaSlice<f32>, at: HashMap<String, std::ops::Range<usize>>, patch: W }
 
 pub struct Tower {
-    st: Weights,
+    st: Arc<Weights>,
     k: Kernels,
     width: usize, heads: usize, inter: usize, blocks: usize, hidden: usize, side: usize,
     /// the token of the vocabulary that stands where a picture is
@@ -39,6 +40,51 @@ pub struct Tower {
     pub most: usize,
     /// two parts of RAW bytes on their way to the card
     ram: Option<HostMem>,
+    copy: Option<Stored>,
+    /// the thread that makes that copy beside the first picture
+    coming: Option<std::thread::JoinHandle<Result<(HostMem, Vec<u64>), String>>>,
+}
+impl Drop for Tower {
+    fn drop(&mut self) { if let Some(t) = self.coming.take() { let _ = t.join(); } }
+}
+
+/// For a card that does not keep the matrices: all of them as it needs them, block after block in page-locked memory, and the `word_sum` of each block. `gpu`: with
+/// a stream for copies beside other work.
+struct Stored { ram: HostMem, sums: Vec<u64>, gpu: Gpu }
+
+/// Make that from the file: fp16, with zeros up to `padded` rows and columns, as vis_put in ferrix.cu does.
+fn store(st: &Weights, gpu: &Gpu, blocks: &[Vec<(String, usize, usize)>], bytes: usize) -> R<(HostMem, Vec<u64>)> {
+    let (mut ram, mut at, mut sums) = (HostMem::quick(gpu, bytes)?, 0, Vec::new());
+    for block in blocks {
+        let from = at;
+        for m in block {
+            let ((dtype, file), row) = (matrix(st, m)?, 2 * padded(m.2));
+            for (x, to) in file.chunks_exact(dtype.bytes(m.2)).zip(ram.bytes()[at..].chunks_exact_mut(row)) {
+                let to = to.chunks_exact_mut(2);
+                match dtype {
+                    Dtype::F32 => for (x, to) in x.chunks_exact(4).zip(to) { to.copy_from_slice(&f16_bits(f32::from_le_bytes([x[0], x[1], x[2], x[3]])).to_le_bytes()); },
+                    Dtype::Bf16 => for (x, to) in x.chunks_exact(2).zip(to) { to.copy_from_slice(&f16_bits(f32::from_le_bytes([0, 0, x[0], x[1]])).to_le_bytes()); },
+                    _ => for (x, to) in x.chunks_exact(2).zip(to) { to.copy_from_slice(x); },
+                }
+            }
+            at += padded(m.1) * row;
+        }
+        sums.push(moe::word_sum(&ram.bytes()[from..at], 0));
+    }
+    Ok((ram, sums))
+}
+
+/// Type and bytes of a matrix in the file.
+fn matrix<'a>(st: &'a Weights, (name, n, k): &(String, usize, usize)) -> R<(Dtype, &'a [u8])> {
+    let t = st.tensors.get(name).filter(|t| t.shape == [*n, *k] && [Dtype::Bf16, Dtype::F16, Dtype::F32].contains(&t.dtype)).ok_or_else(|| format!("{name}: missing, or not [{n}, {k}] in bf16, fp16 or fp32"))?;
+    Ok((t.dtype, st.bytes(name).ok_or("a part of the file is gone")?))
+}
+
+/// A block on its way from there to the card.
+struct Ahead { block: usize, end: CudaEvent }
+impl Drop for Ahead {
+    // the memory that it goes to can have another use as soon as this is gone
+    fn drop(&mut self) { let _ = self.end.synchronize(); }
 }
 
 /// Copy `from` to the start of `to` with some threads. The `word_sum` of what is there then.
@@ -62,6 +108,8 @@ fn fetch<'s, 'e: 's>(t: &'s std::thread::Scope<'s, 'e>, from: &'e [u8], to: &'e 
 /// A picture on its way through the blocks.
 struct Run {
     picture: Arc<Picture>,
+    /// the block behind the one that runs
+    ahead: Option<Ahead>,
     /// 0: the pixels are next; then the blocks, and the merger
     step: usize,
     /// the residual stream [patches][width]
@@ -74,6 +122,7 @@ struct Run {
     /// the matrices of a block, if they do not stay
     area: Lent<u8>,
     raw: Lent<u8>,
+    /// for each of the two blocks that `area` can hold
     sum: Lent<u64>,
     /// their memory, without experts
     _own: Option<CudaSlice<u8>>,
@@ -97,7 +146,7 @@ impl Tower {
         if !gpu.tc_capable() { return Err("pictures need a card with tensor cores (RTX 30 or later)".into()); }
         let f = |n: &str| gpu.func(n);
         let k = Kernels { put: f("vis_put")?, start: f("vis_start")?, norm: f("vis_norm")?, qkv: f("vis_qkv")?, attn: f(if hd == 64 { "vis_attn_64" } else { "vis_attn_72" })?, add: f("vis_add")?, gelu: f("vis_gelu")? };
-        Ok(Some(Self { st, k, width, heads, inter, blocks, hidden, side, pad, small: None, kept: None, space: None, run: None, most: 0, ram: None }))
+        Ok(Some(Self { st: Arc::new(st), k, width, heads, inter, blocks, hidden, side, pad, small: None, kept: None, space: None, run: None, most: 0, ram: None, copy: None, coming: None }))
     }
 
     fn head(&self) -> (usize, usize) { let hd = self.width / self.heads; (hd, hd.next_multiple_of(16)) }
@@ -114,7 +163,7 @@ impl Tower {
     /// Bytes of the buffers of a Run for `n` patches, in the order of its fields.
     fn sizes(&self, n: usize, area: bool) -> [usize; 10] {
         let (d, q) = (self.width, n * self.heads * self.head().1 * 2);
-        [n * d * 4, n * d * 2, n * d.max(self.hidden.div_ceil(4)) * 2, n.min(SLICE) * padded(self.inter).max(4 * d) * 2, q, q, q, if area { self.block_bytes(0).max(self.block_bytes(self.blocks)) } else { 0 }, RAW, 8].map(|b| b.next_multiple_of(4096))
+        [n * d * 4, n * d * 2, n * d.max(self.hidden.div_ceil(4)) * 2, n.min(SLICE) * padded(self.inter).max(4 * d) * 2, q, q, q, if area { self.block_bytes(0).max(self.block_bytes(self.blocks)) } else { 0 }, RAW, 16].map(|b| b.next_multiple_of(4096))
     }
     /// Bytes on the card while a picture of `tokens` runs.
     pub(super) fn bytes(&self, tokens: usize) -> usize { self.sizes(tokens * 4, true).iter().sum() }
@@ -159,6 +208,17 @@ impl Tower {
         if self.small.is_none() {
             self.small = Some(self.small(gpu)?);
             if c.moe.is_none() && gpu.vram_free()? >= self.bytes(self.most) + self.all_bytes() + SPARE { self.kept = Some((s.alloc_zeros::<u8>(self.all_bytes())?, 0)); }
+            let bytes = self.all_bytes();
+            if self.kept.is_none() && moe::ram_free().is_none_or(|free| free >= bytes + moe::RAM_LEFT) {
+                let (st, gpu, blocks) = (self.st.clone(), gpu.clone(), (0..=self.blocks).map(|i| self.matrices(i)).collect::<Vec<_>>());
+                self.coming = Some(std::thread::spawn(move || store(&st, &gpu, &blocks, bytes).map_err(|e| e.to_string())));
+            }
+        }
+        if self.coming.as_ref().is_some_and(|t| t.is_finished()) && let Some(Ok(done)) = self.coming.take().map(|t| t.join()) {
+            match done {
+                Ok((ram, sums)) => self.copy = Some(Stored { ram, sums, gpu: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() } }),
+                Err(e) => eprintln!("ferrix: every picture reads the picture part from the file: {e}"),
+            }
         }
         let sizes = self.sizes(picture.len() * 4, self.kept.is_none());
         let all = sizes.iter().sum();
@@ -188,16 +248,16 @@ impl Tower {
             let mut bytes = || { let (a, b) = take(); Lent(s.upgrade_device_ptr::<u8>(a, b)) };
             let (area, raw) = (bytes(), bytes());
             let (a, _) = take();
-            sum = Lent(s.upgrade_device_ptr::<u64>(a, 1));
+            sum = Lent(s.upgrade_device_ptr::<u64>(a, 2));
             let mut half = half.into_iter();
             let mut one = || half.next().unwrap();
-            Ok(Run { picture, step: 0, h, x: one(), y: one(), wide: one(), qkv: [one(), one(), one()], area, raw, sum, _own: own })
+            Ok(Run { picture, ahead: None, step: 0, h, x: one(), y: one(), wide: one(), qkv: [one(), one(), one()], area, raw, sum, _own: own })
         }
     }
 
     /// The matrices of block `i`, on the card.
     fn block(&mut self, c: &Core, r: &mut Run, i: usize) -> R<Vec<W>> {
-        let (mut at, there) = match &self.kept { Some((_, n)) => ((0..i).map(|j| self.block_bytes(j)).sum(), i < *n), None => (0, false) };
+        let (mut at, there) = match &self.kept { Some((_, n)) => ((0..i).map(|j| self.block_bytes(j)).sum(), i < *n), None => (self.spot(r, i), false) };
         let (mut all, names) = (Vec::new(), self.matrices(i));
         for &(_, n, k) in &names {
             let (pn, pk) = (padded(n), padded(k));
@@ -206,14 +266,45 @@ impl Tower {
             all.push(W { buf: unsafe { lend(from, at..at + pn * pk * 2) }, n: pn, k: pk, dtype: Dtype::F16, half: None, lent: true });
             at += pn * pk * 2;
         }
-        if !there {
+        if !there && !self.recall(c, r, i)? {
             let mut ram = match self.ram.take() { Some(m) => m, None => HostMem::quick(&c.gpu, 2 * RAW)? };
             let done = self.bring(c, &mut ram, r, &names, &mut all);
             self.ram = Some(ram);
             done?;
         }
         if let Some((_, n)) = &mut self.kept { *n = (*n).max(i + 1); }
+        if i + 1 < self.blocks && self.spot(r, i + 1) != self.spot(r, i) { r.ahead = self.send(r, c, i + 1)?; }
         Ok(all)
+    }
+
+    /// Where the matrices of block `i` are in Run::area, which has room for two blocks if the merger is as large as that.
+    fn spot(&self, r: &Run, i: usize) -> usize { let one = self.block_bytes(0); if i < self.blocks && i % 2 == 1 && r.area.0.len() >= 2 * one { one } else { 0 } }
+
+    /// Begin to copy block `i` from page-locked memory to the card. None: it is not there.
+    fn send(&self, r: &Run, c: &Core, i: usize) -> R<Option<Ahead>> {
+        let Some(st) = &self.copy else { return Ok(None) };
+        let (at, bytes, s) = ((0..i).map(|j| self.block_bytes(j)).sum::<usize>(), self.block_bytes(i), &st.gpu.stream);
+        let (to, words) = (r.area.0.device_ptr(s).0 + self.spot(r, i) as u64, (bytes / 4) as i64);
+        // SAFETY: both are as long as that, and stay until the copy is over (Ahead)
+        unsafe { result::memcpy_htod_async(to, std::slice::from_raw_parts((st.ram.at() as *const u8).add(at), bytes), s.cu_stream())?; }
+        // SAFETY: inside the buffer, and gone before it
+        let mut sum = unsafe { Lent(lend(&r.sum.0, i % 2..i % 2 + 1)) };
+        s.memset_zeros(&mut sum.0)?;
+        launch!(st.gpu, c.k.word_sum, (div_ceil(bytes / 4, 256).min(4096), 1), 256, 0; &to, &words, &sum.0)?;
+        Ok(Some(Ahead { block: i, end: s.record_event(None)? }))
+    }
+
+    /// The matrices of block `i` from there; false: they are not there, or RAM has changed them, and the file has them.
+    fn recall(&self, c: &Core, r: &mut Run, i: usize) -> R<bool> {
+        let Some(want) = self.copy.as_ref().map(|st| st.sums[i]) else { return Ok(false) };
+        let mut ahead = r.ahead.take().filter(|a| a.block == i);
+        for _ in 0..2 {
+            if ahead.is_none() { ahead = self.send(r, c, i)?; }
+            drop(ahead.take()); // waits for it
+            if c.gpu.read_verified("the sum of a block", &r.sum.0)?[i % 2] == want { return Ok(true); }
+            eprintln!("ferrix: block {i} of the picture part arrived wrong");
+        }
+        Ok(false)
     }
 
     /// Send the matrices `names` of a block to `all`. While one part of them is on its way, threads put the next one into `ram`. The card adds up what arrived
@@ -222,10 +313,10 @@ impl Tower {
         let (s, raw, sum) = (c.gpu.stream.clone(), &mut r.raw.0, &mut r.sum.0);
         // matrix, first row, rows, type and bytes
         let mut parts = Vec::new();
-        for (m, (name, n, k)) in names.iter().enumerate() {
-            let t = self.st.tensors.get(name).filter(|t| t.shape == [*n, *k] && [Dtype::Bf16, Dtype::F16, Dtype::F32].contains(&t.dtype)).ok_or_else(|| format!("{name}: missing, or not [{n}, {k}] in bf16, fp16 or fp32"))?;
-            let row = t.dtype.bytes(*k);
-            parts.extend(self.st.bytes(name).unwrap().chunks(RAW / row * row).enumerate().map(|(j, b)| (m, j * (RAW / row), b.len() / row, t.dtype.ggml(), b)));
+        for (m, names) in names.iter().enumerate() {
+            let (dtype, bytes) = matrix(&self.st, names)?;
+            let row = dtype.bytes(names.2);
+            parts.extend(bytes.chunks(RAW / row * row).enumerate().map(|(j, b)| (m, j * (RAW / row), b.len() / row, dtype.ggml(), b)));
         }
         let (one, two) = ram.bytes().split_at_mut(RAW);
         std::thread::scope(|t| {
@@ -259,7 +350,7 @@ impl Tower {
     fn step(&mut self, c: &Core, r: &mut Run) -> R<Option<Vec<f32>>> {
         let (n, d, tokens, i) = (r.picture.len() * 4, self.width, r.picture.len(), r.step);
         r.step += 1;
-        let w = if i > 0 { self.block(c, r, i - 1)? } else { Vec::new() };
+        let w = if i > 0 { self.block(c, r, i - 1)? } else { r.ahead = self.send(r, c, 0)?; Vec::new() };
         let (g, k, small, prof) = (&c.gpu, &self.k, self.small.as_ref().ok_or("no picture part")?, &c.prof);
         let v = |name: &str| small.all.slice(small.at[name].clone());
         let [rows, cols, di, side, ni] = [r.picture.rows * 2, r.picture.cols * 2, d, self.side, n].map(|x| x as i32);

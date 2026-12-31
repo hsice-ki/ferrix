@@ -316,6 +316,8 @@ __global__ void unpack(const uint8_t* src, half* dst, long n, int type) {
 // Where a row's weights 8 i to 8 i + 7 are, in units of 8 bytes, and the scale of its columns 32 b to 32 b + 31, in fp16 values after the N * K weights:
 FD size_t q8_at(size_t row, int K, int i) { return (((row / 16 * (K / 64) + i / 8) * 2 + row % 16 / 8) * 32 + row % 8 * 4 + i % 4) * 2 + i / 4 % 2; }
 FD size_t q8_scale_at(size_t row, int K, int b) { return ((row / 16 * (K / 128) + b / 4) * 8 + row % 8) * 8 + row % 16 / 8 * 4 + b % 4; }
+// Lanes of unit u of a row of S blocks: 32, or fewer in the last one when S is no multiple of 8. Its two halves are that far apart in the plane `nib` of QMat.
+FD int q_lanes(int S, int u) { return S % 8 == 0 ? 32 : min(32, (S - u * 8) * 4); }
 // A quantized matrix of N rows and S * 256 columns from the order of the file to the one that the decode kernels read: Q8_0 as above, Q4_K, Q5_K and Q6_K
 // in planes (see QMat). Once, at load.
 __global__ void to_planes(const uint8_t* src, char* dst, int N, int S, int type) {
@@ -348,7 +350,7 @@ __global__ void to_planes(const uint8_t* src, char* dst, int N, int S, int type)
                 if (type == 14) h[(g & 1) * 2 + g / 2] |= (uint)(q >> 4) << (8 * (e % 4) + 2 * (e / 4));
             }
             const size_t n = i / S * S * 8 + i % S / 8 * 64 + i % S % 8 * 4 + r;
-            for (int k = 0; k < 2; k++) ((uint4*)dst)[n + k * 32] = make_uint4(nib[k][0], nib[k][1], nib[k][2], nib[k][3]);
+            for (int k = 0; k < 2; k++) ((uint4*)dst)[n + k * q_lanes(S, (int)(i % S / 8))] = make_uint4(nib[k][0], nib[k][1], nib[k][2], nib[k][3]);
             if (type == 13) ((uint2*)hi)[at] = make_uint2(h[0], h[1]);
             if (type == 14) {
                 ((uint4*)hi)[at] = make_uint4(h[0], h[1], h[2], h[3]);
@@ -1183,10 +1185,14 @@ __global__ void __launch_bounds__(128, 3) dn_chunk(const float* __restrict__ qn,
     }
 }
 
-// out = rmsnorm(x) * w * silu(z), or sigmoid(z) in Qwen4, in fp16, the input of out_proj; rows of 128, one warp per row.
-extern "C++" template <bool SIGMOID> FD void gated_rmsnorm_t(const half* x, const half* z, const float* w, half* out, long rows, float eps) {
+// Where head h of H is in the order of a GGUF file, [H / keys][keys]; ours is [keys][H / keys].
+FD int file_head(int h, int H, int keys) { return h % (H / keys) * keys + h / (H / keys); }
+// out = rmsnorm(x) * w * silu(z), or sigmoid(z) in Qwen4, in fp16, the input of out_proj; rows of 128, one warp per row, H of them for a token. keys: with this many
+// key heads out has a token's rows in the order of the file; 0: in ours.
+extern "C++" template <bool SIGMOID> FD void gated_rmsnorm_t(const half* x, const half* z, const float* w, half* out, long rows, float eps, int H, int keys) {
     long r = blockIdx.x * (long)(blockDim.x >> 5) + (threadIdx.x >> 5);
     if (r >= rows) return;
+    const long to = keys ? r / H * H + file_head((int)(r % H), H, keys) : r;
     int lane = threadIdx.x & 31;
     float v[4], s = 0.f;
 #pragma unroll
@@ -1197,11 +1203,19 @@ extern "C++" template <bool SIGMOID> FD void gated_rmsnorm_t(const half* x, cons
     for (int i = 0; i < 4; i++) {
         int d = lane + 32 * i;
         const float g = h2f(z[r * 128 + d]);
-        out[r * 128 + d] = f2h(v[i] * inv * w[d] * (SIGMOID ? 1.f / (1.f + expf(-g)) : silu(g)));
+        out[to * 128 + d] = f2h(v[i] * inv * w[d] * (SIGMOID ? 1.f / (1.f + expf(-g)) : silu(g)));
     }
 }
-__global__ void gated_rmsnorm(const half* x, const half* z, const float* w, half* out, long rows, float eps) { gated_rmsnorm_t<false>(x, z, w, out, rows, eps); }
-__global__ void gated_rmsnorm_sigmoid(const half* x, const half* z, const float* w, half* out, long rows, float eps) { gated_rmsnorm_t<true>(x, z, w, out, rows, eps); }
+__global__ void gated_rmsnorm(const half* x, const half* z, const float* w, half* out, long rows, float eps, int H, int keys) { gated_rmsnorm_t<false>(x, z, w, out, rows, eps, H, keys); }
+__global__ void gated_rmsnorm_sigmoid(const half* x, const half* z, const float* w, half* out, long rows, float eps, int H, int keys) { gated_rmsnorm_t<true>(x, z, w, out, rows, eps, H, keys); }
+// The heads of each token in the order of the file, in place, where two cards made them. x [T][H][128], H <= 64. grid (T)
+__global__ void heads_to_file(half* x, int H, int keys) {
+    __shared__ uint4 s[64][16];
+    uint4* p = (uint4*)(x + (size_t)blockIdx.x * H * 128);
+    for (int i = threadIdx.x; i < H * 16; i += blockDim.x) s[i / 16][i % 16] = p[i];
+    __syncthreads();
+    for (int i = threadIdx.x; i < H * 16; i += blockDim.x) p[file_head(i / 16, H, keys) * 16 + i % 16] = s[i / 16][i % 16];
+}
 
 // Final logits in fp32: y[N] = W[N,K] * x[K], same loop as `gemv` but the result is not rounded to fp16, so two close
 // logits are not forced into an exact tie. One warp per row. Dynamic smem: K floats. K % 8 == 0.
@@ -2443,12 +2457,12 @@ GEMV_VARIANT_G(gvk_w4_r2_g8, 4, 2, 8)
 GEMV_VARIANT_G(gvk_w16_r1_g8, 16, 1, 8)
 
 // ---- Decode with the quantized weights of a GGUF file ----
-// A Q4_K, Q5_K or Q6_K matrix [N, K] (K a multiple of 2048) is stored in planes by `to_planes`, with the bytes of the file and S = K / 256 blocks per row:
+// A Q4_K, Q5_K or Q6_K matrix [N, K] (K a multiple of 256) is stored in planes by `to_planes`, with the bytes of the file and S = K / 256 blocks per row:
 //   nib [N][S][128]       bits 0 to 3 of the weights
 //   hi  [N][S][32 or 64]  Q5_K: bit 4; Q6_K: bits 4 and 5
 //   hdr [N][S][16]        Q4_K, Q5_K: d, dmin and the 6-bit scales and mins, as in the file; Q6_K: the 16 int8 scales
 //   d   [N][S]            Q6_K: fp16 d
-// So a warp reads 2048 weights of a row (a unit) with a few wide loads: lane l gets weights 64 l to 64 l + 63 as four groups g of 16, from block l / 4.
+// So a warp reads 2048 weights of a row (a unit; the last one of a row can have fewer) with a few wide loads: lane l gets weights 64 l to 64 l + 63 as four groups g of 16, from block l / 4.
 struct QMat { const uint4* nib; const char* hi; const char* hdr; const half* d; };
 template <int T> FD QMat q_mat(const char* w, size_t blocks) {
     if constexpr (T == 8) return {(const uint4*)w, nullptr, w + blocks * 256, nullptr};  // hdr: the scales
@@ -2459,7 +2473,7 @@ template <int T> struct QLane { uint4 n0, n1, hi, hdr; };
 template <int T> FD void q_load(QLane<T>& q, const QMat& m, size_t row, int S, int u, int lane) {
     const uint4* n = m.nib + row * S * 8 + u * 64 + lane;
     const size_t at = row * S * 4 + u * 32 + lane, block = row * S + u * 8 + lane / 4;
-    q.n0 = __ldcs(n); q.n1 = __ldcs(n + 32);
+    q.n0 = __ldcs(n); q.n1 = __ldcs(n + q_lanes(S, u));
     if constexpr (T == 13) { const uint2 h = __ldcs((const uint2*)m.hi + at); q.hi.x = h.x; q.hi.y = h.y; }
     if constexpr (T == 14) {
         q.hi = __ldcs((const uint4*)m.hi + at);
@@ -2606,7 +2620,7 @@ template <int W, int K> FD void q_rows_fp16(const half* x, const half* w, void* 
     }
 }
 // Up to three matrices that read the same x in one launch: blocks [end[i - 1], end[i]) do matrix i, with its rows split evenly over them. type: 1 = fp16.
-struct QDims { int type[3], n[3], end[3], f32; };
+struct QDims { int type[3], n[3], end[3], f32, first; };  // first: only that many rows of each, 0 for all
 // What this block does: rows [lo, hi) of matrix w, whole groups of `step` rows.
 struct QPart { const char* w; void* y; int N, type, lo, hi; };
 FD QPart q_part(const char* w0, const char* w1, const char* w2, void* y0, void* y1, void* y2, const QDims& d, int step) {
@@ -2614,7 +2628,8 @@ FD QPart q_part(const char* w0, const char* w1, const char* w2, void* y0, void* 
     // no index into d: that would copy it to the stack
     const int N = i == 0 ? d.n[0] : i == 1 ? d.n[1] : d.n[2], type = i == 0 ? d.type[0] : i == 1 ? d.type[1] : d.type[2];
     const int first = i == 0 ? 0 : i == 1 ? d.end[0] : d.end[1], blocks = (i == 0 ? d.end[0] : i == 1 ? d.end[1] : d.end[2]) - first;
-    const int lo = (int)((long)(N / step) * (b - first) / blocks) * step, hi = (int)((long)(N / step) * (b - first + 1) / blocks) * step;
+    const int groups = (d.first ? d.first : N) / step;
+    const int lo = (int)((long)groups * (b - first) / blocks) * step, hi = (int)((long)groups * (b - first + 1) / blocks) * step;
     return {i == 0 ? w0 : i == 1 ? w1 : w2, i == 0 ? y0 : i == 1 ? y1 : y2, N, type, lo, hi};
 }
 template <int W, int U, int R> FD void q_gemv(const half* x, const char* w0, const char* w1, const char* w2, void* y0, void* y1, void* y2, const QDims& d) {
@@ -2660,7 +2675,7 @@ Q_VARIANT(w4_r2, 4, 2)
 template <int T> FD void q_embed(const char* table, int tok, float* out, int N, int D) {
     const int lane = threadIdx.x, S = D / 256;
     const QMat m = q_mat<T>(table, (size_t)N * S);
-    for (int u = 0; u < S / 8; u++) {
+    for (int u = 0; u * 32 + lane < S * 4; u++) {
         QLane<T> q; q_load<T>(q, m, tok, S, u, lane);
         float v[64]; q_values<T>(q, lane, v);
         for (int j = 0; j < 64; j++) out[u * 2048 + lane * 64 + j] = v[j];
@@ -2694,7 +2709,7 @@ template <int T> FD void qt_load(QPanel& q, const QMat& m, size_t row, int S, in
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         const int c = i * 32 + lane;  // row, half of a lane of 64 columns, lane of columns
-        q.nib[i] = __ldcs(m.nib + (row + (c >> 3)) * S * 8 + blk / 8 * 64 + ((c >> 2) & 1) * 32 + blk % 8 * 4 + (c & 3));
+        q.nib[i] = __ldcs(m.nib + (row + (c >> 3)) * S * 8 + blk / 8 * 64 + ((c >> 2) & 1) * q_lanes(S, blk / 8) + blk % 8 * 4 + (c & 3));
     }
 #pragma unroll
     for (int j = 0; j < 2; j++) {
@@ -2736,11 +2751,12 @@ template <int T, int SIDE> FD void qt_frag(uint32_t& lo, uint32_t& hi, uint v, u
     }
 }
 // Rows [lo, hi) of MATS matrices (2: gate and up with SwiGLU) of N rows and W x KB x 256 columns; lo and hi are multiples of 16. The block takes 16 rows at a
-// time. Each warp does KB blocks of the columns, so it reads its part of x once and keeps it in registers. The parts of a row are added in column order.
+// time. Each warp does KB blocks of the columns, so it reads its part of x once and keeps XR blocks of it in registers: with more than there are, ptxas puts other
+// values into slow local memory. It reads the others anew for every 16 rows. The parts of a row are added in column order.
 // y[b * N + row] for the requests b < B.
 constexpr __host__ __device__ int QT_CELLS(int T) { return T == 14 ? 16 : 8; }  // sums of x for 256 columns: per 64 columns and side, for Q6_K per half too
 constexpr __host__ __device__ int QT_SMEM(int T, int W, int KB, int MATS) { return W * (MATS * QT_PANEL(T) + MATS * 1024 + KB * QT_CELLS(T) * 32); }
-template <int T, int W, int KB, int MATS> FD void qt_rows(const half* x, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi, int B, unsigned char* smraw) {
+template <int T, int W, int KB, int MATS, int XR> FD void qt_rows(const half* x, const char* w0, const char* w1, void* y, int f32, int N, int lo, int hi, int B, unsigned char* smraw) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c4 = lane & 3, n = lane >> 2, S = W * KB, first = warp * KB;
     unsigned char* sp = smraw + warp * MATS * QT_PANEL(T);
@@ -2751,7 +2767,8 @@ template <int T, int W, int KB, int MATS> FD void qt_rows(const half* x, const c
     if (lo >= hi) return;
 #pragma unroll
     for (int m = 0; m < MATS; m++) qt_load<T>(ahead[m], mat[m], lo, S, first, lane);
-    uint2 fx[KB][4][4];  // [block][64 columns][side, half]: columns 4 c4 to 4 c4 + 3 of 16, of request n
+    const half* own = x + (size_t)(n < B ? n : 0) * S * 256 + first * 256 + 4 * c4;
+    uint2 fx[XR][4][4];  // [block][64 columns][side, half]: columns 4 c4 to 4 c4 + 3 of 16, of request n
 #pragma unroll
     for (int j = 0; j < KB; j++)
 #pragma unroll
@@ -2759,8 +2776,8 @@ template <int T, int W, int KB, int MATS> FD void qt_rows(const half* x, const c
             float s[4];
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                const uint2 v = *(const uint2*)(x + (size_t)(n < B ? n : 0) * S * 256 + (first + j) * 256 + k * 64 + i * 16 + 4 * c4);
-                fx[j][k][i] = v;
+                const uint2 v = *(const uint2*)(own + j * 256 + k * 64 + i * 16);
+                if (j < XR) fx[j][k][i] = v;
                 const half* e = (const half*)&v;
                 s[i] = (h2f(e[0]) + h2f(e[1])) + (h2f(e[2]) + h2f(e[3]));
             }
@@ -2823,7 +2840,7 @@ template <int T, int W, int KB, int MATS> FD void qt_rows(const half* x, const c
                             if (side) { qt_frag<T, 1>(a[0], a[2], v[hf * 2], h[0][at]); qt_frag<T, 1>(a[1], a[3], v[hf * 2 + 1], h[1][at]); }
                             else { qt_frag<T, 0>(a[0], a[2], v[hf * 2], h[0][at]); qt_frag<T, 0>(a[1], a[3], v[hf * 2 + 1], h[1][at]); }
                             if constexpr (T == 14) r[0] = r[1] = r[2] = r[3] = 0.f;
-                            mma16816s(r, a, fx[j][k][side * 2 + hf], r);
+                            mma16816s(r, a, j < XR ? fx[j][k][side * 2 + hf] : *(const uint2*)(own + j * 256 + k * 64 + (side * 2 + hf) * 16), r);
                             if constexpr (T == 14) {
                                 const float2 t = *(const float2*)&xs[((j * 4 + k) * 4 + side * 2 + hf) * 8 + c4 * 2];
 #pragma unroll
@@ -2871,27 +2888,40 @@ template <int T, int W, int KB, int MATS> FD void qt_rows(const half* x, const c
     }
 #endif
 }
-template <int W, int KB> FD void qt_gemv_t(const half* x, const char* w0, const char* w1, const char* w2, void* y0, void* y1, void* y2, const QDims& d, int B, unsigned char* sm) {
+template <int W, int KB, int XR> FD void qt_gemv_t(const half* x, const char* w0, const char* w1, const char* w2, void* y0, void* y1, void* y2, const QDims& d, int B, unsigned char* sm) {
     const QPart p = q_part(w0, w1, w2, y0, y1, y2, d, 16);
-    if (p.type == 12) qt_rows<12, W, KB, 1>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
-    else if (p.type == 13) qt_rows<13, W, KB, 1>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
-    else if (p.type == 14) qt_rows<14, W, KB, 1>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
+    if (p.type == 12) qt_rows<12, W, KB, 1, XR>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
+    else if (p.type == 13) qt_rows<13, W, KB, 1, XR>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
+    else if (p.type == 14) qt_rows<14, W, KB, 1, XR>(x, p.w, p.w, p.y, d.f32, p.N, p.lo, p.hi, B, sm);
     else q_rows_fp16<W, W * KB * 256>(x, (const half*)p.w, p.y, d.f32, p.N, p.lo, p.hi, B);
 }
 // The rows of every matrix are a multiple of 16 (keeps_planes in src/model.rs).
-extern "C" __global__ void __launch_bounds__(256) qt_gemv(Q_ARGS, int B) {  // K = 2048
-    __shared__ __align__(16) unsigned char sm[QT_SMEM(14, 8, 1, 1)];
-    qt_gemv_t<8, 1>(x, w0, w1, w2, y0, y1, y2, d, B, sm);
-}
-extern "C" __global__ void __launch_bounds__(256) qt_gemv3(Q_ARGS, int B) {  // K = 6144
-    __shared__ __align__(16) unsigned char sm[QT_SMEM(14, 8, 3, 1)];
-    qt_gemv_t<8, 3>(x, w0, w1, w2, y0, y1, y2, d, B, sm);
-}
-extern "C" __global__ void __launch_bounds__(128) qt_swiglu(Q_ARGS, int B) {  // gate and up, Q4_K, K = 2048
-    __shared__ __align__(16) unsigned char sm[QT_SMEM(12, 4, 2, 2)];
-    const int N = d.n[0], P = N / 16;
-    qt_rows<12, 4, 2, 2>(x, w0, w1, y0, 0, N, (int)((long)P * blockIdx.x / gridDim.x) * 16, (int)((long)P * (blockIdx.x + 1) / gridDim.x) * 16, B, sm);
-}
+// Name: K / 256. W warps with KB x 256 columns each. The shared memory comes with the launch (qt_smem in src/gpu.rs): the widest needs more than a kernel can
+// have of its own.
+#define QT_GEMV(KC, W, KB, XR)                                                                 \
+    extern "C" __global__ void __launch_bounds__(32 * W) qt_gemv_k##KC(Q_ARGS, int B) {        \
+        static_assert(W * KB == KC, "K");                                                      \
+        extern __shared__ __align__(16) unsigned char smraw[];                                 \
+        qt_gemv_t<W, KB, XR>(x, w0, w1, w2, y0, y1, y2, d, B, smraw);                          \
+    }
+#define QT_SWIGLU(KC, W, KB)  /* gate and up, Q4_K */                                          \
+    extern "C" __global__ void __launch_bounds__(32 * W) qt_swiglu_k##KC(Q_ARGS, int B) {      \
+        static_assert(W * KB == KC, "K");                                                      \
+        extern __shared__ __align__(16) unsigned char smraw[];                                 \
+        const int N = d.n[0], P = N / 16;                                                      \
+        const int lo = (int)((long)P * blockIdx.x / gridDim.x) * 16, hi = (int)((long)P * (blockIdx.x + 1) / gridDim.x) * 16; \
+        qt_rows<12, W, KB, 2, KB>(x, w0, w1, y0, 0, N, lo, hi, B, smraw);                      \
+    }
+QT_GEMV(4, 4, 1, 1)
+QT_GEMV(8, 8, 1, 1)
+QT_GEMV(10, 10, 1, 1)
+QT_GEMV(14, 7, 2, 2)
+QT_GEMV(16, 8, 2, 2)
+QT_GEMV(24, 8, 3, 3)
+QT_GEMV(36, 12, 3, 1)
+QT_SWIGLU(4, 4, 1)
+QT_SWIGLU(8, 4, 2)
+QT_SWIGLU(10, 10, 1)
 
 // ---- Decode with Q8_0 weights on tensor cores (sm_80+), for B = 1 to 8 requests in one launch ----
 // As qt_rows, for the layout of q8_at: nothing is taken apart, so the weights go from the load to the mma and shared memory holds only sums. 128 times the
@@ -3012,14 +3042,15 @@ Q8_SWIGLU(10, 10, 1)
 // nibble bytes h (0 or 1) of a lane of 64 columns. Their words wait in registers for AHEAD lanes, and are unpacked into shared memory one tile before use,
 // as the fp16 values that `unpack` gives. The products are summed as in gemm_tc_t, so the bits are those of the fp16 tiles on unpacked weights.
 struct QChunk { uint4 n; uint h0, h1; uint4 hdr; };  // Q8_0: the weights in n and hdr, the scales of both sides in h0
-template <int T> FD void q_chunk_load(QChunk& q, const QMat& m, size_t row, int S, int k64, int h) {
+// `half`: where the words of h begin behind those of 0.
+template <int T> FD void q_chunk_load(QChunk& q, const QMat& m, size_t row, int S, int k64, int h, int half) {
     if constexpr (T == 8) {
         const uint4* p = m.nib + q8_at(row, S * 256, k64 * 8 + h * 2) / 2;
         q.n = p[0]; q.hdr = p[1]; q.h0 = ((const uint*)m.hdr)[q8_scale_at(row, S * 256, k64 * 2) / 2];
         return;
     }
     const size_t at = row * S * 4 + k64, block = row * S + k64 / 4;
-    q.n = m.nib[row * S * 8 + k64 / 32 * 64 + h * 32 + k64 % 32];
+    q.n = m.nib[row * S * 8 + k64 / 32 * 64 + half + k64 % 32];
     if constexpr (T == 13) q.h0 = ((const uint*)m.hi)[at * 2 + h];
     if constexpr (T == 14) {
         const uint2 v = ((const uint2*)m.hi)[at * 2 + h];
@@ -3074,8 +3105,9 @@ template <int T> FD void q_chunk_unpack(const QChunk& q, int k64, int h, int sid
 }
 // Block tile TM x TN x TK (32 or 64) with NST cp.async stages of X and two of W. DUAL: W is gate and Wu is up, and Y = silu(gate) * up as in gemm_dual_t.
 // MIX unpacks the next tile between the multiplies of the current one, so that both units of the SM work; short tiles are faster without it.
-// Dynamic smem = (NST * TM + 2 * TN * (DUAL ? 2 : 1)) * (TK + 8) * 2 bytes. K is a multiple of 256.
-template <int T, int TM, int TN, int TK, int NST, int WM, int WN, int AHEAD, bool MIX, bool DUAL>
+// Dynamic smem = (NST * TM + 2 * TN * (DUAL ? 2 : 1)) * (TK + 8) * 2 bytes. K is a multiple of 256, and without ODD
+// of 2048: a load that has to ask how many lanes its unit has (q_lanes) makes these kernels 6% slower at M = 64, so other widths have their own.
+template <int T, int TM, int TN, int TK, int NST, int WM, int WN, int AHEAD, bool MIX, bool DUAL, bool ODD>
 __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K, int bx = blockIdx.x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN, LD = TK + 8, CH = TK / 8, PER = 64 / TK, MI = TM / WM / 16, NJ = TN / WN / 8, NW = DUAL ? 2 : 1, CHUNKS = (TN * 2 + NT - 1) / NT;
@@ -3107,12 +3139,13 @@ __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const cha
     };
     QChunk q[AHEAD][NW][CHUNKS];
     auto load_w = [&](int k64, int slot) {
+        const int half = ODD ? (tid & 1) * (k64 < S / 8 * 32 ? 32 : S % 8 * 4) : 0;  // tid & 1 is c & 1 below
 #pragma unroll
         for (int i = 0; i < CHUNKS; i++) {
             const int c = tid + i * NT;
             if (c < TN * 2)
 #pragma unroll
-                for (int w = 0; w < NW; w++) q_chunk_load<T>(q[slot][w][i], mat[w], min(n0 + c / 2, N - 1), S, k64, c & 1);
+                for (int w = 0; w < NW; w++) q_chunk_load<T>(q[slot][w][i], mat[w], min(n0 + c / 2, N - 1), S, k64, c & 1, ODD ? half : (c & 1) * 32);
         }
     };
     // columns ks / 16 * 16 on, 16 of them, of tile kt
@@ -3202,35 +3235,42 @@ __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const cha
 }
 // Up to three matrices that read the same X in one launch, as in q_gemv, so that the small ones fill SMs that the large one leaves idle: blocks end[i - 1] to
 // end[i] - 1 of a row of blocks do matrix i. With two stages the fp16 tile needs the same shared memory.
-template <int TM, int TN, int TK, int WM, int WN, int AHEAD, bool MIX>
+template <int TM, int TN, int TK, int WM, int WN, int AHEAD, bool MIX, bool ODD>
 __device__ __forceinline__ void gemm_q3_t(const half* X, const char* w0, const char* w1, const char* w2, half* y0, half* y1, half* y2, int M, int K, const QDims& d) {
     const int b = blockIdx.x, i = b < d.end[0] ? 0 : b < d.end[1] ? 1 : 2, bx = b - (i == 0 ? 0 : i == 1 ? d.end[0] : d.end[1]);
     const int N = i == 0 ? d.n[0] : i == 1 ? d.n[1] : d.n[2], type = i == 0 ? d.type[0] : i == 1 ? d.type[1] : d.type[2];
     const char* w = i == 0 ? w0 : i == 1 ? w1 : w2;
     half* y = i == 0 ? y0 : i == 1 ? y1 : y2;
-    if (type == 12) gemm_q_t<12, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
-    else if (type == 13) gemm_q_t<13, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
-    else if (type == 14) gemm_q_t<14, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
-    else if (type == 8) gemm_q_t<8, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false>(X, w, w, y, M, N, K, bx);
+    if (type == 12) gemm_q_t<12, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false, ODD>(X, w, w, y, M, N, K, bx);
+    else if (type == 13) gemm_q_t<13, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false, ODD>(X, w, w, y, M, N, K, bx);
+    else if (type == 14) gemm_q_t<14, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false, ODD>(X, w, w, y, M, N, K, bx);
+    else if (!ODD && type == 8) gemm_q_t<8, TM, TN, TK, 2, WM, WN, AHEAD, MIX, false, false>(X, w, w, y, M, N, K, bx);
     else gemm_tc_t<TM, TN, TK, 2, WM, WN, false>(X, (const half*)w, y, nullptr, M, N, K, bx);
 }
-#define Q_TILE_T(NAME, T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL)                                                                              \
+#define Q_TILE_T(NAME, T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL, ODD)                                                                         \
     extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const char* W, const char* Wu, half* Y, int M, int N, int K) { \
-        gemm_q_t<T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL>(X, W, Wu, Y, M, N, K);                                                             \
+        gemm_q_t<T, TM, TN, TK, NST, WM, WN, AHEAD, MIX, DUAL, ODD>(X, W, Wu, Y, M, N, K);                                                        \
     }
-#define Q_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                         \
-    Q_TILE_T(NAME##_q8, 8, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)             \
-    Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)            \
-    Q_TILE_T(NAME##_q5, 13, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)            \
-    Q_TILE_T(NAME##_q6, 14, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)
-#define Q_DUAL_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                     \
-    Q_TILE_T(NAME##_q8, 8, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true)              \
-    Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true)
-#define Q_TRIPLE_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                                                                                  \
+#define Q_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                              \
+    Q_TILE_T(NAME##_q8, 8, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false, false)          \
+    Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false, false)         \
+    Q_TILE_T(NAME##_q5, 13, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false, false)         \
+    Q_TILE_T(NAME##_q6, 14, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false, false)         \
+    Q_TILE_T(NAME##_q4_odd, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false, true)      \
+    Q_TILE_T(NAME##_q5_odd, 13, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false, true)      \
+    Q_TILE_T(NAME##_q6_odd, 14, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false, true)
+#define Q_DUAL_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                         \
+    Q_TILE_T(NAME##_q8, 8, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true, false)           \
+    Q_TILE_T(NAME##_q4, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true, false)          \
+    Q_TILE_T(NAME##_q4_odd, 12, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true, true)
+#define Q_TRIPLE_TILE_T(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX, ODD)                                                                           \
     extern "C" __global__ void __launch_bounds__(32 * WM * WN) NAME(const half* X, const char* w0, const char* w1, const char* w2, half* y0,      \
                                                                     half* y1, half* y2, int M, int K, QDims d) {                                   \
-        gemm_q3_t<TM, TN, TK, WM, WN, AHEAD, MIX>(X, w0, w1, w2, y0, y1, y2, M, K, d);                                                             \
+        gemm_q3_t<TM, TN, TK, WM, WN, AHEAD, MIX, ODD>(X, w0, w1, w2, y0, y1, y2, M, K, d);                                                       \
     }
+#define Q_TRIPLE_TILE(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX)                       \
+    Q_TRIPLE_TILE_T(NAME, TM, TN, TK, NST, WM, WN, AHEAD, MIX, false)                  \
+    Q_TRIPLE_TILE_T(NAME##_odd, TM, TN, TK, NST, WM, WN, AHEAD, MIX, true)
 Q_TILE(tq_64x128x64_s2w8, 64, 128, 64, 2, 2, 4, 2, false)
 Q_TILE(tq_64x96x64_s2w12, 64, 96, 64, 2, 4, 3, 2, false)
 Q_TILE(tq_64x64x64_s2w4, 64, 64, 64, 2, 2, 2, 2, false)
@@ -3407,8 +3447,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_post(const half* x, const 
     }
 }
 
-// Experts on the card. Place i of a layer is `each` bytes at pool + i * each: gate, up and down, each in the planes of moe.rs (Planes). H: bits of a value above
-// the low 4 (Q5_K: 1, Q6_K: 2).
+// Experts on the card. Place i of a layer is `each` bytes at pool + i * each: gate, up and down, each in the planes of moe.rs (Planes). H: the kind of a matrix,
+// see moe_low.
 // The arithmetic is exact on tensor cores and on a CPU, and fp32 only where an order is given, so the bits depend neither on where an expert runs nor on what runs
 // with it. 32 columns (a half: the low or the high nibbles of 32 bytes) have a scale and a min in common. x of a half becomes 16-bit integers X times one power of
 // two p, and S = sum of q X is exact. A block of 256 columns adds d * scale * S p - dmin * min * p * sum of X of its 8 halves, and a row its blocks, in fp32.
@@ -3503,12 +3543,22 @@ FD uint4 moe_ints(uint4 v, float& p, float& z) {
 // The column where half h (0 to 7) of a block of 256 begins.
 template <int H> FD int moe_col(int h) { return H == 2 ? h / 4 * 128 + h / 2 % 2 * 32 + h % 2 * 64 : h * 32; }
 
+// Bytes of a block of 256 columns in each plane of a matrix, by kind H (Planes in moe.rs): 0 to 2 Q4_K, Q5_K and Q6_K, 3 Q8_0, and with a codebook 4 IQ2_XXS,
+// 5 IQ2_XS and IQ2_S, 6 IQ3_XXS.
+constexpr __host__ __device__ int moe_low(int H) { return H == 3 ? 256 : H == 4 || H == 5 ? 64 : 128; }
+constexpr __host__ __device__ int moe_high(int H) { return H < 3 ? 32 * H : H == 5 ? 8 : 0; }
+constexpr __host__ __device__ int moe_head(int H) { return H == 4 || H == 6 ? 8 : 16; }
+static __device__ const unsigned short MOE_IQ2[1792] = {
+#include "iq2.inc"
+};
+// v, and -v in the bytes where `neg` is 1. No byte of v is 0.
+FD uint moe_signed(uint v, uint neg) { return (v ^ neg * 255u) + neg; }
 // What a lane has of a block of 256 columns of 16 rows of P matrices [N, K]: the scales and mins, and its values of the four quarters of the block.
 template <int P> struct MoeBlock { uint4 hd[P][2]; half d[P][2]; uint2 w[4][P][2], hi[4][P][2]; };
 // Read block b of rows r0 to r0 + 15 of the matrices, the first at m.
 template <int H, int K, int P> FD void moe_read(MoeBlock<P>& to, const char* m, int N, int r0, int b, int lane) {
-    const size_t rest = (size_t)N * (K / 2), heads = rest + (size_t)N * (K / 8 * H), next = heads + (size_t)N * (K / 16);
-    const int t = lane & 3;
+    const int LOW = moe_low(H), HEAD = moe_head(H), SL = K / 256, t = lane & 3;
+    const size_t rest = (size_t)N * SL * LOW, heads = rest + (size_t)N * SL * moe_high(H), next = heads + (size_t)N * SL * HEAD;
 #pragma unroll
     for (int j = 0; j < P * 2; j++) {
         const size_t r = r0 + (lane >> 2) + j % 2 * 8;
@@ -3516,12 +3566,17 @@ template <int H, int K, int P> FD void moe_read(MoeBlock<P>& to, const char* m, 
 #pragma unroll
         for (int c = 0; c < 4; c++) {
             uint2& hi = to.hi[c][j / 2][j % 2];
-            to.w[c][j / 2][j % 2] = *(const uint2*)(at + r * (K / 2) + b * 128 + c * 32 + t * 8);
-            if (H == 1 && K == 2048) hi = *(const uint2*)(at + rest + r * 256 + b * 32 + c * 8);
+            const char* low = at + (r * SL + b) * LOW + c * (LOW / 4);
+            if (H == 4 || H == 5) to.w[c][j / 2][j % 2].x = *(const uint*)(low + t * 4);
+            else to.w[c][j / 2][j % 2] = *(const uint2*)(low + t * 8);
+            if (H == 3) hi = *(const uint2*)(low + 32 + t * 8);
+            else if (H == 5) hi.x = *(const uint16_t*)(at + rest + (r * SL + b) * 8 + c * 2);
+            else if (H == 1 && K == 2048) hi = *(const uint2*)(at + rest + r * 256 + b * 32 + c * 8);
             else if (H == 1) hi.x = *(const uint16_t*)(at + rest + r * 64 + (b * 16 + c * 4 + t) * 2);
             else if (H == 2) hi.x = *(const uint*)(at + rest + r * 128 + (b * 16 + c * 4 + t) * 4);
         }
-        to.hd[j / 2][j % 2] = *(const uint4*)(at + heads + r * (K / 16) + b * 16);
+        if (HEAD == 8) { const uint2 v = *(const uint2*)(at + heads + (r * SL + b) * 8); to.hd[j / 2][j % 2] = make_uint4(v.x, v.y, 0, 0); }
+        else to.hd[j / 2][j % 2] = *(const uint4*)(at + heads + (r * SL + b) * 16);
         if (H == 2) to.d[j / 2][j % 2] = ((const half*)(at + heads + (size_t)N * (K / 16)))[r * (K / 256) + b];
     }
 }
@@ -3536,6 +3591,7 @@ template <int H, int K, int T, int P> FD void moe_panels(const MoeBlock<P>& of, 
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             if (H == 2) d[j][i] = h2f(of.d[j][i]);
+            else if (H > 2) d[j][i] = h2f(*(const half*)&of.hd[j][i].x) * (H == 6 ? .25f : .125f);
             else { const float2 f = __half22float2(*(const half2*)&of.hd[j][i].x); d[j][i] = f.x; dm[j][i] = -f.y; moe_six(of.hd[j][i], six[j][i]); }
             dn[j][i] = d[j][i] * -8388608.f; dmn[j][i] = dm[j][i] * -8388608.f;
         }
@@ -3546,7 +3602,7 @@ template <int H, int K, int T, int P> FD void moe_panels(const MoeBlock<P>& of, 
     for (int c = 0; c < 4; c++) {
         const uint2 (&w)[P][2] = of.w[c];
         uint hi[P][2][2];
-        float a[P][2][2][2], mn[P][2][2];  // [panel][row][half][16 columns of Q6_K]
+        float a[P][2][2][2], mn[P][2][2];  // [panel][row][half][16 columns where those have a scale of their own]
 #pragma unroll
         for (int j = 0; j < P; j++)
 #pragma unroll
@@ -3559,6 +3615,17 @@ template <int H, int K, int T, int P> FD void moe_panels(const MoeBlock<P>& of, 
                     const signed char* sc = (const signed char*)&of.hd[j][i] + c / 2 * 8 + c % 2 * 2;
 #pragma unroll
                     for (int s = 0; s < 2; s++) { a[j][i][s][0] = d[j][i] * (float)sc[4 * s]; a[j][i][s][1] = d[j][i] * (float)sc[4 * s + 1]; }
+                } else if (H == 3) {
+#pragma unroll
+                    for (int s = 0; s < 2; s++) a[j][i][s][0] = q_half((&of.hd[j][i].x)[c] >> (16 * s));
+                } else if (H > 3) {
+#pragma unroll
+                    for (int s = 0; s < 2; s++)
+#pragma unroll
+                        for (int e = 0; e < (H == 5 ? 2 : 1); e++) {
+                            const int n = H == 5 ? c * 4 + s * 2 + e : c * 2 + s;  // the scale is 2 q + 1, q of 4 bits
+                            a[j][i][s][e] = fmaf(d[j][i], __uint_as_float(0x4b000001u | ((&of.hd[j][i].y)[n / 8] >> (n % 8 * 4) & 15) << 1), dn[j][i]);
+                        }
                 } else {
                     // the upper 4 bits of a byte stay where they are: 16 times the value, so a 16th of the scale
                     const uint u = six[j][i][c];
@@ -3571,12 +3638,28 @@ template <int H, int K, int T, int P> FD void moe_panels(const MoeBlock<P>& of, 
         for (int s = 0; s < 2; s++) {
             const int h = 2 * c + s;
             uint q[P][4];  // rows g and g + 8 of columns 0-3, then of 4-7 (columns 16 on for the instruction)
+            uint codes[P][2], signs[P][2];
+            if (H == 4 || H == 5) {
+#pragma unroll
+                for (int j = 0; j < P * 2; j++) {
+                    const uint u = w[j / 2][j % 2].x >> (8 * s);
+                    codes[j / 2][j % 2] = MOE_IQ2[H == 4 ? u & 255 : (of.hd[j / 2][j % 2].x >> 16) + (u & 255 | (of.hi[c][j / 2][j % 2].x >> (4 * t + 2 * s) & 3) << 8)];
+                    signs[j / 2][j % 2] = u >> 16;
+                }
+            }
 #pragma unroll
             for (int j = 0; j < P; j++)
 #pragma unroll
                 for (int k = 0; k < 4; k++) {
+                    if (H == 3) { q[j][k] = (&(s ? of.hi : of.w)[c][j][k & 1].x)[k >> 1]; continue; }
+                    if (H == 4 || H == 5) {
+                        const uint m = ((codes[j][k & 1] >> (8 * (k >> 1)) & 255) * 0x1001u & 0xf000fu) * 0x41u & 0x03030303u;
+                        q[j][k] = moe_signed(m * 17 + 0x08080808u + (m >> 1 & 0x01010101u), (signs[j][k & 1] >> (4 * (k >> 1)) & 15) * 0x204081u & 0x01010101u);
+                        continue;
+                    }
                     const uint u = (&w[j][k & 1].x)[k >> 1], v = u >> (4 * s) & 0x0f0f0f0f;
-                    if (H == 0) q[j][k] = s ? u & 0xf0f0f0f0 : v;
+                    if (H == 6) { const uint m = v & 0x07070707u; q[j][k] = moe_signed(m * 8 + 0x04040404u + (m + 0x01010101u >> 2 & 0x02020202u), v >> 3 & 0x01010101u); }
+                    else if (H == 0) q[j][k] = s ? u & 0xf0f0f0f0 : v;
                     else if (H == 1) q[j][k] = v | ((hi[j][k & 1][s] >> (4 * (k >> 1)) & 15) * 0x02040810u & 0x10101010u);
                     else {
                         const uint f = v | (((hi[j][k & 1][s] >> (8 * (k >> 1)) & 255) * 0x1001u & 0xf000fu) * 0x410u & 0x30303030u);
@@ -3589,12 +3672,12 @@ template <int H, int K, int T, int P> FD void moe_panels(const MoeBlock<P>& of, 
 #pragma unroll
                 for (int j = 0; j < P; j++)
 #pragma unroll
-                    for (int e = 0; e < (H == 2 ? 2 : 1); e++) {
+                    for (int e = 0; e < (H == 2 || H == 5 ? 2 : 1); e++) {
                         uint f[4];
 #pragma unroll
-                        for (int k = 0; k < 4; k++) f[k] = H < 2 || t / 2 == e ? q[j][k] : 0;
+                        for (int k = 0; k < 4; k++) f[k] = H != 2 && H != 5 || t / 2 == e ? q[j][k] : 0;
                         float S[4];
-                        moe_products<H == 2, T>(S, f, x + (n * 8 + h) * 32, lane);
+                        moe_products<H >= 2, T>(S, f, x + (n * 8 + h) * 32, lane);
 #pragma unroll
                         for (int k = 0; k < 4; k++) {
                             float& to = acc[j][4 * n + k];
@@ -3701,16 +3784,23 @@ template <int H> FD void moe_down(const half* mid, const char* pool, long each, 
 }
 extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q4(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<0>(x, pool, each, mid, pick); }
 extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q5(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<1>(x, pool, each, mid, pick); }
+extern "C" __global__ void __launch_bounds__(256) moe_gate_up_q8(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<3>(x, pool, each, mid, pick); }
+extern "C" __global__ void __launch_bounds__(256) moe_gate_up_iq2_xxs(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<4>(x, pool, each, mid, pick); }
+extern "C" __global__ void __launch_bounds__(256) moe_gate_up_iq2(const half* x, const char* pool, long each, half* mid, const MoePick* pick) { moe_gate_up<5>(x, pool, each, mid, pick); }
 // down has room for two blocks on an SM, which is 5 to 9% faster; gate and up are faster with one block and more registers
 extern "C" __global__ void __launch_bounds__(256, 2) moe_down_q4(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<0>(mid, pool, each, down, y, pick); }
 extern "C" __global__ void __launch_bounds__(256, 2) moe_down_q5(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<1>(mid, pool, each, down, y, pick); }
 extern "C" __global__ void __launch_bounds__(256, 2) moe_down_q6(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<2>(mid, pool, each, down, y, pick); }
+extern "C" __global__ void __launch_bounds__(256, 2) moe_down_q8(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<3>(mid, pool, each, down, y, pick); }
+extern "C" __global__ void __launch_bounds__(256, 2) moe_down_iq2_xxs(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<4>(mid, pool, each, down, y, pick); }
+extern "C" __global__ void __launch_bounds__(256, 2) moe_down_iq2(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<5>(mid, pool, each, down, y, pick); }
+extern "C" __global__ void __launch_bounds__(256, 2) moe_down_iq3_xxs(const half* mid, const char* pool, long each, long down, float* y, const MoePick* pick) { moe_down<6>(mid, pool, each, down, y, pick); }
 
 // On the second card, for each layer of a decode step: wait for the next post, and take the experts in it that are here, with the rows x[row][D] that they need.
 // Its launches are those of the first card's layers, in the same order; a post of another layer than `layer` means that they are not. One block.
-FD bool moe_wait(const unsigned* mail, int word, unsigned want) {  // false: in vain
+FD bool moe_wait(const unsigned* mail, const unsigned* word, unsigned want) {  // false: in vain
     const long long t0 = clock64();
-    while ((int)(*(const volatile unsigned*)(mail + word) - want) < 0) if (*(const volatile unsigned*)(mail + 48) || clock64() - t0 > TRADE_WAIT) return false;
+    while ((int)(*(const volatile unsigned*)word - want) < 0) if (*(const volatile unsigned*)(mail + 48) || clock64() - t0 > TRADE_WAIT) return false;
     return true;
 }
 extern "C" __global__ void __launch_bounds__(256) moe_take(unsigned* mail, unsigned* seq, MoePick* pick, half* x, int D, int layer) {
@@ -3719,7 +3809,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_take(unsigned* mail, unsig
     const int t = threadIdx.x;
     const unsigned number = *seq + 1;
     const unsigned* post = mail + 64 + (number - 1) % MOE_POSTS * MOE_POST;
-    if (t == 0) { good = moe_wait(mail, 0, number); __threadfence_system(); good = good && *(const volatile int*)post == layer; }
+    if (t == 0) { good = moe_wait(mail, mail, number); __threadfence_system(); good = good && *(const volatile int*)post == layer; }
     __syncthreads();
     if (!good) {
         if (t == 0) { pick->n = 0; *(volatile unsigned*)(mail + 48) = 1; }
@@ -3765,7 +3855,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_merge(half* y, int D, int 
     if (threadIdx.x == 0) {
         // the team never stays away: a thread of it that dies ends the program
         if (pick->cpu) while ((int)(*(const volatile unsigned*)(mail + 32) - *seq) < 0) { }
-        good = !pick->far || moe_wait(mail, 40, *seq);
+        good = !pick->far || moe_wait(mail, mail + 40, *seq);
         if (!good) *(volatile unsigned*)(mail + 48) = 1;
     }
     __syncthreads();
@@ -3782,6 +3872,48 @@ extern "C" __global__ void __launch_bounds__(128) moe_merge(half* y, int D, int 
         }
         for (int c = 0; c < 4; c++) y[i * 4 + c] = f2h(fmaf(pick->gate[row], h2f(y[i * 4 + c]), a[c]));
     }
+}
+
+// ---- The logits of a decode step on two cards ----
+// The second card has the last rows of the lm_head, and multiplies them while the first card does the others. host: the number of the last post, that of the last
+// answer (word 16), the normed rows [n][D] of the post, and the logits of the second card [n][N].
+#define HEAD_ROW 32
+#define HEAD_OUT (HEAD_ROW + 8 * 1024)
+extern "C" __global__ void __launch_bounds__(256) head_post(const half* x, int n, int D, unsigned* seq, unsigned* host) {
+    for (int i = threadIdx.x * 8; i < n * D; i += 256 * 8) *(uint4*)((half*)(host + HEAD_ROW) + i) = *(const uint4*)(x + i);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*)host = ++*seq;
+}
+// `mail`: that of the experts, for the word that says that a wait was in vain.
+extern "C" __global__ void __launch_bounds__(256) head_take(unsigned* mail, unsigned* seq, const unsigned* host, half* x, int n, int D) {
+    __shared__ bool good;
+    if (threadIdx.x == 0) {
+        good = moe_wait(mail, host, *seq + 1);
+        if (good) ++*seq; else *(volatile unsigned*)(mail + 48) = 1;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (good) for (int i = threadIdx.x * 8; i < n * D; i += 256 * 8) *(uint4*)(x + i) = *(const uint4*)((const half*)(host + HEAD_ROW) + i);
+}
+extern "C" __global__ void __launch_bounds__(256) head_send(const float* y, int count, const unsigned* seq, unsigned* host) {
+    for (int i = threadIdx.x * 4; i < count; i += 256 * 4) *(float4*)((float*)(host + HEAD_OUT) + i) = *(const float4*)(y + i);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*)(host + 16) = *seq;
+}
+// y[n][V]: the tokens from `from` on.
+extern "C" __global__ void __launch_bounds__(256) head_merge(unsigned* mail, const unsigned* seq, const unsigned* host, float* y, int n, int from, int V) {
+    __shared__ bool good;
+    if (threadIdx.x == 0) {
+        good = moe_wait(mail, host + 16, *seq);
+        if (!good) *(volatile unsigned*)(mail + 48) = 1;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (!good) return;
+    const int N = V - from;
+    for (int i = (blockIdx.x * 256 + threadIdx.x) * 4; i < n * N; i += gridDim.x * 256 * 4) *(float4*)(y + (size_t)(i / N) * V + from + i % N) = *(const float4*)((const float*)(host + HEAD_OUT) + i);
 }
 
 // ---- Experts for the rows of a prompt call ----
@@ -3899,9 +4031,16 @@ template <int H> FD void moe_rows_down(const half* mid, const char* pool, long e
 #define MOE_ROWS_DOWN(name, H) extern "C" __global__ void __launch_bounds__(256, 2) name(const half* mid, const char* pool, long each, const char* guests, long guest, long down, const MoeRows y, const uint* list, const uint* off, const MoeJobs J) { moe_rows_down<H>(mid, pool, each, guests, guest, down, y, list, off, J); }
 MOE_ROWS_GATE_UP(moe_rows_gate_up_q4, 0)
 MOE_ROWS_GATE_UP(moe_rows_gate_up_q5, 1)
+MOE_ROWS_GATE_UP(moe_rows_gate_up_q8, 3)
+MOE_ROWS_GATE_UP(moe_rows_gate_up_iq2_xxs, 4)
+MOE_ROWS_GATE_UP(moe_rows_gate_up_iq2, 5)
 MOE_ROWS_DOWN(moe_rows_down_q4, 0)
 MOE_ROWS_DOWN(moe_rows_down_q5, 1)
 MOE_ROWS_DOWN(moe_rows_down_q6, 2)
+MOE_ROWS_DOWN(moe_rows_down_q8, 3)
+MOE_ROWS_DOWN(moe_rows_down_iq2_xxs, 4)
+MOE_ROWS_DOWN(moe_rows_down_iq2, 5)
+MOE_ROWS_DOWN(moe_rows_down_iq3_xxs, 6)
 
 // For the experts of a prompt call that the CPU team runs: their hidden rows to page-locked memory, and their output rows from there. One block per entry of the
 // list; here the jobs count entries, not tiles.
@@ -3944,12 +4083,12 @@ extern "C" __global__ void moe_silu(float* t) {
 #define HC_RANK 256
 // Value j of a row of the n-gram table: IQ4_NL blocks of 32 values, an fp16 scale and 4-bit places in this list, values 0 to 15 in the low halves
 __constant__ float NL_VALUES[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-#define NL_ROW (HC_D / 32 * 18)
 FD float nl_value(const uint8_t* row, int j) {
     const uint8_t* b = row + j / 32 * 18;
     return h2f(*(const half*)b) * NL_VALUES[(b[2 + j % 16] >> (j % 32 / 16 * 4)) & 15];
 }
-// Value j of row t of the rows that the CPU looked up in the embedding table (src/embed.rs): IQ4_NL (type 20) or Q8_0 (8), blocks of 32 values with an fp16 scale
+// Value j of row t of the rows of D values that the CPU looked up in a table (src/embed.rs, src/qwen4.rs): IQ4_NL (type 20) or Q8_0 (8), blocks of 32 values with an
+// fp16 scale
 FD float embed_value(const uint8_t* rows, int type, size_t t, int D, int j) {
     if (type == 20) return nl_value(rows + t * (D / 32 * 18), j);
     const uint8_t* b = rows + (t * (D / 32) + j / 32) * 34;
@@ -3960,8 +4099,8 @@ extern "C" __global__ void embed_rows(const uint8_t* rows, float* h, int D, int 
     for (int j = threadIdx.x; j < D; j += blockDim.x) h[((size_t)blockIdx.x * gridDim.y + blockIdx.y) * D + j] = embed_value(rows, type, blockIdx.x, D, j);
 }
 // The 16 rows of 128 values that the n-gram table has for each token, side by side. grid (T)
-extern "C" __global__ void ngram_rows(const uint8_t* rows, half* out) {
-    for (int j = threadIdx.x; j < HC_D; j += blockDim.x) out[(size_t)blockIdx.x * HC_D + j] = f2h(nl_value(rows + (size_t)blockIdx.x * NL_ROW, j));
+extern "C" __global__ void ngram_rows(const uint8_t* rows, half* out, int type) {
+    for (int j = threadIdx.x; j < HC_D; j += blockDim.x) out[(size_t)blockIdx.x * HC_D + j] = f2h(embed_value(rows, type, blockIdx.x, HC_D, j));
 }
 
 // The end of a block and the start of the next one: h += x * 2 sigmoid(inject / 4), with a value of `inject` per stream behind the HC_RANK of a row of `lo`,
@@ -4011,13 +4150,15 @@ extern "C" __global__ void __launch_bounds__(128) hc_down(const half* x, const c
     __shared__ __align__(16) unsigned char sm[Q8_SMEM(4, 2, 1)];
     q8_rows<4, 2, 1, HC_PARTS>(x, down, down, parts + blockIdx.x * N, 1, N, blockIdx.y * 16, blockIdx.y * 16 + 16, B, sm, blockIdx.x);
 }
-// hc_low, the product with `up` (Q8_0, [4 * HC_D][HC_RANK], see q8_at) and hc_mix in one launch, for the tokens of B requests. A block makes HC_V values of each
-// row of xn, a warp for each stream, 16 at a time. The first one also leaves the values for the streams (hc_norm) in `lo`. grid (HC_D / HC_V)
+// hc_low, the product with `up` ([4 * HC_D][HC_RANK], T 8: Q8_0, see q8_at; 12: Q4_K, see QMat) and hc_mix in one launch, for the tokens of B requests. A block
+// makes HC_V values of each row of xn, a warp for each stream, 16 at a time. The first one also leaves the values for the streams (hc_norm) in `lo`.
+// grid (HC_D / HC_V)
 #define HC_V 32
-extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const float* parts, half* lo, const char* up, const half* xw, half* xn, int ld, int B) {
+template <int T> FD void hc_up(const float* parts, half* lo, const char* up, const half* xw, half* xn, int ld, int B) {
     __shared__ float x[8][HC_RANK], part[8][4][HC_V];
     const int tid = threadIdx.x, st = tid >> 5, lane = tid & 31, c = lane & 3;
     const Q8Mat m = q8_mat(up, (size_t)4 * HC_D * HC_RANK);
+    const QMat m4 = q_mat<12>(up, (size_t)4 * HC_D);
     auto low = [&](int b, int i) {
         const float* p = parts + (size_t)b * HC_PARTS * ld + i;
         float s = p[0];
@@ -4033,10 +4174,29 @@ extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const float* parts, 
     for (int g = 0; g < HC_V / 16; g++) {
         const int d0 = blockIdx.x * HC_V + g * 16;
         Q8Part p[2];
+        QLane<12> v[2];
 #pragma unroll
-        for (int j = 0; j < 2; j++) q8_load(p[j], m, (st * HC_D + d0) / 16 * 2 + j, lane);
+        for (int j = 0; j < 2; j++) if (T == 8) q8_load(p[j], m, (st * HC_D + d0) / 16 * 2 + j, lane); else q_load(v[j], m4, (size_t)st * HC_D + d0 + (lane >> 2) + j * 8, 1, 0, c);
         for (int b = 0; b < B; b++) {
             float a[2] = {0.f, 0.f};  // rows lane / 4 and lane / 4 + 8
+            if (T == 12) {
+#pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    uint sc, mn;
+                    q_scales(v[r].hdr, c, sc, mn);
+#pragma unroll
+                    for (int h = 0; h < 2; h++) {  // 32 columns
+                        float s = 0.f, z = 0.f;
+#pragma unroll
+                        for (int e = 0; e < 32; e++) {
+                            const uint q = (&(e & 16 ? v[r].n1 : v[r].n0).x)[e / 4 % 4] >> (8 * (e & 3) + 4 * h) & 15;
+                            const float xe = x[b][c * 64 + h * 32 + e];
+                            s = fmaf(xe, (float)q, s); z += xe;
+                        }
+                        a[r] += q_half(v[r].hdr.x) * (float)(sc >> (8 * h) & 255) * s - q_half(v[r].hdr.x >> 16) * (float)(mn >> (8 * h) & 255) * z;
+                    }
+                }
+            } else
 #pragma unroll
             for (int k = 0; k < 8; k++) {  // 32 columns
                 const Q8Part& q = p[k >> 2];
@@ -4065,6 +4225,8 @@ extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const float* parts, 
         xn[(size_t)(i / HC_V) * HC_D + blockIdx.x * HC_V + j] = f2h(.25f * (((v[0][j] + v[1][j]) + v[2][j]) + v[3][j]));
     }
 }
+extern "C" __global__ void __launch_bounds__(128) hc_up_mix(const float* parts, half* lo, const char* up, const half* xw, half* xn, int ld, int B) { hc_up<8>(parts, lo, up, xw, xn, ld, B); }
+extern "C" __global__ void __launch_bounds__(128) hc_up_mix_q4(const float* parts, half* lo, const char* up, const half* xw, half* xn, int ld, int B) { hc_up<12>(parts, lo, up, xw, xn, ld, B); }
 
 // The n-gram layer: every stream takes `value` as far as its normed state agrees with its part of `key`. h += that, and y = its RMSNorm for the convolution.
 // wk, wq, wy: the weights of the norms of key, h and y. grid (rows, 4)

@@ -38,6 +38,8 @@ const MAX_HEAD: usize = 16 * 1024;
 /// Pictures come in the body, as text.
 pub const MAX_BODY: usize = 32 << 20;
 const MAX_STOPS: usize = 16;
+/// Taken and left aside: they change nothing about the text of a reply. The server keeps none, whatever `store` says.
+pub const ASIDE: [&str; 8] = ["metadata", "store", "user", "safety_identifier", "prompt_cache_key", "prompt_cache_retention", "service_tier", "client_metadata"];
 const MAX_STOP_BYTES: usize = 1024;
 /// The whole request must have arrived this long after the connection opened; a write that blocks this long gives the client up.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -263,7 +265,7 @@ pub fn params(chat: bool, body: &[u8], model: &str) -> Result<Params, Refusal> {
     let text = std::str::from_utf8(body).map_err(|_| refusal(400, "the body is not UTF-8"))?;
     let v: Value = serde_json::from_str(text).map_err(|e| refusal(400, format!("the body is not JSON: {e}")))?;
     let mut fields: Map<String, Value> = match v { Value::Object(o) => o, _ => return Err(refusal(400, "the body must be a JSON object")) };
-    fields.retain(|_, v| !v.is_null());
+    fields.retain(|k, v| !v.is_null() && !ASIDE.contains(&k.as_str()));
     fn take<T>(f: &mut Map<String, Value>, name: &str, what: &str, read: impl Fn(&Value) -> Option<T>) -> Result<Option<T>, Refusal> {
         f.remove(name).map(|v| read(&v).ok_or_else(|| field(name, format!("expected {what}")))).transpose()
     }
@@ -274,7 +276,17 @@ pub fn params(chat: bool, body: &[u8], model: &str) -> Result<Params, Refusal> {
     take(f, "model", &format!("\"{model}\", the model this server has"), |v| v.as_str().filter(|m| *m == model).map(|_| ()))?;
     let input = if chat {
         let messages = take(f, "messages", "a list", |v| v.as_array().cloned())?.ok_or_else(|| field("messages", "required"))?;
-        let think = take(f, "enable_thinking", "true or false", Value::as_bool)?;
+        let mut think = take(f, "enable_thinking", "true or false", Value::as_bool)?;
+        // the two other ways to say it. The templates keep the thinking of earlier turns wherever they can, so preserve_thinking may only ask for that
+        let inner = take(f, "chat_template_kwargs", "an object with enable_thinking (true or false) and preserve_thinking (true) at most", |v| {
+            let known = |(k, v): (&String, &Value)| match k.as_str() { "enable_thinking" => v.is_boolean(), "preserve_thinking" => v == true, _ => false };
+            v.as_object().filter(|o| o.iter().all(known)).map(|o| o.get("enable_thinking").and_then(Value::as_bool))
+        })?.flatten();
+        let effort = take(f, "reasoning_effort", "a word", |v| v.as_str().map(|e| !matches!(e, "none" | "minimal")))?;
+        for (name, said) in [("chat_template_kwargs", inner), ("reasoning_effort", effort)] {
+            if think.is_some() && said.is_some() && said != think { return Err(field(name, "says the opposite of another field about thinking")); }
+            think = think.or(said);
+        }
         let listed = take(f, "tools", "a list of at least one {\"type\": \"function\", \"function\": {\"name\": ...}}", |v| {
             v.as_array().filter(|a| !a.is_empty() && a.iter().all(|t| t["type"] == "function" && t["function"]["name"].as_str().is_some_and(|n| !n.is_empty()))).map(|_| ())
         })?;
@@ -366,8 +378,8 @@ pub enum Ev {
     /// comes before the text it belongs to
     Log(Log),
     Call(Call),
-    /// `thinking`: how many of the generated tokens were thinking; `stop`: the stop string that ended it
-    Done { finish: &'static str, completion: usize, thinking: usize, stop: Option<String> },
+    /// `cached`: how many tokens of the prompt did not have to be read; `thinking`: how many of the generated ones were thinking; `stop`: the stop string that ended it
+    Done { finish: &'static str, cached: usize, completion: usize, thinking: usize, stop: Option<String> },
     Failed(String),
 }
 
@@ -496,7 +508,7 @@ impl Job {
                 stats.reused.fetch_add(reused as u64, Ordering::Relaxed);
                 if let Some(first) = self.first.filter(|_| self.completion > 1) { stats.token.add(first.elapsed().as_secs_f64() / (self.completion - 1) as f64); }
                 let stop = self.stops.hit.take();
-                self.tell(Ev::Done { finish, completion: self.completion, thinking: self.thinking, stop });
+                self.tell(Ev::Done { finish, cached: reused, completion: self.completion, thinking: self.thinking, stop });
             }
             Err(error) => {
                 eprintln!("ferrix: request {} failed: {error}{seed}", self.id);
@@ -872,7 +884,7 @@ fn answer(s: &mut TcpStream, reply: &mut dyn Reply, stream: bool, n: usize, rx: 
 }
 
 /// The replies of `/v1/completions` and `/v1/chat/completions`.
-struct OpenAi { h: Head, chat: bool, choices: Vec<Choice>, completion: usize }
+struct OpenAi { h: Head, chat: bool, choices: Vec<Choice>, cached: usize, completion: usize }
 
 #[derive(Default)]
 struct Choice {
@@ -897,13 +909,15 @@ pub fn listed(logs: &[Log]) -> Vec<Value> {
 }
 
 impl OpenAi {
-    fn new(h: Head, chat: bool) -> Self { Self { chat, choices: (0..h.n).map(|_| Choice::default()).collect(), completion: 0, h } }
+    fn new(h: Head, chat: bool) -> Self { Self { chat, choices: (0..h.n).map(|_| Choice::default()).collect(), cached: h.prompt, completion: 0, h } }
 
     fn whole(&self, object: &str, choices: Value) -> Value {
         json!({"id": format!("{}-{}", if self.chat { "chatcmpl" } else { "cmpl" }, self.h.id), "object": object, "created": self.h.created, "model": self.h.model, "choices": choices})
     }
 
-    fn usage(&self) -> Value { json!({"prompt_tokens": self.h.prompt, "completion_tokens": self.completion, "total_tokens": self.h.prompt + self.completion}) }
+    fn usage(&self) -> Value {
+        json!({"prompt_tokens": self.h.prompt, "completion_tokens": self.completion, "total_tokens": self.h.prompt + self.completion, "prompt_tokens_details": {"cached_tokens": self.cached}})
+    }
 
     fn chunk(&self, choices: Value, usage: Value) -> String {
         let mut v = self.whole(if self.chat { "chat.completion.chunk" } else { "text_completion" }, choices);
@@ -958,8 +972,10 @@ impl Reply for OpenAi {
                     return self.piece(i, json!({"tool_calls": [call]}), "", Value::Null);
                 }
             }
-            Ev::Done { finish, completion, .. } => {
+            Ev::Done { finish, cached, completion, .. } => {
                 c.finish = finish;
+                // one of several replies read the prompt, and the others copied it from there
+                self.cached = self.cached.min(cached);
                 self.completion += completion;
                 if self.h.stream { return self.piece(i, json!({}), "", json!(finish)); }
             }

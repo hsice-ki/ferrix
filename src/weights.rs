@@ -4,18 +4,21 @@ use memmap2::Mmap;
 use std::{collections::BTreeMap, fs::File, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dtype { Bf16, F16, F32, Q8_0, Q4K, Q5K, Q6K, Iq4Nl }
+pub enum Dtype { Bf16, F16, F32, Q8_0, Q4K, Q5K, Q6K, Iq4Nl, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs }
 
 impl Dtype {
     /// (values, bytes) of one block
     pub fn block(self) -> (usize, usize) {
-        match self { Dtype::Bf16 | Dtype::F16 => (1, 2), Dtype::F32 => (1, 4), Dtype::Q8_0 => (32, 34), Dtype::Q4K => (256, 144), Dtype::Q5K => (256, 176), Dtype::Q6K => (256, 210), Dtype::Iq4Nl => (32, 18) }
+        match self { Dtype::Bf16 | Dtype::F16 => (1, 2), Dtype::F32 => (1, 4), Dtype::Q8_0 => (32, 34), Dtype::Q4K => (256, 144), Dtype::Q5K => (256, 176), Dtype::Q6K => (256, 210), Dtype::Iq4Nl => (32, 18),
+            Dtype::Iq2Xxs => (256, 66), Dtype::Iq2Xs => (256, 74), Dtype::Iq2S => (256, 82), Dtype::Iq3Xxs => (256, 98) }
     }
     pub fn bytes(self, values: usize) -> usize { values / self.block().0 * self.block().1 }
     /// ggml's number for the type, as GGUF files and the `unpack` kernel use it
-    pub fn ggml(self) -> i32 { match self { Dtype::F32 => 0, Dtype::F16 => 1, Dtype::Q8_0 => 8, Dtype::Q4K => 12, Dtype::Q5K => 13, Dtype::Q6K => 14, Dtype::Iq4Nl => 20, Dtype::Bf16 => 30 } }
+    pub fn ggml(self) -> i32 {
+        match self { Dtype::F32 => 0, Dtype::F16 => 1, Dtype::Q8_0 => 8, Dtype::Q4K => 12, Dtype::Q5K => 13, Dtype::Q6K => 14, Dtype::Iq2Xxs => 16, Dtype::Iq2Xs => 17, Dtype::Iq3Xxs => 18, Dtype::Iq4Nl => 20, Dtype::Iq2S => 22, Dtype::Bf16 => 30 }
+    }
     pub fn from_ggml(ty: u32) -> Option<Self> {
-        [Dtype::F32, Dtype::F16, Dtype::Q8_0, Dtype::Q4K, Dtype::Q5K, Dtype::Q6K, Dtype::Iq4Nl, Dtype::Bf16].into_iter().find(|d| d.ggml() as u32 == ty)
+        [Dtype::F32, Dtype::F16, Dtype::Q8_0, Dtype::Q4K, Dtype::Q5K, Dtype::Q6K, Dtype::Iq4Nl, Dtype::Bf16, Dtype::Iq2Xxs, Dtype::Iq2Xs, Dtype::Iq2S, Dtype::Iq3Xxs].into_iter().find(|d| d.ggml() as u32 == ty)
     }
 }
 

@@ -46,7 +46,7 @@ impl Core {
     pub(super) fn rows_type(&self) -> i32 { self.words.as_ref().map_or(0, |e| e.dtype.ggml()) }
 
     /// Where those rows are in `tok`, in a step of `n` rows (Engine::decode_rows).
-    pub(super) fn rows_at(&self, n: usize) -> usize { self.words_at(n) + if self.q4.is_some() { n * qwen4::WORDS } else { 0 } }
+    pub(super) fn rows_at(&self, n: usize) -> usize { self.words_at(n) + self.q4.as_ref().map_or(0, |q| n * q.table.words()) }
 
     /// Where what belongs to the rows of a step ends in `tok`: tokens, positions, slots, and with guesses Draft::begin.
     pub(super) fn words_at(&self, n: usize) -> usize { n * if self.drafts.is_some() { 4 } else { 3 } }

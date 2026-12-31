@@ -15,6 +15,8 @@ pub(super) const ROWS: usize = GUESSES + 1;
 const SAME: usize = 12;
 /// Tokens that the K and V of the layer hold. A multiple of 256, and fewer than Qwen4 attends to without its index.
 pub(super) const CELLS: usize = 2048;
+/// Tokens of the prompt's end that the layer reads where other cards than its own read the prompt. With 64, 1% fewer guesses are right.
+pub(super) const END: usize = 256;
 /// The layer picks its guesses from the first tokens of the vocabulary, which are the frequent ones: to read all of the lm_head takes a small model a third of a
 /// step. A text that has many others (more than RARE of its last 32) gets all.
 const FIRST: usize = 32768;
@@ -392,14 +394,21 @@ impl Engine {
         self.use_set(set);
         for g in ends {
             let toks = self.slots[g.slot].log[g.pos0..g.pos0 + g.t].to_vec();
-            if self.by_rows() { self.both(|e| e.read_end(&g, &toks), |e| e.read_end(&g, &toks))?; } else { self.read_end(&g, &toks)?; }
+            if self.by_rows() { self.both(|e| e.read_end(&g, &toks, 0), |e| e.read_end(&g, &toks, 0))?; } else { self.read_end(&g, &toks, 0)?; }
         }
         self.use_set(now);
         Ok(())
     }
 
-    /// The same for one prompt. This writes over the rows of the ones in front of it, and over its own.
-    fn read_end(&mut self, g: &Seg, toks: &[u32]) -> R {
+    /// The same before a prompt call for `slots`. What they hold needs no answer any more, so nobody reads its end.
+    pub(super) fn read_ends_before(&mut self, slots: impl Iterator<Item = usize>) -> R {
+        if let Some(d) = &mut self.draft { slots.for_each(|s| d.forget(s)); }
+        self.read_ends()
+    }
+
+    /// The same for one prompt, or for a part of its end with `cells` in front of it that the layer has read. This writes over the rows of the ones in front of it,
+    /// and over its own.
+    pub(super) fn read_end(&mut self, g: &Seg, toks: &[u32], cells: usize) -> R {
         let Engine { core: c, b, draft, .. } = self;
         let (d, w, hd) = (draft.as_mut().unwrap(), c.cfg.width(), c.cfg.hidden);
         // the cell of the last token waits for the token behind it
@@ -408,7 +417,7 @@ impl Engine {
         let (h, kept) = unsafe { (Lent(lend(&b.h, last * w..(last + 1) * w)), Lent(lend(&d.kept, g.slot * (ROWS + 1) * w..d.kept.len()))) };
         c.keep(&h.0, &kept.0, c.kept_norm(), None, 1)?;
         let at = g.pos0 + g.t - 1;
-        d.texts[g.slot] = Text { rows: vec![toks[g.t - 1]], at, used: 1, from: at - n, to: at };
+        d.texts[g.slot] = Text { rows: vec![toks[g.t - 1]], at, used: 1, from: at - n - cells, to: at };
         if n == 0 { return Ok(()); }
         if c.cfg.q4.is_some() { c.hyper_norm(b, &d.parts.hidden_norm, last - n, n)?; }
         else {
@@ -419,7 +428,7 @@ impl Engine {
         let ids: Vec<i32> = toks[g.t - n..].iter().map(|&t| t as i32).collect();
         if c.words.is_some() { c.send_rows(b, &ids)?; } else { c.gpu.ids_upload_verified(&ids, &mut b.tok)?; }
         c.draft_input(b, None, &d.layer, &d.parts, n)?;
-        let of = Of { row: 0, t: n, pos0: at - n, turn: g.turn.plus(at - n - g.pos0), st: &mut d.st[g.slot], at: Vec::new(), saved: &mut [] };
+        let of = Of { row: 0, t: n, pos0: cells, turn: g.turn.plus(at - n - g.pos0), st: &mut d.st[g.slot], at: Vec::new(), saved: &mut [] };
         c.layer(&d.layer, &mut [of], b, n, false, 0)
     }
 }
@@ -473,11 +482,8 @@ impl Core {
         let first = if all { w.n } else { FIRST.saturating_sub(at).min(w.n) };
         if first == 0 { return Ok([0, 1]); }
         if let Some(part) = w.rows(0..first) { return self.gemv_batch("draft.lm_head", bt, n, true, x, &part, &bt.logits).map(|_| [first, first]); }
-        // the quantized kernels share the rows out among their blocks: the first blocks alone
-        let vi = if w.as_q8() { Some(self.q_pick.get(&q_label(&[w], false)).copied().unwrap_or(q_variants(w)[0])) } else { None };
-        let mut got = 0;
-        self.prof.timed(&self.gpu, "draft.lm_head", (w.bytes() / w.n * first) as u64, (2 * n * first * w.k) as u64, || { got = self.launch_q(vi, false, x, &[w], &[&bt.logits], 0, n, Some(first))?; Ok(()) })?;
-        Ok([got, w.n])
+        self.prof.timed(&self.gpu, "draft.lm_head", (w.bytes() / w.n * first) as u64, (2 * n * first * w.k) as u64, || self.launch_q(self.q_vi(&[w], false), false, x, &[w], &[&bt.logits], 0, n, first))?;
+        Ok([first, w.n])
     }
 }
 
