@@ -1580,20 +1580,30 @@ __device__ __forceinline__ void gemm_tc_t(const half* X, const half* W, half* Y,
         kt0 = (int)((long long)KT * z / nz);
         KT = (int)((long long)KT * (z + 1) / nz) - kt0;
     }
+    // The addresses of this thread's rows of X and W, once per block and not for every tile (FINDINGS F93).
+    constexpr int XC = (TM * CH + NT - 1) / NT, WC = (TN * CH + NT - 1) / NT;
+    const half* xs[XC];
+    const half* wr[WC];
+#pragma unroll
+    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = X + (size_t)(gm < M ? gm : 0) * K + c % CH * 8; }
+#pragma unroll
+    for (int i = 0; i < WC; i++) { const int c = tid + i * NT, gn = n0 + c / CH; wr[i] = W + (size_t)(gn < N ? gn : 0) * K + c % CH * 8; }
     auto load = [&](int stage, int kt) {
         int k0 = (kt0 + kt) * TK;
         half* a = As + stage * TM * LD;
         half* b = Bs + stage * TN * LD;
-        for (int c = tid; c < TM * CH; c += NT) {
-            int r = c / CH, ch = c % CH, gm = m0 + r;
-            bool ok = gm < M;
-            cp_async16(smem_u32(&a[r * LD + ch * 8]), X + (size_t)(ok ? gm : 0) * K + k0 + ch * 8, ok);
+#pragma unroll
+        for (int i = 0; i < XC; i++) {
+            const int c = tid + i * NT;
+            if (TM * CH % NT == 0 || c < TM * CH) cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), xs[i] + k0, m0 + c / CH < M);
         }
-        for (int c = tid; c < TN * CH; c += NT) {
-            int r = c / CH, ch = c % CH, gn = n0 + r;
-            bool ok = gn < N;
-            if (HINT) cp_async16_ef(smem_u32(&b[r * LD + ch * 8]), W + (size_t)(ok ? gn : 0) * K + k0 + ch * 8, ok, pol);
-            else cp_async16(smem_u32(&b[r * LD + ch * 8]), W + (size_t)(ok ? gn : 0) * K + k0 + ch * 8, ok);
+#pragma unroll
+        for (int i = 0; i < WC; i++) {
+            const int c = tid + i * NT;
+            if (TN * CH % NT == 0 || c < TN * CH) {
+                if (HINT) cp_async16_ef(smem_u32(&b[c / CH * LD + c % CH * 8]), wr[i] + k0, n0 + c / CH < N, pol);
+                else cp_async16(smem_u32(&b[c / CH * LD + c % CH * 8]), wr[i] + k0, n0 + c / CH < N);
+            }
         }
     };
 #pragma unroll
@@ -1763,22 +1773,32 @@ __device__ __forceinline__ void gemm_dual_t(const half* X, const half* Wg, const
             }
     };
     int KT = K / TK;
+    constexpr int XC = (TM * CH + NT - 1) / NT, WC = (TN * CH + NT - 1) / NT;
+    const half* xs[XC];
+    size_t wo[WC];  // gate and up share a row's offset
+#pragma unroll
+    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = X + (size_t)(gm < M ? gm : 0) * K + c % CH * 8; }
+#pragma unroll
+    for (int i = 0; i < WC; i++) { const int c = tid + i * NT, gn = n0 + c / CH; wo[i] = (size_t)(gn < N ? gn : 0) * K + c % CH * 8; }
     auto load = [&](int stage, int kt) {
         int k0 = kt * TK;
         half* a = As + stage * TM * LD;
         half* bg = Bg + stage * TN * LD;
         half* bu = Bu + stage * TN * LD;
-        for (int c = tid; c < TM * CH; c += NT) {
-            int r = c / CH, ch = c % CH, gm = m0 + r;
-            bool ok = gm < M;
-            cp_async16(smem_u32(&a[r * LD + ch * 8]), X + (size_t)(ok ? gm : 0) * K + k0 + ch * 8, ok);
+#pragma unroll
+        for (int i = 0; i < XC; i++) {
+            const int c = tid + i * NT;
+            if (TM * CH % NT == 0 || c < TM * CH) cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), xs[i] + k0, m0 + c / CH < M);
         }
-        for (int c = tid; c < TN * CH; c += NT) {
-            int r = c / CH, ch = c % CH, gn = n0 + r;
-            bool ok = gn < N;
-            size_t off = (size_t)(ok ? gn : 0) * K + k0 + ch * 8;
-            cp_async16(smem_u32(&bg[r * LD + ch * 8]), Wg + off, ok);
-            cp_async16(smem_u32(&bu[r * LD + ch * 8]), Wu + off, ok);
+#pragma unroll
+        for (int i = 0; i < WC; i++) {
+            const int c = tid + i * NT;
+            if (TN * CH % NT == 0 || c < TN * CH) {
+                const bool ok = n0 + c / CH < N;
+                const size_t off = wo[i] + k0;
+                cp_async16(smem_u32(&bg[c / CH * LD + c % CH * 8]), Wg + off, ok);
+                cp_async16(smem_u32(&bu[c / CH * LD + c % CH * 8]), Wu + off, ok);
+            }
         }
     };
 #pragma unroll
