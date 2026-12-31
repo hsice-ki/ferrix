@@ -787,13 +787,15 @@ fn census(a: &[String]) -> R {
         let mut tok = e.read_token()?;
         let mut pos = p;
         cudarc::driver::profiler_start()?;
+        let t = Instant::now();
         for _ in 0..nd {
             e.forward_decode(SLOT, tok, pos)?;
             pos += 1;
             tok = e.read_token()?;
         }
+        let ms = t.elapsed().as_secs_f64() * 1e3;
         cudarc::driver::profiler_stop()?;
-        println!("census decode: {nd} tokens after a {p}-token prompt, last token {tok}");
+        println!("census decode: {nd} tokens after a {p}-token prompt, last token {tok}, {ms:.2} ms");
     }
     Ok(())
 }
