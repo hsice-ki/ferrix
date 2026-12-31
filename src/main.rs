@@ -776,7 +776,7 @@ fn census(a: &[String]) -> R {
         let tok = e.read_token()?;
         let ms = t.elapsed().as_secs_f64() * 1e3;
         cudarc::driver::profiler_stop()?;
-        println!("census prefill: {p} tokens, {ms:.2} ms wall under the profiler, first token {tok}, {} launches", e.launches());
+        println!("census prefill: {p} tokens, {ms:.2} ms, first token {tok}, {} launches", e.launches());
     } else {
         // the decode path users get: the CUDA graph (nsys: add --cuda-graph-trace=node). There is one graph per side of DEC_SPLIT_KEYS,
         // and the warm-up above has captured only the sides of its 3 decoded tokens.
