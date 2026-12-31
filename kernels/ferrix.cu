@@ -1580,14 +1580,13 @@ __device__ __forceinline__ void gemm_tc_t(const half* X, const half* W, half* Y,
         kt0 = (int)((long long)KT * z / nz);
         KT = (int)((long long)KT * (z + 1) / nz) - kt0;
     }
-    // The addresses of this thread's rows of X and W, once per block and not for every tile (FINDINGS F93).
+    // Where this thread's rows of X and W begin, once per block and not for every tile (FINDINGS F93). 32 bits, which leaves the registers as they were.
     constexpr int XC = (TM * CH + NT - 1) / NT, WC = (TN * CH + NT - 1) / NT;
-    const half* xs[XC];
-    const half* wr[WC];
+    int xs[XC], wr[WC];
 #pragma unroll
-    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = X + (size_t)(gm < M ? gm : 0) * K + c % CH * 8; }
+    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = (gm < M ? gm : 0) * K + c % CH * 8; }
 #pragma unroll
-    for (int i = 0; i < WC; i++) { const int c = tid + i * NT, gn = n0 + c / CH; wr[i] = W + (size_t)(gn < N ? gn : 0) * K + c % CH * 8; }
+    for (int i = 0; i < WC; i++) { const int c = tid + i * NT, gn = n0 + c / CH; wr[i] = (gn < N ? gn : 0) * K + c % CH * 8; }
     auto load = [&](int stage, int kt) {
         int k0 = (kt0 + kt) * TK;
         half* a = As + stage * TM * LD;
@@ -1595,14 +1594,14 @@ __device__ __forceinline__ void gemm_tc_t(const half* X, const half* W, half* Y,
 #pragma unroll
         for (int i = 0; i < XC; i++) {
             const int c = tid + i * NT;
-            if (TM * CH % NT == 0 || c < TM * CH) cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), xs[i] + k0, m0 + c / CH < M);
+            if (TM * CH % NT == 0 || c < TM * CH) cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), X + xs[i] + k0, m0 + c / CH < M);
         }
 #pragma unroll
         for (int i = 0; i < WC; i++) {
             const int c = tid + i * NT;
             if (TN * CH % NT == 0 || c < TN * CH) {
-                if (HINT) cp_async16_ef(smem_u32(&b[c / CH * LD + c % CH * 8]), wr[i] + k0, n0 + c / CH < N, pol);
-                else cp_async16(smem_u32(&b[c / CH * LD + c % CH * 8]), wr[i] + k0, n0 + c / CH < N);
+                if (HINT) cp_async16_ef(smem_u32(&b[c / CH * LD + c % CH * 8]), W + wr[i] + k0, n0 + c / CH < N, pol);
+                else cp_async16(smem_u32(&b[c / CH * LD + c % CH * 8]), W + wr[i] + k0, n0 + c / CH < N);
             }
         }
     };
@@ -1774,12 +1773,11 @@ __device__ __forceinline__ void gemm_dual_t(const half* X, const half* Wg, const
     };
     int KT = K / TK;
     constexpr int XC = (TM * CH + NT - 1) / NT, WC = (TN * CH + NT - 1) / NT;
-    const half* xs[XC];
-    size_t wo[WC];  // gate and up share a row's offset
+    int xs[XC], wo[WC];  // gate and up share a row's offset
 #pragma unroll
-    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = X + (size_t)(gm < M ? gm : 0) * K + c % CH * 8; }
+    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = (gm < M ? gm : 0) * K + c % CH * 8; }
 #pragma unroll
-    for (int i = 0; i < WC; i++) { const int c = tid + i * NT, gn = n0 + c / CH; wo[i] = (size_t)(gn < N ? gn : 0) * K + c % CH * 8; }
+    for (int i = 0; i < WC; i++) { const int c = tid + i * NT, gn = n0 + c / CH; wo[i] = (gn < N ? gn : 0) * K + c % CH * 8; }
     auto load = [&](int stage, int kt) {
         int k0 = kt * TK;
         half* a = As + stage * TM * LD;
@@ -1788,7 +1786,7 @@ __device__ __forceinline__ void gemm_dual_t(const half* X, const half* Wg, const
 #pragma unroll
         for (int i = 0; i < XC; i++) {
             const int c = tid + i * NT;
-            if (TM * CH % NT == 0 || c < TM * CH) cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), xs[i] + k0, m0 + c / CH < M);
+            if (TM * CH % NT == 0 || c < TM * CH) cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), X + xs[i] + k0, m0 + c / CH < M);
         }
 #pragma unroll
         for (int i = 0; i < WC; i++) {
@@ -3165,7 +3163,7 @@ __device__ __forceinline__ void gemm_q_t(const half* X, const char* W, const cha
     constexpr int XC = (TM * CH + NT - 1) / NT;
     const half* xs[XC];
 #pragma unroll
-    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = X + (size_t)(gm < M ? gm : 0) * K + c % CH * 8; }
+    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = (gm < M ? gm : 0) * K + c % CH * 8; }
     auto load_x = [&](int kt) {
         half* a = As + kt % NST * TM * LD;
 #pragma unroll
