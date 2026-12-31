@@ -108,6 +108,8 @@ Prompts:
 | 131,072 | 6,764 (+41%) | 4,998 (+36%) | 4,940 (+44%) | 3,642 (+38%) | does not fit |
 | 262,016 | 4,089 (+42%) | 3,051 (+33%) | 3,336 (+50%) | 2,491 (llama.cpp does not fit) | does not fit |
 
+The prompt table is from before #165, which gave the kernels for 16-bit weights fewer instructions. Measured back to back from 64 to 16,384 tokens, prompts became 0.7 to 6.5% faster on the RTX 3060 and up to 3.3% faster on the RTX 3050, where the 2B at 512 tokens is 0.3% slower.
+
 Answers:
 
 | Tokens in front | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
