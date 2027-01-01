@@ -2463,6 +2463,8 @@ impl Moe {
         }
         w.turn.set(w.load(loads.len()));
         self.shared.copies.fetch_add(ids.len() as u64, Relaxed);
+        // before the wait for the team: every kernel of this layer is launched, and the copy stream would stand still meanwhile
+        self.early(w, layer + 1, t, early.len() + guests.len())?;
         if rows.is_none() && held_back { learn(true); }
         if rows.is_some() {
             let end = g.stream.record_event(None)?;
@@ -2485,7 +2487,7 @@ impl Moe {
         }
         let (hd, used) = (self.hidden, c.used as i32);
         prof.timed(g, "moe.merge_rows", (self.hidden * used * 4) as u64 * t as u64, 0, || launch!(g, w.merge, (t, 1), 256, 0; y, &hd, &used, &w.p, &out))?;
-        self.early(w, layer + 1, t, early.len() + guests.len())
+        Ok(())
     }
 
     /// Begin the copies of experts that the call's `t` tokens will probably pick in `layer`, while the card runs the kernels in front of them. `most`: as many as
