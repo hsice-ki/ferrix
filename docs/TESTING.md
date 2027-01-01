@@ -94,6 +94,14 @@ bash eval/checks/server.sh
 
 A script fails with a line `FEATURE FAIL ...`. `PY` is a Python with `torch` and `transformers`. For a GGUF file, set `M08` to the file, `HF_DIR` to the Hugging Face folder of the same model, and run only the scripts that have a line `# models:`.
 
+## Where the card sits idle
+
+```
+eval/timeline.sh $F M label
+```
+
+It runs a prompt of 4,096 tokens and 32 answer tokens under `nsys`, and prints for each how much of the time is kernels, copies and nothing, which kernels take most of it, and between which two kernels the time without one lies. Run it once per batch of changes, on each card, and compare with the run before the changes. `nsys` itself costs the host time at every step of an answer, so read the line "without nsys" first: it says how much time is really outside the kernels.
+
 ## Test a new kernel
 
 1. Compare it with a reference in fp64 on the CPU, or bit for bit with the kernel that it replaces. `src/selftest.rs` has a test for each family to start from.
