@@ -43,7 +43,7 @@ It builds your tree and the base, and runs these stages. Each prints `PASS` or `
 
 If your change alters the output on purpose, run with `--allow-change` and then read the accuracy stage yourself: that option also turns its limits off. The two lines to put into the pull request start with `RESULT greedy_bf16_base` and `FORCED`.
 
-Both builds use the tuning table of the base, so that only the code differs. If your change is in the tuner, add `--table own`.
+Each build uses the tuning table that it times for itself, as a user's start does. To run both on the table of the base, so that only the code differs, add `--table base`.
 
 ### References
 
