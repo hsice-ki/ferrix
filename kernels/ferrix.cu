@@ -1773,10 +1773,13 @@ __device__ __forceinline__ void gemm_dual_t(const half* X, const half* Wg, const
     };
     int KT = K / TK;
     constexpr int XC = (TM * CH + NT - 1) / NT, WC = (TN * CH + NT - 1) / NT;
-    const half* xs[XC];
+    // The widest tile keeps offsets for its rows of X: with pointers it has 8 registers more and the 2B lost 0.3% at 512 tokens (#168). Narrow ones spill with offsets.
+    constexpr bool OFF = TM == 256;
+    const half* xs[OFF ? 1 : XC];
+    int xo[OFF ? XC : 1];
     size_t wo[WC];  // gate and up share a row's offset
 #pragma unroll
-    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; xs[i] = X + (size_t)(gm < M ? gm : 0) * K + c % CH * 8; }
+    for (int i = 0; i < XC; i++) { const int c = tid + i * NT, gm = m0 + c / CH; const int at = (gm < M ? gm : 0) * K + c % CH * 8; if constexpr (OFF) xo[i] = at; else xs[i] = X + at; }
 #pragma unroll
     for (int i = 0; i < WC; i++) { const int c = tid + i * NT, gn = n0 + c / CH; wo[i] = (size_t)(gn < N ? gn : 0) * K + c % CH * 8; }
     auto load = [&](int stage, int kt) {
@@ -1787,7 +1790,10 @@ __device__ __forceinline__ void gemm_dual_t(const half* X, const half* Wg, const
 #pragma unroll
         for (int i = 0; i < XC; i++) {
             const int c = tid + i * NT;
-            if (TM * CH % NT == 0 || c < TM * CH) cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), xs[i] + k0, m0 + c / CH < M);
+            if (TM * CH % NT == 0 || c < TM * CH) {
+                const half* from; if constexpr (OFF) from = X + xo[i] + k0; else from = xs[i] + k0;
+                cp_async16(smem_u32(&a[c / CH * LD + c % CH * 8]), from, m0 + c / CH < M);
+            }
         }
 #pragma unroll
         for (int i = 0; i < WC; i++) {
