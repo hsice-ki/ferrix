@@ -1699,8 +1699,10 @@ struct Rows {
     guests: u64,
     each: usize,
     loads: usize,
-    /// a stream for the copies, and their sums on the card; and one for the rows that the CPU team waits for
+    /// a stream for the copies; one for their sums on the card, whose kernels wait for room beside the others and must not hold up the next copies; and one for the
+    /// rows that the CPU team waits for
     copy: Gpu,
+    check: Gpu,
     aside: Gpu,
     _sums: CudaSlice<u64>,
     sums: u64,
@@ -1919,7 +1921,7 @@ impl Moe {
             let (guests, sums_at) = (mem.device_ptr(s).0, sums.device_ptr(s).0);
             self.rows = Some(Rows {
                 z: s.alloc_zeros(tmax * (self.cfg.experts + 1))?, id: s.alloc_zeros(picks)?, p: s.alloc_zeros(tmax * (USED_MAX + 1))?, cnt: s.alloc_zeros(256)?, off: s.alloc_zeros(257)?, next: s.alloc_zeros(256)?,
-                list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
+                list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, check: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
                 sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), fit: Cell::new(1), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, share: std::array::from_fn(|_| Cell::new(1.0)), get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
                 sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, of: ByKind::new(gpu, "moe_rows"),
             });
@@ -1987,7 +1989,7 @@ impl Moe {
     /// Wait until nothing runs on the card and no copy to one is under way. None begins before the next launch.
     fn quiet(&self) -> R {
         self.gpu.stream.synchronize()?;
-        if let Some(w) = &self.rows { w.copy.stream.synchronize()?; }
+        if let Some(w) = &self.rows { w.copy.stream.synchronize()?; w.check.stream.synchronize()?; }
         self.shared.hush.store(true, Release);
         while self.shared.hush.load(Acquire) { self.wake(); std::thread::yield_now(); }
         Ok(())
@@ -2496,7 +2498,7 @@ impl Moe {
         Ok(())
     }
 
-    /// Begin the copies of `loads` on their own stream, once nothing on the card reads what they overwrite, and sum up each on the card. `turn`: their load.
+    /// Begin the copies of `loads` on their own stream, once nothing on the card reads what they overwrite, and then sum up each on the card. `turn`: their load.
     fn send(&self, w: &Rows, layer: usize, (loads, guests): (&[Load], bool), turn: usize) -> R {
         let s = &w.copy.stream;
         if guests {
@@ -2509,15 +2511,17 @@ impl Moe {
         // the host have a number for each guest, and the host reads those of a load in `arrive` only
         unsafe {
             for l in loads { result::memcpy_htod_async(l.2, self.shared.experts.bytes(layer, l.0), s.cu_stream())?; }
-            result::memset_d8_async(sums, 0, loads.len() * 8, s.cu_stream())?;
+            let c = &w.check.stream;
+            c.wait(&s.record_event(None)?)?;
+            result::memset_d8_async(sums, 0, loads.len() * 8, c.cu_stream())?;
             for (i, l) in loads.iter().enumerate() {
                 let to = sums + i as u64 * 8;
-                launch!(w.copy, w.sum, (32, 1), 256, 0; &l.2, &words, &to)?;
+                launch!(w.check, w.sum, (32, 1), 256, 0; &l.2, &words, &to)?;
             }
             let to = std::slice::from_raw_parts_mut((w.host.at() as *mut u64).add(ROWS_SUMS / 2 + turn * GUESTS), loads.len());
-            result::memcpy_dtoh_async(to, sums, s.cu_stream())?;
+            result::memcpy_dtoh_async(to, sums, c.cu_stream())?;
         }
-        w.sent.borrow_mut()[turn] = Some(s.record_event(None)?);
+        w.sent.borrow_mut()[turn] = Some(w.check.stream.record_event(None)?);
         Ok(())
     }
 
