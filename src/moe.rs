@@ -1049,6 +1049,7 @@ const LOADS: usize = 6;
 const EARLY: f64 = 4.0;
 /// Most rows of a prompt call and layer that the CPU team takes, on a card whose copies are slow (SLOW_LINK) and on any other. A slow one waits for copies with
 /// the lower number (#167); a fast one loses with the higher: the team reads the same RAM as the copies.
+/// With experts on the SSD the lower number holds on any link: the higher one cost 0.5 to 1% of a first prompt.
 /// shortcut: two numbers for the two links tested, PCIe 3.0 with 8 and with 16 lanes; time them at load when a third kind is slow
 const CPU_ROWS: usize = 768;
 const CPU_ROWS_FAST: usize = 256;
@@ -1990,7 +1991,7 @@ impl Moe {
             self.shared.experts.release(0, ids.into_iter());
             let (ns, bytes) = (t0.elapsed().as_nanos() as u64 / loads.len() as u64, self.shared.experts.layers[0].each);
             let w = self.rows.as_mut().unwrap();
-            (w.copy_ns, w.cpu_rows) = (ns, if (bytes as f64) < SLOW_LINK * ns as f64 { CPU_ROWS } else { CPU_ROWS_FAST });
+            (w.copy_ns, w.cpu_rows) = (ns, if (bytes as f64) < SLOW_LINK * ns as f64 && self.shared.experts.disk.is_none() { CPU_ROWS } else { CPU_ROWS_FAST });
         }
         Ok(())
     }
