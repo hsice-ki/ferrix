@@ -2464,15 +2464,11 @@ impl Moe {
         }
         w.turn.set(w.load(loads.len()));
         self.shared.copies.fetch_add(ids.len() as u64, Relaxed);
-        // The next layer's early copies begin before the wait for the team: every kernel of this layer is launched, and the copy stream would stand still meanwhile.
-        let end = rows.as_ref().map(|_| g.stream.record_event(None)).transpose()?;
-        self.early(w, layer + 1, t, early.len() + guests.len())?;
         if rows.is_none() && held_back { learn(true); }
-        if let Some(end) = end {
-            // whether the card was through while the team was not
-            let mut first = false;
-            while self.shared.rows_done.load(Acquire) != self.shared.rows_put.load(Relaxed) { first = first || end.is_complete(); std::hint::spin_loop(); }
-            if first { learn(false); } else if held_back { learn(true); }
+        if rows.is_some() {
+            let end = g.stream.record_event(None)?;
+            while self.shared.rows_done.load(Acquire) != self.shared.rows_put.load(Relaxed) { std::hint::spin_loop(); }
+            if end.is_complete() { learn(false); } else if held_back { learn(true); }
             ex.release(layer, cpu.job[..cpu.n as usize].iter().map(|j| j.id as usize));
             prof.timed(g, "moe.put_rows", (cpu.tiles as usize * WIDE * 4) as u64, 0, || launch!(g, w.put, (cpu.tiles, 1), 256, 0; &put, &out, &w.list, &w.off, &cpu))?;
         }
@@ -2490,7 +2486,7 @@ impl Moe {
         }
         let (hd, used) = (self.hidden, c.used as i32);
         prof.timed(g, "moe.merge_rows", (self.hidden * used * 4) as u64 * t as u64, 0, || launch!(g, w.merge, (t, 1), 256, 0; y, &hd, &used, &w.p, &out))?;
-        Ok(())
+        self.early(w, layer + 1, t, early.len() + guests.len())
     }
 
     /// Begin the copies of experts that the call's `t` tokens will probably pick in `layer`, while the card runs the kernels in front of them. `most`: as many as
