@@ -1047,8 +1047,9 @@ const GUESTS: usize = 16;
 const LOADS: usize = 6;
 /// Tokens that make a copy worth its time before it is known who picks the expert: the CPU team runs about two while a copy takes.
 const EARLY: f64 = 4.0;
-/// Most rows of a prompt call and layer that the CPU team takes.
-const CPU_ROWS: usize = 256;
+/// Most rows of a prompt call and layer that the CPU team takes. The share (Rows::share) says how many it does take: with 256 this held it back, and a card
+/// waited for copies (#167).
+const CPU_ROWS: usize = 768;
 /// How far the share of the CPU team in a prompt moves after each layer (Rows::share).
 const STEER: f64 = 1.04;
 /// Most rows of a prompt call and layer that the second card takes, and the fewest that it is held to when the first card waits for it.
@@ -2463,13 +2464,15 @@ impl Moe {
         }
         w.turn.set(w.load(loads.len()));
         self.shared.copies.fetch_add(ids.len() as u64, Relaxed);
-        // before the wait for the team: every kernel of this layer is launched, and the copy stream would stand still meanwhile
+        // The next layer's early copies begin before the wait for the team: every kernel of this layer is launched, and the copy stream would stand still meanwhile.
+        let end = rows.as_ref().map(|_| g.stream.record_event(None)).transpose()?;
         self.early(w, layer + 1, t, early.len() + guests.len())?;
         if rows.is_none() && held_back { learn(true); }
-        if rows.is_some() {
-            let end = g.stream.record_event(None)?;
-            while self.shared.rows_done.load(Acquire) != self.shared.rows_put.load(Relaxed) { std::hint::spin_loop(); }
-            if end.is_complete() { learn(false); } else if held_back { learn(true); }
+        if let Some(end) = end {
+            // whether the card was through while the team was not
+            let mut first = false;
+            while self.shared.rows_done.load(Acquire) != self.shared.rows_put.load(Relaxed) { first = first || end.is_complete(); std::hint::spin_loop(); }
+            if first { learn(false); } else if held_back { learn(true); }
             ex.release(layer, cpu.job[..cpu.n as usize].iter().map(|j| j.id as usize));
             prof.timed(g, "moe.put_rows", (cpu.tiles as usize * WIDE * 4) as u64, 0, || launch!(g, w.put, (cpu.tiles, 1), 256, 0; &put, &out, &w.list, &w.off, &cpu))?;
         }
