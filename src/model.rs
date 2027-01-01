@@ -2261,6 +2261,12 @@ impl Engine {
         self.core.weight_bytes + state + kv + self.next.as_ref().map_or(0, |n| n.e.decode_bytes(ctx))
     }
 
+    /// Adds the bits of the logits to `h`: what the identity checks compare.
+    fn hash_logits(&mut self, h: &mut std::collections::hash_map::DefaultHasher) -> R {
+        for x in self.read_logits()? { std::hash::Hasher::write_u32(h, x.to_bits()); }
+        Ok(())
+    }
+
     /// Hash of the logits of a fixed 16-token forward under the current kernel picks (issue #36 cache guard).
     pub fn fingerprint(&mut self) -> R<u64> {
         use std::hash::Hasher;
@@ -2268,7 +2274,7 @@ impl Engine {
         self.reset(0)?;
         self.forward(0, &toks, 0, true, None)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for x in self.read_logits()? { h.write_u32(x.to_bits()); }
+        self.hash_logits(&mut h)?;
         self.reset(0)?;
         Ok(h.finish())
     }
@@ -2291,7 +2297,7 @@ impl Engine {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (i, &t) in toks[16..].iter().enumerate() {
             self.forward(0, &[t], 16 + i, true, None)?;
-            for x in self.read_logits()? { h.write_u32(x.to_bits()); }
+            self.hash_logits(&mut h)?;
         }
         self.reset(0)?;
         Ok(h.finish())
@@ -2310,7 +2316,7 @@ impl Engine {
             for (i, &t) in toks[250..].iter().enumerate() {
                 if graph { e.forward_decode(0, t, 250 + i)?; } else { e.forward(0, &[t], 250 + i, true, None)?; }
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                for x in e.read_logits()? { h.write_u32(x.to_bits()); }
+                e.hash_logits(&mut h)?;
                 hs.push(h.finish());
             }
             Ok(hs)

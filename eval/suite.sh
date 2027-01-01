@@ -1,16 +1,15 @@
 #!/bin/bash
 # Ferrix test suite. Run it after every change, on a machine with the CUDA GPU (cargo, git and python3 on PATH):
-#   eval/suite.sh --model <HF model dir> --ref <reference dir> [--gpu N] [--tree DIR] [--base REV] [--table base|own]
+#   eval/suite.sh --model <HF model dir> --ref <reference dir> [--gpu N] [--tree DIR] [--base REV] [--table own|base]
 #                 [--out DIR] [--runs N] [--speed] [--quick] [--allow-change]
 # --model          Hugging Face model folder (model.safetensors, config.json)
 # --ref            folder with one sub-folder per prompt: fr p1 p2 p3 p4 med p5 p6 long
 # --gpu            CUDA card index to test on (default 0). Every build and run in one suite call uses that card.
 # --tree           git checkout to test (default: the repo this script lives in)
 # --base           revision to compare with (default origin/main). It is built from git archive; the tree is not touched.
-# --table          tune table used by both builds in the output comparison: base (default; the base's table, so only code
-#                  differences show) or own (each build tunes its own; the table picks are printed). Tune tables are timing-based
-#                  (issue #61). The prefill chunk is part of the table, and the base's table has none (chunk 512): use --table own
-#                  to run the candidate's chunk end to end. chunk-test checks every chunk candidate on its own.
+# --table          tune table used in the output comparison: own (default; each build runs what it tunes for itself, as a user
+#                  does; the picks that differ are printed) or base (both builds use the base's table, so only code differences
+#                  show). The output does not depend on the table: tiles add in the same order at every size (#77, #80).
 # --out            folder for logs and summary.txt (default target/suite-out in this repo)
 # --runs           fresh processes per prompt for the candidate (default 3; the base uses 5)
 # --speed          add the speed check: bench at 64, 1024 and 4096 tokens, base-candidate-base, tolerance 3%
@@ -21,7 +20,7 @@ set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MODEL=""; REF=""; TREE="$REPO"; BASE_REV="origin/main"; OUT="$REPO/target/suite-out"
-TABLE="base"; RUNS=3; SPEED=0; QUICK=0; ALLOW=0; GPU=0
+TABLE="own"; RUNS=3; SPEED=0; QUICK=0; ALLOW=0; GPU=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=$2; shift 2 ;;

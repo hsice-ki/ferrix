@@ -119,6 +119,18 @@ Answers:
 | 65,536 | 128.8 (+18.2%) | 83.6 (+11.4%) | 68.8 (+1.5%) | 44.1 (+1.5%) | 30.7 (-0.2%) |
 | 262,016 | 65.1 (+11.0%) | 41.8 (+6.0%) | 45.3 (+2.5%) | 28.9 (llama.cpp does not fit) | does not fit |
 
+Share of the time that attention takes, prompts / answers in percent:
+
+| Tokens in front | 0.8B, RTX 3060 | 0.8B, RTX 3050 | 2B, RTX 3060 | 2B, RTX 3050 | 4B, RTX 3060 |
+|---|---|---|---|---|---|
+| 512 | 1.6 / 2.2 | 1.4 / 1.5 | 0.8 / 1.0 | 0.7 / 0.6 | 0.7 / 0.6 |
+| 4,096 | 6.2 / 4.9 | 5.4 / 4.0 | 3.2 / 2.4 | 2.8 / 1.8 | 3.1 / 2.2 |
+| 16,384 | 17.5 / 12.3 | 16.2 / 12.3 | 9.4 / 6.0 | 8.9 / 5.8 | 10.4 / 6.8 |
+| 65,536 | 44.4 / 31.2 | 42.3 / 32.5 | 28.0 / 17.2 | 26.9 / 17.5 | 31.1 / 20.4 |
+| 262,016 | 75.0 / 62.9 | 73.7 / 65.0 | 60.6 / 43.8 | 58.9 / 44.9 | does not fit |
+
+For prompts the attention kernel runs at the same rate from 32,768 tokens on (26 TFLOP/s on the RTX 3050, 31 to 35 on the RTX 3060), so its time grows in a straight line with the length. Its blocks fill the card at the chosen call sizes, so splitting the keys over more of them is not needed.
+
 ## Guessed tokens
 
 Files with a layer for it ([which](USAGE.md#guessed-tokens)) let Ferrix guess the next tokens and check them in the same step. The answers have the same bits as without. 30 questions, six of each kind, answers of up to 128 tokens; the first column is without guesses, the others are with them:
