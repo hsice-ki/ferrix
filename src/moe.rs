@@ -1978,7 +1978,7 @@ impl Moe {
             let ids: Vec<usize> = loads.iter().map(|l| l.0).collect();
             self.shared.fetch(0, &self.cfg, &ids, ids.len(), true);
             let t0 = Instant::now();
-            self.send(w, 0, (&loads, true), 0)?;
+            self.send(w, 0, (&loads, true), 0, true)?;
             self.arrive(w, 0, (&loads, true), 0)?;
             self.shared.experts.release(0, ids.into_iter());
             self.rows.as_mut().unwrap().copy_ns = t0.elapsed().as_nanos() as u64 / loads.len() as u64;
@@ -2034,7 +2034,7 @@ impl Moe {
             for (i, ids) in order[..near].chunks(GUESTS).enumerate() {
                 sh.fetch(li, c, &order[i * GUESTS..], ids.len(), true);
                 let loads: Vec<Load> = ids.iter().enumerate().map(|(j, &id)| (id, (i * GUESTS + j) as u16, p.at[li] + ((i * GUESTS + j) * p.step(li)) as u64)).collect();
-                self.send(w, li, (&loads, false), 0)?;
+                self.send(w, li, (&loads, false), 0, true)?;
                 self.arrive(w, li, (&loads, false), 0)?;
                 sh.experts.release(li, ids.iter().copied());
             }
@@ -2319,6 +2319,8 @@ impl Moe {
         // number and place of the experts that the second card runs, and whether only its limit keeps it from more
         let mut apart: Vec<(usize, u16)> = Vec::new();
         let mut far_full = false;
+        // whether an expert that loses its place here to one of `stay` has tokens in this call: then its copy waits for the kernels
+        let mut read_here = false;
         let far = self.far.as_ref().filter(|_| t < FAR_CALL);
         {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
@@ -2372,6 +2374,7 @@ impl Moe {
             for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| j.id as usize).chain(came_early).map(|id| (id, true)).chain(away.into_iter().map(|id| (id, false))) {
                 if !runs {
                     if let Some((p, loser)) = seats.place_near(id, near) {
+                        read_here |= loser.is_some_and(|l| n[l] > 0);
                         for id in loser.into_iter().chain([id]) { self.shared.place(layer, id, c).store(-1, SeqCst); }
                         stay.push((id, p as u16, at + (p * pool.step(layer)) as u64));
                         continue;
@@ -2422,7 +2425,7 @@ impl Moe {
         let ids: Vec<usize> = loads.iter().flat_map(|l| l.0).map(|l| l.0).collect();
         let send = |i: usize, wait: bool| -> R<bool> {
             let there = self.shared.fetch(layer, c, &ids[loads[..i].iter().map(|l| l.0.len()).sum()..], loads[i].0.len(), wait);
-            if there { self.send(w, layer, loads[i], w.load(i))?; }
+            if there { self.send(w, layer, loads[i], w.load(i), read_here)?; }
             Ok(there)
         };
         let mut sent = came;
@@ -2493,17 +2496,18 @@ impl Moe {
         ids.retain(|&id| self.shared.place(layer, id, &self.cfg).load(SeqCst) < 0);
         ids.truncate(most.min(w.fit.get() * GUESTS));
         let loads: Vec<Load> = ids.into_iter().enumerate().map(|(i, id)| { let (slot, at) = w.guest(i); (id, slot, at) }).collect();
-        for (i, l) in loads.chunks(GUESTS).enumerate() { self.send(w, layer, (l, true), w.load(i))?; }
+        for (i, l) in loads.chunks(GUESTS).enumerate() { self.send(w, layer, (l, true), w.load(i), true)?; }
         *w.early.borrow_mut() = Some((layer, loads));
         Ok(())
     }
 
     /// Begin the copies of `loads` on their own stream, once nothing on the card reads what they overwrite, and then sum up each on the card. `turn`: their load.
-    fn send(&self, w: &Rows, layer: usize, (loads, guests): (&[Load], bool), turn: usize) -> R {
+    /// `read`: for those that are not guests, whether a kernel that is launched may read their places: guests come behind them on the stream and would wait too.
+    fn send(&self, w: &Rows, layer: usize, (loads, guests): (&[Load], bool), turn: usize, read: bool) -> R {
         let s = &w.copy.stream;
         if guests {
             if let Some(e) = &w.read.borrow()[turn] { s.wait(e)?; }
-        } else {
+        } else if read {
             s.wait(&self.gpu.stream.record_event(None)?)?;
         }
         let (sums, words) = (w.sums + (turn * GUESTS * 8) as u64, (self.shared.experts.layers[layer].each / 4) as i64);
@@ -2535,7 +2539,7 @@ impl Moe {
             eprintln!("ferrix: experts {bad:?} of layer {layer} arrived wrong on the card (try {attempt} of {})", crate::gpu::UPLOAD_TRIES);
             if attempt == crate::gpu::UPLOAD_TRIES { return Err(format!("experts of layer {layer} arrive wrong on the card").into()); }
             for &id in &bad { self.shared.experts.repair(layer, id)?; }
-            self.send(w, layer, (loads, guests), turn)?;
+            self.send(w, layer, (loads, guests), turn, true)?;
         }
         if !guests {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
