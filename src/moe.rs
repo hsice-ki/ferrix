@@ -1047,9 +1047,13 @@ const GUESTS: usize = 16;
 const LOADS: usize = 6;
 /// Tokens that make a copy worth its time before it is known who picks the expert: the CPU team runs about two while a copy takes.
 const EARLY: f64 = 4.0;
-/// Most rows of a prompt call and layer that the CPU team takes. The share (Rows::share) says how many it does take: with 256 this held it back, and a card
-/// waited for copies (#167).
+/// Most rows of a prompt call and layer that the CPU team takes, on a card whose copies are slow (SLOW_LINK) and on any other. A slow one waits for copies with
+/// the lower number (#167); a fast one loses with the higher: the team reads the same RAM as the copies.
+/// shortcut: two numbers for the two links tested, PCIe 3.0 with 8 and with 16 lanes; time them at load when a third kind is slow
 const CPU_ROWS: usize = 768;
+const CPU_ROWS_FAST: usize = 256;
+/// Bytes per ns of the copies timed at load, below which a link is slow.
+const SLOW_LINK: f64 = 7.0;
 /// How far the share of the CPU team in a prompt moves after each layer (Rows::share).
 const STEER: f64 = 1.04;
 /// Most rows of a prompt call and layer that the second card takes, and the fewest that it is held to when the first card waits for it.
@@ -1720,6 +1724,8 @@ struct Rows {
     cpu: HostMem,
     /// nanoseconds that the copy of an expert takes
     copy_ns: u64,
+    /// most rows of a layer for the CPU team (CPU_ROWS)
+    cpu_rows: usize,
     /// what the card's side of a layer takes for each copy, in units of that, by the power of two of the call's tokens: its kernels count too, and overlap with
     /// the copies more or less. Learned from who waits for whom, the card or the CPU team
     share: [Cell<f64>; 16],
@@ -1923,7 +1929,7 @@ impl Moe {
             self.rows = Some(Rows {
                 z: s.alloc_zeros(tmax * (self.cfg.experts + 1))?, id: s.alloc_zeros(picks)?, p: s.alloc_zeros(tmax * (USED_MAX + 1))?, cnt: s.alloc_zeros(256)?, off: s.alloc_zeros(257)?, next: s.alloc_zeros(256)?,
                 list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, check: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
-                sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), fit: Cell::new(1), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, share: std::array::from_fn(|_| Cell::new(1.0)), get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
+                sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), fit: Cell::new(1), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, cpu_rows: CPU_ROWS_FAST, share: std::array::from_fn(|_| Cell::new(1.0)), get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
                 sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, of: ByKind::new(gpu, "moe_rows"),
             });
             s.synchronize()?;
@@ -1982,7 +1988,9 @@ impl Moe {
             self.send(w, 0, (&loads, true), 0, true)?;
             self.arrive(w, 0, (&loads, true), 0)?;
             self.shared.experts.release(0, ids.into_iter());
-            self.rows.as_mut().unwrap().copy_ns = t0.elapsed().as_nanos() as u64 / loads.len() as u64;
+            let (ns, bytes) = (t0.elapsed().as_nanos() as u64 / loads.len() as u64, self.shared.experts.layers[0].each);
+            let w = self.rows.as_mut().unwrap();
+            (w.copy_ns, w.cpu_rows) = (ns, if (bytes as f64) < SLOW_LINK * ns as f64 { CPU_ROWS } else { CPU_ROWS_FAST });
         }
         Ok(())
     }
@@ -2363,7 +2371,7 @@ impl Moe {
                 busy += n[id] as u64 * self.shared.task_ns.load(Relaxed).max(1);
                 left -= one;
                 held_back = busy > left;
-                if held_back || cpu.tiles + n[id] > CPU_ROWS as i32 || cpu.n as usize >= spare || !ex.hold(layer, id) { break; }
+                if held_back || cpu.tiles + n[id] > w.cpu_rows as i32 || cpu.n as usize >= spare || !ex.hold(layer, id) { break; }
                 cpu.job[cpu.n as usize] = OneJob { id: id as u16, slot: 0, first: cpu.tiles };
                 (cpu.n, cpu.tiles) = (cpu.n + 1, cpu.tiles + n[id]);
                 rest.pop();
