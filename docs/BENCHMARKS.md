@@ -32,10 +32,10 @@ Files larger than the card, UD-Q4_K_XL if no other type is named. Ferrix / llama
 
 | | Prompt of 64 tokens | 512 | 4,096 | Answer |
 |---|---|---|---|---|
-| Qwen3.5-35B-A3B, RTX 3060 | 333 / 139 | 946 / 550 | 2,775 / 1,256 | 82.9 / 42.9 |
-| Qwen3.5-35B-A3B, RTX 3050 | 202 / 65 | 406 / 257 | 1,377 / 622 | 53.9 / 31.6 |
-| Qwen4-35B-A3B, RTX 3060 | 221 / 91 | 805 / 404 | 2,242 / 938 | 75.9 / 36.4 |
-| Qwen4-35B-A3B, RTX 3050 | 157 / 52 | 364 / 250 | 1,184 / 591 | 49.6 / 27.2 |
+| Qwen3.5-35B-A3B, RTX 3060 | 360 / 139 | 986 / 550 | 2,964 / 1,256 | 82.9 / 42.9 |
+| Qwen3.5-35B-A3B, RTX 3050 | 205 / 65 | 511 / 257 | 1,602 / 622 | 53.9 / 31.6 |
+| Qwen4-35B-A3B, RTX 3060 | 259 / 91 | 832 / 404 | 2,313 / 938 | 75.9 / 36.4 |
+| Qwen4-35B-A3B, RTX 3050 | 158 / 52 | 439 / 250 | 1,395 / 591 | 49.6 / 27.2 |
 | Qwen4-35B-A3B UD-IQ2_XXS, RTX 3060 | 806 / 816 | 1,718 / 1,540 | 2,092 / 1,878 | 91.4 / 72.3 |
 | Qwen4-35B-A3B UD-IQ2_XXS, RTX 3050 | 217 / 166 | 793 / 539 | 1,488 / 971 | 63.4 / 34.8 |
 | Qwen4-35B-A3B Q8_0, RTX 3060 | 107 / 39 | 378 / 212 | 1,519 / 585 | 38.8 / 23.4 |
@@ -210,8 +210,8 @@ The 2B in Q4_K_M and the 4B in Q8_0 are files without the layer that guesses. Th
 
 | Models with experts | Answer | Answer with guesses | Prompt of 512 tokens | Prompt of 4,096 tokens | 8 requests |
 |---|---|---|---|---|---|
-| Qwen3.5-35B-A3B | 86 / 96 | 126 / 142 | 1,250 to 1,380 / 1,620 to 1,950 | 2,790 to 2,880 / the same | 220 / 301 |
-| Qwen4-35B-A3B | 76 / 82 | 106 / 116 | 1,070 to 1,220 / 1,270 to 1,530 | 2,350 to 2,430 / the same | 217 / 247 |
+| Qwen3.5-35B-A3B | 86 / 96 | 126 / 142 | 1,290 to 1,430 / 1,760 to 2,030 | 2,940 to 3,110 / the same | 220 / 301 |
+| Qwen4-35B-A3B | 76 / 82 | 106 / 116 | 1,110 to 1,250 / 1,440 to 1,690 | 2,390 to 2,510 / the same | 217 / 247 |
 
 Tokens per second. The second card holds 98 and 90 more of the 256 experts of each layer.
 
@@ -266,7 +266,7 @@ Why the models with experts have a larger error: in every layer the model takes 
 ## How it was measured
 
 - **Machine:** RTX 3060 12 GB and RTX 3050 8 GB, 12 cores of a Xeon E5-2650 v4 with DDR4-2400, PCIe 3.0, driver 580, CUDA 12.9. Your processor and RAM matter for the models with experts only.
-- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-31 (prompts of quantized files), 2026-12-25 and 26 (their answers) and 2026-12-28 (models with experts, several requests); two cards and guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card. From 2026-12-30 and 31, one run each: answers of the 0.8B and the 4B in Q4_K_M, Qwen4 in UD-IQ2_XXS and in Q8_0, pictures of the 35B models, and answers on two cards of the 35B models and with guesses.
+- **Ferrix:** one process, a warm-up, then 3 to 5 repeats; most tables hold the mean of two such runs. The tables are from 2026-12-23 (bf16), 2026-12-31 (prompts of quantized files), 2026-12-25 and 26 (their answers) and 2026-12-28 (models with experts, several requests; the prompts of the two Q4_K_XL files and of two cards with experts from 2027-01-01, one run each); two cards and guessed tokens are from 2026-12-29, one run of `ferrix guess-test` for each model and card. From 2026-12-30 and 31, one run each: answers of the 0.8B and the 4B in Q4_K_M, Qwen4 in UD-IQ2_XXS and in Q8_0, pictures of the 35B models, and answers on two cards of the 35B models and with guesses.
 - **llama.cpp:** b13562, unmodified, flash attention on, the same card, the same file or the same weights as a bf16 GGUF. It gets the best of several settings: ubatch 512 to 4,096; for the models with experts also 0 to 38 layers of experts on the processor, 12 threads, and for Qwen3.5-35B-A3B a file that is read into its own memory instead of mapped. The page cache is dropped before each run.
 - **To repeat it:** `ferrix bench` and the rules in [TESTING.md](TESTING.md#measure-speed).
 
