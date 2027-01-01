@@ -1578,6 +1578,26 @@ pub fn batch_test(dir: &std::path::Path, start_at: Option<usize>) -> R {
     failed += usize::from(!ok);
     println!("FEATURE batch-test 2 slots: 5 chats of two turns, {} of them wait in RAM, {reused} tokens not read again, {steps} steps of fp32 logits against alone: {words} differing words, {toks} replies differ{}", e.parked()[0], if ok { "" } else { " FAIL" });
 
+    // a chat of two turns that lost its slot, and then its last message changed: read again from the turn before; and the chat as it was is still there
+    let words_of = |from: usize, n: usize| (from..from + n).map(|j| text[j * 5 % text.len()]);
+    let one: Vec<u32> = words_of(0, 1500).collect();
+    let two: Vec<u32> = one.iter().copied().chain(words_of(1500, 800)).collect();
+    let edited: Vec<u32> = two[..1700].iter().copied().chain(words_of(4001, 500)).collect();
+    let want: Vec<Vec<u32>> = [&edited, &two].iter().map(|p| alone_run(&mut e, &[((*p).clone(), 1, None)]).map(|a| a[0].logits[0].iter().map(|x| x.to_bits()).collect())).collect::<R<_>>()?;
+    e.forget_all();
+    e.prefill_session(0, &one)?;
+    e.prefill_session(0, &two)?;
+    e.prefill_session(0, &words_of(9000, 900).collect::<Vec<_>>())?;
+    for (p, want, least, what) in [(&edited, &want[0], one.len(), "its last message changed"), (&two, &want[1], two.len(), "as it was")] {
+        let reused = e.prefill_session(0, p)?;
+        let words = want.iter().zip(&e.read_logits()?).filter(|(a, b)| **a != b.to_bits()).count();
+        let ok = words == 0 && reused + 2 * crate::model::CHUNK_STEP >= least;
+        failed += usize::from(!ok);
+        println!("FEATURE batch-test a chat from RAM, {what}: {reused} of {} tokens not read again, {words} differing words{}", p.len(), if ok { "" } else { " FAIL" });
+        e.prefill_session(0, &words_of(9000, 900).collect::<Vec<_>>())?;
+    }
+    e.forget_all();
+
     if e.core.experts().is_some() {
         // a chat rests while another request runs: its KV cache makes room for experts, and is back for the second turn. It leaves a part per step, and with guesses
         // an answer has half as many steps as tokens

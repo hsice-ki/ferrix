@@ -16,7 +16,21 @@ pub(super) const BLOCK: usize = 16 << 20;
 const UNKNOWN: usize = 2 << 30;
 
 /// Its tokens up to the saved state, its parts one behind the other in `mem`, their sums, and the bytes of each card's. With experts the state was in RAM already.
-pub(super) struct Chat { pub toks: Vec<u32>, pub mem: Vec<HostMem>, pub sums: Vec<u64>, pub cards: Vec<usize>, pub state: Option<HostMem> }
+pub(super) struct Chat { pub toks: Vec<u32>, pub mem: Vec<HostMem>, pub sums: Vec<u64>, pub cards: Vec<usize>, pub state: Option<HostMem>, pub before: Option<Before> }
+
+/// The saved state of the turn before, after the first `pos` tokens of the chat: whoever changes the last message goes on from there.
+pub(super) struct Before { pos: usize, mem: Vec<HostMem>, sums: Vec<u64>, state: Option<HostMem> }
+
+impl Chat {
+    /// How many tokens of the prompt `toks` need not be read if it goes on with this chat, or with its turn before.
+    fn resumes(&self, toks: &[u32]) -> Option<usize> {
+        let fits = |n: usize| (n + CHUNK_STEP <= toks.len() && toks.starts_with(&self.toks[..n])).then_some(n);
+        fits(self.toks.len()).or_else(|| fits(self.before.as_ref()?.pos))
+    }
+
+    /// Its blocks and states in RAM.
+    fn memory(&self) -> impl Iterator<Item = &HostMem> { self.mem.iter().chain(&self.state).chain(self.before.iter().flat_map(|b| b.mem.iter().chain(&b.state))) }
+}
 
 /// The chat, once the thread that writes it to a file is done with it.
 fn own(mut c: Arc<Chat>) -> Chat {
@@ -35,7 +49,7 @@ pub struct Park { chats: Vec<Arc<Chat>>, free: Vec<HostMem>, states: Vec<HostMem
 impl Park {
     /// How many tokens of the prompt `toks` need not be read if a chat from here goes on with it, and which.
     pub(super) fn find(&self, toks: &[u32]) -> Option<(usize, usize)> {
-        self.chats.iter().enumerate().filter(|(_, c)| c.toks.len() + CHUNK_STEP <= toks.len() && toks.starts_with(&c.toks)).map(|(i, c)| (c.toks.len(), i)).max()
+        self.chats.iter().enumerate().filter_map(|(i, c)| c.resumes(toks).map(|n| (n, i))).max()
     }
 
     /// Memory for `bytes`, which other chats may have to leave. `away`: what the slots have of it. None: there is not enough.
@@ -49,7 +63,7 @@ impl Park {
         let need = bytes.div_ceil(BLOCK);
         if self.free.len() >= need { return Some(true); }
         let new = (need - self.free.len()) * BLOCK;
-        let taken = self.free.iter().chain(&self.states).chain(self.chats.iter().flat_map(|c| c.mem.iter().chain(&c.state))).map(HostMem::len).sum::<usize>() + away;
+        let taken = self.free.iter().chain(&self.states).chain(self.chats.iter().flat_map(|c| c.memory())).map(HostMem::len).sum::<usize>() + away;
         let block = if fits(taken, new, moe::ram_free()) { HostMem::quick(gpu, BLOCK).ok() } else { None };
         match block {
             Some(b) => self.free.push(b),
@@ -62,6 +76,10 @@ impl Park {
     pub(super) fn leave(&mut self, c: Chat) {
         self.free.extend(c.mem);
         self.states.extend(c.state);
+        if let Some(b) = c.before {
+            self.free.extend(b.mem);
+            self.states.extend(b.state);
+        }
     }
 
     pub(super) fn add(&mut self, c: Arc<Chat>) { self.chats.push(c); }
@@ -103,6 +121,7 @@ impl Engine {
             if c.cfg.q4.is_some() { parts.push((k + (c.cfg.kv_heads * head) as u64, qwen4::group_at(n) * 2)); }
         }
         parts.extend(sl.saved[i].st.iter().flat_map(|(a, b)| [(a.device_ptr(s).0, a.len() * 2), (b.device_ptr(s).0, b.len() * 4)]));
+        parts.retain(|p| p.1 > 0); // `n` may be 0: the state alone
         parts
     }
 
@@ -181,6 +200,18 @@ impl Engine {
     /// The furthest saved state of a slot: its tokens, and which it is.
     pub(super) fn furthest(&self, slot: usize) -> (usize, usize) { self.slots[slot].saved.iter().enumerate().map(|(i, s)| (s.pos, i)).max().unwrap_or((0, 0)) }
 
+    /// The saved state below `n` tokens in slot `slot`, for RAM. None: there is none that is worth it, or no room.
+    fn before(&mut self, slot: usize, n: usize) -> R<Option<Before>> {
+        let least = self.least();
+        let Some((pos, j)) = self.slots[slot].saved.iter().enumerate().map(|(j, s)| (s.pos, j)).filter(|s| s.0 >= least && s.0 < n).max() else { return Ok(None) };
+        if self.core.stage.is_some() {
+            let state = std::mem::replace(&mut self.slots[slot].saved[j].ram, self.park.states.pop());
+            self.slots[slot].saved[j].pos = 0;
+            return Ok(state.map(|s| Before { pos, mem: Vec::new(), sums: Vec::new(), state: Some(s) }));
+        }
+        Ok(self.copy_out((slot, j, 0))?.map(|(mem, sums)| Before { pos, mem, sums, state: None }))
+    }
+
     /// Slot `slot` is about to read the prompt `toks`: keep the chat that it has, if that is another one and nobody else has it.
     pub(super) fn park(&mut self, slot: usize, toks: &[u32]) -> R {
         // its KV cache is needed here for what the two have in common
@@ -200,8 +231,9 @@ impl Engine {
         let Some((mem, sums)) = (match away { Some(a) => Some(a), None => self.copy_out((slot, i, n))? }) else { return Ok(()) };
         let state = if self.core.stage.is_some() { std::mem::replace(&mut self.slots[slot].saved[i].ram, self.park.states.pop()) } else { None };
         self.slots[slot].saved[i].pos = 0;
+        let before = self.before(slot, n)?;
         if gone { self.slots[slot].cut(0); }
-        let chat = Arc::new(Chat { toks: chat, mem, sums, cards, state });
+        let chat = Arc::new(Chat { toks: chat, mem, sums, cards, state, before });
         if let Some(s) = &mut self.shelf { s.put(&chat); }
         self.park.chats.push(chat);
         Ok(())
@@ -212,6 +244,10 @@ impl Engine {
         self.from_shelf(toks, self.in_slots(toks).max(self.park.find(toks).map_or(0, |x| x.0)))?;
         let Some((n, j)) = self.park.find(toks).filter(|x| x.0 > self.in_slots(toks)) else { return Ok(()) };
         self.slots[slot].cut(0);
+        if n < self.park.chats[j].toks.len() {
+            let chat = self.park.chats[j].clone();
+            return self.go_back(slot, &chat, toks);
+        }
         let mut chat = own(self.park.chats.remove(j));
         if chat.state.is_some() { std::mem::swap(&mut self.slots[slot].saved[0].ram, &mut chat.state); }
         if self.copy_in((slot, 0, n), &chat.mem, &chat.sums)? {
@@ -220,6 +256,24 @@ impl Engine {
             s.saved[0].pos = n;
         }
         self.park.leave(chat);
+        Ok(())
+    }
+
+    /// `toks` parts from `chat` behind its turn before: slot `slot` gets the KV cache and the state of that turn. The chat stays, for whoever goes on with it.
+    fn go_back(&mut self, slot: usize, chat: &Chat, toks: &[u32]) -> R {
+        let Some(b) = &chat.before else { return Ok(()) };
+        if let Some(from) = &b.state {
+            let to = match self.slots[slot].saved[0].ram.take() { Some(s) if s.len() == from.len() => s, _ => self.park.state(&self.core.gpu, from.len())? };
+            // SAFETY: two allocations of one length, and nothing uses the slot
+            unsafe { std::ptr::copy_nonoverlapping(from.at() as *const u8, to.at() as *mut u8, from.len()); }
+            self.slots[slot].saved[0].ram = Some(to);
+        }
+        // the whole KV cache, and then the older state over the newer one
+        if self.copy_in((slot, 0, chat.toks.len()), &chat.mem, &chat.sums)? && (b.mem.is_empty() || self.copy_in((slot, 0, 0), &b.mem, &b.sums)?) {
+            let s = &mut self.slots[slot];
+            s.held.extend_from_slice(&toks[..b.pos]);
+            s.saved[0].pos = b.pos;
+        }
         Ok(())
     }
 
@@ -290,10 +344,15 @@ mod tests {
 
     #[test]
     fn a_chat_is_found_by_its_start() {
-        let chat = |toks: std::ops::Range<u32>| Arc::new(Chat { toks: toks.collect(), mem: Vec::new(), sums: Vec::new(), cards: Vec::new(), state: None });
+        let chat = |toks: std::ops::Range<u32>| Arc::new(Chat { toks: toks.collect(), mem: Vec::new(), sums: Vec::new(), cards: Vec::new(), state: None, before: None });
         let p = Park { chats: vec![chat(0..512), chat(0..1024), chat(7..700)], ..Default::default() };
         let find = |toks: std::ops::Range<u32>| p.find(&toks.collect::<Vec<_>>());
         assert_eq!((find(0..5000), find(0..1087), find(0..1088)), (Some((1024, 1)), Some((512, 0)), Some((1024, 1))));
         assert_eq!((find(0..512), find(1..5000)), (None, None));
+        // a chat with its turn before: a prompt that leaves it behind that turn goes on from there
+        let mut c = Chat { toks: (0..1024).collect(), mem: Vec::new(), sums: Vec::new(), cards: Vec::new(), state: None, before: None };
+        c.before = Some(Before { pos: 640, mem: Vec::new(), sums: Vec::new(), state: None });
+        let edited: Vec<u32> = (0..800).chain(5000..5400).collect();
+        assert_eq!((c.resumes(&edited), c.resumes(&(0..1088).collect::<Vec<_>>()), c.resumes(&edited[..703]), c.resumes(&(1..2000).collect::<Vec<_>>())), (Some(640), Some(1024), None, None));
     }
 }

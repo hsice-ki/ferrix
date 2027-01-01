@@ -18,8 +18,8 @@ Tokens per second on an RTX 3060 12 GB, one request, against the best llama.cpp 
 | Qwen3.5 2B, Q4_K_M | 9,351 (+17%) | 210.5 (+9%) |
 | Qwen3.5 4B, Q8_0 | 3,891 (+8%) | 69.0 (+5%) |
 | Qwen3.5 4B, bf16 | 3,499 (+33%) | 81.5 (+27%) |
-| Qwen3.5-35B-A3B, UD-Q4_K_XL | 2,775 (2.2 times) | 82.9 (1.9 times); from a file with the layer for guesses 128 (2.6 times) |
-| Qwen4-35B-A3B, UD-Q4_K_XL | 2,242 (2.4 times) | 75.9 (2.1 times); with guesses 102 |
+| Qwen3.5-35B-A3B, UD-Q4_K_XL | 2,964 (2.4 times) | 82.9 (1.9 times); from a file with the layer for guesses 128 (2.6 times) |
+| Qwen4-35B-A3B, UD-Q4_K_XL | 2,313 (2.5 times) | 75.9 (2.1 times); with guesses 102 |
 
 Answers with guesses are the mean of 30 questions, and llama.cpp guesses there too where it can (not for Qwen4). [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has every length, the RTX 3050, several requests at once, two cards, the error of the logits, how it was measured, and where Ferrix is not ahead.
 

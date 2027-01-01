@@ -224,7 +224,7 @@ impl Engine {
         let of = |m: &HostMem, n: usize| unsafe { std::slice::from_raw_parts_mut(m.at() as *mut u8, n) };
         let mut good = filled(&cards).into_iter().all(|(b, n)| f.read_exact(of(&mem[b], n)).is_ok());
         if let Some(s) = &state { good = good && f.read_exact(of(s, s.len())).is_ok(); }
-        let chat = Chat { toks, mem, sums, cards, state };
+        let chat = Chat { toks, mem, sums, cards, state, before: None };
         if !good { self.park.leave(chat); return Ok(None); }
         Ok(Some(chat))
     }
@@ -256,7 +256,7 @@ impl Engine {
             }
             None => None,
         };
-        let c = Arc::new(Chat { toks, mem, sums, cards: self.bytes_of((slot, i, n)), state });
+        let c = Arc::new(Chat { toks, mem, sums, cards: self.bytes_of((slot, i, n)), state, before: None });
         self.park.add(c.clone());
         self.shelf.as_mut().unwrap().put(&c);
         Ok(())

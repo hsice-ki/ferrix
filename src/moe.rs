@@ -1047,8 +1047,14 @@ const GUESTS: usize = 16;
 const LOADS: usize = 6;
 /// Tokens that make a copy worth its time before it is known who picks the expert: the CPU team runs about two while a copy takes.
 const EARLY: f64 = 4.0;
-/// Most rows of a prompt call and layer that the CPU team takes.
-const CPU_ROWS: usize = 256;
+/// Most rows of a prompt call and layer that the CPU team takes, on a card whose copies are slow (SLOW_LINK) and on any other. A slow one waits for copies with
+/// the lower number (#167); a fast one loses with the higher: the team reads the same RAM as the copies.
+/// With experts on the SSD the lower number holds on any link: the higher one cost 0.5 to 1% of a first prompt.
+/// shortcut: two numbers for the two links tested, PCIe 3.0 with 8 and with 16 lanes; time them at load when a third kind is slow
+const CPU_ROWS: usize = 768;
+const CPU_ROWS_FAST: usize = 256;
+/// Bytes per ns of the copies timed at load, below which a link is slow.
+const SLOW_LINK: f64 = 7.0;
 /// How far the share of the CPU team in a prompt moves after each layer (Rows::share).
 const STEER: f64 = 1.04;
 /// Most rows of a prompt call and layer that the second card takes, and the fewest that it is held to when the first card waits for it.
@@ -1699,8 +1705,10 @@ struct Rows {
     guests: u64,
     each: usize,
     loads: usize,
-    /// a stream for the copies, and their sums on the card; and one for the rows that the CPU team waits for
+    /// a stream for the copies; one for their sums on the card, whose kernels wait for room beside the others and must not hold up the next copies; and one for the
+    /// rows that the CPU team waits for
     copy: Gpu,
+    check: Gpu,
     aside: Gpu,
     _sums: CudaSlice<u64>,
     sums: u64,
@@ -1717,6 +1725,8 @@ struct Rows {
     cpu: HostMem,
     /// nanoseconds that the copy of an expert takes
     copy_ns: u64,
+    /// most rows of a layer for the CPU team (CPU_ROWS)
+    cpu_rows: usize,
     /// what the card's side of a layer takes for each copy, in units of that, by the power of two of the call's tokens: its kernels count too, and overlap with
     /// the copies more or less. Learned from who waits for whom, the card or the CPU team
     share: [Cell<f64>; 16],
@@ -1919,8 +1929,8 @@ impl Moe {
             let (guests, sums_at) = (mem.device_ptr(s).0, sums.device_ptr(s).0);
             self.rows = Some(Rows {
                 z: s.alloc_zeros(tmax * (self.cfg.experts + 1))?, id: s.alloc_zeros(picks)?, p: s.alloc_zeros(tmax * (USED_MAX + 1))?, cnt: s.alloc_zeros(256)?, off: s.alloc_zeros(257)?, next: s.alloc_zeros(256)?,
-                list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
-                sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), fit: Cell::new(1), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, share: std::array::from_fn(|_| Cell::new(1.0)), get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
+                list: s.alloc_zeros(picks)?, host: HostMem::new(gpu, ROWS_SUMS * 4 + loads * GUESTS * 8)?, guests, _mem: mem, each, loads, copy: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, check: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() }, aside: Gpu { stream: gpu.ctx.new_stream()?, ..gpu.clone() },
+                sums: sums_at, _sums: sums, read: RefCell::new((0..loads).map(|_| None).collect()), sent: RefCell::new((0..loads).map(|_| None).collect()), turn: Cell::new(0), fit: Cell::new(1), early: RefCell::new(None), cpu: HostMem::new(gpu, CPU_ROWS * WIDE * 6)?, copy_ns: 0, cpu_rows: CPU_ROWS_FAST, share: std::array::from_fn(|_| Cell::new(1.0)), get: gpu.func("moe_get_rows")?, put: gpu.func("moe_put_rows")?, route: gpu.func("gemm_f32")?, pick: gpu.func("moe_pick_rows")?, group: gpu.func("moe_group")?, fill: gpu.func("moe_list")?,
                 sum: gpu.func("word_sum")?, merge: gpu.func("moe_merge_rows")?, of: ByKind::new(gpu, "moe_rows"),
             });
             s.synchronize()?;
@@ -1976,10 +1986,12 @@ impl Moe {
             let ids: Vec<usize> = loads.iter().map(|l| l.0).collect();
             self.shared.fetch(0, &self.cfg, &ids, ids.len(), true);
             let t0 = Instant::now();
-            self.send(w, 0, (&loads, true), 0)?;
+            self.send(w, 0, (&loads, true), 0, true)?;
             self.arrive(w, 0, (&loads, true), 0)?;
             self.shared.experts.release(0, ids.into_iter());
-            self.rows.as_mut().unwrap().copy_ns = t0.elapsed().as_nanos() as u64 / loads.len() as u64;
+            let (ns, bytes) = (t0.elapsed().as_nanos() as u64 / loads.len() as u64, self.shared.experts.layers[0].each);
+            let w = self.rows.as_mut().unwrap();
+            (w.copy_ns, w.cpu_rows) = (ns, if (bytes as f64) < SLOW_LINK * ns as f64 && self.shared.experts.disk.is_none() { CPU_ROWS } else { CPU_ROWS_FAST });
         }
         Ok(())
     }
@@ -1987,7 +1999,7 @@ impl Moe {
     /// Wait until nothing runs on the card and no copy to one is under way. None begins before the next launch.
     fn quiet(&self) -> R {
         self.gpu.stream.synchronize()?;
-        if let Some(w) = &self.rows { w.copy.stream.synchronize()?; }
+        if let Some(w) = &self.rows { w.copy.stream.synchronize()?; w.check.stream.synchronize()?; }
         self.shared.hush.store(true, Release);
         while self.shared.hush.load(Acquire) { self.wake(); std::thread::yield_now(); }
         Ok(())
@@ -2032,7 +2044,7 @@ impl Moe {
             for (i, ids) in order[..near].chunks(GUESTS).enumerate() {
                 sh.fetch(li, c, &order[i * GUESTS..], ids.len(), true);
                 let loads: Vec<Load> = ids.iter().enumerate().map(|(j, &id)| (id, (i * GUESTS + j) as u16, p.at[li] + ((i * GUESTS + j) * p.step(li)) as u64)).collect();
-                self.send(w, li, (&loads, false), 0)?;
+                self.send(w, li, (&loads, false), 0, true)?;
                 self.arrive(w, li, (&loads, false), 0)?;
                 sh.experts.release(li, ids.iter().copied());
             }
@@ -2317,6 +2329,8 @@ impl Moe {
         // number and place of the experts that the second card runs, and whether only its limit keeps it from more
         let mut apart: Vec<(usize, u16)> = Vec::new();
         let mut far_full = false;
+        // whether an expert that loses its place here to one of `stay` has tokens in this call: then its copy waits for the kernels
+        let mut read_here = false;
         let far = self.far.as_ref().filter(|_| t < FAR_CALL);
         {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
@@ -2358,7 +2372,7 @@ impl Moe {
                 busy += n[id] as u64 * self.shared.task_ns.load(Relaxed).max(1);
                 left -= one;
                 held_back = busy > left;
-                if held_back || cpu.tiles + n[id] > CPU_ROWS as i32 || cpu.n as usize >= spare || !ex.hold(layer, id) { break; }
+                if held_back || cpu.tiles + n[id] > w.cpu_rows as i32 || cpu.n as usize >= spare || !ex.hold(layer, id) { break; }
                 cpu.job[cpu.n as usize] = OneJob { id: id as u16, slot: 0, first: cpu.tiles };
                 (cpu.n, cpu.tiles) = (cpu.n + 1, cpu.tiles + n[id]);
                 rest.pop();
@@ -2370,6 +2384,7 @@ impl Moe {
             for (id, runs) in cpu.job[..cpu.n as usize].iter().map(|j| j.id as usize).chain(came_early).map(|id| (id, true)).chain(away.into_iter().map(|id| (id, false))) {
                 if !runs {
                     if let Some((p, loser)) = seats.place_near(id, near) {
+                        read_here |= loser.is_some_and(|l| n[l] > 0);
                         for id in loser.into_iter().chain([id]) { self.shared.place(layer, id, c).store(-1, SeqCst); }
                         stay.push((id, p as u16, at + (p * pool.step(layer)) as u64));
                         continue;
@@ -2420,7 +2435,7 @@ impl Moe {
         let ids: Vec<usize> = loads.iter().flat_map(|l| l.0).map(|l| l.0).collect();
         let send = |i: usize, wait: bool| -> R<bool> {
             let there = self.shared.fetch(layer, c, &ids[loads[..i].iter().map(|l| l.0.len()).sum()..], loads[i].0.len(), wait);
-            if there { self.send(w, layer, loads[i], w.load(i))?; }
+            if there { self.send(w, layer, loads[i], w.load(i), read_here)?; }
             Ok(there)
         };
         let mut sent = came;
@@ -2491,17 +2506,18 @@ impl Moe {
         ids.retain(|&id| self.shared.place(layer, id, &self.cfg).load(SeqCst) < 0);
         ids.truncate(most.min(w.fit.get() * GUESTS));
         let loads: Vec<Load> = ids.into_iter().enumerate().map(|(i, id)| { let (slot, at) = w.guest(i); (id, slot, at) }).collect();
-        for (i, l) in loads.chunks(GUESTS).enumerate() { self.send(w, layer, (l, true), w.load(i))?; }
+        for (i, l) in loads.chunks(GUESTS).enumerate() { self.send(w, layer, (l, true), w.load(i), true)?; }
         *w.early.borrow_mut() = Some((layer, loads));
         Ok(())
     }
 
-    /// Begin the copies of `loads` on their own stream, once nothing on the card reads what they overwrite, and sum up each on the card. `turn`: their load.
-    fn send(&self, w: &Rows, layer: usize, (loads, guests): (&[Load], bool), turn: usize) -> R {
+    /// Begin the copies of `loads` on their own stream, once nothing on the card reads what they overwrite, and then sum up each on the card. `turn`: their load.
+    /// `read`: for those that are not guests, whether a kernel that is launched may read their places: guests come behind them on the stream and would wait too.
+    fn send(&self, w: &Rows, layer: usize, (loads, guests): (&[Load], bool), turn: usize, read: bool) -> R {
         let s = &w.copy.stream;
         if guests {
             if let Some(e) = &w.read.borrow()[turn] { s.wait(e)?; }
-        } else {
+        } else if read {
             s.wait(&self.gpu.stream.record_event(None)?)?;
         }
         let (sums, words) = (w.sums + (turn * GUESTS * 8) as u64, (self.shared.experts.layers[layer].each / 4) as i64);
@@ -2509,15 +2525,17 @@ impl Moe {
         // the host have a number for each guest, and the host reads those of a load in `arrive` only
         unsafe {
             for l in loads { result::memcpy_htod_async(l.2, self.shared.experts.bytes(layer, l.0), s.cu_stream())?; }
-            result::memset_d8_async(sums, 0, loads.len() * 8, s.cu_stream())?;
+            let c = &w.check.stream;
+            c.wait(&s.record_event(None)?)?;
+            result::memset_d8_async(sums, 0, loads.len() * 8, c.cu_stream())?;
             for (i, l) in loads.iter().enumerate() {
                 let to = sums + i as u64 * 8;
-                launch!(w.copy, w.sum, (32, 1), 256, 0; &l.2, &words, &to)?;
+                launch!(w.check, w.sum, (32, 1), 256, 0; &l.2, &words, &to)?;
             }
             let to = std::slice::from_raw_parts_mut((w.host.at() as *mut u64).add(ROWS_SUMS / 2 + turn * GUESTS), loads.len());
-            result::memcpy_dtoh_async(to, sums, s.cu_stream())?;
+            result::memcpy_dtoh_async(to, sums, c.cu_stream())?;
         }
-        w.sent.borrow_mut()[turn] = Some(s.record_event(None)?);
+        w.sent.borrow_mut()[turn] = Some(w.check.stream.record_event(None)?);
         Ok(())
     }
 
@@ -2531,7 +2549,7 @@ impl Moe {
             eprintln!("ferrix: experts {bad:?} of layer {layer} arrived wrong on the card (try {attempt} of {})", crate::gpu::UPLOAD_TRIES);
             if attempt == crate::gpu::UPLOAD_TRIES { return Err(format!("experts of layer {layer} arrive wrong on the card").into()); }
             for &id in &bad { self.shared.experts.repair(layer, id)?; }
-            self.send(w, layer, (loads, guests), turn)?;
+            self.send(w, layer, (loads, guests), turn, true)?;
         }
         if !guests {
             let seats = &mut self.shared.held.lock().unwrap()[layer];
