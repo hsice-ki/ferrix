@@ -191,7 +191,11 @@ def card_mib():
 before = [complete(CAPITAL, max_tokens=32, temperature=0)[0], complete(POEM, max_tokens=24, **SAMPLED)[0]]
 loaded = card_mib()
 post("/unload", {})
-wait_for("the server did not unload", lambda: "model unloaded" in log())
+for _ in range(200):
+    if "model unloaded" in log():
+        break
+    time.sleep(0.1)
+check("model unloaded" in log(), "the server did not unload", log()[-600:])
 unloaded = card_mib()
 check(loaded is None or loaded - unloaded > 300, "unloading freed too little of the card (MiB before, after)", [loaded, unloaded], "more than 300 less")
 check([complete(CAPITAL, max_tokens=32, temperature=0)[0], complete(POEM, max_tokens=24, **SAMPLED)[0]] == before and "loaded again" in log(), "replies after a reload differ", log()[-600:])
