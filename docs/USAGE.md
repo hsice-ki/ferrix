@@ -67,6 +67,7 @@ It listens on `http://127.0.0.1:8000`; `--host` lets other machines connect. Rep
 | `/v1/responses` | the newer API of OpenAI. The server keeps nothing: send the items so far in `input` |
 | `/v1/messages`, `/v1/messages/count_tokens` | the API of Anthropic |
 | `/v1/models` | the name of the model, which is the name of its folder or file |
+| `/` | a chat page for the browser. It asks for the key if the server wants one, and keeps the chat in the tab only |
 | `/health` | 200 when requests are served; 503 while the model loads, or when the engine hangs or fails again and again |
 | `/metrics` | counts and times in the format of Prometheus |
 
@@ -85,7 +86,7 @@ It listens on `http://127.0.0.1:8000`; `--host` lets other machines connect. Rep
 | `priority` | a whole number. Of the requests that wait, the lowest goes first; without it, 0 |
 
 - **A form that must be kept** holds for the answer, not for the thinking in front of it. A reply that is cut off by `max_tokens` is not whole JSON, so give it room, and at a high temperature give strings a `maxLength`.
-- **Who may use it.** Without `--host`, only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`.
+- **Who may use it.** Without `--host`, only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` and the page `/` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`.
 - **Other machines.** `FERRIX_API_KEY=<key> ferrix serve M --host 0.0.0.0` listens on every address and prints the one to type on another machine; `--host` also takes one address. It does not start without a key. This is plain HTTP: the key and the text travel unencrypted, so use a network you trust. For HTTPS, put a proxy with a certificate in front.
 - **When it is busy.** Requests wait for a slot, 32 at most (`--queue N`). One more gets the status 503 and is asked to come again after a second, which the usual clients do by themselves.
 

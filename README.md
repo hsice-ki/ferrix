@@ -62,6 +62,8 @@ curl http://127.0.0.1:8000/v1/chat/completions -d '{"messages": [{"role": "user"
 
 `--host 0.0.0.0` opens it to your network; set `FERRIX_API_KEY` first.
 
+Open `http://127.0.0.1:8000` in a browser to chat.
+
 [docs/USAGE.md](docs/USAGE.md) explains every command and option.
 
 ## Features

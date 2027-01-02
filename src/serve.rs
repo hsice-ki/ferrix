@@ -737,6 +737,8 @@ fn connection(mut s: TcpStream, sh: &Shared) {
             let (ok, state) = sh.stats.health();
             return drop(respond(&mut s, if ok { 200 } else { 503 }, &json!({"status": state})));
         }
+        // the page itself holds nothing: it asks for the key and sends it with its requests
+        ("GET", "/") => return drop(send(&mut s, 200, "text/html; charset=utf-8", include_str!("chat.html"))),
         _ if !key_ok(&sh.keys, request.key.as_deref()) => Err(refusal(401, "this server wants a key: Authorization: Bearer <key>, or x-api-key: <key>")),
         ("GET", "/metrics") => {
             let text = sh.stats.text(sh.queue.lock().len(), sh.loaded.get().map_or(0, |l| l.slots));
@@ -748,7 +750,7 @@ fn connection(mut s: TcpStream, sh: &Shared) {
             Err(r) => Err(r),
         },
         ("POST", _) if api.is_some() => complete(&mut s, sh, api.unwrap_or(Api::Chat), &request.body),
-        (m, "/health" | "/metrics" | "/v1/models") => Err(refusal(405, format!("{m} is not allowed here"))),
+        (m, "/" | "/health" | "/metrics" | "/v1/models") => Err(refusal(405, format!("{m} is not allowed here"))),
         (m, _) if api.is_some() => Err(refusal(405, format!("{m} is not allowed here"))),
         _ => Err(refusal(404, format!("no such path: {path}"))),
     };
