@@ -171,6 +171,13 @@ const BIG: usize = 2;
 const CALM: usize = 16;
 /// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
 const VRAM_RESERVE: usize = 256 << 20;
+/// Starts to read the model's files, before the card is set up, which takes a while too. With experts the files may not fit in RAM.
+/// What is wrong with the model is said by the load itself.
+pub(crate) fn read_ahead(dir: &Path) {
+    let Ok(st) = Weights::open(dir) else { return };
+    if Cfg::load(dir, &st).is_ok_and(|c| c.moe.is_none()) { st.read_ahead(); }
+}
+
 /// Notes what the card holds now as the end of the step `part`. The wait returns freed memory of the stream to the pool.
 /// shortcut: the driver counts the whole card, so another program on it moves the numbers; sum the slices if that matters.
 fn mark(gpu: &Gpu, mem: &mut Vec<(&'static str, usize)>, part: &'static str) -> R {
@@ -1617,6 +1624,7 @@ impl Engine {
     pub fn load(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>) -> R<Self> { Self::load_slots(dir, max_ctx, chunk, 1) }
     /// `load` with `slots` conversations that can decode in one step (`step`); `max_ctx` is the context of each.
     pub fn load_slots(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>, slots: usize) -> R<Self> {
+        read_ahead(dir);
         Self::load_on(dir, max_ctx, chunk, slots, Gpu::select_all()?, std::env::var("FERRIX_PAR").ok().as_deref())
     }
 
@@ -1628,7 +1636,6 @@ impl Engine {
         if nslots == 0 { return Err("--slots 0: at least one".into()); }
         let st = Weights::open(dir)?;
         let cfg = Cfg::load(dir, &st)?;
-        if cfg.moe.is_none() { st.read_ahead(); }
         let first = gpus.remove(0);
         let mut e = match gpus.pop() {
             // shortcut: a model with an lm_head of its own runs on the first card
