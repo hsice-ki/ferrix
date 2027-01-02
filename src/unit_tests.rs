@@ -1026,6 +1026,34 @@ fn value_heads_go_back_to_their_key_heads() {
     assert_eq!(group_heads(&stored, 4, 3, 1), stored);
 }
 
+/// `--quantize q8_0`: the matrices of the text model become the blocks that llama.cpp makes (d = largest / 127, round half away from zero); the rest stays.
+#[test]
+fn bf16_matrices_round_to_q8_0_blocks() {
+    // 127 makes d = 1, so the halves show the rounding; the second block is all zeros
+    let mut x = vec![0f32; 64];
+    x[..6].copy_from_slice(&[127.0, 0.5, -0.5, 1.5, -2.5, -127.0]);
+    let bf16: Vec<u8> = x.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+    let (up, norm, sight) = ("model.language_model.layers.0.mlp.up_proj.weight", "model.language_model.norm.weight", "model.visual.blocks.0.mlp.weight");
+    let head = serde_json::json!({
+        up: {"dtype": "BF16", "shape": [2, 32], "data_offsets": [0, 128]},
+        norm: {"dtype": "BF16", "shape": [64], "data_offsets": [128, 256]},
+        sight: {"dtype": "BF16", "shape": [2, 32], "data_offsets": [256, 384]},
+    }).to_string();
+    let dir = std::env::temp_dir().join(format!("ferrix-test-q8-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), [&(head.len() as u64).to_le_bytes()[..], head.as_bytes(), &bf16.repeat(3)].concat()).unwrap();
+    let mut w = crate::weights::Weights::open(&dir).unwrap();
+    w.quantize().unwrap();
+    let mut want = vec![0u8; 68];
+    want[..8].copy_from_slice(&[0x00, 0x3c, 127, 1, 0xff, 2, 0xfd, 0x81]);
+    assert_eq!((w.tensors[up].dtype, w.bytes(up).unwrap()), (Dtype::Q8_0, &want[..]));
+    for other in [norm, sight] { assert_eq!((w.tensors[other].dtype, w.bytes(other).unwrap()), (Dtype::Bf16, &bf16[..])); }
+    assert!(w.place(up).is_none() && w.place(norm).is_some());
+    assert!(w.quantize().is_err(), "nothing is left to round");
+    drop(w);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// GPU: the block formats of a Q4_K_M file unpack to the values that llama.cpp's own reader (gguf-py, dequantize) gives, as fp16. The hashes come from there.
 #[test]
 #[ignore = "needs a CUDA card"]

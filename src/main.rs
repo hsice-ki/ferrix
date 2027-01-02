@@ -69,6 +69,14 @@ fn expert_ram_pin(a: &[String]) -> R {
     Ok(())
 }
 
+/// `--quantize q8_0`: see weights::QUANTIZE.
+fn quantize_pin(a: &[String]) -> R {
+    if !has(a, "--quantize") { return Ok(()); }
+    if opt(a, "--quantize") != Some("q8_0") { return Err("--quantize: expected q8_0".into()); }
+    weights::QUANTIZE.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 /// `--slots N`: how many requests decode in one step (`serve`, `batch`); no flag is one.
 fn slots_pin(a: &[String]) -> R<usize> {
     if !has(a, "--slots") { return Ok(1); }
@@ -853,6 +861,7 @@ fn probe() -> R {
 fn main() -> R {
     let a: Vec<String> = std::env::args().skip(1).collect();
     expert_ram_pin(&a)?;
+    quantize_pin(&a)?;
     match a.first().map(String::as_str) {
         Some("info") => {
             let st = weights::Weights::open(&PathBuf::from(&a[1]))?;

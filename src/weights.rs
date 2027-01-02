@@ -36,6 +36,19 @@ pub struct Weights { shards: Vec<(Mmap, usize)>, paths: Vec<PathBuf>, pub tensor
 
 type Err = Box<dyn std::error::Error>;
 
+/// `--quantize q8_0`: the bf16 and fp16 matrices of a Hugging Face folder become Q8_0 as the model loads.
+pub static QUANTIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A Q8_0 block of 32 values as llama.cpp makes it: d = the largest value / 127 as fp16, then x / d of each, rounded, as int8.
+pub fn q8_block(x: &[f32; 32]) -> [u8; 34] {
+    let d = x.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+    let per = if d == 0.0 { 0.0 } else { 1.0 / d };
+    let mut out = [0; 34];
+    out[..2].copy_from_slice(&f16_bits(d).to_le_bytes());
+    for (o, v) in out[2..].iter_mut().zip(x) { *o = (v * per).round() as i8 as u8; }
+    out
+}
+
 /// fp16 bits of `x`, rounded to nearest even; 65520 and more give infinity. The fp32 adder does the rounding: `base` is a power of two whose last bit is
 /// the fp16 step at `x` (2^-24 below the smallest normal value, 2^-14).
 pub fn f16_bits(x: f32) -> u16 {
@@ -80,6 +93,46 @@ impl Weights {
         files.sort();
         files.dedup();
         Self::open_files(&files.iter().map(|f| dir.join(f)).collect::<Vec<_>>())
+    }
+
+    /// `open` for a load: with Q8_0 matrices if --quantize asks for them.
+    pub fn open_to_load(dir: &Path) -> Result<Self, Err> {
+        let mut all = Self::open(dir)?;
+        if QUANTIZE.load(std::sync::atomic::Ordering::Relaxed) { all.quantize()?; }
+        Ok(all)
+    }
+
+    /// Every bf16 or fp16 matrix of the text model becomes Q8_0, as in the model's Q8_0 GGUF file. They then lie in one map in RAM, beside the files;
+    /// everything after this takes them as it takes the tensors of such a file.
+    pub fn quantize(&mut self) -> Result<(), Err> {
+        if self.meta.is_some() { return Err("--quantize takes a Hugging Face folder; a GGUF file has its type already".into()); }
+        let mine: Vec<String> = self.tensors.iter().filter(|(n, t)| (n.starts_with("model.language_model.") || *n == "lm_head.weight")
+            && matches!(t.dtype, Dtype::Bf16 | Dtype::F16) && t.shape.len() == 2 && t.shape[1] % 32 == 0).map(|(n, _)| n.clone()).collect();
+        if mine.is_empty() { return Err("--quantize: the model has no bf16 or fp16 matrix".into()); }
+        let mut map = memmap2::MmapMut::map_anon(mine.iter().map(|n| Dtype::Q8_0.bytes(self.tensors[n].numel())).sum())?;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut at = 0;
+        for name in &mine {
+            let (t, src) = (&self.tensors[name], self.bytes(name).unwrap());
+            let (dtype, end) = (t.dtype, at + Dtype::Q8_0.bytes(t.numel()));
+            let per = (t.numel() / 32).div_ceil(threads).max(1);
+            std::thread::scope(|s| for (src, out) in src.chunks(per * 64).zip(map[at..end].chunks_mut(per * 34)) {
+                s.spawn(move || for (src, out) in src.chunks_exact(64).zip(out.chunks_exact_mut(34)) {
+                    let x = std::array::from_fn(|i| {
+                        let u = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
+                        if dtype == Dtype::Bf16 { f32::from_bits(u32::from(u) << 16) } else { f16_value(u) as f32 }
+                    });
+                    out.copy_from_slice(&q8_block(&x));
+                });
+            });
+            let t = self.tensors.get_mut(name).unwrap();
+            (t.dtype, t.start, t.end, t.shard) = (Dtype::Q8_0, at, end, self.shards.len());
+            at = end;
+        }
+        // no path: `paths` are the files, which the picture part is opened from again
+        self.shards.push((map.make_read_only()?, 0));
+        eprintln!("ferrix: {} matrices rounded to Q8_0; the output is not that of bf16", mine.len());
+        Ok(())
     }
 
     fn open_files(paths: &[PathBuf]) -> Result<Self, Err> {
@@ -215,6 +268,6 @@ impl Weights {
     /// The file that holds a tensor, and where in it the tensor begins.
     pub fn place(&self, name: &str) -> Option<(&Path, u64)> {
         let t = self.tensors.get(name)?;
-        Some((&self.paths[t.shard], (self.shards[t.shard].1 + t.start) as u64))
+        Some((self.paths.get(t.shard)?, (self.shards[t.shard].1 + t.start) as u64))
     }
 }

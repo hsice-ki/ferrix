@@ -322,7 +322,7 @@ impl Cfg {
             eos: vec![u("eos_token_id")? as u32],
             max_pos: u("max_position_embeddings")? as usize,
             linear: t["layer_types"].as_array().ok_or("layer_types")?.iter().map(|x| x == "linear_attention").collect(),
-            precision: "bf16".into(),
+            precision: if st.tensors.values().any(|t| t.dtype == Dtype::Q8_0) { "Q8_0" } else { "bf16" }.into(),
             from: 0,
             of: u("num_hidden_layers")? as usize,
             q4: None,
@@ -1634,7 +1634,7 @@ impl Engine {
             if c == 0 || c % 64 != 0 || c > TMAX_CAP { return Err(format!("--chunk {c}: must be a multiple of 64 and at most {TMAX_CAP}").into()); }
         }
         if nslots == 0 { return Err("--slots 0: at least one".into()); }
-        let st = Weights::open(dir)?;
+        let st = Weights::open_to_load(dir)?;
         let cfg = Cfg::load(dir, &st)?;
         let first = gpus.remove(0);
         let mut e = match gpus.pop() {
