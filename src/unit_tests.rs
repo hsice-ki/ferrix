@@ -1786,3 +1786,11 @@ fn two_engines_share_the_requests() {
     assert!(p.mine(1, [0, 3], &next) && !p.mine(0, [0, 3], &next) && p.mine(0, [0, 4], &next));
     assert!(Places::default().mine(0, [5, 0], &prompt));
 }
+
+#[test]
+fn vram_parts_add_up_to_what_the_card_holds() {
+    let mib = |n: usize| n << 20;
+    let marks = [("context", mib(300)), ("weights", mib(1800)), ("scratch freed", mib(1750))];
+    assert_eq!(crate::model::mem_parts(&marks, 1750), [("context", 300), ("weights", 1500), ("scratch freed", -50)]);
+    assert_eq!(crate::model::mem_parts(&marks, 1760).last(), Some(&("other", 10)));
+}

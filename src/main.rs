@@ -685,7 +685,9 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
         "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
     if let Some([picks, misses, copies, _, reads]) = experts { row["experts"] = json!({"picks": picks, "misses": misses, "copies": copies, "reads": reads}); }
     row["gemm_tuning"] = tuning_json(e);
-    row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
+    let parts = model::mem_parts(&e.core.mem, vram_after_load);
+    row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s,
+        "parts_mib": parts.iter().map(|&(part, mib)| (part.to_string(), json!(mib))).collect::<serde_json::Map<_, _>>()});
     row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
     let warns = metrics::sanity(&row, info);
     row["sanity_warnings"] = json!(warns);
@@ -699,6 +701,7 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
     if let Some([picks, misses, copies, _, reads]) = experts { println!("experts: {:.1}% of {picks} picks on the card, {copies} copies, {reads} reads of the file", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64); }
     println!("autotune {:.0} ms: {}", e.core.tune_ms, e.core.tune_log.iter().filter(|(k, _)| k.ends_with("M512")).map(|(k, v)| format!("{k} -> {}", v.split(' ').next().unwrap_or(""))).collect::<Vec<_>>().join(", "));
     println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s");
+    println!("vram after load, MiB: {}", parts.iter().map(|(part, mib)| format!("{part} {mib}")).collect::<Vec<_>>().join(", "));
     for w in &warns { println!("SANITY WARNING: {w}"); }
     println!("-- profiled pass: prefill ops --");
     metrics::print_prof(&tbl_pre);

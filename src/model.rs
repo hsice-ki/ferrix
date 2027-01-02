@@ -169,6 +169,25 @@ const BIG: usize = 2;
 const CALM: usize = 16;
 /// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
 const VRAM_RESERVE: usize = 256 << 20;
+/// Notes what the card holds now as the end of the step `part`. The wait returns freed memory of the stream to the pool.
+/// shortcut: the driver counts the whole card, so another program on it moves the numbers; sum the slices if that matters.
+fn mark(gpu: &Gpu, mem: &mut Vec<(&'static str, usize)>, part: &'static str) -> R {
+    gpu.stream.synchronize()?;
+    mem.push((part, gpu.vram_used()?));
+    Ok(())
+}
+
+/// What each step of `marks` added, in MiB, and what `total` MiB holds beyond the last mark (`other`, if anything).
+pub fn mem_parts(marks: &[(&'static str, usize)], total: usize) -> Vec<(&'static str, i64)> {
+    let mut before = 0;
+    let mut parts: Vec<_> = marks.iter().map(|&(part, used)| {
+        let used = (used >> 20) as i64;
+        (part, used - std::mem::replace(&mut before, used))
+    }).collect();
+    if total as i64 != before { parts.push(("other", total as i64 - before)); }
+    parts
+}
+
 /// Refuse a model whose `weights` bytes do not leave VRAM_RESERVE of the `free` bytes, before anything is uploaded.
 pub fn check_weights(weights: usize, free: usize) -> Result<(), String> {
     if free >= weights + VRAM_RESERVE { return Ok(()); }
@@ -757,6 +776,8 @@ pub struct Core {
     pin: Option<usize>,
     /// measured prefill calls, every multiple of CHUNK_STEP up to `cap`; empty until tuned
     pub calls: Vec<CallRec>,
+    /// VRAM in use on the card after each step of the load, for `bench` (`mark`)
+    pub mem: Vec<(&'static str, usize)>,
 }
 
 /// One autotune decision: the shape, every candidate's time, and the winner (also written to results/autotune.jsonl).
@@ -1609,7 +1630,12 @@ impl Engine {
         };
         e.graph_identity()?;
         e.size_tower()?;
+        e.mark("pictures and checks")?;
         Ok(e)
+    }
+
+    fn mark(&mut self, part: &'static str) -> R {
+        mark(&self.core.gpu, &mut self.core.mem, part)
     }
 
     /// The layers of `cfg` on one card, tuned as a model of their own. `agree` turns the context that fits here into the one to allocate.
@@ -1623,9 +1649,12 @@ impl Engine {
             if let Some(w) = all.as_ref().filter(|w| w.as_q8() && w.quantized() || w.by_row() && one_way) { m.share_head(st, w, &g)?; }
             m.second = Some(g);
         }
+        e.mark("slots, experts and draft")?;
         let ctx = agree(e.room(max_ctx, None)?)?;
         e.open(ctx, None)?;
+        e.mark("KV cache and states")?;
         e.tune(chunk)?;
+        e.mark("tuner and graphs")?;
         Ok(e)
     }
 
@@ -1635,6 +1664,8 @@ impl Engine {
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let s = gpu.stream.clone();
+        let mut mem = Vec::new();
+        mark(&gpu, &mut mem, "context and driver")?;
         let p = "model.language_model.";
         let q8 = use_tc && q8_mixers(&st.tensors);
         if cfg.q4.is_some() && (!use_tc || std::env::var("FERRIX_ATTN").is_ok_and(|v| v == "simple")) { return Err("Qwen4 needs a card with tensor cores (RTX 30 or later), and the flash attention kernel".into()); }
@@ -1872,6 +1903,7 @@ impl Engine {
             }
             Ok(b)
         };
+        mark(&gpu, &mut mem, "weights")?;
         // before anything is sized: the saved states come out of the context
         let saved = if lender.is_none() { saves(&gpu, &cfg)? } else { Vec::new() };
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
@@ -1904,6 +1936,7 @@ impl Engine {
             s.synchronize()?; // freed memory leaves the pool only here; else the smaller buffers would land in the big blocks and keep all of them
             cap /= 2;
         } };
+        mark(&gpu, &mut mem, "prefill buffers")?;
         let stage = if experts { Some(s.alloc_zeros::<u8>(2 * cfg.state_most())?) } else { None };
         let batch = if nslots > 1 || cfg.q4.is_some() || guesses {
             // the batched decode is the flash-attention path's: split-KV attention
@@ -1932,7 +1965,7 @@ impl Engine {
         let drafts = if guesses { Some(draft::Kernels::new(&gpu, cfg.q4.is_some())?) } else { None };
         let core = Core { file_heads: file_heads(&wh, st), gpu, k, drafts, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), stage, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), batched: false, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
             // the time of a call depends on the experts it finds on the card: nothing to tune, and a long call copies the fewest
-            pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
+            pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new(), mem };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width(), nslots)).transpose()?;
         let tower = if core.cfg.from > 0 || lender.is_some() { None } else { vision::Tower::open(&core.gpu, st, core.cfg.hidden).unwrap_or_else(|e| { eprintln!("ferrix: no pictures: {e}"); None }) };
