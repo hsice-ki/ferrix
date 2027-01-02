@@ -997,6 +997,8 @@ pub struct Engine {
     editor: Option<Editor>,
     /// the layers before these run on another card, which leaves their output in `b.h`
     fed: bool,
+    /// the embedding rows of a prompt that came as vectors (`give`); empty: a prompt of tokens
+    given: Vec<f32>,
     /// the card with the layers after these, or with the other rows of the same ones
     next: Option<Box<multi::Next>>,
     /// with rows on two cards: the logits of both, made when one is sampled (gather_logits)
@@ -1970,7 +1972,7 @@ impl Engine {
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width(), nslots)).transpose()?;
         let tower = if core.cfg.from > 0 || lender.is_some() { None } else { vision::Tower::open(&core.gpu, st, core.cfg.hidden).unwrap_or_else(|e| { eprintln!("ferrix: no pictures: {e}"); None }) };
         if draft.is_some() { eprintln!("ferrix: this model guesses its next tokens, and checks them in the same step"); }
-        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, tail: None, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, tower, park: Default::default(), _watch: None, shelf: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, given: Vec::new(), tail: None, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, tower, park: Default::default(), _watch: None, shelf: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -2603,8 +2605,20 @@ impl Engine {
     /// Prefill `toks` from position 0, in chunks of `chunk` tokens or, for None, cut the fastest way for this prompt (Core::prefill_ends).
     pub fn prefill(&mut self, slot: usize, toks: &[u32], chunk: Option<usize>) -> R {
         self.fits(toks.len())?;
-        let ends = self.prefill_ends(toks.len(), chunk);
+        let mut ends = self.prefill_ends(toks.len(), chunk);
+        // one token takes the decode path, whose graph reads the table: a prompt of vectors must not end in a call of one
+        if let (false, [.., before, last]) = (self.given.is_empty(), &mut ends[..]) {
+            if *last - *before == 1 { *before -= 1; }
+        }
         self.prefill_calls(slot, toks, &ends)
+    }
+
+    /// The next prompts are these rows of `hidden` values, not the embeddings of their tokens, which only count them.
+    pub fn give(&mut self, rows: Vec<f32>) -> R {
+        // shortcut: one card; Qwen4 also hashes the ids of the prompt for its n-gram table
+        if self.core.q4.is_some() || self.next.is_some() || self.decoder.is_some() { return Err("--embeds: not for Qwen4, and not on two cards".into()); }
+        self.given = rows;
+        Ok(())
     }
 
     fn fits(&self, len: usize) -> R {
@@ -3553,7 +3567,7 @@ impl Engine {
     /// everything range-checked. With `within` it stops between two layers when the next one would end later than that many milliseconds from now. True: it is
     /// through. If one prompt ends in it, its logits are there; for several, see `last_of`.
     fn forward_launches(&mut self, call: &mut Call, mut cap: Option<&mut Vec<Vec<f32>>>, within: Option<f64>) -> R<bool> {
-        let Engine { core: c, b, slots, fed, next, .. } = self;
+        let Engine { core: c, b, slots, fed, next, given, .. } = self;
         let (t, logits, hd, first, start) = (call.t, call.logits, c.cfg.hidden, call.layer, Instant::now());
         if first == 0 {
             for g in &call.segs {
@@ -3565,6 +3579,9 @@ impl Engine {
             if !*fed {
                 c.embed_rows(b, t, (t == 1).then_some(1))?;
                 for s in &call.shown { c.show(b, s)?; }
+                // a prompt of vectors: its rows go over those of the placeholder tokens
+                let at = call.segs[0].pos0 * hd;
+                if at < given.len() { c.gpu.put_verified("embeddings", &given[at..at + t * hd], &mut b.h)?; }
             }
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
             if c.q4.is_none() { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &c.layers[0].in_norm, t, hd)?; }

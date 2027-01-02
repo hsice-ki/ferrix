@@ -302,9 +302,12 @@ fn generate(a: &[String]) -> R {
     let sampling = Sampling::parse(a)?;
     let tk = tok::Tok::load(&dir)?;
     // --prompt-file: Linux passes at most 128 KB in one argument (about 32K tokens), less than a full context
+    let embeds = opt(a, "--embeds");
+    if embeds.is_some() && ["--prompt", "--prompt-file", "--chat"].iter().any(|f| has(a, f)) { return Err("--embeds is the whole prompt: no --prompt, --prompt-file or --chat with it".into()); }
     let text = match opt(a, "--prompt-file") {
         Some(f) => std::fs::read_to_string(f)?,
-        None => opt(a, "--prompt").ok_or("--prompt or --prompt-file required")?.to_string(),
+        None if embeds.is_some() => String::new(),
+        None => opt(a, "--prompt").ok_or("--prompt, --prompt-file or --embeds required")?.to_string(),
     };
     if has(a, "--chat") {
         return generate_chat(a, &dir, &tk, &text, sampling.as_ref());
@@ -312,9 +315,15 @@ fn generate(a: &[String]) -> R {
     if ["--system", "--think", "--no-think", "--image"].iter().any(|f| has(a, f)) {
         return Err("--system, --think, --no-think and --image need --chat".into());
     }
-    let ids = tk.encode(&text)?;
+    let mut ids = tk.encode(&text)?;
     let n = num(a, "-n", 64usize)?;
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    if let Some(f) = embeds {
+        let hidden = e.core.cfg.hidden;
+        let rows = weights::Weights::rows(std::path::Path::new(f), hidden)?;
+        ids = vec![0; rows.len() / hidden];
+        e.give(rows)?;
+    }
     if has(a, "--profile") { e.profile(true); }
     announce(sampling.as_ref());
     let mut all = ids.clone();

@@ -145,6 +145,23 @@ impl Weights {
         Ok((mmap, data_start, found))
     }
 
+    /// `--embeds`: the one tensor of a safetensors file, of shape (tokens, hidden) or (1, tokens, hidden), as fp32.
+    pub fn rows(path: &Path, hidden: usize) -> Result<Vec<f32>, Err> {
+        let (map, data, tensors) = Self::parse(path)?;
+        let [(name, t)] = &tensors[..] else { return Err(format!("{}: {} tensors, one was expected", path.display(), tensors.len()).into()) };
+        let shape = match t.shape[..] { [1, n, h] | [n, h] => Some((n, h)), _ => None };
+        if !shape.is_some_and(|(n, h)| n >= 2 && h == hidden) { return Err(format!("{name}: shape {:?}; this model takes (tokens, {hidden}), 2 tokens or more", t.shape).into()); }
+        let b = &map[data + t.start..data + t.end];
+        let all: Vec<f32> = match t.dtype {
+            Dtype::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            Dtype::Bf16 => b.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect(),
+            Dtype::F16 => b.chunks_exact(2).map(|c| f16_value(u16::from_le_bytes([c[0], c[1]])) as f32).collect(),
+            other => return Err(format!("{name}: {other:?} rows, F32, F16 or BF16 are taken").into()),
+        };
+        if all.iter().any(|x| !x.is_finite()) { return Err(format!("{name}: a value is not a number").into()); }
+        Ok(all)
+    }
+
     pub fn bytes(&self, name: &str) -> Option<&[u8]> {
         let t = self.tensors.get(name)?;
         let (mmap, data_start) = &self.shards[t.shard];
