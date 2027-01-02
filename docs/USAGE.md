@@ -68,6 +68,7 @@ It listens on `http://127.0.0.1:8000`; `--host` lets other machines connect. Rep
 | `/v1/messages`, `/v1/messages/count_tokens` | the API of Anthropic |
 | `/v1/models` | the name of the model, which is the name of its folder or file |
 | `/` | a chat page for the browser. It asks for the key if the server wants one, and keeps the chat in the tab only |
+| `/unload` | `POST` with an empty body: the model leaves the card, and the next request loads it again. Refused while requests run |
 | `/health` | 200 when requests are served; 503 while the model loads, or when the engine hangs or fails again and again |
 | `/metrics` | counts and times in the format of Prometheus |
 
@@ -194,6 +195,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `-n N` | `generate`, `chat`, `batch` | at most N new tokens |
 | `--ctx N` | all | context in tokens; without it the model's full length, or what fits |
 | `--slots N` | `serve`, `batch` | requests at once |
+| `--idle-unload S` | `serve` | after S seconds without a request the model leaves the card, and the next request loads it again. Chats that wait in RAM are forgotten; with `--chats` they are in files |
 | `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
 | `--host ADDR` | `serve` | the address to listen on, default 127.0.0.1; any other needs `FERRIX_API_KEY` |
 | `--port N` | `serve` | default 8000 |

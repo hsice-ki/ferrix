@@ -180,6 +180,23 @@ check(all(c["usage"] is None for c in chunks[:-1]) and chunks[-2]["choices"][0][
 print(f"FEATURE server: /v1/models, completions (seeded and greedy) and chat (reasoning_content of {len(reply[0])} chars apart from content {reply[1]!r}; seeded answer of {len(seeded[1])} chars) equal to generate, streamed too; include_usage in its own last chunk")
 print(f"HASH server-text {digest([poem, capital, thinking_ref, seeded_ref])}")
 
+
+# ---- /unload gives the card back; the next request loads the model again and gets the same ----
+def card_mib():
+    card = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0]
+    r = subprocess.run(["nvidia-smi", "-i", card, "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True)
+    return int(r.stdout) if card and r.returncode == 0 else None
+
+
+before = [complete(CAPITAL, max_tokens=32, temperature=0)[0], complete(POEM, max_tokens=24, **SAMPLED)[0]]
+loaded = card_mib()
+post("/unload", {})
+wait_for("the server did not unload", lambda: "model unloaded" in log())
+unloaded = card_mib()
+check(loaded is None or loaded - unloaded > 300, "unloading freed too little of the card (MiB before, after)", [loaded, unloaded], "more than 300 less")
+check([complete(CAPITAL, max_tokens=32, temperature=0)[0], complete(POEM, max_tokens=24, **SAMPLED)[0]] == before and "loaded again" in log(), "replies after a reload differ", log()[-600:])
+print(f"FEATURE server /unload: the card held {loaded} MiB loaded and {unloaded} MiB unloaded; the same replies after the reload")
+
 # ---- eight clients at once get what each gets alone ----
 jobs = []
 for i, (p, extra) in enumerate([(POEM, SAMPLED), (CAPITAL, {"temperature": 0}), ("def fibonacci(n):", {"temperature": 1.2, "top_p": 0.9, "seed": 3}),

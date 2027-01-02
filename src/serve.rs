@@ -527,7 +527,7 @@ impl Job {
 }
 
 /// Replies that wait for a slot.
-struct Queue { waiting: Mutex<Vec<Job>>, came: Condvar, most: usize, places: Places }
+struct Queue { waiting: Mutex<Vec<Job>>, came: Condvar, most: usize, places: Places, unload: AtomicBool }
 
 /// With a copy of the model on each card (Engine::load_copies): which of them a reply goes to.
 #[derive(Default)]
@@ -586,6 +586,12 @@ impl Queue {
         Ok(())
     }
 
+    /// Blocks until something waits. For a server whose model is unloaded.
+    fn wait(&self) {
+        let waiting = self.lock();
+        drop(self.came.wait_while(waiting, |w| w.is_empty()).unwrap_or_else(|e| e.into_inner()));
+    }
+
     /// The next one for engine `me` that has not been given up while it waited. None: nothing waits for it now, nor came in the time `wait`.
     fn take(&self, stats: &Stats, me: usize, wait: Duration) -> Option<Job> {
         let (mut waiting, since) = (self.lock(), Instant::now());
@@ -603,7 +609,7 @@ impl Queue {
                 stats.end("cancelled");
             }
             let left = wait.saturating_sub(since.elapsed());
-            if left.is_zero() { return None; }
+            if left.is_zero() || waiting.is_empty() && self.unload.load(Ordering::Relaxed) { return None; }
             // the other engine is to take what waits; if its last slot goes to something else, this one does
             let soon = left.min(if waiting.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(5) });
             waiting = self.came.wait_timeout(waiting, soon).unwrap_or_else(|e| e.into_inner()).0;
@@ -615,14 +621,16 @@ impl Queue {
 const QUIET: Duration = Duration::from_secs(2);
 
 /// The thread of engine `me`: whatever waits takes the free slots, then one prefill call and one decode step in turn.
-fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats) -> ! {
+/// Returns when the model is to leave the card: nothing ran for `idle`, or `/unload` asked for it.
+fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats, idle: Option<Duration>) {
     let mut sched: Sched<Job> = Sched::new(true);
     let slots = e.slots();
     let mut on_tok = |job: &mut Job, t: u32, known: Option<Known>| job.push(tk, stats, t, known);
+    let mut ran = Instant::now();
     loop {
         while sched.busy() < slots {
             // without a request there is time to write chats to files, once nobody has gone on with them for a moment
-            let wait = if sched.busy() > 0 { Duration::ZERO } else if e.to_shelve() { QUIET } else { Duration::MAX };
+            let wait = if sched.busy() > 0 { Duration::ZERO } else if e.to_shelve() { QUIET } else { idle.map_or(Duration::MAX, |i| i.saturating_sub(ran.elapsed())) };
             stats.beat(me, sched.busy());
             let Some(mut job) = queue.take(stats, me, wait) else { break };
             job.begin(stats);
@@ -631,12 +639,17 @@ fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats) -> ! 
             let slot = sched.free_slot(e, slots, &prompt).expect("a slot is free");
             sched.admit(slot, Request { job, prompt, n, stops, sampling, rules });
         }
-        if sched.busy() == 0 { if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); } continue; }
+        if sched.busy() == 0 {
+            if queue.unload.swap(false, Ordering::Relaxed) || !e.to_shelve() && idle.is_some_and(|i| ran.elapsed() >= i) { return; }
+            if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); }
+            continue;
+        }
         stats.beat(me, sched.busy());
         for job in sched.drop_reading(e, |j| j.left.load(Ordering::Relaxed)) { job.done(tk, stats, Ok(0)); }
         for (job, r) in sched.read(e, &mut on_tok, None) { job.done(tk, stats, r); }
         for (job, r) in sched.step(e, &mut on_tok, None) { job.done(tk, stats, r); }
         for (all, n) in stats.engines[me].guesses.iter().zip(e.guessed()) { all.store(n, Ordering::Relaxed); }
+        ran = Instant::now();
     }
 }
 
@@ -745,12 +758,25 @@ fn connection(mut s: TcpStream, sh: &Shared) {
             return drop(send(&mut s, 200, "text/plain; version=0.0.4", &text));
         }
         ("GET", "/v1/models") => return drop(respond(&mut s, 200, &json!({"object": "list", "data": [{"id": sh.name, "object": "model", "owned_by": "ferrix"}]}))),
+        ("POST", "/unload") => {
+            let waiting = sh.queue.lock();
+            if sh.queue.places.slots.get().is_some() {
+                Err(refusal(400, "with a copy of the model on each card, it stays loaded"))
+            } else if !sh.stats.ready.load(Ordering::Relaxed) || !waiting.is_empty() || sh.stats.engines[0].busy.load(Ordering::Relaxed) > 0 {
+                Err(refusal(503, "requests are running, or the model is loading: it stays"))
+            } else {
+                sh.queue.unload.store(true, Ordering::Relaxed);
+                sh.queue.came.notify_all();
+                drop(waiting);
+                return drop(respond(&mut s, 200, &json!({"status": "unloading"})));
+            }
+        }
         ("POST", "/v1/messages/count_tokens") => match jobs(sh, Api::Messages, &request.body, channel().0, Default::default()) {
             Ok((jobs, _)) => return drop(respond(&mut s, 200, &json!({"input_tokens": jobs[0].ids.len()}))),
             Err(r) => Err(r),
         },
         ("POST", _) if api.is_some() => complete(&mut s, sh, api.unwrap_or(Api::Chat), &request.body),
-        (m, "/" | "/health" | "/metrics" | "/v1/models") => Err(refusal(405, format!("{m} is not allowed here"))),
+        (m, "/" | "/health" | "/metrics" | "/v1/models" | "/unload") => Err(refusal(405, format!("{m} is not allowed here"))),
         (m, _) if api.is_some() => Err(refusal(405, format!("{m} is not allowed here"))),
         _ => Err(refusal(404, format!("no such path: {path}"))),
     };
@@ -1039,19 +1065,20 @@ fn reached_at(at: SocketAddr) -> SocketAddr {
 pub fn serve(a: &[String]) -> R {
     let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--host ADDR] [--port N] [--slots N]")?);
     let (mut port, mut ctx, mut chunk, mut most, mut chats) = (PORT, None, None, QUEUE, None);
-    let mut host = "127.0.0.1";
+    let (mut host, mut idle) = ("127.0.0.1", None);
     let slots = crate::slots_pin(a)?;
     for pair in a[2..].chunks(2) {
         let [flag, value] = pair else { return Err(format!("serve: {} needs a value", pair[0]).into()) };
         match flag.as_str() {
             "--host" => host = value,
+            "--idle-unload" => idle = Some(Duration::from_secs(value.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("--idle-unload {value}: expected a whole number of seconds from 1"))?)),
             "--port" => port = value.parse().map_err(|_| format!("--port {value}: expected a port number"))?,
             "--queue" => most = value.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("--queue {value}: expected a whole number from 1"))?,
             "--ctx" => ctx = crate::ctx_pin(a)?,
             "--chunk" => chunk = crate::chunk_pin(a)?,
             "--chats" => chats = Some(PathBuf::from(value)),
             "--slots" | "--expert-ram" => {}
-            _ => return Err(format!("serve takes --host, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
+            _ => return Err(format!("serve takes --host, --idle-unload, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
         }
     }
     let keys: Vec<String> = std::env::var(KEYS).unwrap_or_default().split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
@@ -1063,7 +1090,7 @@ pub fn serve(a: &[String]) -> R {
     if open_to_others && keys.is_empty() { return Err(format!("--host {host} lets other machines connect: set {KEYS} to a key that they must send").into()); }
     let name = std::fs::canonicalize(&dir)?.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
     let sh = Arc::new(Shared {
-        tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue: Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default() }, stats: Stats::new(),
+        tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue: Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default(), unload: AtomicBool::new(false) }, stats: Stats::new(),
         requests: AtomicU64::new(0), open: AtomicUsize::new(0), open_to_others,
     });
     // whoever asks while the model loads learns that it does
@@ -1095,6 +1122,8 @@ pub fn serve(a: &[String]) -> R {
     });
     let mut engines = Engine::load_copies(&dir, ctx, chunk, slots)?;
     if let Some(to) = &chats { for e in &mut engines { e.keep_chats(to, &dir)?; } }
+    // shortcut: two copies stay loaded; unloading them needs both engine threads to agree
+    if idle.is_some() && engines.len() > 1 { return Err("--idle-unload: not with a copy of the model on each card".into()); }
     if let [a, b] = &engines[..] { let _ = sh.queue.places.slots.set([a.slots(), b.slots()]); }
     let (second, mut e) = (engines.split_off(1).pop(), engines.remove(0));
     let cfg = &e.core.cfg;
@@ -1109,9 +1138,33 @@ pub fn serve(a: &[String]) -> R {
         let sh = sh.clone();
         std::thread::spawn(move || {
             // as with one engine, the server does not live on without it
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut e, 1, &sh.tk, &sh.queue, &sh.stats)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut e, 1, &sh.tk, &sh.queue, &sh.stats, None)));
             std::process::exit(101);
         });
     }
-    work(&mut e, 0, &sh.tk, &sh.queue, &sh.stats)
+    let max_ctx = e.core.max_ctx;
+    loop {
+        work(&mut e, 0, &sh.tk, &sh.queue, &sh.stats, idle);
+        while e.to_shelve() { if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); break; } }
+        drop(e);
+        eprintln!("ferrix: model unloaded: the next request loads it again");
+        e = loop {
+            sh.queue.wait();
+            let at = Instant::now();
+            // the same context as before, which `Loaded` and the checks of requests count on
+            let loaded = Engine::load_copies(&dir, Some(max_ctx), chunk, slots).and_then(|mut all| {
+                let mut e = all.remove(0);
+                if let Some(to) = &chats { e.keep_chats(to, &dir)?; }
+                Ok(e)
+            });
+            match loaded {
+                Ok(e) => { eprintln!("ferrix: model loaded again in {:.1} s", at.elapsed().as_secs_f64()); break e; }
+                Err(m) => {
+                    let waiting = std::mem::take(&mut *sh.queue.lock());
+                    for job in waiting { job.done(&sh.tk, &sh.stats, Err(format!("the model could not be loaded again: {m}"))); }
+                }
+            }
+        };
+        sh.queue.unload.store(false, Ordering::Relaxed);
+    }
 }
