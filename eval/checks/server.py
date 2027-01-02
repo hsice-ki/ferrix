@@ -1,6 +1,6 @@
 """serve end to end (run by server.sh): a client that uses only the standard library against one server process.
 Needs F (ferrix binary), M08, OUT_DIR. transformers is used only to write a prompt of exactly 128 tokens for the speed comparison."""
-import hashlib, http.client, json, os, re, socket, statistics, subprocess, sys, threading, time
+import hashlib, http.client, json, os, re, signal, socket, statistics, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.path.join(os.environ["OUT_DIR"], "server")
 os.makedirs(OUT, exist_ok=True)
@@ -179,6 +179,100 @@ check(chunks[-1]["choices"] == [] and chunks[-1]["usage"] == usage and cached[0]
 check(all(c["usage"] is None for c in chunks[:-1]) and chunks[-2]["choices"][0]["finish_reason"] == finish, "chunks before the usage", chunks[-2], finish)
 print(f"FEATURE server: /v1/models, completions (seeded and greedy) and chat (reasoning_content of {len(reply[0])} chars apart from content {reply[1]!r}; seeded answer of {len(seeded[1])} chars) equal to generate, streamed too; include_usage in its own last chunk")
 print(f"HASH server-text {digest([poem, capital, thinking_ref, seeded_ref])}")
+
+
+# ---- /unload gives the card back; the next request loads the model again and gets the same ----
+def card_mib():
+    card = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0]
+    r = subprocess.run(["nvidia-smi", "-i", card, "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True)
+    return int(r.stdout) if card and r.returncode == 0 else None
+
+
+before = [complete(CAPITAL, max_tokens=32, temperature=0)[0], complete(POEM, max_tokens=24, **SAMPLED)[0]]
+loaded = card_mib()
+post("/unload", {})
+for _ in range(200):
+    if "model unloaded" in log():
+        break
+    time.sleep(0.1)
+check("model unloaded" in log(), "the server did not unload", log()[-600:])
+unloaded = card_mib()
+check(loaded is None or loaded - unloaded > 300, "unloading freed too little of the card (MiB before, after)", [loaded, unloaded], "more than 300 less")
+check([complete(CAPITAL, max_tokens=32, temperature=0)[0], complete(POEM, max_tokens=24, **SAMPLED)[0]] == before and "loaded again" in log(), "replies after a reload differ", log()[-600:])
+print(f"FEATURE server /unload: the card held {loaded} MiB loaded and {unloaded} MiB unloaded; the same replies after the reload")
+
+# ---- --restart: a server that is killed comes back with the same replies, and leaves with its parent ----
+def children(of):
+    found = []
+    for d in os.listdir("/proc"):
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                if int(f.read().rsplit(")", 1)[1].split()[1]) == of:
+                    found.append(int(d))
+        except (OSError, ValueError, IndexError):
+            pass
+    return found
+
+
+def until(ok, what):
+    for _ in range(1200):
+        if ok():
+            return
+        time.sleep(0.25)
+    check(False, what, log()[-600:])
+
+
+server.kill()
+server.wait()
+start("serve-restart.log", "--restart")
+first = complete(CAPITAL, max_tokens=32, temperature=0)[0]
+[child] = children(server.pid)
+os.kill(child, signal.SIGKILL)
+until(lambda: len(re.findall("serving \\S+ on", log())) == 2, "--restart did not bring the server back")
+PORT = int(re.findall(r"on http://127\.0\.0\.1:(\d+)", log())[-1])
+check(complete(CAPITAL, max_tokens=32, temperature=0)[0] == first == capital and "the server died" in log(), "--restart: another reply after the restart")
+[child] = children(server.pid)
+server.kill()
+server.wait()
+until(lambda: not os.path.exists(f"/proc/{child}") or open(f"/proc/{child}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the server outlived its parent")
+time.sleep(1)
+print("FEATURE server --restart: a killed server came back with the same reply, and stopped with its parent")
+start("serve.log")
+
+# ---- /v1/decisions: the odds of fixed answers, the same for a question alone and beside others ----
+facts = "The report was written on a Tuesday. The box is red and holds three keys."
+asked = [{"type": "choice", "question": "What colour is the box?", "choices": ["blue", "red", "green"]}, {"type": "predicate", "question": "Does the box hold keys?"}]
+both = post("/v1/decisions", {"evidence": facts, "questions": asked})["answers"]
+alone_each = [post("/v1/decisions", {"evidence": facts, "questions": [q]})["answers"][0] for q in asked]
+check(both == alone_each, "/v1/decisions: a question got other odds beside another one", both, alone_each)
+check(both[0]["best"] == 1 and abs(sum(both[0]["probabilities"]) - 1) < 1e-12 and both[1]["yes"] > 0.5 and all(0 < a["label_mass"] <= 1 for a in both), "/v1/decisions: odds", both, "red, yes")
+post("/v1/decisions", {"evidence": facts, "questions": [{"type": "choice", "question": "q", "choices": ["one"]}]}, status=400)
+print(f"FEATURE server /v1/decisions: red {both[0]['probabilities'][1]:.4f} (label mass {both[0]['label_mass']:.4f}), yes {both[1]['yes']:.4f}; the same alone and together")
+print(f"HASH server-decisions {digest(both)}")
+
+# ---- --request-log and replay: the same tokens again, and a changed log is noticed ----
+requests_log = os.path.join(OUT, "requests.jsonl")
+if os.path.exists(requests_log):
+    os.remove(requests_log)
+server.kill()
+server.wait()
+start("serve-record.log", "--request-log", requests_log)
+complete(CAPITAL, max_tokens=24, temperature=0)
+complete(POEM, max_tokens=24, n=2, temperature=1.1)  # no seed: the log has the one the server drew
+chat(ASK, **{"max_tokens": 48, **ask})
+server.kill()
+server.wait()
+r = subprocess.run([F, "replay", M, requests_log], capture_output=True, text=True, timeout=900)
+check(r.returncode == 0 and r.stdout.count("the same") == 4, "replay of the request log", r.stdout[-800:] + r.stderr[-800:], "4 replies the same")
+with open(requests_log) as f:
+    lines = [json.loads(x) for x in f]
+next(x for x in lines if "end" in x)["ids"][0] += 1
+with open(requests_log, "w") as f:
+    f.write("".join(json.dumps(x) + "\n" for x in lines))
+r = subprocess.run([F, "replay", M, requests_log, "--id", "1"], capture_output=True, text=True, timeout=900)
+check(r.returncode != 0 and "DIFFERS from token 0" in r.stdout, "replay did not notice a changed token", r.stdout[-800:] + r.stderr[-800:], "DIFFERS")
+print("FEATURE server --request-log: replay gives the same tokens for 4 replies, sampled without a seed too, and notices a changed one")
+start("serve.log")
 
 # ---- eight clients at once get what each gets alone ----
 jobs = []

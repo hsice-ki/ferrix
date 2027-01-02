@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrix</title>
+<style>
+:root { color-scheme: light dark }
+body { font: 1rem/1.5 system-ui, sans-serif; max-width: 48rem; margin: 0 auto; padding: 1rem }
+#log div { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1rem }
+#log .user { font-weight: 600 }
+.think, .note { opacity: .65 }
+textarea, input { box-sizing: border-box; width: 100%; font: inherit; margin: 0 0 .5rem }
+button { font: inherit; padding: .25rem 1rem }
+</style>
+</head>
+<body>
+<h1>Ferrix</h1>
+<div id="log" aria-live="polite"></div>
+<form id="f">
+<label id="keys" hidden>Key <input id="key" type="password" autocomplete="off"></label>
+<label>Message <textarea id="text" rows="3" required></textarea></label>
+<button id="go">Send</button> <button type="button" id="stop" disabled>Stop</button> <button type="button" id="new">New chat</button>
+</form>
+<script>
+const [log, f, text, key, go, stop] = ['log', 'f', 'text', 'key', 'go', 'stop'].map(id => document.getElementById(id));
+let messages = [], abort;
+// textContent only: what the model writes is never read as HTML
+const add = (kind, said = '') => { const d = document.createElement('div'); d.className = kind; d.textContent = said; log.append(d); return d; };
+const needKey = () => { document.getElementById('keys').hidden = false; key.focus(); };
+fetch('/v1/models').then(r => { if (r.status === 401) needKey(); });
+document.getElementById('new').onclick = () => { abort?.abort(); messages = []; log.textContent = ''; };
+stop.onclick = () => abort.abort();
+text.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); f.requestSubmit(); } };
+
+f.onsubmit = async e => {
+  e.preventDefault();
+  const said = text.value.trim();
+  if (!said || go.disabled) return;
+  const chat = messages;
+  chat.push({role: 'user', content: said});
+  const shown = [add('user', said), add('think'), add('assistant')];
+  let answer = '';
+  text.value = '';
+  go.disabled = true;
+  stop.disabled = false;
+  abort = new AbortController();
+  try {
+    const headers = {'Content-Type': 'application/json'};
+    if (key.value) headers.Authorization = 'Bearer ' + key.value;
+    const r = await fetch('/v1/chat/completions', {method: 'POST', headers, signal: abort.signal, body: JSON.stringify({messages: chat, stream: true})});
+    if (!r.ok) {
+      if (r.status === 401) needKey();
+      throw new Error((await r.json()).error.message);
+    }
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    for (let buf = '';;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      const lines = (buf + value).split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+        const data = JSON.parse(line.slice(6));
+        if (data.error) throw new Error(data.error.message);
+        const delta = data.choices?.[0]?.delta ?? {};
+        shown[1].textContent += delta.reasoning_content ?? '';
+        answer += delta.content ?? '';
+        shown[2].textContent = answer;
+      }
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') add('note', err.message);
+  }
+  if (answer) {
+    chat.push({role: 'assistant', content: answer});
+  } else {
+    // nothing came: the message goes back into the box, to send again
+    chat.pop();
+    if (chat === messages) text.value = said;
+  }
+  go.disabled = false;
+  stop.disabled = true;
+};
+</script>
+</body>
+</html>

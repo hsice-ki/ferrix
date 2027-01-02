@@ -9,6 +9,7 @@ mod json;
 mod messages;
 mod metrics;
 mod model;
+mod decide;
 mod pages;
 mod picture;
 mod responses;
@@ -288,15 +289,34 @@ fn announce(sampling: Option<&Sampling>) {
     if let Some(s) = sampling { eprintln!("ferrix: sampling temperature {} top-k {} top-p {} min-p {} seed {}", s.temperature, s.top_k, s.top_p, s.min_p, s.seed); }
 }
 
+/// False, once and with a word why, when `--stop-loops` ends a reply that repeats itself.
+fn go_on(stop_loops: bool, said: &[u32]) -> bool {
+    let stop = stop_loops && sample::looped(said);
+    if stop { eprintln!("\nferrix: stopped, the reply repeats itself"); }
+    !stop
+}
+
+/// `--control-vector FILE[:SCALE]` for the engine that was loaded.
+fn steer_pin(a: &[String], e: &mut Engine) -> R {
+    if !has(a, "--control-vector") { return Ok(()); }
+    let (path, scale) = model::steer::spec(opt(a, "--control-vector").ok_or("--control-vector needs FILE or FILE:SCALE")?);
+    e.steer(std::path::Path::new(path), scale)?;
+    eprintln!("ferrix: control vector {path} at scale {scale}");
+    Ok(())
+}
+
 fn generate(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     // before the model loads: a setting that cannot be honoured stops the run at once
     let sampling = Sampling::parse(a)?;
     let tk = tok::Tok::load(&dir)?;
     // --prompt-file: Linux passes at most 128 KB in one argument (about 32K tokens), less than a full context
+    let embeds = opt(a, "--embeds");
+    if embeds.is_some() && ["--prompt", "--prompt-file", "--chat"].iter().any(|f| has(a, f)) { return Err("--embeds is the whole prompt: no --prompt, --prompt-file or --chat with it".into()); }
     let text = match opt(a, "--prompt-file") {
         Some(f) => std::fs::read_to_string(f)?,
-        None => opt(a, "--prompt").ok_or("--prompt or --prompt-file required")?.to_string(),
+        None if embeds.is_some() => String::new(),
+        None => opt(a, "--prompt").ok_or("--prompt, --prompt-file or --embeds required")?.to_string(),
     };
     if has(a, "--chat") {
         return generate_chat(a, &dir, &tk, &text, sampling.as_ref());
@@ -304,9 +324,16 @@ fn generate(a: &[String]) -> R {
     if ["--system", "--think", "--no-think", "--image"].iter().any(|f| has(a, f)) {
         return Err("--system, --think, --no-think and --image need --chat".into());
     }
-    let ids = tk.encode(&text)?;
+    let mut ids = tk.encode(&text)?;
     let n = num(a, "-n", 64usize)?;
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    if let Some(f) = embeds {
+        let hidden = e.core.cfg.hidden;
+        let rows = weights::Weights::rows(std::path::Path::new(f), hidden)?;
+        ids = vec![0; rows.len() / hidden];
+        e.give_rows(rows)?;
+    }
+    steer_pin(a, &mut e)?;
     if has(a, "--profile") { e.profile(true); }
     announce(sampling.as_ref());
     let mut all = ids.clone();
@@ -322,7 +349,7 @@ fn generate(a: &[String]) -> R {
                 printed = s;
             }
         }
-        true
+        go_on(has(a, "--stop-loops"), &all[ids.len()..])
     })?;
     println!("\n---\n{}", stats(ids.len(), &r, e.core.max_ctx));
     profile_table(a, &mut e)
@@ -344,6 +371,7 @@ fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str,
     let n = num(a, "-n", 64usize)?;
     let files = a.iter().enumerate().filter(|x| x.1 == "--image").map(|(i, _)| Ok(std::fs::read(a.get(i + 1).ok_or("--image needs a file")?)?)).collect::<R<Vec<_>>>()?;
     let mut e = Engine::load(dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    steer_pin(a, &mut e)?;
     let mut pictures = Vec::new();
     if !files.is_empty() {
         let most = e.pictures().ok_or("this model reads no pictures here: a GGUF model needs its mmproj file next to it, and the card memory for them")?;
@@ -357,7 +385,7 @@ fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str,
     let mut ids = tk.encode(&conv.prompt(&model)?)?;
     if !pictures.is_empty() { ids = picture::put_in(&ids, tk.id("<|image_pad|>").ok_or("the tokenizer has no <|image_pad|>")?, &pictures)?; }
     announce(sampling);
-    let r = turn(&mut e, tk, &mut conv, !pictures.is_empty(), &ids, n, sampling)?;
+    let r = turn(&mut e, tk, &mut conv, !pictures.is_empty(), &ids, n, sampling, has(a, "--stop-loops"))?;
     eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
     profile_table(a, &mut e)
 }
@@ -380,6 +408,7 @@ fn chat_cmd(a: &[String]) -> R {
     let sampling = Sampling::parse(a)?;
     announce(sampling.as_ref());
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    steer_pin(a, &mut e)?;
     let model = chat::Model::new(template, |t| tk.id(t), &e.core.cfg.eos)?;
     let fresh = || {
         let mut c = chat::Conversation::new(&model, think);
@@ -412,7 +441,7 @@ fn chat_cmd(a: &[String]) -> R {
                     eprintln!("context full: {} tokens, room for {}; use /clear", ids.len(), e.core.max_ctx);
                     continue;
                 }
-                let r = turn(&mut e, &tk, &mut conv, true, &ids, n, sampling.as_ref())?;
+                let r = turn(&mut e, &tk, &mut conv, true, &ids, n, sampling.as_ref(), has(a, "--stop-loops"))?;
                 eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
             }
         }
@@ -420,7 +449,8 @@ fn chat_cmd(a: &[String]) -> R {
 }
 
 /// One assistant turn on the terminal.
-fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, session: bool, ids: &[u32], n: usize, sampling: Option<&Sampling>) -> R<Run> {
+#[allow(clippy::too_many_arguments)]
+fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, session: bool, ids: &[u32], n: usize, sampling: Option<&Sampling>, stop_loops: bool) -> R<Run> {
     let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
     conv.begin();
     let mut thinking = false; // an unfinished line of thinking is on stderr
@@ -435,10 +465,11 @@ fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, session: b
             let _ = std::io::stdout().flush();
         }
     };
-    let stops = conv.stops.clone();
+    let (stops, mut said) = (conv.stops.clone(), Vec::new());
     let r = run(e, SLOT, session, ids, n, &stops, sampling, |t| {
         if let Some(piece) = conv.push(t, &decode) { show(piece); }
-        true
+        said.push(t);
+        go_on(stop_loops, &said)
     })?;
     conv.end(&decode).into_iter().for_each(&mut show);
     if thinking { eprintln!(); }
@@ -685,7 +716,9 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
         "roofline_ms_per_tok": dbytes as f64 / (info.peak_bw_gbs * 1e9) * 1e3});
     if let Some([picks, misses, copies, _, reads]) = experts { row["experts"] = json!({"picks": picks, "misses": misses, "copies": copies, "reads": reads}); }
     row["gemm_tuning"] = tuning_json(e);
-    row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s});
+    let parts = model::mem_parts(&e.core.mem, vram_after_load);
+    row["memory"] = json!({"vram_after_load_mib": vram_after_load, "vram_after_run_mib": vram_peak, "load_s": load_s,
+        "parts_mib": parts.iter().map(|&(part, mib)| (part.to_string(), json!(mib))).collect::<serde_json::Map<_, _>>()});
     row["profile_run"] = json!({"prefill": {"gpu_ms_sum": gpu_pre, "ops": tbl_pre}, "decode": {"gpu_ms_sum": gpu_dec, "ops": tbl_dec}});
     let warns = metrics::sanity(&row, info);
     row["sanity_warnings"] = json!(warns);
@@ -699,6 +732,7 @@ fn bench_len(e: &mut Engine, dir: &std::path::Path, label: &str, prompt: &[u32],
     if let Some([picks, misses, copies, _, reads]) = experts { println!("experts: {:.1}% of {picks} picks on the card, {copies} copies, {reads} reads of the file", 100.0 - misses as f64 * 100.0 / picks.max(1) as f64); }
     println!("autotune {:.0} ms: {}", e.core.tune_ms, e.core.tune_log.iter().filter(|(k, _)| k.ends_with("M512")).map(|(k, v)| format!("{k} -> {}", v.split(' ').next().unwrap_or(""))).collect::<Vec<_>>().join(", "));
     println!("vram {vram_after_load} MiB after load, {vram_peak} MiB after run; load {load_s:.1}s");
+    println!("vram after load, MiB: {}", parts.iter().map(|(part, mib)| format!("{part} {mib}")).collect::<Vec<_>>().join(", "));
     for w in &warns { println!("SANITY WARNING: {w}"); }
     println!("-- profiled pass: prefill ops --");
     metrics::print_prof(&tbl_pre);
@@ -850,6 +884,7 @@ fn main() -> R {
         Some("batch-speed") => selftest::batch_speed_test(&PathBuf::from(&a[1]), a.get(2).map(|s| s.parse()).transpose()?),
         Some("batch-test") => selftest::batch_test(&PathBuf::from(&a[1]), a.get(2).filter(|s| !s.starts_with("--")).map(|s| s.parse()).transpose()?),
         Some("serve") => serve::serve(&a),
+        Some("replay") => serve::replay(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),

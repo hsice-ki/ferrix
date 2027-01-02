@@ -133,6 +133,8 @@ pub mod qwen4;
 pub mod draft;
 #[path = "embed.rs"]
 pub mod embed;
+#[path = "steer.rs"]
+pub mod steer;
 #[path = "park.rs"]
 pub mod park;
 #[path = "shelf.rs"]
@@ -169,6 +171,32 @@ const BIG: usize = 2;
 const CALM: usize = 16;
 /// VRAM the KV cache may not take: tuner scratch, split-K workspace and decode graphs are allocated after it.
 const VRAM_RESERVE: usize = 256 << 20;
+/// Starts to read the model's files, before the card is set up, which takes a while too. With experts the files may not fit in RAM.
+/// What is wrong with the model is said by the load itself.
+pub(crate) fn read_ahead(dir: &Path) {
+    let Ok(st) = Weights::open(dir) else { return };
+    if Cfg::load(dir, &st).is_ok_and(|c| c.moe.is_none()) { st.read_ahead(); }
+}
+
+/// Notes what the card holds now as the end of the step `part`. The wait returns freed memory of the stream to the pool.
+/// shortcut: the driver counts the whole card, so another program on it moves the numbers; sum the slices if that matters.
+fn mark(gpu: &Gpu, mem: &mut Vec<(&'static str, usize)>, part: &'static str) -> R {
+    gpu.stream.synchronize()?;
+    mem.push((part, gpu.vram_used()?));
+    Ok(())
+}
+
+/// What each step of `marks` added, in MiB, and what `total` MiB holds beyond the last mark (`other`, if anything).
+pub fn mem_parts(marks: &[(&'static str, usize)], total: usize) -> Vec<(&'static str, i64)> {
+    let mut before = 0;
+    let mut parts: Vec<_> = marks.iter().map(|&(part, used)| {
+        let used = (used >> 20) as i64;
+        (part, used - std::mem::replace(&mut before, used))
+    }).collect();
+    if total as i64 != before { parts.push(("other", total as i64 - before)); }
+    parts
+}
+
 /// Refuse a model whose `weights` bytes do not leave VRAM_RESERVE of the `free` bytes, before anything is uploaded.
 pub fn check_weights(weights: usize, free: usize) -> Result<(), String> {
     if free >= weights + VRAM_RESERVE { return Ok(()); }
@@ -613,7 +641,7 @@ enum LState {
 }
 
 struct Kern {
-    embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
+    add_row: CudaFunction, embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
     attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction, rope_at: CudaFunction,
     sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction,
     dn_scan_keep: CudaFunction, count_diff: CudaFunction, conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction, deltanet_1: CudaFunction,
@@ -757,6 +785,10 @@ pub struct Core {
     pin: Option<usize>,
     /// measured prefill calls, every multiple of CHUNK_STEP up to `cap`; empty until tuned
     pub calls: Vec<CallRec>,
+    /// VRAM in use on the card after each step of the load, for `bench` (`mark`)
+    pub mem: Vec<(&'static str, usize)>,
+    /// `--control-vector`: a direction per layer of this card (steer.rs); empty without
+    steer: Vec<Option<CudaSlice<f32>>>,
 }
 
 /// One autotune decision: the shape, every candidate's time, and the winner (also written to results/autotune.jsonl).
@@ -976,6 +1008,8 @@ pub struct Engine {
     editor: Option<Editor>,
     /// the layers before these run on another card, which leaves their output in `b.h`
     fed: bool,
+    /// the embedding rows of a prompt that came as vectors (`give_rows`); empty: a prompt of tokens
+    given: Vec<f32>,
     /// the card with the layers after these, or with the other rows of the same ones
     next: Option<Box<multi::Next>>,
     /// with rows on two cards: the logits of both, made when one is sampled (gather_logits)
@@ -1590,6 +1624,7 @@ impl Engine {
     pub fn load(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>) -> R<Self> { Self::load_slots(dir, max_ctx, chunk, 1) }
     /// `load` with `slots` conversations that can decode in one step (`step`); `max_ctx` is the context of each.
     pub fn load_slots(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>, slots: usize) -> R<Self> {
+        read_ahead(dir);
         Self::load_on(dir, max_ctx, chunk, slots, Gpu::select_all()?, std::env::var("FERRIX_PAR").ok().as_deref())
     }
 
@@ -1609,7 +1644,12 @@ impl Engine {
         };
         e.graph_identity()?;
         e.size_tower()?;
+        e.mark("pictures and checks")?;
         Ok(e)
+    }
+
+    fn mark(&mut self, part: &'static str) -> R {
+        mark(&self.core.gpu, &mut self.core.mem, part)
     }
 
     /// The layers of `cfg` on one card, tuned as a model of their own. `agree` turns the context that fits here into the one to allocate.
@@ -1623,9 +1663,12 @@ impl Engine {
             if let Some(w) = all.as_ref().filter(|w| w.as_q8() && w.quantized() || w.by_row() && one_way) { m.share_head(st, w, &g)?; }
             m.second = Some(g);
         }
+        e.mark("slots, experts and draft")?;
         let ctx = agree(e.room(max_ctx, None)?)?;
         e.open(ctx, None)?;
+        e.mark("KV cache and states")?;
         e.tune(chunk)?;
+        e.mark("tuner and graphs")?;
         Ok(e)
     }
 
@@ -1635,6 +1678,8 @@ impl Engine {
         // Dev override for A-B-A runs only: FERRIX_GEMM=fp32. The default is chosen from the detected arch.
         let use_tc = gpu.tc_capable() && std::env::var("FERRIX_GEMM").map(|v| v != "fp32").unwrap_or(true); // FERRIX_GEMM=tc64 pins the 64x64x32 tile (A side of A-B-A), =fp32 the CUDA-core kernel
         let s = gpu.stream.clone();
+        let mut mem = Vec::new();
+        mark(&gpu, &mut mem, "context and driver")?;
         let p = "model.language_model.";
         let q8 = use_tc && q8_mixers(&st.tensors);
         if cfg.q4.is_some() && (!use_tc || std::env::var("FERRIX_ATTN").is_ok_and(|v| v == "simple")) { return Err("Qwen4 needs a card with tensor cores (RTX 30 or later), and the flash attention kernel".into()); }
@@ -1816,7 +1861,7 @@ impl Engine {
             q8: Q8_KERNELS.iter().map(|v| Ok((g.func(&format!("q8_gemv_k{}", v.0))?, if v.2 { Some(g.func(&format!("q8_swiglu_k{}", v.0))?) } else { None }))).collect::<R<Vec<_>>>()?,
             rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?, rope_at: g.func("rope_at")?,
-            attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
+            attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?, add_row: g.func("add_row")?,
             gemm: g.func("gemm")?, dn_scan_keep: g.func("dn_scan_keep")?, count_diff: g.func("count_diff")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
             deltanet: g.func("deltanet")?, deltanet_1: g.func("deltanet_1")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gvs: [(4, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().map(|&(kc, n)| g.func(n).map(|f| (kc, f))).collect::<R<Vec<_>>>()?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func(if cfg.q4.is_some() { "gated_rmsnorm_sigmoid" } else { "gated_rmsnorm" })?, heads_to_file: g.func("heads_to_file")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
             word_sum: g.func("word_sum")?,
@@ -1872,6 +1917,7 @@ impl Engine {
             }
             Ok(b)
         };
+        mark(&gpu, &mut mem, "weights")?;
         // before anything is sized: the saved states come out of the context
         let saved = if lender.is_none() { saves(&gpu, &cfg)? } else { Vec::new() };
         let use_chunked = std::env::var("FERRIX_DELTANET").map(|v| v != "seq").unwrap_or(true); // dev override for A-B-A
@@ -1904,6 +1950,7 @@ impl Engine {
             s.synchronize()?; // freed memory leaves the pool only here; else the smaller buffers would land in the big blocks and keep all of them
             cap /= 2;
         } };
+        mark(&gpu, &mut mem, "prefill buffers")?;
         let stage = if experts { Some(s.alloc_zeros::<u8>(2 * cfg.state_most())?) } else { None };
         let batch = if nslots > 1 || cfg.q4.is_some() || guesses {
             // the batched decode is the flash-attention path's: split-KV attention
@@ -1932,12 +1979,12 @@ impl Engine {
         let drafts = if guesses { Some(draft::Kernels::new(&gpu, cfg.q4.is_some())?) } else { None };
         let core = Core { file_heads: file_heads(&wh, st), gpu, k, drafts, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), stage, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), batched: false, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
             // the time of a call depends on the experts it finds on the card: nothing to tune, and a long call copies the fewest
-            pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new() };
+            pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new(), mem, steer: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width(), nslots)).transpose()?;
         let tower = if core.cfg.from > 0 || lender.is_some() { None } else { vision::Tower::open(&core.gpu, st, core.cfg.hidden).unwrap_or_else(|e| { eprintln!("ferrix: no pictures: {e}"); None }) };
         if draft.is_some() { eprintln!("ferrix: this model guesses its next tokens, and checks them in the same step"); }
-        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, tail: None, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, tower, park: Default::default(), _watch: None, shelf: None })
+        Ok(Self { core, b, sets, set: 0, big, open: Vec::new(), loose: false, calm: 0, row_ends: Vec::new(), slots, batch, draft, diff: s.null()?, use_graph, sampler: None, editor: None, fed: false, given: Vec::new(), tail: None, next: None, all_logits: None, lent: lender.map_or(0..0, |l| l.core.cfg.from..l.core.cfg.from + l.core.cfg.layers), decoder: None, tower, park: Default::default(), _watch: None, shelf: None })
     }
 
     /// The matrix that was loaded from the tensor `name`, if it was loaded as it is.
@@ -2197,17 +2244,21 @@ impl Engine {
         // Guard: a cached table is replayed only if a fixed forward reproduces the fingerprint stored with it.
         // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
         if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
-            let stored = cache_fingerprint(p);
-            let stored_dec = cache_field(p, "decode_fingerprint");
-            let calls_in_file = self.load_tuning(&p.to_string_lossy())?;
-            let now = format!("{:016x}", self.fingerprint()?);
-            let now_dec = format!("{:016x}", self.guard_decode_fingerprint()?);
-            // a table without measured prefill calls is stale: they are replayed with the rest (unless the chunk is pinned)
-            if stored.as_deref() == Some(now.as_str()) && stored_dec.as_deref() == Some(now_dec.as_str()) && (calls_in_file || chunk.is_some()) {
-                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} and decode fingerprint {now_dec} match; delete it to re-tune)", p.display());
-                return Ok(());
+            match self.load_tuning(&p.to_string_lossy()) {
+                Err(m) => eprintln!("ferrix: tuning cache {} cannot be read ({m}); re-tuning", p.display()),
+                Ok(calls_in_file) => {
+                    let stored = cache_fingerprint(p);
+                    let stored_dec = cache_field(p, "decode_fingerprint");
+                    let now = format!("{:016x}", self.fingerprint()?);
+                    let now_dec = format!("{:016x}", self.guard_decode_fingerprint()?);
+                    // a table without measured prefill calls is stale: they are replayed with the rest (unless the chunk is pinned)
+                    if stored.as_deref() == Some(now.as_str()) && stored_dec.as_deref() == Some(now_dec.as_str()) && (calls_in_file || chunk.is_some()) {
+                        eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} and decode fingerprint {now_dec} match; delete it to re-tune)", p.display());
+                        return Ok(());
+                    }
+                    eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}; decode stored {stored_dec:?}, now {now_dec}; prefill calls in file: {calls_in_file}); re-tuning", p.display());
+                }
             }
-            eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}; decode stored {stored_dec:?}, now {now_dec}; prefill calls in file: {calls_in_file}); re-tuning", p.display());
             self.clear_tuning();
         }
         eprintln!("ferrix: timing the kernels for this model and card; this takes a while on the first launch");
@@ -2566,8 +2617,20 @@ impl Engine {
     /// Prefill `toks` from position 0, in chunks of `chunk` tokens or, for None, cut the fastest way for this prompt (Core::prefill_ends).
     pub fn prefill(&mut self, slot: usize, toks: &[u32], chunk: Option<usize>) -> R {
         self.fits(toks.len())?;
-        let ends = self.prefill_ends(toks.len(), chunk);
+        let mut ends = self.prefill_ends(toks.len(), chunk);
+        // one token takes the decode path, whose graph reads the table: a prompt of vectors must not end in a call of one
+        if let (false, [.., before, last]) = (self.given.is_empty(), &mut ends[..]) {
+            if *last - *before == 1 { *before -= 1; }
+        }
         self.prefill_calls(slot, toks, &ends)
+    }
+
+    /// The next prompts are these rows of `hidden` values, not the embeddings of their tokens, which only count them.
+    pub fn give_rows(&mut self, rows: Vec<f32>) -> R {
+        // shortcut: one card; Qwen4 also hashes the ids of the prompt for its n-gram table
+        if self.core.q4.is_some() || self.next.is_some() || self.decoder.is_some() { return Err("--embeds: not for Qwen4, and not on two cards".into()); }
+        self.given = rows;
+        Ok(())
     }
 
     fn fits(&self, len: usize) -> R {
@@ -3499,11 +3562,7 @@ impl Engine {
         for (li, l) in c.layers.iter().enumerate() {
             c.layer_batch(l, li, bt, b, n)?;
             let out = c.whole(Part::Hidden, &b.tmp, &mut b.all, n)?;
-            if li + 1 < c.cfg.layers {
-                c.add_rms("add.mlp+norm.input", &mut b.h, out, &mut b.xn, &c.layers[li + 1].in_norm, n, hd)?;
-            } else {
-                c.add("add.mlp", &mut b.h, out, n * hd)?;
-            }
+            c.end_layer(li, &mut b.h, out, &mut b.xn, n, hd)?;
         }
         if next.is_some() { return Ok(()); }
         keep(b)?;
@@ -3516,7 +3575,7 @@ impl Engine {
     /// everything range-checked. With `within` it stops between two layers when the next one would end later than that many milliseconds from now. True: it is
     /// through. If one prompt ends in it, its logits are there; for several, see `last_of`.
     fn forward_launches(&mut self, call: &mut Call, mut cap: Option<&mut Vec<Vec<f32>>>, within: Option<f64>) -> R<bool> {
-        let Engine { core: c, b, slots, fed, next, .. } = self;
+        let Engine { core: c, b, slots, fed, next, given, .. } = self;
         let (t, logits, hd, first, start) = (call.t, call.logits, c.cfg.hidden, call.layer, Instant::now());
         if first == 0 {
             for g in &call.segs {
@@ -3528,6 +3587,9 @@ impl Engine {
             if !*fed {
                 c.embed_rows(b, t, (t == 1).then_some(1))?;
                 for s in &call.shown { c.show(b, s)?; }
+                // a prompt of vectors: its rows go over those of the placeholder tokens
+                let at = call.segs[0].pos0 * hd;
+                if at < given.len() { c.gpu.put_verified("embeddings", &given[at..at + t * hd], &mut b.h)?; }
             }
             // layers after the first get their input norm from the previous layer's fused add (see add.mlp below)
             if c.q4.is_none() { c.rmsnorm_f("norm.input", &b.h.slice(0..t * hd), &mut b.xn, &c.layers[0].in_norm, t, hd)?; }
@@ -3548,11 +3610,7 @@ impl Engine {
             if !full { return Ok(true); } // the final add would not be read
             if c.q4.is_none() {
                 let out = c.whole(Part::Hidden, &b.tmp, &mut b.all, t)?;
-                if li + 1 < c.cfg.layers {
-                    c.add_rms("add.mlp+norm.input", &mut b.h, out, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;
-                } else {
-                    c.add("add.mlp", &mut b.h, out, t * hd)?;
-                }
+                c.end_layer(li, &mut b.h, out, &mut b.xn, t, hd)?;
             } else if cap.is_some() || li + 1 == c.cfg.layers { c.hyper_add(b, t)?; }
             if let Some(cap) = cap.as_deref_mut() {
                 c.gpu.stream.synchronize()?;

@@ -810,7 +810,7 @@ fn draw_is_splitmix64_of_seed_and_position() {
 #[test]
 fn http_requests_are_read_within_limits() {
     use crate::serve::{read_request, MAX_BODY};
-    let read = |text: &[u8]| read_request(&mut &text[..], std::time::Instant::now() + std::time::Duration::from_secs(5), || {});
+    let read = |text: &[u8]| read_request(&mut &text[..], std::time::Instant::now() + std::time::Duration::from_secs(5), false, || {});
     let r = read(b"POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-length: 4\r\n\r\n{\"a\"rest").unwrap().unwrap();
     assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice()), ("POST", "/v1/completions", &b"{\"a\""[..]));
     assert!(read(b"GET /v1/models HTTP/1.1\r\n\r\n").unwrap().is_some());
@@ -832,6 +832,12 @@ fn http_requests_are_read_within_limits() {
     }
     for head in ["Host: 127.0.0.1", "Host: LocalHost:8000", "Host: [::1]:8000", "Origin: http://localhost:3000"] {
         assert!(read(format!("GET /v1/models HTTP/1.1\r\n{head}\r\n\r\n").as_bytes()).is_ok(), "{head}");
+    }
+    // with --host any name may reach the server (requests need the key), but a page must come from the server itself
+    let open = |head: &str| read_request(&mut format!("GET / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes(), std::time::Instant::now() + std::time::Duration::from_secs(5), true, || {}).map(|_| ()).map_err(|e| e.status);
+    for (head, ok) in [("Host: 192.168.1.5:8000", true), ("Origin: http://192.168.1.5:8000\r\nHost: 192.168.1.5:8000", true),
+        ("Host: mybox:8000\r\nOrigin: http://localhost:3000", true), ("Host: 192.168.1.5:8000\r\nOrigin: http://evil.example", false), ("Origin: null", false)] {
+        assert_eq!(open(head), if ok { Ok(()) } else { Err(403) }, "{head}");
     }
 }
 
@@ -1591,7 +1597,7 @@ fn only_a_known_key_opens_the_server() {
         assert_eq!(key_ok(&keys, given), ok, "{given:?}");
     }
     assert!(key_ok(&[], None) && key_ok(&[], Some("x")));
-    let key = |head: &str| read_request(&mut format!("GET / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes(), std::time::Instant::now() + std::time::Duration::from_secs(5), || {}).unwrap().unwrap().key;
+    let key = |head: &str| read_request(&mut format!("GET / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes(), std::time::Instant::now() + std::time::Duration::from_secs(5), false, || {}).unwrap().unwrap().key;
     assert_eq!((key("Authorization: Bearer abc"), key("authorization: bearer  abc "), key("X-Api-Key: abc")), (Some("abc".into()), Some("abc".into()), Some("abc".into())));
     assert_eq!((key("Authorization: Basic abc"), key("Accept: x")), (None, None));
 }
@@ -1779,4 +1785,80 @@ fn two_engines_share_the_requests() {
     let next = [prompt.clone(), vec![8; 50]].concat();
     assert!(p.mine(1, [0, 3], &next) && !p.mine(0, [0, 3], &next) && p.mine(0, [0, 4], &next));
     assert!(Places::default().mine(0, [5, 0], &prompt));
+}
+
+#[test]
+fn vram_parts_add_up_to_what_the_card_holds() {
+    let mib = |n: usize| n << 20;
+    let marks = [("context", mib(300)), ("weights", mib(1800)), ("scratch freed", mib(1750))];
+    assert_eq!(crate::model::mem_parts(&marks, 1750), [("context", 300), ("weights", 1500), ("scratch freed", -50)]);
+    assert_eq!(crate::model::mem_parts(&marks, 1760).last(), Some(&("other", 10)));
+}
+
+#[test]
+fn a_server_that_keeps_dying_is_not_started_again() {
+    use crate::serve::too_often;
+    let (start, mut died) = (std::time::Instant::now(), Vec::new());
+    let at = |s| start + std::time::Duration::from_secs(s);
+    assert!(!too_often(&mut died, at(0)) && !too_often(&mut died, at(100)) && !too_often(&mut died, at(130)));
+    assert!(too_often(&mut died, at(140)));
+}
+
+#[test]
+fn a_request_log_reads_back_and_a_replay_is_compared() {
+    use crate::serve::{read_log, replayed};
+    let log = concat!(
+        "{\"start\":1,\"api\":1,\"ctx\":4096,\"seed\":null,\"body\":\"{}\"}\n",
+        "{\"end\":1,\"choice\":0,\"finish\":\"stop\",\"ids\":[5,6]}\n",
+        "{\"start\":1,\"api\":0,\"ctx\":4096,\"seed\":7,\"body\":\"{}\"}\n");
+    let all = read_log(log).unwrap();
+    assert_eq!((all.len(), all[0].ends.clone(), all[1].ends.len()), (2, vec![(0, "stop".to_string(), vec![5, 6])], 0));
+    assert!(read_log("{\"end\":3,\"choice\":0,\"ids\":[]}").is_err() && read_log("half a li").is_err());
+    assert_eq!(replayed("stop", &[5, 6], &[5, 6]), Ok(()));
+    assert_eq!(replayed("stop", &[5, 6], &[5, 6, 7]), Err(2));
+    assert_eq!(replayed("length", &[5, 6], &[5, 9]), Err(1));
+    assert_eq!(replayed("cancelled", &[5, 6], &[5, 6, 7]), Ok(()));
+}
+
+#[test]
+fn a_reply_that_repeats_itself_is_seen() {
+    use crate::sample::looped;
+    let round = |period: u32, n: u32| (0..n).map(|i| i % period).collect::<Vec<_>>();
+    assert!(looped(&round(1, 256)) && looped(&round(64, 256)) && !looped(&round(1, 255)) && !looped(&round(65, 600)));
+    // text first, then the same seven tokens
+    let mut out: Vec<u32> = (1000..1300).collect();
+    out.extend(round(7, 255));
+    assert!(!looped(&out));
+    out.push(255 % 7);
+    assert!(looped(&out));
+}
+
+#[test]
+fn decision_questions_and_their_odds() {
+    use crate::decide::{odds, questions};
+    let (p, mass) = odds(&[1.0, 3.0, 2.0, 3.0], &[1, 3]).unwrap();
+    assert!((p[0] - 0.5).abs() < 1e-15 && p[0] + p[1] == 1.0 && mass > 0.6 && mass < 1.0, "{p:?} {mass}");
+    assert_eq!(odds(&[0.0, f32::NEG_INFINITY], &[0, 1]).unwrap().0, [1.0, 0.0]);
+    // answers far below the top still keep their own shares
+    assert_eq!(odds(&[900.0, 0.0, 0.0], &[1, 2]).unwrap().0, [0.5, 0.5]);
+    assert!(odds(&[f32::NAN, 1.0], &[1]).is_err() && odds(&[1.0], &[5]).is_err());
+    let ask = |q: &str| questions(format!(r#"{{"evidence":"e","questions":[{q}]}}"#).as_bytes());
+    let all = ask(r#"{"type":"choice","question":"q","choices":["x","y","z"]},{"type":"predicate","question":"p"}"#).ok().unwrap();
+    assert_eq!((all[0].labels.join(""), all[1].labels.join(",")), ("ABC".to_string(), "Yes,No".to_string()));
+    assert!(all[0].chat["messages"][1]["content"].as_str().unwrap().contains("B) y\n"));
+    for bad in [r#"{"type":"choice","question":"q","choices":["x"]}"#, r#"{"type":"score","question":"q"}"#, r#"{"type":"predicate"}"#] {
+        assert!(ask(bad).is_err(), "{bad}");
+    }
+    assert!(questions(br#"{"evidence":"e","questions":[],"stream":true}"#).is_err());
+}
+
+#[test]
+fn a_control_vector_is_read_as_llama_cpp_reads_it() {
+    use crate::model::steer::{layer_of_direction as layer, spec};
+    use crate::weights::Dtype;
+    assert_eq!((spec("v.gguf"), spec("v.gguf:-0.5"), spec("C:x.gguf"), spec("v.gguf:nan")), (("v.gguf", 1.0), ("v.gguf", -0.5), ("C:x.gguf", 1.0), ("v.gguf:nan", 1.0)));
+    assert_eq!((layer("direction.1", Dtype::F32, &[8], 4, 8), layer("direction.4", Dtype::F32, &[8], 4, 8)), (Ok(1), Ok(4)));
+    for (name, dtype, shape) in [("direction.0", Dtype::F32, [8]), ("direction.5", Dtype::F32, [8]), ("blk.0.x", Dtype::F32, [8]), ("direction.1", Dtype::F16, [8]), ("direction.1", Dtype::F32, [9])] {
+        assert!(layer(name, dtype, &shape, 4, 8).is_err(), "{name} {dtype:?} {shape:?}");
+    }
 }

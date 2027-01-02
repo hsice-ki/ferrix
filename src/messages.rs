@@ -212,7 +212,7 @@ impl Reply for Message {
                 self.stop = match (finish, stop) { ("tool_calls", _) => ("tool_use", None), ("length", _) => ("max_tokens", None), (_, Some(s)) => ("stop_sequence", Some(s)), _ => ("end_turn", None) };
                 self.end_block()
             }
-            Ev::Log(_) | Ev::Failed(_) => String::new(),
+            Ev::Log(_) | Ev::Failed(_) | Ev::Row(_) => String::new(),
         }
     }
 

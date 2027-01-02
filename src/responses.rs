@@ -232,7 +232,7 @@ impl Reply for Response {
                 if let Some(i) = self.items.last_mut().filter(|i| finish == "length" && i.get("status").is_some()) { i["status"] = json!("incomplete"); }
                 out
             }
-            Ev::Failed(_) => String::new(),
+            Ev::Failed(_) | Ev::Row(_) => String::new(),
         }
     }
 

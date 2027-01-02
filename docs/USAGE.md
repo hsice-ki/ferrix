@@ -36,6 +36,7 @@ A model is either a Hugging Face folder (`config.json`, `tokenizer.json`, `model
 | `ferrix serve M` | the server |
 | `ferrix render M cases.jsonl` | shows the prompt and tokens that chat requests turn into |
 | `ferrix tokenize M "..."`, `ferrix info M` | the tokens of a text; the tensors of a model |
+| `ferrix replay M F` | runs the requests of a `--request-log` file again and says where a reply differs; `--id N` for one |
 | `ferrix bench M --label x` | measures speed, see [TESTING.md](TESTING.md#measure-speed) |
 | `ferrix` | shows the card that it would use |
 
@@ -59,14 +60,17 @@ As in Hugging Face, a marker such as `<|im_end|>` inside a message becomes the s
 ferrix serve M --port 8000 --slots 8
 ```
 
-It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
+It listens on `http://127.0.0.1:8000`; `--host` lets other machines connect. Replies come whole or streamed.
 
 | Path | What it is |
 |---|---|
 | `/v1/chat/completions`, `/v1/completions` | the usual API of OpenAI |
 | `/v1/responses` | the newer API of OpenAI. The server keeps nothing: send the items so far in `input` |
 | `/v1/messages`, `/v1/messages/count_tokens` | the API of Anthropic |
+| `/v1/decisions` | how likely each answer to a question about a text is, without writing any (see below) |
 | `/v1/models` | the name of the model, which is the name of its folder or file |
+| `/` | a chat page for the browser. It asks for the key if the server wants one, and keeps the chat in the tab only |
+| `/unload` | `POST` with an empty body: the model leaves the card, and the next request loads it again. Refused while requests run |
 | `/health` | 200 when requests are served; 503 while the model loads, or when the engine hangs or fails again and again |
 | `/metrics` | counts and times in the format of Prometheus |
 
@@ -84,8 +88,10 @@ It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
 | `presence_penalty`, `frequency_penalty`, `logit_bias` | as in the API of OpenAI |
 | `priority` | a whole number. Of the requests that wait, the lowest goes first; without it, 0 |
 
+- **Decisions.** `{"evidence": "...", "questions": [{"type": "choice", "question": "...", "choices": ["a", "b"]}, {"type": "predicate", "question": "..."}]}`. A `choice` (2 to 26) answers `probabilities` in the order of the choices and `best`, a `predicate` answers `yes`, a number from 0 to 1. `label_mass` is the share of everything the model could say next that is one of the answers: when it is small, the numbers mean little.
 - **A form that must be kept** holds for the answer, not for the thinking in front of it. A reply that is cut off by `max_tokens` is not whole JSON, so give it room, and at a high temperature give strings a `maxLength`.
-- **Who may use it.** Only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`. To offer the server to other machines, put a proxy with a certificate in front that sends `Host: 127.0.0.1`.
+- **Who may use it.** Without `--host`, only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` and the page `/` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`.
+- **Other machines.** `FERRIX_API_KEY=<key> ferrix serve M --host 0.0.0.0` listens on every address and prints the one to type on another machine; `--host` also takes one address. It does not start without a key. This is plain HTTP: the key and the text travel unencrypted, so use a network you trust. For HTTPS, put a proxy with a certificate in front.
 - **When it is busy.** Requests wait for a slot, 32 at most (`--queue N`). One more gets the status 503 and is asked to come again after a second, which the usual clients do by themselves.
 
 Saved text is used by itself, and `usage` says how much of a prompt that was (`cached_tokens`). The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM, in at most half of the RAM that is free.
@@ -192,7 +198,14 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `-n N` | `generate`, `chat`, `batch` | at most N new tokens |
 | `--ctx N` | all | context in tokens; without it the model's full length, or what fits |
 | `--slots N` | `serve`, `batch` | requests at once |
+| `--idle-unload S` | `serve` | after S seconds without a request the model leaves the card, and the next request loads it again. Chats that wait in RAM are forgotten; with `--chats` they are in files |
+| `--restart` | `serve` | start the server again when it dies, and when the card computes wrong after a failed request; it stops after 3 deaths in a minute |
+| `--request-log F` | `serve` | append each request and the tokens of its replies to F. Prompts are stored as they came, unencrypted |
+| `--stop-loops` | `serve`, `generate`, `chat` | end a reply whose last 256 tokens are one run of up to 64 tokens over and over. It ends as `length` |
+| `--embeds F` | `generate` | the prompt as vectors instead of text: a safetensors file with one F32, F16 or BF16 tensor of shape (tokens, hidden size). Not for Qwen4 or two cards |
+| `--control-vector F[:S]` | `generate`, `chat` | steer the model: a GGUF control vector as llama.cpp takes it, times S (1 without). Not for Qwen4 or two cards |
 | `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
+| `--host ADDR` | `serve` | the address to listen on, default 127.0.0.1; any other needs `FERRIX_API_KEY` |
 | `--port N` | `serve` | default 8000 |
 | `--chats DIR` | `serve` | keep chats in files there, for the next start |
 | `--expert-ram G` | models with experts | GiB of RAM for the experts |

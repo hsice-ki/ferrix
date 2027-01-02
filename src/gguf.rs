@@ -193,7 +193,7 @@ pub fn parse(path: &Path, first: Option<&Meta>) -> Result<(Mmap, usize, Vec<(Str
         // what this engine does not know of a layer that guesses is no reason to refuse the model
         if layer.is_some_and(|l| l.0 >= layers) && (hf_name(&name).is_none() || Dtype::from_ggml(ty).is_none()) { continue; }
         let pair = layer.and_then(|(l, rest)| PAIRS.iter().find(|p| p.0 == rest).map(|p| [p.1, p.2].map(|n| format!("model.language_model.layers.{l}.{n}"))));
-        let hf = match pair { Some(p) => p.to_vec(), None => vec![hf_name(&name).or_else(|| picture_name(&name)).ok_or_else(|| format!("GGUF: tensor {name} is not part of the supported Qwen3.5 and Qwen4 layouts"))?] };
+        let hf = match pair { Some(p) => p.to_vec(), None => vec![hf_name(&name).or_else(|| picture_name(&name)).or_else(|| name.starts_with("direction.").then(|| name.clone())).ok_or_else(|| format!("GGUF: tensor {name} is not part of the supported Qwen3.5 and Qwen4 layouts"))?] };
         let dtype = Dtype::from_ggml(ty).ok_or_else(|| format!("GGUF: {name} has the unsupported ggml type {ty}"))?;
         table.push((name, hf, dims, dtype, offset));
     }

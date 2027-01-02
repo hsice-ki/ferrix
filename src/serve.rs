@@ -1,4 +1,4 @@
-//! `serve <model> [--port N] [--slots N]`: an HTTP API on 127.0.0.1, standard library only: the two of OpenAI for texts and chats here, its Responses API in
+//! `serve <model> [--host ADDR] [--port N] [--slots N]`: an HTTP API on 127.0.0.1 (or `--host`, with a key), standard library only: the two of OpenAI for texts and chats here, its Responses API in
 //! responses.rs, the Messages API of Anthropic in messages.rs. One thread per connection reads a request and writes its answer; the main thread owns the GPU and
 //! takes requests from a queue, by priority and then in order, as many at once as there are `--slots` (default 1): one decode token each per step, and new
 //! prompts are read between the steps (sched.rs). Everything of one reply is in its `Job`, and the engine thread never waits for a client. One request per connection.
@@ -13,13 +13,14 @@ use crate::sched::{Request, Sched};
 use crate::stats::Stats;
 use crate::tok::Tok;
 use crate::tools::{Call, Hold};
-use crate::{messages, responses};
+use crate::{decide, messages, responses};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -73,7 +74,8 @@ fn loopback(authority: &str) -> bool {
 
 /// Reads one request. The input is hostile: every size is bounded, the whole request has a deadline, and a length that cannot be trusted is
 /// refused. `go_on` runs before the body of a client that asked for `100-continue`. None: the client left without asking anything.
-pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut()) -> Result<Option<Http>, Refusal> {
+/// `open`: other machines may connect (`--host`), which needs a key. Then any `Host` may name this server, and an `Origin` must match it.
+pub fn read_request(r: &mut impl Read, deadline: Instant, open: bool, mut go_on: impl FnMut()) -> Result<Option<Http>, Refusal> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut more = |buf: &mut Vec<u8>, max: usize| -> Result<usize, Refusal> {
@@ -102,6 +104,7 @@ pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut(
     let [method, path, version] = first[..] else { return Err(refusal(400, "bad request line")) };
     if method.is_empty() || !path.starts_with('/') || !version.starts_with("HTTP/1.") { return Err(refusal(400, "bad request line")); }
     let (mut length, mut wants_continue, mut key) = (None, false, None);
+    let (mut host, mut origin) = (None, None);
     for line in lines {
         let (name, value) = line.split_once(':').filter(|(n, _)| !n.is_empty() && !n.contains([' ', '\t'])).ok_or_else(|| refusal(400, "bad header line"))?;
         let value = value.trim();
@@ -118,11 +121,16 @@ pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut(
             key = Some(value.to_string());
         } else if name.eq_ignore_ascii_case("authorization") {
             key = value.split_once(' ').filter(|(kind, _)| kind.eq_ignore_ascii_case("bearer")).map(|(_, k)| k.trim().to_string());
-        } else if name.eq_ignore_ascii_case("host") && !loopback(value) {
-            return Err(refusal(403, "Host must be 127.0.0.1 or localhost"));
-        } else if name.eq_ignore_ascii_case("origin") && !value.split_once("://").is_some_and(|(_, a)| loopback(a)) {
-            return Err(refusal(403, "requests from the pages of other sites are refused (Origin)"));
+        } else if name.eq_ignore_ascii_case("host") {
+            if !open && !loopback(value) { return Err(refusal(403, "Host must be 127.0.0.1 or localhost")); }
+            host = Some(value);
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin = Some(value);
         }
+    }
+    let ours = |a: &str| loopback(a) || open && host.is_some_and(|h: &str| h.eq_ignore_ascii_case(a));
+    if origin.is_some_and(|o: &str| !o.split_once("://").is_some_and(|(_, a)| ours(a))) {
+        return Err(refusal(403, "requests from the pages of other sites are refused (Origin)"));
     }
     let length = match length {
         Some(n) if n > MAX_BODY as u64 => return Err(refusal(413, format!("the body is over {MAX_BODY} bytes"))),
@@ -381,6 +389,8 @@ pub enum Ev {
     /// `cached`: how many tokens of the prompt did not have to be read; `thinking`: how many of the generated ones were thinking; `stop`: the stop string that ended it
     Done { finish: &'static str, cached: usize, completion: usize, thinking: usize, stop: Option<String> },
     Failed(String),
+    /// the logits behind the prompt, for `/v1/decisions`
+    Row(Vec<f32>),
 }
 
 enum Decoder {
@@ -421,6 +431,29 @@ struct Job {
     /// when the reply had its first token
     first: Option<Instant>,
     prompt_tokens: usize,
+    /// every token of the reply and why it ended, for `--request-log`
+    said: Vec<u32>,
+    ended: &'static str,
+    stop_loops: bool,
+    /// a question of `/v1/decisions`: the logits behind its prompt go back to its connection
+    odds: bool,
+    /// its start is in the request log
+    logged: bool,
+}
+
+/// `--request-log`: a line when a request comes and one when each of its replies ends, so a crash leaves a start without an end.
+static REQUEST_LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+fn record(line: impl FnOnce() -> Value) {
+    let Some(file) = REQUEST_LOG.get() else { return };
+    // one write for the whole line, so that lines never mix
+    let line = format!("{}\n", line());
+    if let Err(e) = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(line.as_bytes()) { eprintln!("ferrix: request log: {e}"); }
+}
+
+/// Whatever ends a reply, also a client that left while it waited, its line is written as it goes.
+impl Drop for Job {
+    fn drop(&mut self) { if self.logged { record(|| json!({"end": self.id, "choice": self.choice, "finish": self.ended, "ids": self.said})); } }
 }
 
 impl Job {
@@ -444,6 +477,7 @@ impl Job {
     /// Takes one generated token; false when the reply is over.
     fn push(&mut self, tk: &Tok, stats: &Stats, t: u32, known: Option<Known>) -> bool {
         (self.completion, self.last) = (self.completion + 1, Some(t));
+        self.said.push(t);
         stats.generated.fetch_add(1, Ordering::Relaxed);
         if self.first.is_none() {
             self.first = Some(Instant::now());
@@ -464,6 +498,10 @@ impl Job {
             Decoder::Chat(c) => c.push(t, &decode),
         };
         if let Some((part, p)) = piece { self.stopped = !self.send(part, p); }
+        if self.stop_loops && sample::looped(&self.said) {
+            eprintln!("ferrix: request {}: stopped, the reply repeats itself", self.id);
+            return false;
+        }
         !self.stopped
     }
 
@@ -502,6 +540,7 @@ impl Job {
                 let finish = self.finish(tk);
                 let left = self.left.load(Ordering::Relaxed);
                 let note = if left { "client left" } else { finish };
+                self.ended = if left { "cancelled" } else if self.stop_loops && sample::looped(&self.said) { "looped" } else { finish };
                 eprintln!("ferrix: request {}: {} prompt tokens, {reused} reused, {} generated, {note}, {:.0} ms{seed}", self.id, self.prompt_tokens, self.completion, self.started.elapsed().as_secs_f64() * 1e3);
                 stats.end(if left { "cancelled" } else { finish });
                 stats.prompt.fetch_add(self.prompt_tokens as u64, Ordering::Relaxed);
@@ -511,6 +550,7 @@ impl Job {
                 self.tell(Ev::Done { finish, cached: reused, completion: self.completion, thinking: self.thinking, stop });
             }
             Err(error) => {
+                self.ended = "error";
                 eprintln!("ferrix: request {} failed: {error}{seed}", self.id);
                 stats.end("error");
                 self.tell(Ev::Failed(error));
@@ -520,7 +560,7 @@ impl Job {
 }
 
 /// Replies that wait for a slot.
-struct Queue { waiting: Mutex<Vec<Job>>, came: Condvar, most: usize, places: Places }
+struct Queue { waiting: Mutex<Vec<Job>>, came: Condvar, most: usize, places: Places, unload: AtomicBool }
 
 /// With a copy of the model on each card (Engine::load_copies): which of them a reply goes to.
 #[derive(Default)]
@@ -579,6 +619,12 @@ impl Queue {
         Ok(())
     }
 
+    /// Blocks until something waits. For a server whose model is unloaded.
+    fn wait(&self) {
+        let waiting = self.lock();
+        drop(self.came.wait_while(waiting, |w| w.is_empty()).unwrap_or_else(|e| e.into_inner()));
+    }
+
     /// The next one for engine `me` that has not been given up while it waited. None: nothing waits for it now, nor came in the time `wait`.
     fn take(&self, stats: &Stats, me: usize, wait: Duration) -> Option<Job> {
         let (mut waiting, since) = (self.lock(), Instant::now());
@@ -596,7 +642,7 @@ impl Queue {
                 stats.end("cancelled");
             }
             let left = wait.saturating_sub(since.elapsed());
-            if left.is_zero() { return None; }
+            if left.is_zero() || waiting.is_empty() && self.unload.load(Ordering::Relaxed) { return None; }
             // the other engine is to take what waits; if its last slot goes to something else, this one does
             let soon = left.min(if waiting.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(5) });
             waiting = self.came.wait_timeout(waiting, soon).unwrap_or_else(|e| e.into_inner()).0;
@@ -608,14 +654,18 @@ impl Queue {
 const QUIET: Duration = Duration::from_secs(2);
 
 /// The thread of engine `me`: whatever waits takes the free slots, then one prefill call and one decode step in turn.
-fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats) -> ! {
+/// Returns when the model is to leave the card: nothing ran for `idle`, or `/unload` asked for it.
+/// `restart`: after a failed request, a card that no longer computes what it did ends the process.
+fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats, idle: Option<Duration>, restart: bool) {
     let mut sched: Sched<Job> = Sched::new(true);
     let slots = e.slots();
     let mut on_tok = |job: &mut Job, t: u32, known: Option<Known>| job.push(tk, stats, t, known);
+    let mut ran = Instant::now();
+    let (sound, mut doubt) = (restart.then(|| e.fingerprint().ok()).flatten(), false);
     loop {
         while sched.busy() < slots {
             // without a request there is time to write chats to files, once nobody has gone on with them for a moment
-            let wait = if sched.busy() > 0 { Duration::ZERO } else if e.to_shelve() { QUIET } else { Duration::MAX };
+            let wait = if sched.busy() > 0 { Duration::ZERO } else if e.to_shelve() { QUIET } else { idle.map_or(Duration::MAX, |i| i.saturating_sub(ran.elapsed())) };
             stats.beat(me, sched.busy());
             let Some(mut job) = queue.take(stats, me, wait) else { break };
             job.begin(stats);
@@ -624,12 +674,24 @@ fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats) -> ! 
             let slot = sched.free_slot(e, slots, &prompt).expect("a slot is free");
             sched.admit(slot, Request { job, prompt, n, stops, sampling, rules });
         }
-        if sched.busy() == 0 { if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); } continue; }
+        if sched.busy() == 0 {
+            if queue.unload.swap(false, Ordering::Relaxed) || !e.to_shelve() && idle.is_some_and(|i| ran.elapsed() >= i) { return; }
+            if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); }
+            if !e.to_shelve() && std::mem::take(&mut doubt) && sound.is_some_and(|want| !e.fingerprint().is_ok_and(|got| got == want)) {
+                eprintln!("ferrix: after a failed request the card no longer computes what it did: exiting, to start again");
+                std::process::exit(3);
+            }
+            continue;
+        }
         stats.beat(me, sched.busy());
         for job in sched.drop_reading(e, |j| j.left.load(Ordering::Relaxed)) { job.done(tk, stats, Ok(0)); }
-        for (job, r) in sched.read(e, &mut on_tok, None) { job.done(tk, stats, r); }
-        for (job, r) in sched.step(e, &mut on_tok, None) { job.done(tk, stats, r); }
+        let mut row = |job: &Job, row: Vec<f32>| if job.odds { job.tell(Ev::Row(row)); };
+        // the logits are fetched only while a question of /v1/decisions is being read
+        let rows = sched.reads(|j| j.odds).then_some(&mut row as &mut dyn FnMut(&Job, Vec<f32>));
+        for (job, r) in sched.read(e, &mut on_tok, rows) { doubt |= r.is_err(); job.done(tk, stats, r); }
+        for (job, r) in sched.step(e, &mut on_tok, None) { doubt |= r.is_err(); job.done(tk, stats, r); }
         for (all, n) in stats.engines[me].guesses.iter().zip(e.guessed()) { all.store(n, Ordering::Relaxed); }
+        ran = Instant::now();
     }
 }
 
@@ -648,6 +710,23 @@ struct Shared {
     stats: Stats,
     requests: AtomicU64,
     open: AtomicUsize,
+    /// listening beyond this machine: a key is set, and `Host` is not held to loopback
+    open_to_others: bool,
+    stop_loops: bool,
+}
+
+impl Shared {
+    fn new(tk: Tok, name: String, keys: Vec<String>, most: usize, open_to_others: bool, stop_loops: bool) -> Self {
+        let queue = Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default(), unload: AtomicBool::new(false) };
+        Self { tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue, stats: Stats::new(), requests: AtomicU64::new(0), open: AtomicUsize::new(0), open_to_others, stop_loops }
+    }
+
+    /// What requests are checked and turned into tokens with.
+    fn knows(&self, e: &Engine, template: Result<chat::Template, String>, slots: usize) {
+        let cfg = &e.core.cfg;
+        let chat = template.and_then(|t| chat::Model::new(t, |t| self.tk.id(t), &cfg.eos));
+        let _ = self.loaded.set(Loaded { chat, pictures: e.pictures(), max_ctx: e.core.max_ctx, vocab: cfg.whole().vocab, eos: cfg.eos.clone(), slots });
+    }
 }
 
 pub fn status_line(status: u16) -> &'static str {
@@ -706,7 +785,7 @@ fn connection(mut s: TcpStream, sh: &Shared) {
     let _ = s.set_nodelay(true);
     let deadline = Instant::now() + IO_TIMEOUT;
     let writer = s.try_clone();
-    let request = read_request(&mut s, deadline, || {
+    let request = read_request(&mut s, deadline, sh.open_to_others, || {
         if let Ok(w) = &writer { let _ = (&*w).write_all(b"HTTP/1.1 100 Continue\r\n\r\n"); }
     });
     let request = match request {
@@ -728,18 +807,34 @@ fn connection(mut s: TcpStream, sh: &Shared) {
             let (ok, state) = sh.stats.health();
             return drop(respond(&mut s, if ok { 200 } else { 503 }, &json!({"status": state})));
         }
+        // the page itself holds nothing: it asks for the key and sends it with its requests
+        ("GET", "/") => return drop(send(&mut s, 200, "text/html; charset=utf-8", include_str!("chat.html"))),
         _ if !key_ok(&sh.keys, request.key.as_deref()) => Err(refusal(401, "this server wants a key: Authorization: Bearer <key>, or x-api-key: <key>")),
         ("GET", "/metrics") => {
             let text = sh.stats.text(sh.queue.lock().len(), sh.loaded.get().map_or(0, |l| l.slots));
             return drop(send(&mut s, 200, "text/plain; version=0.0.4", &text));
         }
         ("GET", "/v1/models") => return drop(respond(&mut s, 200, &json!({"object": "list", "data": [{"id": sh.name, "object": "model", "owned_by": "ferrix"}]}))),
+        ("POST", "/unload") => {
+            let waiting = sh.queue.lock();
+            if sh.queue.places.slots.get().is_some() {
+                Err(refusal(400, "with a copy of the model on each card, it stays loaded"))
+            } else if !sh.stats.ready.load(Ordering::Relaxed) || !waiting.is_empty() || sh.stats.engines[0].busy.load(Ordering::Relaxed) > 0 {
+                Err(refusal(503, "requests are running, or the model is loading: it stays"))
+            } else {
+                sh.queue.unload.store(true, Ordering::Relaxed);
+                sh.queue.came.notify_all();
+                drop(waiting);
+                return drop(respond(&mut s, 200, &json!({"status": "unloading"})));
+            }
+        }
+        ("POST", "/v1/decisions") => decide_all(&mut s, sh, &request.body),
         ("POST", "/v1/messages/count_tokens") => match jobs(sh, Api::Messages, &request.body, channel().0, Default::default()) {
             Ok((jobs, _)) => return drop(respond(&mut s, 200, &json!({"input_tokens": jobs[0].ids.len()}))),
             Err(r) => Err(r),
         },
         ("POST", _) if api.is_some() => complete(&mut s, sh, api.unwrap_or(Api::Chat), &request.body),
-        (m, "/health" | "/metrics" | "/v1/models") => Err(refusal(405, format!("{m} is not allowed here"))),
+        (m, "/" | "/health" | "/metrics" | "/v1/models" | "/unload" | "/v1/decisions") => Err(refusal(405, format!("{m} is not allowed here"))),
         (m, _) if api.is_some() => Err(refusal(405, format!("{m} is not allowed here"))),
         _ => Err(refusal(404, format!("no such path: {path}"))),
     };
@@ -805,7 +900,7 @@ fn jobs(sh: &Shared, api: Api, body: &[u8], out: Sender<(usize, Ev)>, left: Arc<
         sampling: p.sampling.map(|s| Sampling { seed: s.seed.wrapping_add(choice as u64), ..s }),
         decoder: match &chat { None => Decoder::Raw(chat::Stream::raw()), Some((model, think)) => Decoder::Chat(Box::new(Conversation::new(model, Some(*think)))) },
         stops: Stops::new(p.stop.clone()), hold: hold.clone().map(|(tools, most)| Hold::new(tools, most)), out: out.clone(), left: left.clone(),
-        stopped: false, completion: 0, thinking: 0, last: None, came: now, started: now, first: None, prompt_tokens: 0,
+        stopped: false, completion: 0, thinking: 0, last: None, came: now, started: now, first: None, prompt_tokens: 0, said: Vec::new(), ended: "cancelled", stop_loops: sh.stop_loops, odds: false, logged: false,
     }).collect();
     Ok((jobs, p))
 }
@@ -847,10 +942,65 @@ fn complete(s: &mut TcpStream, sh: &Shared, api: Api, body: &[u8]) -> Result<(),
         Api::Responses => Box::new(responses::Response::new(head, body)),
         _ => Box::new(OpenAi::new(head, api == Api::Chat)),
     };
+    // the body as text: the order of the keys of a schema or a tool is part of the request
+    let mut jobs = jobs;
+    jobs.iter_mut().for_each(|j| j.logged = true);
+    record(|| json!({"start": jobs[0].id, "unix": created, "api": api as u8, "ctx": room, "seed": jobs[0].sampling.map(|s| s.seed), "body": String::from_utf8_lossy(body)}));
     sh.queue.put(jobs, &sh.stats)?;
     let _ = answer(s, reply.as_mut(), p.stream, p.n, &rx);
     // whatever still runs for this client has nobody to read it
     left.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// `/v1/decisions`: every question is a request of one token; what counts is the row of logits behind its prompt.
+fn decide_all(s: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), Refusal> {
+    let questions = decide::questions(body).map_err(|(f, m)| field(&f, m))?;
+    if questions.len() > sh.queue.most { return Err(field("questions", format!("the queue of this server holds {}", sh.queue.most))); }
+    let ((tx, rx), left) = (channel(), Arc::new(AtomicBool::new(false)));
+    let room = sh.loaded.get().map_or(0, |l| l.max_ctx);
+    let (mut all, mut ids, mut prompt) = (Vec::new(), Vec::new(), 0);
+    for (i, q) in questions.iter().enumerate() {
+        let (jobs, _) = jobs(sh, Api::Chat, q.chat.to_string().as_bytes(), tx.clone(), left.clone())?;
+        let mut job = jobs.into_iter().next().ok_or_else(|| refusal(500, "no request came of a question"))?;
+        if job.ids.len() >= room { return Err(field("evidence", format!("{} tokens with a question; the context holds {room}", job.ids.len()))); }
+        let label = |l: &String| match sh.tk.encode(l) {
+            Ok(t) if t.len() == 1 => Ok(t[0]),
+            _ => Err(field("questions", format!("{l:?} is not one token of this model"))),
+        };
+        ids.push(q.labels.iter().map(label).collect::<Result<Vec<_>, _>>()?);
+        prompt += job.ids.len();
+        (job.choice, job.odds) = (i, true);
+        all.push(job);
+    }
+    drop(tx);
+    sh.queue.put(all, &sh.stats)?;
+    let mut answers = vec![Value::Null; questions.len()];
+    let mut open = questions.len();
+    while open > 0 {
+        if gone(s) { break; }
+        let (i, ev) = match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => { left.store(true, Ordering::Relaxed); return Err(refusal(500, "the engine has stopped")); }
+        };
+        match ev {
+            Ev::Row(row) => {
+                let (shares, mass) = decide::odds(&row, &ids[i]).map_err(|e| refusal(500, e))?;
+                answers[i] = if questions[i].labels[0] == "Yes" {
+                    json!({"type": "predicate", "yes": shares[0], "label_mass": mass})
+                } else {
+                    let best = (0..shares.len()).fold(0, |b, k| if shares[k] > shares[b] { k } else { b });
+                    json!({"type": "choice", "probabilities": shares, "best": best, "label_mass": mass})
+                };
+            }
+            Ev::Done { .. } => open -= 1,
+            Ev::Failed(message) => { left.store(true, Ordering::Relaxed); return Err(refusal(500, message)); }
+            _ => {}
+        }
+    }
+    left.store(true, Ordering::Relaxed);
+    if open == 0 { let _ = respond(s, 200, &json!({"object": "decisions", "model": sh.name, "answers": answers, "usage": {"prompt_tokens": prompt}})); }
     Ok(())
 }
 
@@ -979,7 +1129,7 @@ impl Reply for OpenAi {
                 self.completion += completion;
                 if self.h.stream { return self.piece(i, json!({}), "", json!(finish)); }
             }
-            Ev::Failed(_) => {}
+            Ev::Failed(_) | Ev::Row(_) => {}
         }
         String::new()
     }
@@ -1017,32 +1167,164 @@ pub fn written(v: &J) -> String {
     s
 }
 
+/// The address to type on another machine. For "every address" it is the one the default route leaves from (connecting UDP sends nothing).
+fn reached_at(at: SocketAddr) -> SocketAddr {
+    if !at.ip().is_unspecified() { return at; }
+    let away = if at.is_ipv4() { ("0.0.0.0:0", "192.0.2.1:9") } else { ("[::]:0", "[2001:db8::1]:9") };
+    let ip = UdpSocket::bind(away.0).and_then(|s| { s.connect(away.1)?; s.local_addr() });
+    ip.map_or(at, |a| SocketAddr::new(a.ip(), at.port()))
+}
+
+/// Set in the server that `--restart` runs as a child.
+const CHILD: &str = "FERRIX_SERVE_CHILD";
+
+/// Notes a death of the server at `now`; true: it is the third within a minute, so starting it again is no use.
+pub fn too_often(died: &mut Vec<Instant>, now: Instant) -> bool {
+    died.retain(|&t| now.duration_since(t) < Duration::from_secs(60));
+    died.push(now);
+    died.len() >= 3
+}
+
+/// `--restart`: the server runs as a child of this process, which holds nothing of the card, and is started again when it dies.
+fn keep_up(a: &[String]) -> R {
+    let mut died = Vec::new();
+    loop {
+        let mut child = Command::new(std::env::current_exe()?).args(a).env(CHILD, "1").stdin(Stdio::piped()).spawn()?;
+        // held until the child is gone (`wait` would close it): the pipe closes with this process however it ends, and the child then stops
+        let _pipe = child.stdin.take();
+        let status = child.wait()?;
+        if status.success() { return Ok(()); }
+        if too_often(&mut died, Instant::now()) { return Err(format!("serve: the server died 3 times within a minute, the last time with {status}: not started again").into()); }
+        eprintln!("ferrix: the server died ({status}): starting it again in 1 s");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// A request of a log: what came, and per reply how it ended.
+pub struct Logged { pub id: u64, api: u8, ctx: usize, seed: Option<u64>, body: String, pub ends: Vec<(usize, String, Vec<u32>)> }
+
+/// The requests of a `--request-log` file, in order. Ids start again with every server, so an end belongs to the last start of its id.
+pub fn read_log(text: &str) -> Result<Vec<Logged>, String> {
+    let mut all: Vec<Logged> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let bad = |what: &str| format!("line {}: {what}", n + 1);
+        let v: Value = serde_json::from_str(line).map_err(|e| bad(&e.to_string()))?;
+        let number = |key: &str| v[key].as_u64().ok_or_else(|| bad(&format!("no number {key}")));
+        if let Some(id) = v["start"].as_u64() {
+            let body = v["body"].as_str().ok_or_else(|| bad("no body"))?.to_string();
+            all.push(Logged { id, api: number("api")? as u8, ctx: number("ctx")? as usize, seed: v["seed"].as_u64(), body, ends: Vec::new() });
+        } else {
+            let id = number("end")?;
+            let ids = v["ids"].as_array().ok_or_else(|| bad("no ids"))?.iter().filter_map(|t| t.as_u64().map(|t| t as u32)).collect();
+            let r = all.iter_mut().rev().find(|r| r.id == id).ok_or_else(|| bad("an end without a start"))?;
+            r.ends.push((number("choice")? as usize, v["finish"].as_str().unwrap_or("").to_string(), ids));
+        }
+    }
+    Ok(all)
+}
+
+/// Whether the tokens of a replay are those of the log. A reply that was cut short must start the same.
+pub fn replayed(finish: &str, was: &[u32], now: &[u32]) -> Result<(), usize> {
+    let whole = matches!(finish, "stop" | "length" | "tool_calls");
+    let same = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+    if same == was.len() && (!whole || same == now.len()) { Ok(()) } else { Err(same) }
+}
+
+/// `replay <model> <log> [--id N]`: runs the requests of a `--request-log` file again, one at a time, and compares the tokens.
+pub fn replay(a: &[String]) -> R {
+    const USE: &str = "replay <model> <log> [--id N]";
+    let (dir, log) = (PathBuf::from(a.get(1).ok_or(USE)?), a.get(2).ok_or(USE)?);
+    let only: Option<u64> = match &a[3..] {
+        [] => None,
+        [flag, n] if flag == "--id" => Some(n.parse().map_err(|_| USE)?),
+        _ => return Err(USE.into()),
+    };
+    let mut requests = read_log(&std::fs::read_to_string(log)?)?;
+    requests.retain(|r| only.is_none_or(|id| r.id == id));
+    let ctx = requests.iter().map(|r| r.ctx).max().ok_or("replay: no such request in the log")?;
+    let sh = Shared::new(Tok::load(&dir)?, String::new(), Vec::new(), usize::MAX, false, false);
+    let mut e = Engine::load_slots(&dir, Some(ctx), None, 1)?;
+    sh.knows(&e, chat::Template::load(&dir), 1);
+    let mut differed = 0;
+    for r in &requests {
+        let api = [Api::Completions, Api::Chat, Api::Messages, Api::Responses].into_iter().find(|&a| a as u8 == r.api).ok_or("replay: unknown api in the log")?;
+        let (tx, _rx) = channel();
+        // the model name is not kept, so the request's own is taken
+        let (jobs, _) = jobs(&sh, api, r.body.as_bytes(), tx, Default::default()).map_err(|m| format!("request {}: {}", r.id, m.message))?;
+        for mut job in jobs {
+            if let (Some(s), Some(seed)) = (&mut job.sampling, r.seed) { s.seed = seed.wrapping_add(job.choice as u64); }
+            let (choice, now) = (job.choice, run_alone(&mut e, &sh, job)?);
+            match r.ends.iter().find(|end| end.0 == choice) {
+                None => println!("request {} reply {choice}: no recorded end (the server died); {} tokens now", r.id, now.len()),
+                Some((_, finish, was)) => match replayed(finish, was, &now) {
+                    Ok(()) => println!("request {} reply {choice}: the same {} tokens ({finish})", r.id, was.len()),
+                    Err(at) => { differed += 1; println!("request {} reply {choice}: DIFFERS from token {at}: {} recorded ({finish}), {} now", r.id, was.len(), now.len()); }
+                },
+            }
+        }
+    }
+    if differed > 0 { return Err(format!("replay: {differed} replies differ").into()); }
+    Ok(())
+}
+
+/// One reply with the engine to itself: its tokens.
+fn run_alone(e: &mut Engine, sh: &Shared, mut job: Job) -> R<Vec<u32>> {
+    job.begin(&sh.stats);
+    let prompt = std::mem::take(&mut job.ids);
+    let (n, stops, sampling, rules) = (job.n.min(e.core.max_ctx.saturating_sub(prompt.len())), job.ends.clone(), job.sampling, job.rules.take());
+    let mut sched: Sched<Job> = Sched::new(false);
+    let slot = sched.free_slot(e, 1, &prompt).ok_or("no slot")?;
+    sched.admit(slot, Request { job, prompt, n, stops, sampling, rules });
+    let mut on_tok = |job: &mut Job, t: u32, known: Option<Known>| job.push(&sh.tk, &sh.stats, t, known);
+    while sched.busy() > 0 {
+        let mut done = sched.read(e, &mut on_tok, None);
+        if done.is_empty() { done = sched.step(e, &mut on_tok, None); }
+        if let Some((mut job, r)) = done.pop() {
+            r?;
+            return Ok(std::mem::take(&mut job.said));
+        }
+    }
+    Err("replay: the request ended without an answer".into())
+}
+
 pub fn serve(a: &[String]) -> R {
-    let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--port N] [--slots N]")?);
+    let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--host ADDR] [--port N] [--slots N]")?);
     let (mut port, mut ctx, mut chunk, mut most, mut chats) = (PORT, None, None, QUEUE, None);
+    let (mut host, mut idle) = ("127.0.0.1", None);
     let slots = crate::slots_pin(a)?;
-    for pair in a[2..].chunks(2) {
+    let (restart, stop_loops) = (a.iter().any(|x| x == "--restart"), a.iter().any(|x| x == "--stop-loops"));
+    let pairs: Vec<&String> = a[2..].iter().filter(|x| *x != "--restart" && *x != "--stop-loops").collect();
+    for pair in pairs.chunks(2) {
         let [flag, value] = pair else { return Err(format!("serve: {} needs a value", pair[0]).into()) };
         match flag.as_str() {
+            "--host" => host = value,
+            "--idle-unload" => idle = Some(Duration::from_secs(value.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("--idle-unload {value}: expected a whole number of seconds from 1"))?)),
             "--port" => port = value.parse().map_err(|_| format!("--port {value}: expected a port number"))?,
             "--queue" => most = value.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("--queue {value}: expected a whole number from 1"))?,
             "--ctx" => ctx = crate::ctx_pin(a)?,
             "--chunk" => chunk = crate::chunk_pin(a)?,
             "--chats" => chats = Some(PathBuf::from(value)),
+            "--request-log" => {
+                let file = std::fs::File::options().create(true).append(true).open(value).map_err(|e| format!("--request-log {value}: {e}"))?;
+                let _ = REQUEST_LOG.set(Mutex::new(file));
+            }
             "--slots" | "--expert-ram" => {}
-            _ => return Err(format!("serve takes --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
+            _ => return Err(format!("serve takes --host, --restart, --stop-loops, --idle-unload, --request-log, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
         }
+    }
+    if restart {
+        if std::env::var_os(CHILD).is_none() { return keep_up(a); }
+        std::thread::spawn(|| { let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()); std::process::exit(0); });
     }
     let keys: Vec<String> = std::env::var(KEYS).unwrap_or_default().split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
     let tk = Tok::load(&dir)?;
     let template = chat::Template::load(&dir); // an unknown template refuses only chat requests
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = TcpListener::bind((host, port)).map_err(|e| format!("--host {host} --port {port}: {e}"))?;
     let at = listener.local_addr()?;
+    let open_to_others = !at.ip().is_loopback();
+    if open_to_others && keys.is_empty() { return Err(format!("--host {host} lets other machines connect: set {KEYS} to a key that they must send").into()); }
     let name = std::fs::canonicalize(&dir)?.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
-    let sh = Arc::new(Shared {
-        tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue: Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default() }, stats: Stats::new(),
-        requests: AtomicU64::new(0), open: AtomicUsize::new(0),
-    });
+    let sh = Arc::new(Shared::new(tk, name, keys, most, open_to_others, stop_loops));
     // whoever asks while the model loads learns that it does
     let accept = sh.clone();
     std::thread::spawn(move || {
@@ -1072,22 +1354,47 @@ pub fn serve(a: &[String]) -> R {
     });
     let mut engines = Engine::load_copies(&dir, ctx, chunk, slots)?;
     if let Some(to) = &chats { for e in &mut engines { e.keep_chats(to, &dir)?; } }
+    // shortcut: two copies stay loaded; unloading them needs both engine threads to agree
+    if idle.is_some() && engines.len() > 1 { return Err("--idle-unload: not with a copy of the model on each card".into()); }
     if let [a, b] = &engines[..] { let _ = sh.queue.places.slots.set([a.slots(), b.slots()]); }
     let (second, mut e) = (engines.split_off(1).pop(), engines.remove(0));
-    let cfg = &e.core.cfg;
-    let chat = template.and_then(|t| chat::Model::new(t, |t| sh.tk.id(t), &cfg.eos));
-    let _ = sh.loaded.set(Loaded { chat, pictures: e.pictures(), max_ctx: e.core.max_ctx, vocab: cfg.whole().vocab, eos: cfg.eos.clone(), slots });
+    sh.knows(&e, template, slots);
     sh.stats.ready.store(true, Ordering::Relaxed);
     let each = if slots > 1 { format!(" for each of {slots} slots") } else { String::new() };
     let key = if sh.keys.is_empty() { "" } else { "; requests need a key" };
-    eprintln!("ferrix: serving {} on http://{at} ({} tokens of context{each}{key})", sh.name, e.core.max_ctx);
+    eprintln!("ferrix: serving {} on http://{} ({} tokens of context{each}{key})", sh.name, reached_at(at), e.core.max_ctx);
+    if open_to_others { eprintln!("ferrix: other machines can connect. This is plain HTTP, so the key and the text travel unencrypted: use a network you trust"); }
     if let Some(mut e) = second {
         let sh = sh.clone();
         std::thread::spawn(move || {
             // as with one engine, the server does not live on without it
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut e, 1, &sh.tk, &sh.queue, &sh.stats)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut e, 1, &sh.tk, &sh.queue, &sh.stats, None, restart)));
             std::process::exit(101);
         });
     }
-    work(&mut e, 0, &sh.tk, &sh.queue, &sh.stats)
+    let max_ctx = e.core.max_ctx;
+    loop {
+        work(&mut e, 0, &sh.tk, &sh.queue, &sh.stats, idle, restart);
+        while e.to_shelve() { if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); break; } }
+        drop(e);
+        eprintln!("ferrix: model unloaded: the next request loads it again");
+        e = loop {
+            sh.queue.wait();
+            let at = Instant::now();
+            // the same context as before, which `Loaded` and the checks of requests count on
+            let loaded = Engine::load_copies(&dir, Some(max_ctx), chunk, slots).and_then(|mut all| {
+                let mut e = all.remove(0);
+                if let Some(to) = &chats { e.keep_chats(to, &dir)?; }
+                Ok(e)
+            });
+            match loaded {
+                Ok(e) => { eprintln!("ferrix: model loaded again in {:.1} s", at.elapsed().as_secs_f64()); break e; }
+                Err(m) => {
+                    let waiting = std::mem::take(&mut *sh.queue.lock());
+                    for job in waiting { job.done(&sh.tk, &sh.stats, Err(format!("the model could not be loaded again: {m}"))); }
+                }
+            }
+        };
+        sh.queue.unload.store(false, Ordering::Relaxed);
+    }
 }

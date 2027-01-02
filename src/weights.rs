@@ -145,10 +145,49 @@ impl Weights {
         Ok((mmap, data_start, found))
     }
 
+    /// `--embeds`: the one tensor of a safetensors file, of shape (tokens, hidden) or (1, tokens, hidden), as fp32.
+    pub fn rows(path: &Path, hidden: usize) -> Result<Vec<f32>, Err> {
+        let (map, data, tensors) = Self::parse(path)?;
+        let [(name, t)] = &tensors[..] else { return Err(format!("{}: {} tensors, one was expected", path.display(), tensors.len()).into()) };
+        let shape = match t.shape[..] { [1, n, h] | [n, h] => Some((n, h)), _ => None };
+        if !shape.is_some_and(|(n, h)| n >= 2 && h == hidden) { return Err(format!("{name}: shape {:?}; this model takes (tokens, {hidden}), 2 tokens or more", t.shape).into()); }
+        let b = &map[data + t.start..data + t.end];
+        let all: Vec<f32> = match t.dtype {
+            Dtype::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            Dtype::Bf16 => b.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect(),
+            Dtype::F16 => b.chunks_exact(2).map(|c| f16_value(u16::from_le_bytes([c[0], c[1]])) as f32).collect(),
+            other => return Err(format!("{name}: {other:?} rows, F32, F16 or BF16 are taken").into()),
+        };
+        if all.iter().any(|x| !x.is_finite()) { return Err(format!("{name}: a value is not a number").into()); }
+        Ok(all)
+    }
+
     pub fn bytes(&self, name: &str) -> Option<&[u8]> {
         let t = self.tensors.get(name)?;
         let (mmap, data_start) = &self.shards[t.shard];
         Some(&mmap[data_start + t.start..data_start + t.end])
+    }
+
+    /// Has the system read the files while the card is set up, on a thread of its own: a load from a cold disk then takes as long as one from RAM.
+    /// Nothing is copied, so where the files are in RAM already it costs nothing.
+    /// shortcut: Linux only, and for files that fit in RAM; with experts, whose files may not, this is not called.
+    pub fn read_ahead(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" { fn posix_fadvise(file: i32, at: i64, bytes: i64, advice: i32) -> i32; }
+            // one call reads no further than the read-ahead window of the disk, so it takes one for every piece
+            const PIECE: usize = 128 << 10;
+            let paths = self.paths.clone();
+            std::thread::spawn(move || {
+                for path in paths {
+                    let Ok(file) = File::open(path) else { return };
+                    let len = file.metadata().map_or(0, |m| m.len());
+                    // SAFETY: advice about an open file, which changes nothing that the program sees
+                    for at in (0..len).step_by(PIECE) { unsafe { posix_fadvise(file.as_raw_fd(), at as i64, PIECE as i64, 3) }; }
+                }
+            });
+        }
     }
 
     /// `part`, a piece of `bytes`, is copied: the system need not keep its pages of the file. Where RAM does not hold both, Linux keeps those that were read last

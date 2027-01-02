@@ -2,7 +2,7 @@
 //! so changes can be compared (and regressions bisected) later. See docs/TESTING.md.
 use crate::gpu::{Agg, GpuInfo, R};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io::Write, path::Path, process::Command};
+use std::{collections::BTreeMap, path::Path, process::Command};
 
 fn git(args: &[&str]) -> String {
     Command::new("git").args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
@@ -27,8 +27,10 @@ pub fn append(path: &str, row: &Value) -> R {
     let mut lines: Vec<String> = std::fs::read_to_string(path).unwrap_or_default().lines()
         .filter(|l| serde_json::from_str::<Value>(l).map(|v| key(&v) != key(row)).unwrap_or(true)).map(String::from).collect();
     lines.push(row.to_string());
-    let mut f = std::fs::File::create(path)?;
-    writeln!(f, "{}", lines.join("\n"))?;
+    // temp file in the same folder, then rename: a process killed here leaves the old rows
+    let tmp = format!("{path}.tmp{}", std::process::id());
+    std::fs::write(&tmp, format!("{}\n", lines.join("\n")))?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 

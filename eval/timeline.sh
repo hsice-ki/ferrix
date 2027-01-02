@@ -13,7 +13,7 @@ for run in "prefill 4096 1" "decode 512 32"; do
   grep '^census' "$ph-plain.log" | sed 's/^/not profiled: /'
   "$NSYS" profile -t cuda --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop -f true -o "$ph" \
     "$F" "${args[@]}" > "$ph.log" 2>&1 || { tail -n 5 "$ph.log"; exit 1; }
-  grep '^census' "$ph.log" | sed 's/^/profiled:     /'
+  grep -o 'census .*' "$ph.log" | sed 's/^/profiled:     /'
   "$NSYS" stats -r cuda_gpu_trace -f csv -o "$ph" "$ph.nsys-rep" > "$ph-stats.log" 2>&1 || { tail -n 5 "$ph-stats.log"; exit 1; }
   "$PY" -I "$HERE/timeline.py" "${ph}_cuda_gpu_trace.csv" "$L-$ph" "$(grep -oE '[0-9]+\.[0-9]+ ms' "$ph-plain.log" | head -n 1 | cut -d' ' -f1)"
 done

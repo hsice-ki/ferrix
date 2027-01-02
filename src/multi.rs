@@ -599,6 +599,7 @@ impl Engine {
     /// both have room for it: the slots are shared out by the speed of their memory. Up to that number, and for models with experts, there is one engine as
     /// `load_slots` makes it: each copy would read all weights for fewer requests.
     pub fn load_copies(dir: &Path, max_ctx: Option<usize>, chunk: Option<usize>, nslots: usize) -> R<Vec<Self>> {
+        read_ahead(dir);
         let (gpus, par) = (Gpu::select_all()?, std::env::var("FERRIX_PAR").ok()); // FERRIX_PAR=copies: with fewer slots too, for tests
         let copies = par.as_deref() == Some("copies");
         if gpus.len() == 2 && nslots > 1 && (copies || par.is_none() && nslots > BATCH_MAX) {
