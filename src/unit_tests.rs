@@ -1803,3 +1803,19 @@ fn a_server_that_keeps_dying_is_not_started_again() {
     assert!(!too_often(&mut died, at(0)) && !too_often(&mut died, at(100)) && !too_often(&mut died, at(130)));
     assert!(too_often(&mut died, at(140)));
 }
+
+#[test]
+fn a_request_log_reads_back_and_a_replay_is_compared() {
+    use crate::serve::{read_log, replayed};
+    let log = concat!(
+        "{\"start\":1,\"api\":1,\"ctx\":4096,\"seed\":null,\"body\":\"{}\"}\n",
+        "{\"end\":1,\"choice\":0,\"finish\":\"stop\",\"ids\":[5,6]}\n",
+        "{\"start\":1,\"api\":0,\"ctx\":4096,\"seed\":7,\"body\":\"{}\"}\n");
+    let all = read_log(log).unwrap();
+    assert_eq!((all.len(), all[0].ends.clone(), all[1].ends.len()), (2, vec![(0, "stop".to_string(), vec![5, 6])], 0));
+    assert!(read_log("{\"end\":3,\"choice\":0,\"ids\":[]}").is_err() && read_log("half a li").is_err());
+    assert_eq!(replayed("stop", &[5, 6], &[5, 6]), Ok(()));
+    assert_eq!(replayed("stop", &[5, 6], &[5, 6, 7]), Err(2));
+    assert_eq!(replayed("length", &[5, 6], &[5, 9]), Err(1));
+    assert_eq!(replayed("cancelled", &[5, 6], &[5, 6, 7]), Ok(()));
+}

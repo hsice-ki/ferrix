@@ -36,6 +36,7 @@ A model is either a Hugging Face folder (`config.json`, `tokenizer.json`, `model
 | `ferrix serve M` | the server |
 | `ferrix render M cases.jsonl` | shows the prompt and tokens that chat requests turn into |
 | `ferrix tokenize M "..."`, `ferrix info M` | the tokens of a text; the tensors of a model |
+| `ferrix replay M F` | runs the requests of a `--request-log` file again and says where a reply differs; `--id N` for one |
 | `ferrix bench M --label x` | measures speed, see [TESTING.md](TESTING.md#measure-speed) |
 | `ferrix` | shows the card that it would use |
 
@@ -197,6 +198,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `--slots N` | `serve`, `batch` | requests at once |
 | `--idle-unload S` | `serve` | after S seconds without a request the model leaves the card, and the next request loads it again. Chats that wait in RAM are forgotten; with `--chats` they are in files |
 | `--restart` | `serve` | start the server again when it dies, and when the card computes wrong after a failed request; it stops after 3 deaths in a minute |
+| `--request-log F` | `serve` | append each request and the tokens of its replies to F. Prompts are stored as they came, unencrypted |
 | `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
 | `--host ADDR` | `serve` | the address to listen on, default 127.0.0.1; any other needs `FERRIX_API_KEY` |
 | `--port N` | `serve` | default 8000 |

@@ -429,6 +429,24 @@ struct Job {
     /// when the reply had its first token
     first: Option<Instant>,
     prompt_tokens: usize,
+    /// every token of the reply and why it ended, for `--request-log`
+    said: Vec<u32>,
+    ended: &'static str,
+}
+
+/// `--request-log`: a line when a request comes and one when each of its replies ends, so a crash leaves a start without an end.
+static REQUEST_LOG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+fn record(line: impl FnOnce() -> Value) {
+    let Some(file) = REQUEST_LOG.get() else { return };
+    // one write for the whole line, so that lines never mix
+    let line = format!("{}\n", line());
+    if let Err(e) = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(line.as_bytes()) { eprintln!("ferrix: request log: {e}"); }
+}
+
+/// Whatever ends a reply, also a client that left while it waited, its line is written as it goes.
+impl Drop for Job {
+    fn drop(&mut self) { record(|| json!({"end": self.id, "choice": self.choice, "finish": self.ended, "ids": self.said})); }
 }
 
 impl Job {
@@ -452,6 +470,7 @@ impl Job {
     /// Takes one generated token; false when the reply is over.
     fn push(&mut self, tk: &Tok, stats: &Stats, t: u32, known: Option<Known>) -> bool {
         (self.completion, self.last) = (self.completion + 1, Some(t));
+        self.said.push(t);
         stats.generated.fetch_add(1, Ordering::Relaxed);
         if self.first.is_none() {
             self.first = Some(Instant::now());
@@ -510,6 +529,7 @@ impl Job {
                 let finish = self.finish(tk);
                 let left = self.left.load(Ordering::Relaxed);
                 let note = if left { "client left" } else { finish };
+                self.ended = if left { "cancelled" } else { finish };
                 eprintln!("ferrix: request {}: {} prompt tokens, {reused} reused, {} generated, {note}, {:.0} ms{seed}", self.id, self.prompt_tokens, self.completion, self.started.elapsed().as_secs_f64() * 1e3);
                 stats.end(if left { "cancelled" } else { finish });
                 stats.prompt.fetch_add(self.prompt_tokens as u64, Ordering::Relaxed);
@@ -519,6 +539,7 @@ impl Job {
                 self.tell(Ev::Done { finish, cached: reused, completion: self.completion, thinking: self.thinking, stop });
             }
             Err(error) => {
+                self.ended = "error";
                 eprintln!("ferrix: request {} failed: {error}{seed}", self.id);
                 stats.end("error");
                 self.tell(Ev::Failed(error));
@@ -677,6 +698,20 @@ struct Shared {
     open: AtomicUsize,
     /// listening beyond this machine: a key is set, and `Host` is not held to loopback
     open_to_others: bool,
+}
+
+impl Shared {
+    fn new(tk: Tok, name: String, keys: Vec<String>, most: usize, open_to_others: bool) -> Self {
+        let queue = Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default(), unload: AtomicBool::new(false) };
+        Self { tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue, stats: Stats::new(), requests: AtomicU64::new(0), open: AtomicUsize::new(0), open_to_others }
+    }
+
+    /// What requests are checked and turned into tokens with.
+    fn knows(&self, e: &Engine, template: Result<chat::Template, String>, slots: usize) {
+        let cfg = &e.core.cfg;
+        let chat = template.and_then(|t| chat::Model::new(t, |t| self.tk.id(t), &cfg.eos));
+        let _ = self.loaded.set(Loaded { chat, pictures: e.pictures(), max_ctx: e.core.max_ctx, vocab: cfg.whole().vocab, eos: cfg.eos.clone(), slots });
+    }
 }
 
 pub fn status_line(status: u16) -> &'static str {
@@ -849,7 +884,7 @@ fn jobs(sh: &Shared, api: Api, body: &[u8], out: Sender<(usize, Ev)>, left: Arc<
         sampling: p.sampling.map(|s| Sampling { seed: s.seed.wrapping_add(choice as u64), ..s }),
         decoder: match &chat { None => Decoder::Raw(chat::Stream::raw()), Some((model, think)) => Decoder::Chat(Box::new(Conversation::new(model, Some(*think)))) },
         stops: Stops::new(p.stop.clone()), hold: hold.clone().map(|(tools, most)| Hold::new(tools, most)), out: out.clone(), left: left.clone(),
-        stopped: false, completion: 0, thinking: 0, last: None, came: now, started: now, first: None, prompt_tokens: 0,
+        stopped: false, completion: 0, thinking: 0, last: None, came: now, started: now, first: None, prompt_tokens: 0, said: Vec::new(), ended: "cancelled",
     }).collect();
     Ok((jobs, p))
 }
@@ -891,6 +926,8 @@ fn complete(s: &mut TcpStream, sh: &Shared, api: Api, body: &[u8]) -> Result<(),
         Api::Responses => Box::new(responses::Response::new(head, body)),
         _ => Box::new(OpenAi::new(head, api == Api::Chat)),
     };
+    // the body as text: the order of the keys of a schema or a tool is part of the request
+    record(|| json!({"start": jobs[0].id, "unix": created, "api": api as u8, "ctx": room, "seed": jobs[0].sampling.map(|s| s.seed), "body": String::from_utf8_lossy(body)}));
     sh.queue.put(jobs, &sh.stats)?;
     let _ = answer(s, reply.as_mut(), p.stream, p.n, &rx);
     // whatever still runs for this client has nobody to read it
@@ -1094,6 +1131,93 @@ fn keep_up(a: &[String]) -> R {
     }
 }
 
+/// A request of a log: what came, and per reply how it ended.
+pub struct Logged { pub id: u64, api: u8, ctx: usize, seed: Option<u64>, body: String, pub ends: Vec<(usize, String, Vec<u32>)> }
+
+/// The requests of a `--request-log` file, in order. Ids start again with every server, so an end belongs to the last start of its id.
+pub fn read_log(text: &str) -> Result<Vec<Logged>, String> {
+    let mut all: Vec<Logged> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let bad = |what: &str| format!("line {}: {what}", n + 1);
+        let v: Value = serde_json::from_str(line).map_err(|e| bad(&e.to_string()))?;
+        let number = |key: &str| v[key].as_u64().ok_or_else(|| bad(&format!("no number {key}")));
+        if let Some(id) = v["start"].as_u64() {
+            let body = v["body"].as_str().ok_or_else(|| bad("no body"))?.to_string();
+            all.push(Logged { id, api: number("api")? as u8, ctx: number("ctx")? as usize, seed: v["seed"].as_u64(), body, ends: Vec::new() });
+        } else {
+            let id = number("end")?;
+            let ids = v["ids"].as_array().ok_or_else(|| bad("no ids"))?.iter().filter_map(|t| t.as_u64().map(|t| t as u32)).collect();
+            let r = all.iter_mut().rev().find(|r| r.id == id).ok_or_else(|| bad("an end without a start"))?;
+            r.ends.push((number("choice")? as usize, v["finish"].as_str().unwrap_or("").to_string(), ids));
+        }
+    }
+    Ok(all)
+}
+
+/// Whether the tokens of a replay are those of the log. A reply that was cut short must start the same.
+pub fn replayed(finish: &str, was: &[u32], now: &[u32]) -> Result<(), usize> {
+    let whole = matches!(finish, "stop" | "length" | "tool_calls");
+    let same = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+    if same == was.len() && (!whole || same == now.len()) { Ok(()) } else { Err(same) }
+}
+
+/// `replay <model> <log> [--id N]`: runs the requests of a `--request-log` file again, one at a time, and compares the tokens.
+pub fn replay(a: &[String]) -> R {
+    const USE: &str = "replay <model> <log> [--id N]";
+    let (dir, log) = (PathBuf::from(a.get(1).ok_or(USE)?), a.get(2).ok_or(USE)?);
+    let only: Option<u64> = match &a[3..] {
+        [] => None,
+        [flag, n] if flag == "--id" => Some(n.parse().map_err(|_| USE)?),
+        _ => return Err(USE.into()),
+    };
+    let mut requests = read_log(&std::fs::read_to_string(log)?)?;
+    requests.retain(|r| only.is_none_or(|id| r.id == id));
+    let ctx = requests.iter().map(|r| r.ctx).max().ok_or("replay: no such request in the log")?;
+    let sh = Shared::new(Tok::load(&dir)?, String::new(), Vec::new(), usize::MAX, false);
+    let mut e = Engine::load_slots(&dir, Some(ctx), None, 1)?;
+    sh.knows(&e, chat::Template::load(&dir), 1);
+    let mut differed = 0;
+    for r in &requests {
+        let api = [Api::Completions, Api::Chat, Api::Messages, Api::Responses].into_iter().find(|&a| a as u8 == r.api).ok_or("replay: unknown api in the log")?;
+        let (tx, _rx) = channel();
+        // the model name is not kept, so the request's own is taken
+        let (jobs, _) = jobs(&sh, api, r.body.as_bytes(), tx, Default::default()).map_err(|m| format!("request {}: {}", r.id, m.message))?;
+        for mut job in jobs {
+            if let (Some(s), Some(seed)) = (&mut job.sampling, r.seed) { s.seed = seed.wrapping_add(job.choice as u64); }
+            let (choice, now) = (job.choice, run_alone(&mut e, &sh, job)?);
+            match r.ends.iter().find(|end| end.0 == choice) {
+                None => println!("request {} reply {choice}: no recorded end (the server died); {} tokens now", r.id, now.len()),
+                Some((_, finish, was)) => match replayed(finish, was, &now) {
+                    Ok(()) => println!("request {} reply {choice}: the same {} tokens ({finish})", r.id, was.len()),
+                    Err(at) => { differed += 1; println!("request {} reply {choice}: DIFFERS from token {at}: {} recorded ({finish}), {} now", r.id, was.len(), now.len()); }
+                },
+            }
+        }
+    }
+    if differed > 0 { return Err(format!("replay: {differed} replies differ").into()); }
+    Ok(())
+}
+
+/// One reply with the engine to itself: its tokens.
+fn run_alone(e: &mut Engine, sh: &Shared, mut job: Job) -> R<Vec<u32>> {
+    job.begin(&sh.stats);
+    let prompt = std::mem::take(&mut job.ids);
+    let (n, stops, sampling, rules) = (job.n.min(e.core.max_ctx.saturating_sub(prompt.len())), job.ends.clone(), job.sampling, job.rules.take());
+    let mut sched: Sched<Job> = Sched::new(false);
+    let slot = sched.free_slot(e, 1, &prompt).ok_or("no slot")?;
+    sched.admit(slot, Request { job, prompt, n, stops, sampling, rules });
+    let mut on_tok = |job: &mut Job, t: u32, known: Option<Known>| job.push(&sh.tk, &sh.stats, t, known);
+    while sched.busy() > 0 {
+        let mut done = sched.read(e, &mut on_tok, None);
+        if done.is_empty() { done = sched.step(e, &mut on_tok, None); }
+        if let Some((mut job, r)) = done.pop() {
+            r?;
+            return Ok(std::mem::take(&mut job.said));
+        }
+    }
+    Err("replay: the request ended without an answer".into())
+}
+
 pub fn serve(a: &[String]) -> R {
     let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--host ADDR] [--port N] [--slots N]")?);
     let (mut port, mut ctx, mut chunk, mut most, mut chats) = (PORT, None, None, QUEUE, None);
@@ -1111,8 +1235,12 @@ pub fn serve(a: &[String]) -> R {
             "--ctx" => ctx = crate::ctx_pin(a)?,
             "--chunk" => chunk = crate::chunk_pin(a)?,
             "--chats" => chats = Some(PathBuf::from(value)),
+            "--request-log" => {
+                let file = std::fs::File::options().create(true).append(true).open(value).map_err(|e| format!("--request-log {value}: {e}"))?;
+                let _ = REQUEST_LOG.set(Mutex::new(file));
+            }
             "--slots" | "--expert-ram" => {}
-            _ => return Err(format!("serve takes --host, --restart, --idle-unload, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
+            _ => return Err(format!("serve takes --host, --restart, --idle-unload, --request-log, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
         }
     }
     if restart {
@@ -1127,10 +1255,7 @@ pub fn serve(a: &[String]) -> R {
     let open_to_others = !at.ip().is_loopback();
     if open_to_others && keys.is_empty() { return Err(format!("--host {host} lets other machines connect: set {KEYS} to a key that they must send").into()); }
     let name = std::fs::canonicalize(&dir)?.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
-    let sh = Arc::new(Shared {
-        tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue: Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default(), unload: AtomicBool::new(false) }, stats: Stats::new(),
-        requests: AtomicU64::new(0), open: AtomicUsize::new(0), open_to_others,
-    });
+    let sh = Arc::new(Shared::new(tk, name, keys, most, open_to_others));
     // whoever asks while the model loads learns that it does
     let accept = sh.clone();
     std::thread::spawn(move || {
@@ -1164,9 +1289,7 @@ pub fn serve(a: &[String]) -> R {
     if idle.is_some() && engines.len() > 1 { return Err("--idle-unload: not with a copy of the model on each card".into()); }
     if let [a, b] = &engines[..] { let _ = sh.queue.places.slots.set([a.slots(), b.slots()]); }
     let (second, mut e) = (engines.split_off(1).pop(), engines.remove(0));
-    let cfg = &e.core.cfg;
-    let chat = template.and_then(|t| chat::Model::new(t, |t| sh.tk.id(t), &cfg.eos));
-    let _ = sh.loaded.set(Loaded { chat, pictures: e.pictures(), max_ctx: e.core.max_ctx, vocab: cfg.whole().vocab, eos: cfg.eos.clone(), slots });
+    sh.knows(&e, template, slots);
     sh.stats.ready.store(true, Ordering::Relaxed);
     let each = if slots > 1 { format!(" for each of {slots} slots") } else { String::new() };
     let key = if sh.keys.is_empty() { "" } else { "; requests need a key" };

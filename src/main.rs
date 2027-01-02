@@ -853,6 +853,7 @@ fn main() -> R {
         Some("batch-speed") => selftest::batch_speed_test(&PathBuf::from(&a[1]), a.get(2).map(|s| s.parse()).transpose()?),
         Some("batch-test") => selftest::batch_test(&PathBuf::from(&a[1]), a.get(2).filter(|s| !s.starts_with("--")).map(|s| s.parse()).transpose()?),
         Some("serve") => serve::serve(&a),
+        Some("replay") => serve::replay(&a),
         Some("bench") => bench(&a),
         Some("deltanet-test") => selftest::deltanet_test(opt(&a, "--label").unwrap_or("deltanet-test")),
         Some("attn-test") => selftest::attn_test(opt(&a, "--label").unwrap_or("attn-test")),

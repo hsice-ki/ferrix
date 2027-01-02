@@ -239,6 +239,30 @@ time.sleep(1)
 print("FEATURE server --restart: a killed server came back with the same reply, and stopped with its parent")
 start("serve.log")
 
+# ---- --request-log and replay: the same tokens again, and a changed log is noticed ----
+requests_log = os.path.join(OUT, "requests.jsonl")
+if os.path.exists(requests_log):
+    os.remove(requests_log)
+server.kill()
+server.wait()
+start("serve-record.log", "--request-log", requests_log)
+complete(CAPITAL, max_tokens=24, temperature=0)
+complete(POEM, max_tokens=24, n=2, temperature=1.1)  # no seed: the log has the one the server drew
+chat(ASK, max_tokens=48, **ask)
+server.kill()
+server.wait()
+r = subprocess.run([F, "replay", M, requests_log], capture_output=True, text=True, timeout=900)
+check(r.returncode == 0 and r.stdout.count("the same") == 4, "replay of the request log", r.stdout[-800:] + r.stderr[-800:], "4 replies the same")
+with open(requests_log) as f:
+    lines = [json.loads(x) for x in f]
+next(x for x in lines if "end" in x)["ids"][0] += 1
+with open(requests_log, "w") as f:
+    f.write("".join(json.dumps(x) + "\n" for x in lines))
+r = subprocess.run([F, "replay", M, requests_log, "--id", "1"], capture_output=True, text=True, timeout=900)
+check(r.returncode != 0 and "DIFFERS from token 0" in r.stdout, "replay did not notice a changed token", r.stdout[-800:] + r.stderr[-800:], "DIFFERS")
+print("FEATURE server --request-log: replay gives the same tokens for 4 replies, sampled without a seed too, and notices a changed one")
+start("serve.log")
+
 # ---- eight clients at once get what each gets alone ----
 jobs = []
 for i, (p, extra) in enumerate([(POEM, SAMPLED), (CAPITAL, {"temperature": 0}), ("def fibonacci(n):", {"temperature": 1.2, "top_p": 0.9, "seed": 3}),
