@@ -1,4 +1,4 @@
-//! `serve <model> [--port N] [--slots N]`: an HTTP API on 127.0.0.1, standard library only: the two of OpenAI for texts and chats here, its Responses API in
+//! `serve <model> [--host ADDR] [--port N] [--slots N]`: an HTTP API on 127.0.0.1 (or `--host`, with a key), standard library only: the two of OpenAI for texts and chats here, its Responses API in
 //! responses.rs, the Messages API of Anthropic in messages.rs. One thread per connection reads a request and writes its answer; the main thread owns the GPU and
 //! takes requests from a queue, by priority and then in order, as many at once as there are `--slots` (default 1): one decode token each per step, and new
 //! prompts are read between the steps (sched.rs). Everything of one reply is in its `Job`, and the engine thread never waits for a client. One request per connection.
@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -73,7 +73,8 @@ fn loopback(authority: &str) -> bool {
 
 /// Reads one request. The input is hostile: every size is bounded, the whole request has a deadline, and a length that cannot be trusted is
 /// refused. `go_on` runs before the body of a client that asked for `100-continue`. None: the client left without asking anything.
-pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut()) -> Result<Option<Http>, Refusal> {
+/// `open`: other machines may connect (`--host`), which needs a key. Then any `Host` may name this server, and an `Origin` must match it.
+pub fn read_request(r: &mut impl Read, deadline: Instant, open: bool, mut go_on: impl FnMut()) -> Result<Option<Http>, Refusal> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut more = |buf: &mut Vec<u8>, max: usize| -> Result<usize, Refusal> {
@@ -102,6 +103,7 @@ pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut(
     let [method, path, version] = first[..] else { return Err(refusal(400, "bad request line")) };
     if method.is_empty() || !path.starts_with('/') || !version.starts_with("HTTP/1.") { return Err(refusal(400, "bad request line")); }
     let (mut length, mut wants_continue, mut key) = (None, false, None);
+    let (mut host, mut origin) = (None, None);
     for line in lines {
         let (name, value) = line.split_once(':').filter(|(n, _)| !n.is_empty() && !n.contains([' ', '\t'])).ok_or_else(|| refusal(400, "bad header line"))?;
         let value = value.trim();
@@ -118,11 +120,16 @@ pub fn read_request(r: &mut impl Read, deadline: Instant, mut go_on: impl FnMut(
             key = Some(value.to_string());
         } else if name.eq_ignore_ascii_case("authorization") {
             key = value.split_once(' ').filter(|(kind, _)| kind.eq_ignore_ascii_case("bearer")).map(|(_, k)| k.trim().to_string());
-        } else if name.eq_ignore_ascii_case("host") && !loopback(value) {
-            return Err(refusal(403, "Host must be 127.0.0.1 or localhost"));
-        } else if name.eq_ignore_ascii_case("origin") && !value.split_once("://").is_some_and(|(_, a)| loopback(a)) {
-            return Err(refusal(403, "requests from the pages of other sites are refused (Origin)"));
+        } else if name.eq_ignore_ascii_case("host") {
+            if !open && !loopback(value) { return Err(refusal(403, "Host must be 127.0.0.1 or localhost")); }
+            host = Some(value);
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin = Some(value);
         }
+    }
+    let ours = |a: &str| loopback(a) || open && host.is_some_and(|h: &str| h.eq_ignore_ascii_case(a));
+    if origin.is_some_and(|o: &str| !o.split_once("://").is_some_and(|(_, a)| ours(a))) {
+        return Err(refusal(403, "requests from the pages of other sites are refused (Origin)"));
     }
     let length = match length {
         Some(n) if n > MAX_BODY as u64 => return Err(refusal(413, format!("the body is over {MAX_BODY} bytes"))),
@@ -648,6 +655,8 @@ struct Shared {
     stats: Stats,
     requests: AtomicU64,
     open: AtomicUsize,
+    /// listening beyond this machine: a key is set, and `Host` is not held to loopback
+    open_to_others: bool,
 }
 
 pub fn status_line(status: u16) -> &'static str {
@@ -706,7 +715,7 @@ fn connection(mut s: TcpStream, sh: &Shared) {
     let _ = s.set_nodelay(true);
     let deadline = Instant::now() + IO_TIMEOUT;
     let writer = s.try_clone();
-    let request = read_request(&mut s, deadline, || {
+    let request = read_request(&mut s, deadline, sh.open_to_others, || {
         if let Ok(w) = &writer { let _ = (&*w).write_all(b"HTTP/1.1 100 Continue\r\n\r\n"); }
     });
     let request = match request {
@@ -1017,31 +1026,43 @@ pub fn written(v: &J) -> String {
     s
 }
 
+/// The address to type on another machine. For "every address" it is the one the default route leaves from (connecting UDP sends nothing).
+fn reached_at(at: SocketAddr) -> SocketAddr {
+    if !at.ip().is_unspecified() { return at; }
+    let away = if at.is_ipv4() { ("0.0.0.0:0", "192.0.2.1:9") } else { ("[::]:0", "[2001:db8::1]:9") };
+    let ip = UdpSocket::bind(away.0).and_then(|s| { s.connect(away.1)?; s.local_addr() });
+    ip.map_or(at, |a| SocketAddr::new(a.ip(), at.port()))
+}
+
 pub fn serve(a: &[String]) -> R {
-    let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--port N] [--slots N]")?);
+    let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--host ADDR] [--port N] [--slots N]")?);
     let (mut port, mut ctx, mut chunk, mut most, mut chats) = (PORT, None, None, QUEUE, None);
+    let mut host = "127.0.0.1";
     let slots = crate::slots_pin(a)?;
     for pair in a[2..].chunks(2) {
         let [flag, value] = pair else { return Err(format!("serve: {} needs a value", pair[0]).into()) };
         match flag.as_str() {
+            "--host" => host = value,
             "--port" => port = value.parse().map_err(|_| format!("--port {value}: expected a port number"))?,
             "--queue" => most = value.parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("--queue {value}: expected a whole number from 1"))?,
             "--ctx" => ctx = crate::ctx_pin(a)?,
             "--chunk" => chunk = crate::chunk_pin(a)?,
             "--chats" => chats = Some(PathBuf::from(value)),
             "--slots" | "--expert-ram" => {}
-            _ => return Err(format!("serve takes --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
+            _ => return Err(format!("serve takes --host, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
         }
     }
     let keys: Vec<String> = std::env::var(KEYS).unwrap_or_default().split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
     let tk = Tok::load(&dir)?;
     let template = chat::Template::load(&dir); // an unknown template refuses only chat requests
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = TcpListener::bind((host, port)).map_err(|e| format!("--host {host} --port {port}: {e}"))?;
     let at = listener.local_addr()?;
+    let open_to_others = !at.ip().is_loopback();
+    if open_to_others && keys.is_empty() { return Err(format!("--host {host} lets other machines connect: set {KEYS} to a key that they must send").into()); }
     let name = std::fs::canonicalize(&dir)?.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
     let sh = Arc::new(Shared {
         tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue: Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default() }, stats: Stats::new(),
-        requests: AtomicU64::new(0), open: AtomicUsize::new(0),
+        requests: AtomicU64::new(0), open: AtomicUsize::new(0), open_to_others,
     });
     // whoever asks while the model loads learns that it does
     let accept = sh.clone();
@@ -1080,7 +1101,8 @@ pub fn serve(a: &[String]) -> R {
     sh.stats.ready.store(true, Ordering::Relaxed);
     let each = if slots > 1 { format!(" for each of {slots} slots") } else { String::new() };
     let key = if sh.keys.is_empty() { "" } else { "; requests need a key" };
-    eprintln!("ferrix: serving {} on http://{at} ({} tokens of context{each}{key})", sh.name, e.core.max_ctx);
+    eprintln!("ferrix: serving {} on http://{} ({} tokens of context{each}{key})", sh.name, reached_at(at), e.core.max_ctx);
+    if open_to_others { eprintln!("ferrix: other machines can connect. This is plain HTTP, so the key and the text travel unencrypted: use a network you trust"); }
     if let Some(mut e) = second {
         let sh = sh.clone();
         std::thread::spawn(move || {

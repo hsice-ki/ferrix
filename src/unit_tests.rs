@@ -810,7 +810,7 @@ fn draw_is_splitmix64_of_seed_and_position() {
 #[test]
 fn http_requests_are_read_within_limits() {
     use crate::serve::{read_request, MAX_BODY};
-    let read = |text: &[u8]| read_request(&mut &text[..], std::time::Instant::now() + std::time::Duration::from_secs(5), || {});
+    let read = |text: &[u8]| read_request(&mut &text[..], std::time::Instant::now() + std::time::Duration::from_secs(5), false, || {});
     let r = read(b"POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-length: 4\r\n\r\n{\"a\"rest").unwrap().unwrap();
     assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice()), ("POST", "/v1/completions", &b"{\"a\""[..]));
     assert!(read(b"GET /v1/models HTTP/1.1\r\n\r\n").unwrap().is_some());
@@ -832,6 +832,12 @@ fn http_requests_are_read_within_limits() {
     }
     for head in ["Host: 127.0.0.1", "Host: LocalHost:8000", "Host: [::1]:8000", "Origin: http://localhost:3000"] {
         assert!(read(format!("GET /v1/models HTTP/1.1\r\n{head}\r\n\r\n").as_bytes()).is_ok(), "{head}");
+    }
+    // with --host any name may reach the server (requests need the key), but a page must come from the server itself
+    let open = |head: &str| read_request(&mut format!("GET / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes(), std::time::Instant::now() + std::time::Duration::from_secs(5), true, || {}).map(|_| ()).map_err(|e| e.status);
+    for (head, ok) in [("Host: 192.168.1.5:8000", true), ("Origin: http://192.168.1.5:8000\r\nHost: 192.168.1.5:8000", true),
+        ("Host: mybox:8000\r\nOrigin: http://localhost:3000", true), ("Host: 192.168.1.5:8000\r\nOrigin: http://evil.example", false), ("Origin: null", false)] {
+        assert_eq!(open(head), if ok { Ok(()) } else { Err(403) }, "{head}");
     }
 }
 
@@ -1591,7 +1597,7 @@ fn only_a_known_key_opens_the_server() {
         assert_eq!(key_ok(&keys, given), ok, "{given:?}");
     }
     assert!(key_ok(&[], None) && key_ok(&[], Some("x")));
-    let key = |head: &str| read_request(&mut format!("GET / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes(), std::time::Instant::now() + std::time::Duration::from_secs(5), || {}).unwrap().unwrap().key;
+    let key = |head: &str| read_request(&mut format!("GET / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes(), std::time::Instant::now() + std::time::Duration::from_secs(5), false, || {}).unwrap().unwrap().key;
     assert_eq!((key("Authorization: Bearer abc"), key("authorization: bearer  abc "), key("X-Api-Key: abc")), (Some("abc".into()), Some("abc".into()), Some("abc".into())));
     assert_eq!((key("Authorization: Basic abc"), key("Accept: x")), (None, None));
 }

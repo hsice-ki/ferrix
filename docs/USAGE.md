@@ -59,7 +59,7 @@ As in Hugging Face, a marker such as `<|im_end|>` inside a message becomes the s
 ferrix serve M --port 8000 --slots 8
 ```
 
-It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
+It listens on `http://127.0.0.1:8000`; `--host` lets other machines connect. Replies come whole or streamed.
 
 | Path | What it is |
 |---|---|
@@ -85,7 +85,8 @@ It listens on `http://127.0.0.1:8000`. Replies come whole or streamed.
 | `priority` | a whole number. Of the requests that wait, the lowest goes first; without it, 0 |
 
 - **A form that must be kept** holds for the answer, not for the thinking in front of it. A reply that is cut off by `max_tokens` is not whole JSON, so give it room, and at a high temperature give strings a `maxLength`.
-- **Who may use it.** Only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`. To offer the server to other machines, put a proxy with a certificate in front that sends `Host: 127.0.0.1`.
+- **Who may use it.** Without `--host`, only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`.
+- **Other machines.** `FERRIX_API_KEY=<key> ferrix serve M --host 0.0.0.0` listens on every address and prints the one to type on another machine; `--host` also takes one address. It does not start without a key. This is plain HTTP: the key and the text travel unencrypted, so use a network you trust. For HTTPS, put a proxy with a certificate in front.
 - **When it is busy.** Requests wait for a slot, 32 at most (`--queue N`). One more gets the status 503 and is asked to come again after a second, which the usual clients do by themselves.
 
 Saved text is used by itself, and `usage` says how much of a prompt that was (`cached_tokens`). The next turn of a chat reads only the new text. When several requests begin with the same system prompt, one reads it and the others copy it. A chat that loses its slot to another one waits in RAM, in at most half of the RAM that is free.
@@ -193,6 +194,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `--ctx N` | all | context in tokens; without it the model's full length, or what fits |
 | `--slots N` | `serve`, `batch` | requests at once |
 | `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
+| `--host ADDR` | `serve` | the address to listen on, default 127.0.0.1; any other needs `FERRIX_API_KEY` |
 | `--port N` | `serve` | default 8000 |
 | `--chats DIR` | `serve` | keep chats in files there, for the next start |
 | `--expert-ram G` | models with experts | GiB of RAM for the experts |
