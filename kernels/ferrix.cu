@@ -3359,6 +3359,11 @@ extern "C" __global__ void rmsnorm_fin(const float* x, half* y, const float* w, 
     for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = f2h(xr[i] * inv * (1.f + w[i]));
 }
 
+// h[row] += v, for `--control-vector`. grid (rows)
+extern "C" __global__ void add_row(float* h, const float* v, int D) {
+    for (int i = threadIdx.x; i < D; i += blockDim.x) h[(size_t)blockIdx.x * D + i] += v[i];
+}
+
 extern "C" __global__ void add_f32(float* h, const half* x, long n) {
     for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x)
         h[i] = h[i] + h2f(x[i]);

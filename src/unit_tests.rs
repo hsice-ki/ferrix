@@ -1851,3 +1851,14 @@ fn decision_questions_and_their_odds() {
     }
     assert!(questions(br#"{"evidence":"e","questions":[],"stream":true}"#).is_err());
 }
+
+#[test]
+fn a_control_vector_is_read_as_llama_cpp_reads_it() {
+    use crate::model::steer::{layer_of_direction as layer, spec};
+    use crate::weights::Dtype;
+    assert_eq!((spec("v.gguf"), spec("v.gguf:-0.5"), spec("C:x.gguf"), spec("v.gguf:nan")), (("v.gguf", 1.0), ("v.gguf", -0.5), ("C:x.gguf", 1.0), ("v.gguf:nan", 1.0)));
+    assert_eq!((layer("direction.1", Dtype::F32, &[8], 4, 8), layer("direction.4", Dtype::F32, &[8], 4, 8)), (Ok(1), Ok(4)));
+    for (name, dtype, shape) in [("direction.0", Dtype::F32, [8]), ("direction.5", Dtype::F32, [8]), ("blk.0.x", Dtype::F32, [8]), ("direction.1", Dtype::F16, [8]), ("direction.1", Dtype::F32, [9])] {
+        assert!(layer(name, dtype, &shape, 4, 8).is_err(), "{name} {dtype:?} {shape:?}");
+    }
+}

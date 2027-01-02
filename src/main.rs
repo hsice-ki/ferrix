@@ -296,6 +296,15 @@ fn go_on(stop_loops: bool, said: &[u32]) -> bool {
     !stop
 }
 
+/// `--control-vector FILE[:SCALE]` for the engine that was loaded.
+fn steer_pin(a: &[String], e: &mut Engine) -> R {
+    if !has(a, "--control-vector") { return Ok(()); }
+    let (path, scale) = model::steer::spec(opt(a, "--control-vector").ok_or("--control-vector needs FILE or FILE:SCALE")?);
+    e.steer(std::path::Path::new(path), scale)?;
+    eprintln!("ferrix: control vector {path} at scale {scale}");
+    Ok(())
+}
+
 fn generate(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     // before the model loads: a setting that cannot be honoured stops the run at once
@@ -324,6 +333,7 @@ fn generate(a: &[String]) -> R {
         ids = vec![0; rows.len() / hidden];
         e.give_rows(rows)?;
     }
+    steer_pin(a, &mut e)?;
     if has(a, "--profile") { e.profile(true); }
     announce(sampling.as_ref());
     let mut all = ids.clone();
@@ -361,6 +371,7 @@ fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str,
     let n = num(a, "-n", 64usize)?;
     let files = a.iter().enumerate().filter(|x| x.1 == "--image").map(|(i, _)| Ok(std::fs::read(a.get(i + 1).ok_or("--image needs a file")?)?)).collect::<R<Vec<_>>>()?;
     let mut e = Engine::load(dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    steer_pin(a, &mut e)?;
     let mut pictures = Vec::new();
     if !files.is_empty() {
         let most = e.pictures().ok_or("this model reads no pictures here: a GGUF model needs its mmproj file next to it, and the card memory for them")?;
@@ -397,6 +408,7 @@ fn chat_cmd(a: &[String]) -> R {
     let sampling = Sampling::parse(a)?;
     announce(sampling.as_ref());
     let mut e = Engine::load(&dir, ctx_pin(a)?, chunk_pin(a)?)?;
+    steer_pin(a, &mut e)?;
     let model = chat::Model::new(template, |t| tk.id(t), &e.core.cfg.eos)?;
     let fresh = || {
         let mut c = chat::Conversation::new(&model, think);

@@ -133,6 +133,8 @@ pub mod qwen4;
 pub mod draft;
 #[path = "embed.rs"]
 pub mod embed;
+#[path = "steer.rs"]
+pub mod steer;
 #[path = "park.rs"]
 pub mod park;
 #[path = "shelf.rs"]
@@ -632,7 +634,7 @@ enum LState {
 }
 
 struct Kern {
-    embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
+    add_row: CudaFunction, embed: CudaFunction, rmsnorm: CudaFunction, add_rms: CudaFunction, rope: CudaFunction, kv_store: CudaFunction, attn: CudaFunction,
     attn_dec_part: CudaFunction, attn_dec_merge: CudaFunction, rope_at: CudaFunction,
     sigmoid_gate: CudaFunction, attn_fa: CudaFunction, swiglu: CudaFunction, add: CudaFunction, gemm: CudaFunction,
     dn_scan_keep: CudaFunction, count_diff: CudaFunction, conv_silu: CudaFunction, conv_state: CudaFunction, conv_step: CudaFunction, deltanet: CudaFunction, deltanet_1: CudaFunction,
@@ -778,6 +780,8 @@ pub struct Core {
     pub calls: Vec<CallRec>,
     /// VRAM in use on the card after each step of the load, for `bench` (`mark`)
     pub mem: Vec<(&'static str, usize)>,
+    /// `--control-vector`: a direction per layer of this card (steer.rs); empty without
+    steer: Vec<Option<CudaSlice<f32>>>,
 }
 
 /// One autotune decision: the shape, every candidate's time, and the winner (also written to results/autotune.jsonl).
@@ -1849,7 +1853,7 @@ impl Engine {
             q8: Q8_KERNELS.iter().map(|v| Ok((g.func(&format!("q8_gemv_k{}", v.0))?, if v.2 { Some(g.func(&format!("q8_swiglu_k{}", v.0))?) } else { None }))).collect::<R<Vec<_>>>()?,
             rmsnorm: g.func("rmsnorm")?, split_cols: g.func("split_cols")?, rmsnorm_f: g.func("rmsnorm_fin")?, add_rms: g.func("add_rmsnorm_f32")?, rope: g.func("rope")?, kv_store: g.func("kv_store")?,
             attn_dec_part: g.func("attn_dec_part")?, attn_dec_merge: g.func("attn_dec_merge")?, rope_at: g.func("rope_at")?,
-            attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?,
+            attn: g.func("attn")?, attn_fa: g.func("attn_fa")?, sigmoid_gate: g.func("sigmoid_gate")?, swiglu: g.func("swiglu")?, add: g.func("add_f32")?, add_row: g.func("add_row")?,
             gemm: g.func("gemm")?, dn_scan_keep: g.func("dn_scan_keep")?, count_diff: g.func("count_diff")?, conv_silu: g.func("conv_silu")?, conv_state: g.func("conv_state")?, conv_step: g.func("conv_step")?,
             deltanet: g.func("deltanet")?, deltanet_1: g.func("deltanet_1")?, tcv: g.load_tc_variants()?, dual: g.load_dual_variants()?, reduce: g.func("splitk_reduce")?, gvs: [(4, "gvs_w8_k4"), (8, "gvs_w8_k8"), (10, "gvs_w8_k10")].iter().map(|&(kc, n)| g.func(n).map(|f| (kc, f))).collect::<R<Vec<_>>>()?, gemv_v: GEMV_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, dn_prep: g.func("dn_prep_qkv")?, dn_conv_prep: g.func("dn_conv_prep")?, dn_chunk: g.func("dn_chunk")?, scan: SCAN_VARIANTS.iter().map(|v| g.func(v.0)).collect::<Result<Vec<_>, _>>()?, gated_rmsnorm: g.func(if cfg.q4.is_some() { "gated_rmsnorm_sigmoid" } else { "gated_rmsnorm" })?, heads_to_file: g.func("heads_to_file")?, argmax: g.func("argmax_f32")?, gemv_f: GEMV_VARIANTS.iter().map(|v| if v.0 == "gemv" { g.func("lm_head_f32") } else { g.func(&format!("{}_f", v.0)) }).collect::<Result<Vec<_>, _>>()?,
             word_sum: g.func("word_sum")?,
@@ -1967,7 +1971,7 @@ impl Engine {
         let drafts = if guesses { Some(draft::Kernels::new(&gpu, cfg.q4.is_some())?) } else { None };
         let core = Core { file_heads: file_heads(&wh, st), gpu, k, drafts, prof: Prof::default(), cfg, embed, words, table: own, moe, q4, trade, final_norm, inv_freq, layers, max_ctx: 0, cap, tmax, tdn: tdn(tmax), stage, use_tc, use_chunked, use_fa, ws: RefCell::new(s.null()?), dec_partials: RefCell::new(s.null()?), tune: HashMap::new(), q_tune: HashMap::new(), tune_log: Vec::new(), scan_pick: HashMap::new(), gemv_pick: HashMap::new(), q_pick: HashMap::new(), batched: false, dual_pick: HashMap::new(), gemv_detail: Vec::new(), read_gbs: 0.0, scan_detail: Vec::new(), tune_detail: Vec::new(), tune_ms: 0.0, weight_bytes,
             // the time of a call depends on the experts it finds on the card: nothing to tune, and a long call copies the fewest
-            pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new(), mem };
+            pin: chunk.or(cfg_moe.then_some(cap)), calls: Vec::new(), mem, steer: Vec::new() };
         let use_graph = std::env::var("FERRIX_GRAPH").map(|v| v != "off").unwrap_or(true); // dev override for A-B-A
         let draft = guess.map(|(layer, parts)| draft::Draft::new(&core.gpu, layer, parts, core.cfg.width(), nslots)).transpose()?;
         let tower = if core.cfg.from > 0 || lender.is_some() { None } else { vision::Tower::open(&core.gpu, st, core.cfg.hidden).unwrap_or_else(|e| { eprintln!("ferrix: no pictures: {e}"); None }) };
@@ -3550,11 +3554,7 @@ impl Engine {
         for (li, l) in c.layers.iter().enumerate() {
             c.layer_batch(l, li, bt, b, n)?;
             let out = c.whole(Part::Hidden, &b.tmp, &mut b.all, n)?;
-            if li + 1 < c.cfg.layers {
-                c.add_rms("add.mlp+norm.input", &mut b.h, out, &mut b.xn, &c.layers[li + 1].in_norm, n, hd)?;
-            } else {
-                c.add("add.mlp", &mut b.h, out, n * hd)?;
-            }
+            c.end_layer(li, &mut b.h, out, &mut b.xn, n, hd)?;
         }
         if next.is_some() { return Ok(()); }
         keep(b)?;
@@ -3602,11 +3602,7 @@ impl Engine {
             if !full { return Ok(true); } // the final add would not be read
             if c.q4.is_none() {
                 let out = c.whole(Part::Hidden, &b.tmp, &mut b.all, t)?;
-                if li + 1 < c.cfg.layers {
-                    c.add_rms("add.mlp+norm.input", &mut b.h, out, &mut b.xn, &c.layers[li + 1].in_norm, t, hd)?;
-                } else {
-                    c.add("add.mlp", &mut b.h, out, t * hd)?;
-                }
+                c.end_layer(li, &mut b.h, out, &mut b.xn, t, hd)?;
             } else if cap.is_some() || li + 1 == c.cfg.layers { c.hyper_add(b, t)?; }
             if let Some(cap) = cap.as_deref_mut() {
                 c.gpu.stream.synchronize()?;
