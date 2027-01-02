@@ -208,6 +208,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `--host ADDR` | `serve` | the address to listen on, default 127.0.0.1; any other needs `FERRIX_API_KEY` |
 | `--port N` | `serve` | default 8000 |
 | `--chats DIR` | `serve` | keep chats in files there, for the next start |
+| `--quantize q8_0` | all, on a Hugging Face folder | round the weight matrices to 8 bits while the model loads, as its Q8_0 file has them: less memory on the card, and an output that is not that of bf16 |
 | `--expert-ram G` | models with experts | GiB of RAM for the experts |
 | `--chunk N` | all | fixes how many tokens of a prompt are read per call, a multiple of 64; without it the measured best |
 | `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--seed` | `generate`, `chat` | sampling |
@@ -229,7 +230,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `there is no NVIDIA driver on this machine` | Install the driver. In a container, start it with the card (`--gpus all`) |
 | The first start takes a minute | Ferrix times its kernels once for each model and card. Later starts are quick |
 | `nvcc` complains about the host compiler | Install `g++-14`; the build finds it by its name |
-| The model does not fit | Use a quantized file or a smaller `--ctx` or `--slots`. The message says how much fits |
+| The model does not fit | Use a quantized file, `--quantize q8_0` with a folder, or a smaller `--ctx` or `--slots`. The message says how much fits |
 | Prompts are slow, and `ferrix` prints `kernel module: ptx` | There are no kernels built for your generation of cards. See the [card table](../README.md#what-runs) |
 | 403 from the server | The request names another host than this machine, see [The server](#the-server) |
 | Another program used the card during the first start, so the timing may be off | Delete `~/.cache/ferrix/tune` and start again |

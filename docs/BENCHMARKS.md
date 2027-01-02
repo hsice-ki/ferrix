@@ -267,6 +267,7 @@ The error is the distance of the logits from the exact result, relative to their
 |---|---|---|---|
 | 0.8B / 2B / 4B, bf16 | 0.0018 / 0.0016 / 0.0011 | not measured | 0.0147 / 0.0130 / 0.0115 |
 | 0.8B / 2B / 4B, Q8_0 | 0.0021 / 0.0016 / 0.0012 | 0.028 / 0.027 / 0.019 | |
+| 0.8B / 2B / 4B, bf16 folder with `--quantize q8_0`, against the weights of the Q8_0 file | 0.0020 / 0.0016 / 0.0011 | | |
 | 0.8B / 2B / 4B, Q4_K_M | 0.0017 / 0.0017 / 0.0012 | 0.026 / 0.025 / 0.018 | |
 | Qwen3.5-35B-A3B, UD-Q4_K_XL | 0.030 | 0.068 | 0.060 |
 | Qwen4-35B-A3B, UD-Q4_K_XL | 0.074 | 0.119 | 0.119 |

@@ -603,7 +603,7 @@ impl Engine {
         let (gpus, par) = (Gpu::select_all()?, std::env::var("FERRIX_PAR").ok()); // FERRIX_PAR=copies: with fewer slots too, for tests
         let copies = par.as_deref() == Some("copies");
         if gpus.len() == 2 && nslots > 1 && (copies || par.is_none() && nslots > BATCH_MAX) {
-            let st = Weights::open(dir)?;
+            let st = Weights::open_to_load(dir)?;
             let cfg = Cfg::load(dir, &st)?;
             if cfg.moe.is_none() {
                 let slots = shares(nslots, gpus[0].info.peak_bw_gbs / (gpus[0].info.peak_bw_gbs + gpus[1].info.peak_bw_gbs));
