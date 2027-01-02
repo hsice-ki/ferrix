@@ -1308,8 +1308,8 @@ pub fn serve(a: &[String]) -> R {
                 let file = std::fs::File::options().create(true).append(true).open(value).map_err(|e| format!("--request-log {value}: {e}"))?;
                 let _ = REQUEST_LOG.set(Mutex::new(file));
             }
-            "--slots" | "--expert-ram" => {}
-            _ => return Err(format!("serve takes --host, --restart, --stop-loops, --idle-unload, --request-log, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
+            "--slots" | "--expert-ram" | "--quantize" => {}
+            _ => return Err(format!("serve takes --host, --restart, --stop-loops, --idle-unload, --request-log, --port, --queue, --chats, --ctx, --chunk, --slots, --expert-ram and --quantize, not {flag} (sampling settings come with each request)").into()),
         }
     }
     if restart {
