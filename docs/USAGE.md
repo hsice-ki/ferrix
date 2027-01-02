@@ -199,6 +199,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `--idle-unload S` | `serve` | after S seconds without a request the model leaves the card, and the next request loads it again. Chats that wait in RAM are forgotten; with `--chats` they are in files |
 | `--restart` | `serve` | start the server again when it dies, and when the card computes wrong after a failed request; it stops after 3 deaths in a minute |
 | `--request-log F` | `serve` | append each request and the tokens of its replies to F. Prompts are stored as they came, unencrypted |
+| `--stop-loops` | `serve`, `generate`, `chat` | end a reply whose last 256 tokens are one run of up to 64 tokens over and over. It ends as `length` |
 | `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
 | `--host ADDR` | `serve` | the address to listen on, default 127.0.0.1; any other needs `FERRIX_API_KEY` |
 | `--port N` | `serve` | default 8000 |

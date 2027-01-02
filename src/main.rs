@@ -288,6 +288,13 @@ fn announce(sampling: Option<&Sampling>) {
     if let Some(s) = sampling { eprintln!("ferrix: sampling temperature {} top-k {} top-p {} min-p {} seed {}", s.temperature, s.top_k, s.top_p, s.min_p, s.seed); }
 }
 
+/// False, once and with a word why, when `--stop-loops` ends a reply that repeats itself.
+fn go_on(stop_loops: bool, said: &[u32]) -> bool {
+    let stop = stop_loops && sample::looped(said);
+    if stop { eprintln!("\nferrix: stopped, the reply repeats itself"); }
+    !stop
+}
+
 fn generate(a: &[String]) -> R {
     let dir = PathBuf::from(&a[1]);
     // before the model loads: a setting that cannot be honoured stops the run at once
@@ -322,7 +329,7 @@ fn generate(a: &[String]) -> R {
                 printed = s;
             }
         }
-        true
+        go_on(has(a, "--stop-loops"), &all[ids.len()..])
     })?;
     println!("\n---\n{}", stats(ids.len(), &r, e.core.max_ctx));
     profile_table(a, &mut e)
@@ -357,7 +364,7 @@ fn generate_chat(a: &[String], dir: &std::path::Path, tk: &tok::Tok, text: &str,
     let mut ids = tk.encode(&conv.prompt(&model)?)?;
     if !pictures.is_empty() { ids = picture::put_in(&ids, tk.id("<|image_pad|>").ok_or("the tokenizer has no <|image_pad|>")?, &pictures)?; }
     announce(sampling);
-    let r = turn(&mut e, tk, &mut conv, !pictures.is_empty(), &ids, n, sampling)?;
+    let r = turn(&mut e, tk, &mut conv, !pictures.is_empty(), &ids, n, sampling, has(a, "--stop-loops"))?;
     eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
     profile_table(a, &mut e)
 }
@@ -412,7 +419,7 @@ fn chat_cmd(a: &[String]) -> R {
                     eprintln!("context full: {} tokens, room for {}; use /clear", ids.len(), e.core.max_ctx);
                     continue;
                 }
-                let r = turn(&mut e, &tk, &mut conv, true, &ids, n, sampling.as_ref())?;
+                let r = turn(&mut e, &tk, &mut conv, true, &ids, n, sampling.as_ref(), has(a, "--stop-loops"))?;
                 eprintln!("{}", stats(ids.len(), &r, e.core.max_ctx));
             }
         }
@@ -420,7 +427,8 @@ fn chat_cmd(a: &[String]) -> R {
 }
 
 /// One assistant turn on the terminal.
-fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, session: bool, ids: &[u32], n: usize, sampling: Option<&Sampling>) -> R<Run> {
+#[allow(clippy::too_many_arguments)]
+fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, session: bool, ids: &[u32], n: usize, sampling: Option<&Sampling>, stop_loops: bool) -> R<Run> {
     let decode = |ids: &[u32]| tk.decode(ids).unwrap_or_default();
     conv.begin();
     let mut thinking = false; // an unfinished line of thinking is on stderr
@@ -435,10 +443,11 @@ fn turn(e: &mut Engine, tk: &tok::Tok, conv: &mut chat::Conversation, session: b
             let _ = std::io::stdout().flush();
         }
     };
-    let stops = conv.stops.clone();
+    let (stops, mut said) = (conv.stops.clone(), Vec::new());
     let r = run(e, SLOT, session, ids, n, &stops, sampling, |t| {
         if let Some(piece) = conv.push(t, &decode) { show(piece); }
-        true
+        said.push(t);
+        go_on(stop_loops, &said)
     })?;
     conv.end(&decode).into_iter().for_each(&mut show);
     if thinking { eprintln!(); }

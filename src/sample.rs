@@ -11,6 +11,13 @@ const BLOCKS: usize = 64;
 pub const STATE_WORDS: usize = 9;
 const REC_WORDS: usize = 10;
 
+/// `--stop-loops`: the last 256 tokens are one run of at most 64 tokens, over and over.
+/// shortcut: a loop whose rounds differ, as a list that counts up does, is not seen.
+pub fn looped(out: &[u32]) -> bool {
+    let Some(last) = out.len().checked_sub(256).map(|from| &out[from..]) else { return false };
+    (1..=64).any(|period| last[period..] == last[..256 - period])
+}
+
 /// Sampling settings of one request, applied in the Hugging Face order: temperature, top-k, top-p, min-p.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {

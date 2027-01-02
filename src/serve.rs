@@ -432,6 +432,7 @@ struct Job {
     /// every token of the reply and why it ended, for `--request-log`
     said: Vec<u32>,
     ended: &'static str,
+    stop_loops: bool,
 }
 
 /// `--request-log`: a line when a request comes and one when each of its replies ends, so a crash leaves a start without an end.
@@ -491,6 +492,10 @@ impl Job {
             Decoder::Chat(c) => c.push(t, &decode),
         };
         if let Some((part, p)) = piece { self.stopped = !self.send(part, p); }
+        if self.stop_loops && sample::looped(&self.said) {
+            eprintln!("ferrix: request {}: stopped, the reply repeats itself", self.id);
+            return false;
+        }
         !self.stopped
     }
 
@@ -529,7 +534,7 @@ impl Job {
                 let finish = self.finish(tk);
                 let left = self.left.load(Ordering::Relaxed);
                 let note = if left { "client left" } else { finish };
-                self.ended = if left { "cancelled" } else { finish };
+                self.ended = if left { "cancelled" } else if self.stop_loops && sample::looped(&self.said) { "looped" } else { finish };
                 eprintln!("ferrix: request {}: {} prompt tokens, {reused} reused, {} generated, {note}, {:.0} ms{seed}", self.id, self.prompt_tokens, self.completion, self.started.elapsed().as_secs_f64() * 1e3);
                 stats.end(if left { "cancelled" } else { finish });
                 stats.prompt.fetch_add(self.prompt_tokens as u64, Ordering::Relaxed);
@@ -698,12 +703,13 @@ struct Shared {
     open: AtomicUsize,
     /// listening beyond this machine: a key is set, and `Host` is not held to loopback
     open_to_others: bool,
+    stop_loops: bool,
 }
 
 impl Shared {
-    fn new(tk: Tok, name: String, keys: Vec<String>, most: usize, open_to_others: bool) -> Self {
+    fn new(tk: Tok, name: String, keys: Vec<String>, most: usize, open_to_others: bool, stop_loops: bool) -> Self {
         let queue = Queue { waiting: Mutex::default(), came: Condvar::new(), most, places: Places::default(), unload: AtomicBool::new(false) };
-        Self { tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue, stats: Stats::new(), requests: AtomicU64::new(0), open: AtomicUsize::new(0), open_to_others }
+        Self { tk, name, keys, loaded: OnceLock::new(), grammars: OnceLock::new(), queue, stats: Stats::new(), requests: AtomicU64::new(0), open: AtomicUsize::new(0), open_to_others, stop_loops }
     }
 
     /// What requests are checked and turned into tokens with.
@@ -884,7 +890,7 @@ fn jobs(sh: &Shared, api: Api, body: &[u8], out: Sender<(usize, Ev)>, left: Arc<
         sampling: p.sampling.map(|s| Sampling { seed: s.seed.wrapping_add(choice as u64), ..s }),
         decoder: match &chat { None => Decoder::Raw(chat::Stream::raw()), Some((model, think)) => Decoder::Chat(Box::new(Conversation::new(model, Some(*think)))) },
         stops: Stops::new(p.stop.clone()), hold: hold.clone().map(|(tools, most)| Hold::new(tools, most)), out: out.clone(), left: left.clone(),
-        stopped: false, completion: 0, thinking: 0, last: None, came: now, started: now, first: None, prompt_tokens: 0, said: Vec::new(), ended: "cancelled",
+        stopped: false, completion: 0, thinking: 0, last: None, came: now, started: now, first: None, prompt_tokens: 0, said: Vec::new(), ended: "cancelled", stop_loops: sh.stop_loops,
     }).collect();
     Ok((jobs, p))
 }
@@ -1173,7 +1179,7 @@ pub fn replay(a: &[String]) -> R {
     let mut requests = read_log(&std::fs::read_to_string(log)?)?;
     requests.retain(|r| only.is_none_or(|id| r.id == id));
     let ctx = requests.iter().map(|r| r.ctx).max().ok_or("replay: no such request in the log")?;
-    let sh = Shared::new(Tok::load(&dir)?, String::new(), Vec::new(), usize::MAX, false);
+    let sh = Shared::new(Tok::load(&dir)?, String::new(), Vec::new(), usize::MAX, false, false);
     let mut e = Engine::load_slots(&dir, Some(ctx), None, 1)?;
     sh.knows(&e, chat::Template::load(&dir), 1);
     let mut differed = 0;
@@ -1223,8 +1229,8 @@ pub fn serve(a: &[String]) -> R {
     let (mut port, mut ctx, mut chunk, mut most, mut chats) = (PORT, None, None, QUEUE, None);
     let (mut host, mut idle) = ("127.0.0.1", None);
     let slots = crate::slots_pin(a)?;
-    let restart = a.iter().any(|x| x == "--restart");
-    let pairs: Vec<&String> = a[2..].iter().filter(|x| *x != "--restart").collect();
+    let (restart, stop_loops) = (a.iter().any(|x| x == "--restart"), a.iter().any(|x| x == "--stop-loops"));
+    let pairs: Vec<&String> = a[2..].iter().filter(|x| *x != "--restart" && *x != "--stop-loops").collect();
     for pair in pairs.chunks(2) {
         let [flag, value] = pair else { return Err(format!("serve: {} needs a value", pair[0]).into()) };
         match flag.as_str() {
@@ -1240,7 +1246,7 @@ pub fn serve(a: &[String]) -> R {
                 let _ = REQUEST_LOG.set(Mutex::new(file));
             }
             "--slots" | "--expert-ram" => {}
-            _ => return Err(format!("serve takes --host, --restart, --idle-unload, --request-log, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
+            _ => return Err(format!("serve takes --host, --restart, --stop-loops, --idle-unload, --request-log, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
         }
     }
     if restart {
@@ -1255,7 +1261,7 @@ pub fn serve(a: &[String]) -> R {
     let open_to_others = !at.ip().is_loopback();
     if open_to_others && keys.is_empty() { return Err(format!("--host {host} lets other machines connect: set {KEYS} to a key that they must send").into()); }
     let name = std::fs::canonicalize(&dir)?.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string();
-    let sh = Arc::new(Shared::new(tk, name, keys, most, open_to_others));
+    let sh = Arc::new(Shared::new(tk, name, keys, most, open_to_others, stop_loops));
     // whoever asks while the model loads learns that it does
     let accept = sh.clone();
     std::thread::spawn(move || {

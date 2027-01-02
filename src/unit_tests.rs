@@ -1819,3 +1819,16 @@ fn a_request_log_reads_back_and_a_replay_is_compared() {
     assert_eq!(replayed("length", &[5, 6], &[5, 9]), Err(1));
     assert_eq!(replayed("cancelled", &[5, 6], &[5, 6, 7]), Ok(()));
 }
+
+#[test]
+fn a_reply_that_repeats_itself_is_seen() {
+    use crate::sample::looped;
+    let round = |period: u32, n: u32| (0..n).map(|i| i % period).collect::<Vec<_>>();
+    assert!(looped(&round(1, 256)) && looped(&round(64, 256)) && !looped(&round(1, 255)) && !looped(&round(65, 600)));
+    // text first, then the same seven tokens
+    let mut out: Vec<u32> = (1000..1300).collect();
+    out.extend(round(7, 255));
+    assert!(!looped(&out));
+    out.push(255 % 7);
+    assert!(looped(&out));
+}
