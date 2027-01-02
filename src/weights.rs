@@ -168,17 +168,26 @@ impl Weights {
         Some(&mmap[data_start + t.start..data_start + t.end])
     }
 
-    /// Reads the files on a thread of its own, so that the load finds their pages in RAM: a load from a cold disk is 15 to 18% faster with it.
-    /// shortcut: for files that fit in RAM; with experts, whose files may not, this is not called.
+    /// Has the system read the files while the card is set up, on a thread of its own: a load from a cold disk then takes as long as one from RAM.
+    /// Nothing is copied, so where the files are in RAM already it costs nothing.
+    /// shortcut: Linux only, and for files that fit in RAM; with experts, whose files may not, this is not called.
     pub fn read_ahead(&self) {
-        let paths = self.paths.clone();
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 8 << 20];
-            for path in paths {
-                let Ok(mut file) = File::open(path) else { return };
-                while matches!(std::io::Read::read(&mut file, &mut buf), Ok(n) if n > 0) {}
-            }
-        });
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe extern "C" { fn posix_fadvise(file: i32, at: i64, bytes: i64, advice: i32) -> i32; }
+            // one call reads no further than the read-ahead window of the disk, so it takes one for every piece
+            const PIECE: usize = 128 << 10;
+            let paths = self.paths.clone();
+            std::thread::spawn(move || {
+                for path in paths {
+                    let Ok(file) = File::open(path) else { return };
+                    let len = file.metadata().map_or(0, |m| m.len());
+                    // SAFETY: advice about an open file, which changes nothing that the program sees
+                    for at in (0..len).step_by(PIECE) { unsafe { posix_fadvise(file.as_raw_fd(), at as i64, PIECE as i64, 3) }; }
+                }
+            });
+        }
     }
 
     /// `part`, a piece of `bytes`, is copied: the system need not keep its pages of the file. Where RAM does not hold both, Linux keeps those that were read last
