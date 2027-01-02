@@ -997,7 +997,7 @@ pub struct Engine {
     editor: Option<Editor>,
     /// the layers before these run on another card, which leaves their output in `b.h`
     fed: bool,
-    /// the embedding rows of a prompt that came as vectors (`give`); empty: a prompt of tokens
+    /// the embedding rows of a prompt that came as vectors (`give_rows`); empty: a prompt of tokens
     given: Vec<f32>,
     /// the card with the layers after these, or with the other rows of the same ones
     next: Option<Box<multi::Next>>,
@@ -2614,7 +2614,7 @@ impl Engine {
     }
 
     /// The next prompts are these rows of `hidden` values, not the embeddings of their tokens, which only count them.
-    pub fn give(&mut self, rows: Vec<f32>) -> R {
+    pub fn give_rows(&mut self, rows: Vec<f32>) -> R {
         // shortcut: one card; Qwen4 also hashes the ids of the prompt for its n-gram table
         if self.core.q4.is_some() || self.next.is_some() || self.decoder.is_some() { return Err("--embeds: not for Qwen4, and not on two cards".into()); }
         self.given = rows;

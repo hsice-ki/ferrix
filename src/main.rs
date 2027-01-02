@@ -322,7 +322,7 @@ fn generate(a: &[String]) -> R {
         let hidden = e.core.cfg.hidden;
         let rows = weights::Weights::rows(std::path::Path::new(f), hidden)?;
         ids = vec![0; rows.len() / hidden];
-        e.give(rows)?;
+        e.give_rows(rows)?;
     }
     if has(a, "--profile") { e.profile(true); }
     announce(sampling.as_ref());

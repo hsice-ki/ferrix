@@ -2,7 +2,7 @@
 //! so changes can be compared (and regressions bisected) later. See docs/TESTING.md.
 use crate::gpu::{Agg, GpuInfo, R};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io::Write, path::Path, process::Command};
+use std::{collections::BTreeMap, path::Path, process::Command};
 
 fn git(args: &[&str]) -> String {
     Command::new("git").args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
