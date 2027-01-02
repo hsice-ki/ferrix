@@ -16,7 +16,10 @@ fn main() {
     let version = Command::new(&nvcc).arg("--version").output().unwrap_or_else(|e| panic!("cannot run {nvcc}: {e}")).stdout;
     let version = String::from_utf8_lossy(&version).into_owned();
     let major: u32 = version.split("release ").nth(1).and_then(|v| v.split('.').next()?.parse().ok()).unwrap_or_else(|| panic!("{nvcc} --version names no release: {version}"));
-    let archs = if major >= 13 { NATIVE_ARCHS_13 } else { NATIVE_ARCHS };
+    let minor: u32 = version.split("release ").nth(1).and_then(|v| v.split(',').next()?.split('.').nth(1)?.parse().ok()).unwrap_or(0);
+    let mut archs = if major >= 13 { NATIVE_ARCHS_13.to_vec() } else { NATIVE_ARCHS.to_vec() };
+    // RTX 50: nvcc knows sm_120 from 12.8 on
+    if major == 12 && minor >= 8 { archs.push(120); }
     // nvcc 12.9 rejects gcc > 14, nvcc 13.0 gcc > 15: use the newest supported host compiler that exists.
     let ccbin = ["g++-15", "g++-14", "g++-13", "g++-12"].into_iter().skip(usize::from(major < 13)).find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()));
     let run = |args: &[String]| {
@@ -29,7 +32,7 @@ fn main() {
     let ptx = out.join("ferrix.ptx");
     let mut todo: Vec<[String; 6]> = vec![["-ptx".into(), "-O3".into(), format!("-arch=compute_{}", archs[0]), "-o".into(), ptx.display().to_string(), "kernels/ferrix.cu".into()]];
     let mut code = format!("pub static PTX: &str = include_str!({:?});\n/// The oldest arch the PTX runs on.\npub const PTX_ARCH: u32 = {};\npub static CUBINS: &[(u32, &[u8])] = &[\n", ptx.display().to_string(), archs[0]);
-    for &a in archs {
+    for &a in &archs {
         let cubin = out.join(format!("ferrix_sm{a}.cubin"));
         todo.push(["-cubin".into(), "-O3".into(), format!("-arch=sm_{a}"), "-o".into(), cubin.display().to_string(), "kernels/ferrix.cu".into()]);
         writeln!(code, "    ({a}, include_bytes!({:?})),", cubin.display().to_string()).unwrap();
