@@ -73,6 +73,9 @@ impl<J> Sched<J> {
 
     pub fn reading(&self) -> usize { self.reading.len() }
 
+    /// Whether a prompt that is still being read is one that `f` picks.
+    pub fn reads(&self, f: impl Fn(&J) -> bool) -> bool { self.reading.iter().any(|r| f(&r.1.job)) }
+
     /// Slots that are taken.
     pub fn busy(&self) -> usize { self.reading.len() + self.running.len() }
 

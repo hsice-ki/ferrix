@@ -239,6 +239,17 @@ time.sleep(1)
 print("FEATURE server --restart: a killed server came back with the same reply, and stopped with its parent")
 start("serve.log")
 
+# ---- /v1/decisions: the odds of fixed answers, the same for a question alone and beside others ----
+facts = "The report was written on a Tuesday. The box is red and holds three keys."
+asked = [{"type": "choice", "question": "What colour is the box?", "choices": ["blue", "red", "green"]}, {"type": "predicate", "question": "Does the box hold keys?"}]
+both = post("/v1/decisions", {"evidence": facts, "questions": asked})["answers"]
+alone_each = [post("/v1/decisions", {"evidence": facts, "questions": [q]})["answers"][0] for q in asked]
+check(both == alone_each, "/v1/decisions: a question got other odds beside another one", both, alone_each)
+check(both[0]["best"] == 1 and abs(sum(both[0]["probabilities"]) - 1) < 1e-12 and both[1]["yes"] > 0.5 and all(0 < a["label_mass"] <= 1 for a in both), "/v1/decisions: odds", both, "red, yes")
+post("/v1/decisions", {"evidence": facts, "questions": [{"type": "choice", "question": "q", "choices": ["one"]}]}, status=400)
+print(f"FEATURE server /v1/decisions: red {both[0]['probabilities'][1]:.4f} (label mass {both[0]['label_mass']:.4f}), yes {both[1]['yes']:.4f}; the same alone and together")
+print(f"HASH server-decisions {digest(both)}")
+
 # ---- --request-log and replay: the same tokens again, and a changed log is noticed ----
 requests_log = os.path.join(OUT, "requests.jsonl")
 if os.path.exists(requests_log):

@@ -1832,3 +1832,22 @@ fn a_reply_that_repeats_itself_is_seen() {
     out.push(255 % 7);
     assert!(looped(&out));
 }
+
+#[test]
+fn decision_questions_and_their_odds() {
+    use crate::decide::{odds, questions};
+    let (p, mass) = odds(&[1.0, 3.0, 2.0, 3.0], &[1, 3]).unwrap();
+    assert!((p[0] - 0.5).abs() < 1e-15 && p[0] + p[1] == 1.0 && mass > 0.6 && mass < 1.0, "{p:?} {mass}");
+    assert_eq!(odds(&[0.0, f32::NEG_INFINITY], &[0, 1]).unwrap().0, [1.0, 0.0]);
+    // answers far below the top still keep their own shares
+    assert_eq!(odds(&[900.0, 0.0, 0.0], &[1, 2]).unwrap().0, [0.5, 0.5]);
+    assert!(odds(&[f32::NAN, 1.0], &[1]).is_err() && odds(&[1.0], &[5]).is_err());
+    let ask = |q: &str| questions(format!(r#"{{"evidence":"e","questions":[{q}]}}"#).as_bytes());
+    let all = ask(r#"{"type":"choice","question":"q","choices":["x","y","z"]},{"type":"predicate","question":"p"}"#).ok().unwrap();
+    assert_eq!((all[0].labels.join(""), all[1].labels.join(",")), ("ABC".to_string(), "Yes,No".to_string()));
+    assert!(all[0].chat["messages"][1]["content"].as_str().unwrap().contains("B) y\n"));
+    for bad in [r#"{"type":"choice","question":"q","choices":["x"]}"#, r#"{"type":"score","question":"q"}"#, r#"{"type":"predicate"}"#] {
+        assert!(ask(bad).is_err(), "{bad}");
+    }
+    assert!(questions(br#"{"evidence":"e","questions":[],"stream":true}"#).is_err());
+}

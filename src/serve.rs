@@ -13,7 +13,7 @@ use crate::sched::{Request, Sched};
 use crate::stats::Stats;
 use crate::tok::Tok;
 use crate::tools::{Call, Hold};
-use crate::{messages, responses};
+use crate::{decide, messages, responses};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -389,6 +389,8 @@ pub enum Ev {
     /// `cached`: how many tokens of the prompt did not have to be read; `thinking`: how many of the generated ones were thinking; `stop`: the stop string that ended it
     Done { finish: &'static str, cached: usize, completion: usize, thinking: usize, stop: Option<String> },
     Failed(String),
+    /// the logits behind the prompt, for `/v1/decisions`
+    Row(Vec<f32>),
 }
 
 enum Decoder {
@@ -433,6 +435,10 @@ struct Job {
     said: Vec<u32>,
     ended: &'static str,
     stop_loops: bool,
+    /// a question of `/v1/decisions`: the logits behind its prompt go back to its connection
+    odds: bool,
+    /// its start is in the request log
+    logged: bool,
 }
 
 /// `--request-log`: a line when a request comes and one when each of its replies ends, so a crash leaves a start without an end.
@@ -447,7 +453,7 @@ fn record(line: impl FnOnce() -> Value) {
 
 /// Whatever ends a reply, also a client that left while it waited, its line is written as it goes.
 impl Drop for Job {
-    fn drop(&mut self) { record(|| json!({"end": self.id, "choice": self.choice, "finish": self.ended, "ids": self.said})); }
+    fn drop(&mut self) { if self.logged { record(|| json!({"end": self.id, "choice": self.choice, "finish": self.ended, "ids": self.said})); } }
 }
 
 impl Job {
@@ -679,7 +685,10 @@ fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats, idle:
         }
         stats.beat(me, sched.busy());
         for job in sched.drop_reading(e, |j| j.left.load(Ordering::Relaxed)) { job.done(tk, stats, Ok(0)); }
-        for (job, r) in sched.read(e, &mut on_tok, None) { doubt |= r.is_err(); job.done(tk, stats, r); }
+        let mut row = |job: &Job, row: Vec<f32>| if job.odds { job.tell(Ev::Row(row)); };
+        // the logits are fetched only while a question of /v1/decisions is being read
+        let rows = sched.reads(|j| j.odds).then_some(&mut row as &mut dyn FnMut(&Job, Vec<f32>));
+        for (job, r) in sched.read(e, &mut on_tok, rows) { doubt |= r.is_err(); job.done(tk, stats, r); }
         for (job, r) in sched.step(e, &mut on_tok, None) { doubt |= r.is_err(); job.done(tk, stats, r); }
         for (all, n) in stats.engines[me].guesses.iter().zip(e.guessed()) { all.store(n, Ordering::Relaxed); }
         ran = Instant::now();
@@ -819,12 +828,13 @@ fn connection(mut s: TcpStream, sh: &Shared) {
                 return drop(respond(&mut s, 200, &json!({"status": "unloading"})));
             }
         }
+        ("POST", "/v1/decisions") => decide_all(&mut s, sh, &request.body),
         ("POST", "/v1/messages/count_tokens") => match jobs(sh, Api::Messages, &request.body, channel().0, Default::default()) {
             Ok((jobs, _)) => return drop(respond(&mut s, 200, &json!({"input_tokens": jobs[0].ids.len()}))),
             Err(r) => Err(r),
         },
         ("POST", _) if api.is_some() => complete(&mut s, sh, api.unwrap_or(Api::Chat), &request.body),
-        (m, "/" | "/health" | "/metrics" | "/v1/models" | "/unload") => Err(refusal(405, format!("{m} is not allowed here"))),
+        (m, "/" | "/health" | "/metrics" | "/v1/models" | "/unload" | "/v1/decisions") => Err(refusal(405, format!("{m} is not allowed here"))),
         (m, _) if api.is_some() => Err(refusal(405, format!("{m} is not allowed here"))),
         _ => Err(refusal(404, format!("no such path: {path}"))),
     };
@@ -890,7 +900,7 @@ fn jobs(sh: &Shared, api: Api, body: &[u8], out: Sender<(usize, Ev)>, left: Arc<
         sampling: p.sampling.map(|s| Sampling { seed: s.seed.wrapping_add(choice as u64), ..s }),
         decoder: match &chat { None => Decoder::Raw(chat::Stream::raw()), Some((model, think)) => Decoder::Chat(Box::new(Conversation::new(model, Some(*think)))) },
         stops: Stops::new(p.stop.clone()), hold: hold.clone().map(|(tools, most)| Hold::new(tools, most)), out: out.clone(), left: left.clone(),
-        stopped: false, completion: 0, thinking: 0, last: None, came: now, started: now, first: None, prompt_tokens: 0, said: Vec::new(), ended: "cancelled", stop_loops: sh.stop_loops,
+        stopped: false, completion: 0, thinking: 0, last: None, came: now, started: now, first: None, prompt_tokens: 0, said: Vec::new(), ended: "cancelled", stop_loops: sh.stop_loops, odds: false, logged: false,
     }).collect();
     Ok((jobs, p))
 }
@@ -933,11 +943,64 @@ fn complete(s: &mut TcpStream, sh: &Shared, api: Api, body: &[u8]) -> Result<(),
         _ => Box::new(OpenAi::new(head, api == Api::Chat)),
     };
     // the body as text: the order of the keys of a schema or a tool is part of the request
+    let mut jobs = jobs;
+    jobs.iter_mut().for_each(|j| j.logged = true);
     record(|| json!({"start": jobs[0].id, "unix": created, "api": api as u8, "ctx": room, "seed": jobs[0].sampling.map(|s| s.seed), "body": String::from_utf8_lossy(body)}));
     sh.queue.put(jobs, &sh.stats)?;
     let _ = answer(s, reply.as_mut(), p.stream, p.n, &rx);
     // whatever still runs for this client has nobody to read it
     left.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// `/v1/decisions`: every question is a request of one token; what counts is the row of logits behind its prompt.
+fn decide_all(s: &mut TcpStream, sh: &Shared, body: &[u8]) -> Result<(), Refusal> {
+    let questions = decide::questions(body).map_err(|(f, m)| field(&f, m))?;
+    if questions.len() > sh.queue.most { return Err(field("questions", format!("the queue of this server holds {}", sh.queue.most))); }
+    let ((tx, rx), left) = (channel(), Arc::new(AtomicBool::new(false)));
+    let room = sh.loaded.get().map_or(0, |l| l.max_ctx);
+    let (mut all, mut ids, mut prompt) = (Vec::new(), Vec::new(), 0);
+    for (i, q) in questions.iter().enumerate() {
+        let (jobs, _) = jobs(sh, Api::Chat, q.chat.to_string().as_bytes(), tx.clone(), left.clone())?;
+        let mut job = jobs.into_iter().next().ok_or_else(|| refusal(500, "no request came of a question"))?;
+        if job.ids.len() >= room { return Err(field("evidence", format!("{} tokens with a question; the context holds {room}", job.ids.len()))); }
+        let label = |l: &String| match sh.tk.encode(l) {
+            Ok(t) if t.len() == 1 => Ok(t[0]),
+            _ => Err(field("questions", format!("{l:?} is not one token of this model"))),
+        };
+        ids.push(q.labels.iter().map(label).collect::<Result<Vec<_>, _>>()?);
+        prompt += job.ids.len();
+        (job.choice, job.odds) = (i, true);
+        all.push(job);
+    }
+    drop(tx);
+    sh.queue.put(all, &sh.stats)?;
+    let mut answers = vec![Value::Null; questions.len()];
+    let mut open = questions.len();
+    while open > 0 {
+        if gone(s) { break; }
+        let (i, ev) = match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => { left.store(true, Ordering::Relaxed); return Err(refusal(500, "the engine has stopped")); }
+        };
+        match ev {
+            Ev::Row(row) => {
+                let (shares, mass) = decide::odds(&row, &ids[i]).map_err(|e| refusal(500, e))?;
+                answers[i] = if questions[i].labels[0] == "Yes" {
+                    json!({"type": "predicate", "yes": shares[0], "label_mass": mass})
+                } else {
+                    let best = (0..shares.len()).fold(0, |b, k| if shares[k] > shares[b] { k } else { b });
+                    json!({"type": "choice", "probabilities": shares, "best": best, "label_mass": mass})
+                };
+            }
+            Ev::Done { .. } => open -= 1,
+            Ev::Failed(message) => { left.store(true, Ordering::Relaxed); return Err(refusal(500, message)); }
+            _ => {}
+        }
+    }
+    left.store(true, Ordering::Relaxed);
+    if open == 0 { let _ = respond(s, 200, &json!({"object": "decisions", "model": sh.name, "answers": answers, "usage": {"prompt_tokens": prompt}})); }
     Ok(())
 }
 
@@ -1066,7 +1129,7 @@ impl Reply for OpenAi {
                 self.completion += completion;
                 if self.h.stream { return self.piece(i, json!({}), "", json!(finish)); }
             }
-            Ev::Failed(_) => {}
+            Ev::Failed(_) | Ev::Row(_) => {}
         }
         String::new()
     }

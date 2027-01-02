@@ -67,6 +67,7 @@ It listens on `http://127.0.0.1:8000`; `--host` lets other machines connect. Rep
 | `/v1/chat/completions`, `/v1/completions` | the usual API of OpenAI |
 | `/v1/responses` | the newer API of OpenAI. The server keeps nothing: send the items so far in `input` |
 | `/v1/messages`, `/v1/messages/count_tokens` | the API of Anthropic |
+| `/v1/decisions` | how likely each answer to a question about a text is, without writing any (see below) |
 | `/v1/models` | the name of the model, which is the name of its folder or file |
 | `/` | a chat page for the browser. It asks for the key if the server wants one, and keeps the chat in the tab only |
 | `/unload` | `POST` with an empty body: the model leaves the card, and the next request loads it again. Refused while requests run |
@@ -87,6 +88,7 @@ It listens on `http://127.0.0.1:8000`; `--host` lets other machines connect. Rep
 | `presence_penalty`, `frequency_penalty`, `logit_bias` | as in the API of OpenAI |
 | `priority` | a whole number. Of the requests that wait, the lowest goes first; without it, 0 |
 
+- **Decisions.** `{"evidence": "...", "questions": [{"type": "choice", "question": "...", "choices": ["a", "b"]}, {"type": "predicate", "question": "..."}]}`. A `choice` (2 to 26) answers `probabilities` in the order of the choices and `best`, a `predicate` answers `yes`, a number from 0 to 1. `label_mass` is the share of everything the model could say next that is one of the answers: when it is small, the numbers mean little.
 - **A form that must be kept** holds for the answer, not for the thinking in front of it. A reply that is cut off by `max_tokens` is not whole JSON, so give it room, and at a high temperature give strings a `maxLength`.
 - **Who may use it.** Without `--host`, only this machine can reach the server. It refuses requests whose `Host` or `Origin` is another name, so that a web page cannot use it. If other people use the machine, set `FERRIX_API_KEY` to a key, or to several with commas between them. Then every path but `/health` and the page `/` wants one, as `Authorization: Bearer <key>` or `x-api-key: <key>`.
 - **Other machines.** `FERRIX_API_KEY=<key> ferrix serve M --host 0.0.0.0` listens on every address and prints the one to type on another machine; `--host` also takes one address. It does not start without a key. This is plain HTTP: the key and the text travel unencrypted, so use a network you trust. For HTTPS, put a proxy with a certificate in front.

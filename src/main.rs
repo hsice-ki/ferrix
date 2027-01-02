@@ -9,6 +9,7 @@ mod json;
 mod messages;
 mod metrics;
 mod model;
+mod decide;
 mod pages;
 mod picture;
 mod responses;
