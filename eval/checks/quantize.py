@@ -1,4 +1,5 @@
-"""`--quantize q8_0` on a bf16 folder against the model's Q8_0 file; see quantize.sh."""
+"""`--quantize q8_0` on a bf16 folder against the model's Q8_0 file; see quantize.sh.
+The matrices are the same bytes, but the file holds -exp(A_log), so the logits differ in the last bits. The replies to these prompts do not."""
 import os, subprocess
 
 F, M, HF = os.environ["F"], os.environ["M08"], os.environ.get("HF_DIR", "")

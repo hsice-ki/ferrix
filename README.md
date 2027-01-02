@@ -27,7 +27,7 @@ Answers with guesses are the mean of 30 questions, and llama.cpp guesses there t
 
 | Model | Files | Memory |
 |---|---|---|
-| Qwen3.5 0.8B, 2B, 4B | Hugging Face folder (bf16) or GGUF in Q8_0 or Q4_K_M | 1.0 GiB (0.8B Q4_K_M) to 12 GB (4B bf16) on the card |
+| Qwen3.5 0.8B, 2B, 4B | Hugging Face folder (bf16, or loaded as Q8_0 with `--quantize q8_0`) or GGUF in Q8_0 or Q4_K_M | 1.0 GiB (0.8B Q4_K_M) to 12 GB (4B bf16) on the card |
 | Qwen3.5-35B-A3B | GGUF in UD-Q4_K_XL | a card with 8 GB or more; best with 19 GiB of free RAM, 3.5 GiB is the least |
 | Qwen4-35B-A3B | GGUF in UD-IQ2_XXS, UD-Q4_K_XL or Q8_0 (two files each) | the same card; best with 23, 33 or 53 GiB of free RAM |
 
