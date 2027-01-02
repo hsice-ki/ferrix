@@ -248,7 +248,7 @@ server.wait()
 start("serve-record.log", "--request-log", requests_log)
 complete(CAPITAL, max_tokens=24, temperature=0)
 complete(POEM, max_tokens=24, n=2, temperature=1.1)  # no seed: the log has the one the server drew
-chat(ASK, max_tokens=48, **ask)
+chat(ASK, **{"max_tokens": 48, **ask})
 server.kill()
 server.wait()
 r = subprocess.run([F, "replay", M, requests_log], capture_output=True, text=True, timeout=900)
