@@ -1628,6 +1628,7 @@ impl Engine {
         if nslots == 0 { return Err("--slots 0: at least one".into()); }
         let st = Weights::open(dir)?;
         let cfg = Cfg::load(dir, &st)?;
+        if cfg.moe.is_none() { st.read_ahead(); }
         let first = gpus.remove(0);
         let mut e = match gpus.pop() {
             // shortcut: a model with an lm_head of its own runs on the first card
