@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -622,11 +623,13 @@ const QUIET: Duration = Duration::from_secs(2);
 
 /// The thread of engine `me`: whatever waits takes the free slots, then one prefill call and one decode step in turn.
 /// Returns when the model is to leave the card: nothing ran for `idle`, or `/unload` asked for it.
-fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats, idle: Option<Duration>) {
+/// `restart`: after a failed request, a card that no longer computes what it did ends the process.
+fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats, idle: Option<Duration>, restart: bool) {
     let mut sched: Sched<Job> = Sched::new(true);
     let slots = e.slots();
     let mut on_tok = |job: &mut Job, t: u32, known: Option<Known>| job.push(tk, stats, t, known);
     let mut ran = Instant::now();
+    let (sound, mut doubt) = (restart.then(|| e.fingerprint().ok()).flatten(), false);
     loop {
         while sched.busy() < slots {
             // without a request there is time to write chats to files, once nobody has gone on with them for a moment
@@ -642,12 +645,16 @@ fn work(e: &mut Engine, me: usize, tk: &Tok, queue: &Queue, stats: &Stats, idle:
         if sched.busy() == 0 {
             if queue.unload.swap(false, Ordering::Relaxed) || !e.to_shelve() && idle.is_some_and(|i| ran.elapsed() >= i) { return; }
             if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); }
+            if !e.to_shelve() && std::mem::take(&mut doubt) && sound.is_some_and(|want| !e.fingerprint().is_ok_and(|got| got == want)) {
+                eprintln!("ferrix: after a failed request the card no longer computes what it did: exiting, to start again");
+                std::process::exit(3);
+            }
             continue;
         }
         stats.beat(me, sched.busy());
         for job in sched.drop_reading(e, |j| j.left.load(Ordering::Relaxed)) { job.done(tk, stats, Ok(0)); }
-        for (job, r) in sched.read(e, &mut on_tok, None) { job.done(tk, stats, r); }
-        for (job, r) in sched.step(e, &mut on_tok, None) { job.done(tk, stats, r); }
+        for (job, r) in sched.read(e, &mut on_tok, None) { doubt |= r.is_err(); job.done(tk, stats, r); }
+        for (job, r) in sched.step(e, &mut on_tok, None) { doubt |= r.is_err(); job.done(tk, stats, r); }
         for (all, n) in stats.engines[me].guesses.iter().zip(e.guessed()) { all.store(n, Ordering::Relaxed); }
         ran = Instant::now();
     }
@@ -1062,12 +1069,39 @@ fn reached_at(at: SocketAddr) -> SocketAddr {
     ip.map_or(at, |a| SocketAddr::new(a.ip(), at.port()))
 }
 
+/// Set in the server that `--restart` runs as a child.
+const CHILD: &str = "FERRIX_SERVE_CHILD";
+
+/// Notes a death of the server at `now`; true: it is the third within a minute, so starting it again is no use.
+pub fn too_often(died: &mut Vec<Instant>, now: Instant) -> bool {
+    died.retain(|&t| now.duration_since(t) < Duration::from_secs(60));
+    died.push(now);
+    died.len() >= 3
+}
+
+/// `--restart`: the server runs as a child of this process, which holds nothing of the card, and is started again when it dies.
+fn keep_up(a: &[String]) -> R {
+    let mut died = Vec::new();
+    loop {
+        let mut child = Command::new(std::env::current_exe()?).args(a).env(CHILD, "1").stdin(Stdio::piped()).spawn()?;
+        // held until the child is gone (`wait` would close it): the pipe closes with this process however it ends, and the child then stops
+        let _pipe = child.stdin.take();
+        let status = child.wait()?;
+        if status.success() { return Ok(()); }
+        if too_often(&mut died, Instant::now()) { return Err(format!("serve: the server died 3 times within a minute, the last time with {status}: not started again").into()); }
+        eprintln!("ferrix: the server died ({status}): starting it again in 1 s");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 pub fn serve(a: &[String]) -> R {
     let dir = PathBuf::from(a.get(1).ok_or("serve <model> [--host ADDR] [--port N] [--slots N]")?);
     let (mut port, mut ctx, mut chunk, mut most, mut chats) = (PORT, None, None, QUEUE, None);
     let (mut host, mut idle) = ("127.0.0.1", None);
     let slots = crate::slots_pin(a)?;
-    for pair in a[2..].chunks(2) {
+    let restart = a.iter().any(|x| x == "--restart");
+    let pairs: Vec<&String> = a[2..].iter().filter(|x| *x != "--restart").collect();
+    for pair in pairs.chunks(2) {
         let [flag, value] = pair else { return Err(format!("serve: {} needs a value", pair[0]).into()) };
         match flag.as_str() {
             "--host" => host = value,
@@ -1078,8 +1112,12 @@ pub fn serve(a: &[String]) -> R {
             "--chunk" => chunk = crate::chunk_pin(a)?,
             "--chats" => chats = Some(PathBuf::from(value)),
             "--slots" | "--expert-ram" => {}
-            _ => return Err(format!("serve takes --host, --idle-unload, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
+            _ => return Err(format!("serve takes --host, --restart, --idle-unload, --port, --queue, --chats, --ctx, --chunk, --slots and --expert-ram, not {flag} (sampling settings come with each request)").into()),
         }
+    }
+    if restart {
+        if std::env::var_os(CHILD).is_none() { return keep_up(a); }
+        std::thread::spawn(|| { let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()); std::process::exit(0); });
     }
     let keys: Vec<String> = std::env::var(KEYS).unwrap_or_default().split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
     let tk = Tok::load(&dir)?;
@@ -1138,13 +1176,13 @@ pub fn serve(a: &[String]) -> R {
         let sh = sh.clone();
         std::thread::spawn(move || {
             // as with one engine, the server does not live on without it
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut e, 1, &sh.tk, &sh.queue, &sh.stats, None)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut e, 1, &sh.tk, &sh.queue, &sh.stats, None, restart)));
             std::process::exit(101);
         });
     }
     let max_ctx = e.core.max_ctx;
     loop {
-        work(&mut e, 0, &sh.tk, &sh.queue, &sh.stats, idle);
+        work(&mut e, 0, &sh.tk, &sh.queue, &sh.stats, idle, restart);
         while e.to_shelve() { if let Err(m) = e.shelve() { eprintln!("ferrix: a chat could not be kept: {m}"); break; } }
         drop(e);
         eprintln!("ferrix: model unloaded: the next request loads it again");

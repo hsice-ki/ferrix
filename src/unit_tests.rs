@@ -1794,3 +1794,12 @@ fn vram_parts_add_up_to_what_the_card_holds() {
     assert_eq!(crate::model::mem_parts(&marks, 1750), [("context", 300), ("weights", 1500), ("scratch freed", -50)]);
     assert_eq!(crate::model::mem_parts(&marks, 1760).last(), Some(&("other", 10)));
 }
+
+#[test]
+fn a_server_that_keeps_dying_is_not_started_again() {
+    use crate::serve::too_often;
+    let (start, mut died) = (std::time::Instant::now(), Vec::new());
+    let at = |s| start + std::time::Duration::from_secs(s);
+    assert!(!too_often(&mut died, at(0)) && !too_often(&mut died, at(100)) && !too_often(&mut died, at(130)));
+    assert!(too_often(&mut died, at(140)));
+}

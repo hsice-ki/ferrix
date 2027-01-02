@@ -2230,17 +2230,21 @@ impl Engine {
         // Guard: a cached table is replayed only if a fixed forward reproduces the fingerprint stored with it.
         // A mismatch (other model, changed picks, or a nondeterministic result) re-tunes.
         if let Some(p) = cache.as_ref().filter(|p| p.exists()) {
-            let stored = cache_fingerprint(p);
-            let stored_dec = cache_field(p, "decode_fingerprint");
-            let calls_in_file = self.load_tuning(&p.to_string_lossy())?;
-            let now = format!("{:016x}", self.fingerprint()?);
-            let now_dec = format!("{:016x}", self.guard_decode_fingerprint()?);
-            // a table without measured prefill calls is stale: they are replayed with the rest (unless the chunk is pinned)
-            if stored.as_deref() == Some(now.as_str()) && stored_dec.as_deref() == Some(now_dec.as_str()) && (calls_in_file || chunk.is_some()) {
-                eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} and decode fingerprint {now_dec} match; delete it to re-tune)", p.display());
-                return Ok(());
+            match self.load_tuning(&p.to_string_lossy()) {
+                Err(m) => eprintln!("ferrix: tuning cache {} cannot be read ({m}); re-tuning", p.display()),
+                Ok(calls_in_file) => {
+                    let stored = cache_fingerprint(p);
+                    let stored_dec = cache_field(p, "decode_fingerprint");
+                    let now = format!("{:016x}", self.fingerprint()?);
+                    let now_dec = format!("{:016x}", self.guard_decode_fingerprint()?);
+                    // a table without measured prefill calls is stale: they are replayed with the rest (unless the chunk is pinned)
+                    if stored.as_deref() == Some(now.as_str()) && stored_dec.as_deref() == Some(now_dec.as_str()) && (calls_in_file || chunk.is_some()) {
+                        eprintln!("ferrix: GEMM/scan/GEMV tuning replayed from cache {} (no timing, fingerprint {now} and decode fingerprint {now_dec} match; delete it to re-tune)", p.display());
+                        return Ok(());
+                    }
+                    eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}; decode stored {stored_dec:?}, now {now_dec}; prefill calls in file: {calls_in_file}); re-tuning", p.display());
+                }
             }
-            eprintln!("ferrix: tuning cache {} fingerprint mismatch (stored {stored:?}, now {now}; decode stored {stored_dec:?}, now {now_dec}; prefill calls in file: {calls_in_file}); re-tuning", p.display());
             self.clear_tuning();
         }
         eprintln!("ferrix: timing the kernels for this model and card; this takes a while on the first launch");

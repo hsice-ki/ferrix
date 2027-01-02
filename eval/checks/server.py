@@ -1,6 +1,6 @@
 """serve end to end (run by server.sh): a client that uses only the standard library against one server process.
 Needs F (ferrix binary), M08, OUT_DIR. transformers is used only to write a prompt of exactly 128 tokens for the speed comparison."""
-import hashlib, http.client, json, os, re, socket, statistics, subprocess, sys, threading, time
+import hashlib, http.client, json, os, re, signal, socket, statistics, subprocess, sys, threading, time
 
 F, M, OUT = os.environ["F"], os.environ["M08"], os.path.join(os.environ["OUT_DIR"], "server")
 os.makedirs(OUT, exist_ok=True)
@@ -200,6 +200,44 @@ unloaded = card_mib()
 check(loaded is None or loaded - unloaded > 300, "unloading freed too little of the card (MiB before, after)", [loaded, unloaded], "more than 300 less")
 check([complete(CAPITAL, max_tokens=32, temperature=0)[0], complete(POEM, max_tokens=24, **SAMPLED)[0]] == before and "loaded again" in log(), "replies after a reload differ", log()[-600:])
 print(f"FEATURE server /unload: the card held {loaded} MiB loaded and {unloaded} MiB unloaded; the same replies after the reload")
+
+# ---- --restart: a server that is killed comes back with the same replies, and leaves with its parent ----
+def children(of):
+    found = []
+    for d in os.listdir("/proc"):
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                if int(f.read().rsplit(")", 1)[1].split()[1]) == of:
+                    found.append(int(d))
+        except (OSError, ValueError, IndexError):
+            pass
+    return found
+
+
+def until(ok, what):
+    for _ in range(1200):
+        if ok():
+            return
+        time.sleep(0.25)
+    check(False, what, log()[-600:])
+
+
+server.kill()
+server.wait()
+start("serve-restart.log", "--restart")
+first = complete(CAPITAL, max_tokens=32, temperature=0)[0]
+[child] = children(server.pid)
+os.kill(child, signal.SIGKILL)
+until(lambda: len(re.findall("serving \\S+ on", log())) == 2, "--restart did not bring the server back")
+PORT = int(re.findall(r"on http://127\.0\.0\.1:(\d+)", log())[-1])
+check(complete(CAPITAL, max_tokens=32, temperature=0)[0] == first == capital and "the server died" in log(), "--restart: another reply after the restart")
+[child] = children(server.pid)
+server.kill()
+server.wait()
+until(lambda: not os.path.exists(f"/proc/{child}") or open(f"/proc/{child}/stat").read().rsplit(")", 1)[1].split()[0] == "Z", "the server outlived its parent")
+time.sleep(1)
+print("FEATURE server --restart: a killed server came back with the same reply, and stopped with its parent")
+start("serve.log")
 
 # ---- eight clients at once get what each gets alone ----
 jobs = []

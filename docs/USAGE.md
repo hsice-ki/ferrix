@@ -196,6 +196,7 @@ The second card is used if both have tensor cores and it has at least a quarter 
 | `--ctx N` | all | context in tokens; without it the model's full length, or what fits |
 | `--slots N` | `serve`, `batch` | requests at once |
 | `--idle-unload S` | `serve` | after S seconds without a request the model leaves the card, and the next request loads it again. Chats that wait in RAM are forgotten; with `--chats` they are in files |
+| `--restart` | `serve` | start the server again when it dies, and when the card computes wrong after a failed request; it stops after 3 deaths in a minute |
 | `--queue N` | `serve` | replies that may wait for a slot, 32 without it |
 | `--host ADDR` | `serve` | the address to listen on, default 127.0.0.1; any other needs `FERRIX_API_KEY` |
 | `--port N` | `serve` | default 8000 |
