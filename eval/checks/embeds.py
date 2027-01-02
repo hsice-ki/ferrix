@@ -4,7 +4,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import AutoTokenizer
 
-F, M, OUT = os.environ["F"], os.environ["M"], os.environ["OUT_DIR"]
+F, M, OUT = os.environ["F"], os.environ["M08"], os.environ["OUT_DIR"]
 
 
 def run(*args, ok=True):
